@@ -1,67 +1,26 @@
-import { useState } from 'react';
-
-interface Shortcut {
-  keys: string;
-  description: string;
-}
-
-interface ShortcutCategory {
-  name: string;
-  shortcuts: Shortcut[];
-}
-
-const shortcutCategories: ShortcutCategory[] = [
-  {
-    name: '导航',
-    shortcuts: [
-      { keys: 'Ctrl + G', description: '跳转到行' },
-      { keys: 'F2', description: '下一个书签' },
-      { keys: 'Shift + F2', description: '上一个书签' },
-      { keys: 'Ctrl + Enter', description: '跳转到当前高亮行' },
-    ],
-  },
-  {
-    name: '搜索',
-    shortcuts: [
-      { keys: 'Ctrl + F', description: '打开或聚焦查找框' },
-      { keys: 'F3', description: '下一个匹配' },
-      { keys: 'Shift + F3', description: '上一个匹配' },
-      { keys: 'Ctrl + H', description: '搜索历史' },
-      { keys: 'Alt + C / W / R', description: '大小写 / 全字 / 正则' },
-    ],
-  },
-  {
-    name: '选择与编辑',
-    shortcuts: [
-      { keys: 'Ctrl + C', description: '复制选中内容' },
-      { keys: 'Ctrl + A', description: '选择当前可视文本' },
-      { keys: 'Ctrl + Z', description: '撤销图层操作' },
-      { keys: 'Ctrl + Shift + Z / Y', description: '重做图层操作' },
-    ],
-  },
-  {
-    name: '命令',
-    shortcuts: [
-      { keys: 'Ctrl + Shift + P', description: '命令面板' },
-      { keys: 'Ctrl + O', description: '打开文件/文件夹选择器' },
-      { keys: 'Ctrl + Shift + O', description: '打开文件夹选择器' },
-      { keys: 'Ctrl + B', description: '切换侧边栏' },
-      { keys: 'Ctrl + ,', description: '打开设置' },
-    ],
-  },
-  {
-    name: '应用功能',
-    shortcuts: [
-      { keys: 'Ctrl + Shift + T', description: '开始或停止文件监视' },
-      { keys: 'Ctrl + Shift + H', description: '高亮选中的文本' },
-      { keys: 'Ctrl + Shift + D', description: '诊断浮层' },
-    ],
-  },
-];
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Keyboard, Search, X } from 'lucide-react';
+import {
+  SHORTCUTS,
+  SHORTCUT_CATEGORIES,
+  formatShortcut,
+  type ShortcutDefinition,
+} from '../constants/shortcuts';
 
 interface KeyboardShortcutsPanelProps {
   isOpen?: boolean;
   onClose?: () => void;
+}
+
+function matchesQuery(shortcut: ShortcutDefinition, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return [
+    shortcut.description,
+    shortcut.category,
+    shortcut.keys,
+    formatShortcut(shortcut.keys),
+  ].some((value) => value.toLowerCase().includes(needle));
 }
 
 export const KeyboardShortcutsPanel: React.FC<KeyboardShortcutsPanelProps> = ({
@@ -69,56 +28,120 @@ export const KeyboardShortcutsPanel: React.FC<KeyboardShortcutsPanelProps> = ({
   onClose,
 }) => {
   const [internalIsOpen, setInternalIsOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const isOpen = externalIsOpen ?? internalIsOpen;
-  const setIsOpen = onClose ? () => onClose() : setInternalIsOpen;
+  const close = useCallback(() => {
+    if (onClose) onClose();
+    else setInternalIsOpen(false);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (isOpen) setQuery('');
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, close]);
+
+  const groups = useMemo(() => {
+    return SHORTCUT_CATEGORIES.map((category) => ({
+      category,
+      shortcuts: SHORTCUTS.filter(
+        (shortcut) => shortcut.category === category && matchesQuery(shortcut, query),
+      ),
+    })).filter((group) => group.shortcuts.length > 0);
+  }, [query]);
 
   if (!isOpen) return null;
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50"
-      onClick={() => setIsOpen(false)}
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+      onClick={close}
     >
       <div
-        className="bg-dark-1 border border-theme-default rounded-lg shadow-2xl w-[600px] max-h-[80vh] overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
+        className="bg-theme-surface border border-theme-default rounded-lg shadow-2xl w-[680px] max-h-[82vh] overflow-hidden flex flex-col"
+        onClick={(event) => event.stopPropagation()}
+        data-testid="keyboard-shortcuts-panel"
       >
-        <div className="flex items-center justify-between px-4 py-3 border-b border-theme-subtle">
-          <div>
-            <h2 className="text-sm font-semibold text-white">键盘快捷键</h2>
-            <p className="text-[10px] text-gray-500 mt-0.5">macOS 请将 Ctrl 替换为 Command</p>
+        <div className="flex items-center justify-between px-4 py-3 border-b border-theme-subtle shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Keyboard size={16} className="text-theme-muted shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-theme-primary">键盘快捷键</h2>
+              <p className="text-[10px] text-theme-muted mt-0.5">
+                macOS 使用 Command（⌘），Windows/Linux 使用 Ctrl
+              </p>
+            </div>
           </div>
-          <button onClick={() => setIsOpen(false)} className="text-gray-400 hover:text-white">
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M6 18L18 6M6 6l12 12"
-              />
-            </svg>
+          <button
+            onClick={close}
+            className="p-1 rounded text-theme-muted hover:text-theme-primary hover:bg-theme-hover transition-colors"
+            aria-label="关闭快捷键面板"
+          >
+            <X size={16} />
           </button>
         </div>
-        <div className="p-4 overflow-y-auto max-h-[calc(80vh-60px)]">
-          <div className="grid grid-cols-2 gap-4">
-            {shortcutCategories.map((category) => (
-              <div key={category.name}>
-                <h3 className="text-[10px] uppercase font-bold text-gray-500 mb-2">
-                  {category.name}
-                </h3>
-                <div className="space-y-1">
-                  {category.shortcuts.map((shortcut) => (
-                    <div key={shortcut.keys} className="flex items-center justify-between text-xs">
-                      <span className="text-gray-400">{shortcut.description}</span>
-                      <kbd className="px-1.5 py-0.5 bg-dark-2 border border-[#333] rounded text-gray-300 font-mono text-[10px]">
-                        {shortcut.keys}
-                      </kbd>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
+
+        <div className="px-4 py-2 border-b border-theme-subtle shrink-0">
+          <div className="flex items-center gap-2 bg-theme-base border border-theme-default rounded px-2">
+            <Search size={13} className="text-theme-muted shrink-0" />
+            <input
+              type="text"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索快捷键"
+              className="w-full bg-transparent text-theme-primary text-xs py-1.5 outline-none placeholder:text-theme-muted"
+              autoFocus
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="p-0.5 text-theme-muted hover:text-theme-primary"
+                aria-label="清空快捷键搜索"
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
+        </div>
+
+        <div className="p-4 overflow-y-auto custom-scrollbar">
+          {groups.length === 0 ? (
+            <div className="py-10 text-center text-xs text-theme-muted">没有匹配的快捷键</div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-5">
+              {groups.map((group) => (
+                <div key={group.category}>
+                  <h3 className="text-[10px] uppercase font-bold text-theme-muted mb-2 tracking-wider">
+                    {group.category}
+                  </h3>
+                  <div className="space-y-1">
+                    {group.shortcuts.map((shortcut) => (
+                      <div
+                        key={shortcut.id}
+                        className="flex items-center justify-between gap-3 text-xs py-0.5"
+                      >
+                        <span className="text-theme-secondary">{shortcut.description}</span>
+                        <kbd className="shrink-0 px-1.5 py-0.5 bg-theme-elevated border border-theme-default rounded text-theme-primary font-mono text-[10px]">
+                          {formatShortcut(shortcut.keys)}
+                        </kbd>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

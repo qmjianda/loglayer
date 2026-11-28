@@ -1,9 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 
 export interface AppSettings {
-  autoOpenLastFile: boolean;
-  rememberWindowPosition: boolean;
-  fileEncoding: string;
   theme: 'dark' | 'light' | 'system';
   fontSize: number;
   lineHeight: number;
@@ -12,22 +9,14 @@ export interface AppSettings {
   showRuler: boolean;
   searchRegexDefault: boolean;
   searchCaseSensitiveDefault: boolean;
-  searchHighlightAll: boolean;
   searchHistoryLimit: number;
   wordWrap: boolean;
   showWhitespace: boolean;
-  virtualScrollBuffer: number;
-  layerPresetDefault: string;
-  syncLayersOnOpen: boolean;
   cacheSizeMB: number;
-  backendUrl: string;
   debugMode: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  autoOpenLastFile: true,
-  rememberWindowPosition: true,
-  fileEncoding: 'utf-8',
   theme: 'dark',
   fontSize: 12,
   lineHeight: 20,
@@ -36,15 +25,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showRuler: true,
   searchRegexDefault: false,
   searchCaseSensitiveDefault: false,
-  searchHighlightAll: true,
   searchHistoryLimit: 50,
   wordWrap: false,
   showWhitespace: false,
-  virtualScrollBuffer: 500,
-  layerPresetDefault: '',
-  syncLayersOnOpen: true,
   cacheSizeMB: 2048,
-  backendUrl: 'http://127.0.0.1:12345',
   debugMode: false,
 };
 
@@ -98,7 +82,8 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
     document.documentElement.style.setProperty('--font-size', `${settings.fontSize}px`);
     document.documentElement.style.setProperty('--line-height', `${settings.lineHeight}px`);
 
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const mediaQuery = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!mediaQuery) return;
     const handler = () => {
       if (settings.theme === 'system') {
         const newTheme = getSystemTheme();

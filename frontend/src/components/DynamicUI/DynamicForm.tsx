@@ -25,7 +25,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
         {fields.map((field) => (
           <div key={field.name} className="flex flex-col space-y-1">
             {field.type !== 'bool' && (
-              <span className="text-[10px] text-gray-500 font-medium uppercase tracking-tight">
+              <span className="text-[10px] text-theme-muted font-medium uppercase tracking-tight">
                 {field.display_name}
               </span>
             )}
@@ -67,7 +67,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
         <div className="flex space-x-4 items-start">
           {colorField && (
             <div className="shrink-0 flex flex-col space-y-1">
-              <span className="text-[10px] text-gray-500 font-medium uppercase tracking-tight">
+              <span className="text-[10px] text-theme-muted font-medium uppercase tracking-tight">
                 图层颜色
               </span>
               <InputMapper
@@ -79,7 +79,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
           )}
           {opacityField && (
             <div className="flex-1 flex flex-col space-y-1 pt-0.5">
-              <span className="text-[10px] text-gray-500 font-medium uppercase tracking-tight">
+              <span className="text-[10px] text-theme-muted font-medium uppercase tracking-tight">
                 不透明度
               </span>
               <InputMapper
@@ -101,7 +101,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
         return (
           <div key={field.name} className="flex flex-col space-y-1">
             {field.type !== 'bool' && (
-              <span className="text-[10px] text-gray-500 font-medium uppercase tracking-tight">
+              <span className="text-[10px] text-theme-muted font-medium uppercase tracking-tight">
                 {field.display_name}
               </span>
             )}
@@ -121,7 +121,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
               onSearchConfigChange={field.type === 'search' ? (upd) => onUpdate(upd) : undefined}
             />
             {field.info && (
-              <span className="text-[9px] text-gray-600 italic leading-tight">{field.info}</span>
+              <span className="text-[9px] text-theme-muted italic leading-tight">{field.info}</span>
             )}
           </div>
         );

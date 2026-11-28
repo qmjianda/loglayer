@@ -8,11 +8,18 @@ interface IndexingOverlayProps {
 
 export const IndexingOverlay: React.FC<IndexingOverlayProps> = ({ progress, fileName }) => (
   <div className="absolute inset-x-0 bottom-0 top-0 z-50 flex flex-col items-center justify-center bg-theme-base/80 backdrop-blur-sm transition-all">
-    <div className="flex flex-col items-center p-8 rounded-2xl bg-theme-surface border border-white/10 shadow-2xl scale-in-center overflow-hidden relative">
+    <div className="flex flex-col items-center p-8 rounded-2xl bg-theme-surface border border-theme-default shadow-2xl scale-in-center overflow-hidden relative">
       <div className="absolute inset-0 bg-blue-500/5 animate-pulse" />
       <div className="relative w-24 h-24 mb-6">
         <svg className="w-full h-full rotate-[-90deg]" viewBox="0 0 100 100">
-          <circle cx="50" cy="50" r="45" fill="none" stroke="#333" strokeWidth="6" />
+          <circle
+            cx="50"
+            cy="50"
+            r="45"
+            fill="none"
+            stroke="var(--border-default)"
+            strokeWidth="6"
+          />
           <circle
             cx="50"
             cy="50"
@@ -30,10 +37,10 @@ export const IndexingOverlay: React.FC<IndexingOverlayProps> = ({ progress, file
           {Math.round(progress)}%
         </div>
       </div>
-      <h3 className="text-[13px] font-bold text-white mb-1 uppercase tracking-wider">
+      <h3 className="text-[13px] font-bold text-theme-primary mb-1 uppercase tracking-wider">
         {FILE_LOADING_MESSAGE}
       </h3>
-      <p className="text-[10px] text-gray-500 font-mono truncate max-w-[200px]">{fileName}</p>
+      <p className="text-[10px] text-theme-muted font-mono truncate max-w-[200px]">{fileName}</p>
       <div className="mt-6 flex gap-1.5">
         <div className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce [animation-delay:-0.3s]" />
         <div className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce [animation-delay:-0.15s]" />
@@ -100,10 +107,17 @@ export const FileLoadingSkeleton: React.FC<FileLoadingSkeletonProps> = ({ fileNa
     </div>
 
     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-      <div className="flex flex-col items-center gap-4 bg-theme-surface/95 px-8 py-6 rounded-xl border border-white/10 shadow-2xl backdrop-blur-sm">
+      <div className="flex flex-col items-center gap-4 bg-theme-surface/95 px-8 py-6 rounded-xl border border-theme-default shadow-2xl backdrop-blur-sm">
         <div className="relative w-12 h-12">
           <svg className="w-full h-full animate-spin" viewBox="0 0 50 50">
-            <circle cx="25" cy="25" r="20" fill="none" stroke="#333" strokeWidth="3" />
+            <circle
+              cx="25"
+              cy="25"
+              r="20"
+              fill="none"
+              stroke="var(--border-default)"
+              strokeWidth="3"
+            />
             <circle
               cx="25"
               cy="25"
@@ -123,9 +137,9 @@ export const FileLoadingSkeleton: React.FC<FileLoadingSkeletonProps> = ({ fileNa
           </svg>
         </div>
         <div className="text-center">
-          <p className="text-sm font-medium text-white">{FILE_LOADING_MESSAGE}</p>
+          <p className="text-sm font-medium text-theme-primary">{FILE_LOADING_MESSAGE}</p>
           {fileName && (
-            <p className="text-xs text-gray-500 mt-1 font-mono max-w-[180px] truncate">
+            <p className="text-xs text-theme-muted mt-1 font-mono max-w-[180px] truncate">
               {fileName}
             </p>
           )}
@@ -136,7 +150,7 @@ export const FileLoadingSkeleton: React.FC<FileLoadingSkeletonProps> = ({ fileNa
 );
 
 export const PendingFilesWall: React.FC<{ count: number }> = ({ count }) => (
-  <div className="flex-1 flex flex-col items-center justify-center text-gray-500 bg-theme-base">
+  <div className="flex-1 flex flex-col items-center justify-center text-theme-muted bg-theme-base">
     <div className="flex flex-col items-center gap-5">
       <div className="relative w-16 h-16">
         <svg className="w-full h-full" viewBox="0 0 64 64" fill="none">
@@ -156,15 +170,15 @@ export const PendingFilesWall: React.FC<{ count: number }> = ({ count }) => (
             width="36"
             height="44"
             rx="3"
-            fill="var(--bg-header)"
+            fill="var(--bg-elevated)"
             className="animate-pulse"
             style={{ animationDelay: '100ms' }}
           />
-          <rect x="4" y="16" width="36" height="44" rx="3" fill="var(--bg-surface)" />
-          <rect x="10" y="26" width="20" height="2" rx="1" fill="var(--text-muted)" />
-          <rect x="10" y="32" width="24" height="2" rx="1" fill="var(--text-muted)" />
-          <rect x="10" y="38" width="16" height="2" rx="1" fill="var(--text-muted)" />
-          <circle cx="50" cy="50" r="10" fill="var(--bg-surface)" />
+          <rect x="4" y="16" width="36" height="44" rx="3" fill="var(--bg-secondary)" />
+          <rect x="10" y="26" width="20" height="2" rx="1" fill="var(--fg-muted)" />
+          <rect x="10" y="32" width="24" height="2" rx="1" fill="var(--fg-muted)" />
+          <rect x="10" y="38" width="16" height="2" rx="1" fill="var(--fg-muted)" />
+          <circle cx="50" cy="50" r="10" fill="var(--bg-secondary)" />
           <circle
             cx="50"
             cy="50"
@@ -186,12 +200,10 @@ export const PendingFilesWall: React.FC<{ count: number }> = ({ count }) => (
         </svg>
       </div>
       <div className="text-center">
-        <p className="text-sm font-medium text-gray-400">Loading files...</p>
-        <p className="text-xs mt-1 text-gray-600">
-          {count} {count === 1 ? 'file' : 'files'} remaining
-        </p>
+        <p className="text-sm font-medium text-theme-secondary">正在加载文件…</p>
+        <p className="text-xs mt-1 text-theme-muted">剩余 {count} 个文件</p>
       </div>
-      <div className="w-32 h-1 bg-gray-800 rounded-full overflow-hidden">
+      <div className="w-32 h-1 bg-theme-elevated rounded-full overflow-hidden">
         <div
           className="h-full w-1/2 rounded-full"
           style={{

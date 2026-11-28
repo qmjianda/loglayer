@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Search } from 'lucide-react';
 
 export interface Command {
   id: string;
@@ -22,7 +23,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
 
   const filteredCommands = useMemo(() => {
     if (!query.trim()) return commands;
-    const lowerQuery = query.toLowerCase();
+    const lowerQuery = query.trim().toLowerCase();
     return commands.filter(
       (cmd) =>
         cmd.label.toLowerCase().includes(lowerQuery) ||
@@ -33,7 +34,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
   const groupedCommands = useMemo(() => {
     const groups: Record<string, Command[]> = {};
     filteredCommands.forEach((cmd) => {
-      const category = cmd.category || 'Other';
+      const category = cmd.category || '其他';
       if (!groups[category]) groups[category] = [];
       groups[category].push(cmd);
     });
@@ -49,23 +50,48 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
   }, [isOpen]);
 
   useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
+    setSelectedIndex((prev) => {
+      if (filteredCommands.length === 0) return 0;
+      return Math.min(prev, filteredCommands.length - 1);
+    });
+  }, [filteredCommands.length]);
+
+  const selectableIndexes = useMemo(
+    () =>
+      filteredCommands
+        .map((cmd, index) => (cmd.enabled === false ? -1 : index))
+        .filter((index) => index >= 0),
+    [filteredCommands],
+  );
+
+  const moveSelection = (delta: number) => {
+    if (selectableIndexes.length === 0) return;
+    const currentPosition = selectableIndexes.indexOf(selectedIndex);
+    const nextPosition =
+      currentPosition === -1
+        ? delta > 0
+          ? 0
+          : selectableIndexes.length - 1
+        : (currentPosition + delta + selectableIndexes.length) % selectableIndexes.length;
+    setSelectedIndex(selectableIndexes[nextPosition]);
+  };
+
+  const execute = (cmd: Command | undefined) => {
+    if (!cmd || cmd.enabled === false) return;
+    cmd.action();
+    onClose();
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIndex((prev) => Math.min(prev + 1, filteredCommands.length - 1));
+      moveSelection(1);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex((prev) => Math.max(prev - 1, 0));
+      moveSelection(-1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const cmd = filteredCommands[selectedIndex];
-      if (cmd && cmd.enabled !== false) {
-        cmd.action();
-        onClose();
-      }
+      execute(filteredCommands[selectedIndex]);
     } else if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
@@ -79,22 +105,31 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
   return (
     <div className="fixed inset-0 z-[100] flex items-start justify-center pt-[15vh]">
       <div className="absolute inset-0 bg-black/50" onClick={onClose} />
-      <div className="relative w-[500px] bg-dark-1 border border-theme-default rounded-lg shadow-2xl overflow-hidden">
+      <div
+        className="relative w-[560px] max-w-[calc(100vw-2rem)] bg-theme-surface border border-theme-default rounded-lg shadow-2xl overflow-hidden"
+        role="dialog"
+        aria-label="命令面板"
+        data-testid="command-palette"
+      >
         <div className="p-2 border-b border-theme-subtle">
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Type a command..."
-            className="w-full bg-transparent text-white text-sm px-3 py-2 outline-none placeholder:text-gray-500"
-          />
+          <div className="flex items-center gap-2 px-2">
+            <Search size={14} className="text-theme-muted shrink-0" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="搜索命令…"
+              className="w-full bg-transparent text-theme-primary text-sm px-1 py-2 outline-none placeholder:text-theme-muted"
+              aria-label="搜索命令"
+            />
+          </div>
         </div>
-        <div className="max-h-[60vh] overflow-y-auto">
+        <div className="max-h-[60vh] overflow-y-auto custom-scrollbar">
           {Object.entries(groupedCommands).map(([category, cmds]) => (
             <div key={category}>
-              <div className="px-3 py-1.5 text-[10px] uppercase font-bold text-gray-500 bg-dark-3">
+              <div className="px-3 py-1.5 text-[10px] uppercase font-bold text-theme-muted bg-theme-elevated tracking-wider">
                 {category}
               </div>
               {cmds.map((cmd) => {
@@ -105,26 +140,39 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
                   <button
                     key={cmd.id}
                     disabled={isDisabled}
-                    onClick={() => {
-                      if (!isDisabled) {
-                        cmd.action();
-                        onClose();
-                      }
+                    onMouseEnter={() => {
+                      if (!isDisabled) setSelectedIndex(idx);
                     }}
-                    className={`w-full flex items-center justify-between px-3 py-2 text-sm transition-colors ${
-                      isSelected ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-theme-hover'
-                    } ${isDisabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+                    onClick={() => execute(cmd)}
+                    aria-selected={isSelected}
+                    className={`w-full flex items-center justify-between gap-3 px-3 py-2 text-sm text-left transition-colors ${
+                      isSelected
+                        ? 'bg-blue-600 text-white'
+                        : 'text-theme-secondary hover:bg-theme-hover'
+                    } ${isDisabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
                   >
-                    <span>{cmd.label}</span>
-                    {cmd.shortcut && <span className="text-xs text-gray-500">{cmd.shortcut}</span>}
+                    <span className="truncate">{cmd.label}</span>
+                    {cmd.shortcut && (
+                      <span
+                        className={`shrink-0 text-[10px] font-mono ${
+                          isSelected ? 'text-blue-100' : 'text-theme-muted'
+                        }`}
+                      >
+                        {cmd.shortcut}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
           ))}
           {filteredCommands.length === 0 && (
-            <div className="px-3 py-4 text-center text-gray-500 text-sm">No commands found</div>
+            <div className="px-3 py-6 text-center text-theme-muted text-sm">没有找到匹配的命令</div>
           )}
+        </div>
+        <div className="flex items-center justify-between px-3 py-1.5 border-t border-theme-subtle text-[10px] text-theme-muted shrink-0">
+          <span>↑↓ 导航 · Enter 执行 · Esc 关闭</span>
+          <span>{filteredCommands.length} 个命令</span>
         </div>
       </div>
     </div>

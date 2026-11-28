@@ -35,7 +35,6 @@ interface LogRowProps {
   isHighlighted: boolean;
   wordWrap: boolean;
   fontFamily: string;
-  onToggleBookmark?: (index: number) => void;
   searchQuery?: string;
   searchConfig?: SearchConfig;
   /** 原始文件行数（物理行号位数与虚拟列折叠判定依据） */
@@ -111,7 +110,6 @@ export const LogRow: React.FC<LogRowProps> = memo(
     isHighlighted,
     wordWrap,
     fontFamily,
-    onToggleBookmark,
     layers = [],
     bookmarks = {},
     searchQuery = '',
@@ -206,14 +204,7 @@ export const LogRow: React.FC<LogRowProps> = memo(
     return (
       <div className="log-row" data-log-index={index} style={rowStyleCSS}>
         {showLineNumbers && (
-          <span
-            className="log-row-gutter"
-            style={gutterStyle}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleBookmark?.(physIndex);
-            }}
-          >
+          <span className="log-row-gutter" style={gutterStyle}>
             <span
               className="gutter-inner"
               style={{

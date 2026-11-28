@@ -147,6 +147,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
               query={searchQuery}
               matchCount={searchMatchCount}
               currentRank={currentMatchNumber - 1}
+              searchConfig={searchConfig}
               onJumpToLine={async (rank) => {
                 const physical = await onJumpToRank(rank);
                 if (physical !== -1) {

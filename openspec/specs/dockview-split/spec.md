@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change dockview-split-panes. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: dockview 承载分屏渲染
 
 系统 SHALL 使用 dockview 的 `DockviewReact` 渲染日志查看区域，面板以基于路径的稳定 id 标识，而非每次会话变化的 fileId。
@@ -92,3 +94,57 @@ TBD - created by archiving change dockview-split-panes. Update Purpose after arc
 
 - **WHEN** 没有已打开的面板
 - **THEN** 系统显示一个默认的空编辑器占位，而非空白区域
+
+### Requirement: 标签页面板操作菜单
+
+系统 SHALL 在 dockview 标签页右键时显示中文操作菜单，至少包含：向右分屏、向下分屏、复制文件路径、关闭、关闭其他、关闭全部。菜单项在不可用时应禁用，而不是静默失败。
+
+#### Scenario: 打开标签页菜单
+
+- **WHEN** 用户右键点击任一已打开文件的标签页
+- **THEN** 系统显示包含分屏、复制路径和关闭操作的菜单
+- **AND** 菜单项使用当前界面语言（中文）
+
+#### Scenario: 向右分屏
+
+- **WHEN** 用户对当前标签页选择“向右分屏”
+- **THEN** 系统在右侧新建一个 dockview 组，并以相同文件渲染一个独立日志面板
+- **AND** 两个面板均可独立滚动、搜索和关闭
+- **AND** 新布局随工作区持久化
+
+#### Scenario: 向下分屏
+
+- **WHEN** 用户对当前标签页选择“向下分屏”
+- **THEN** 系统在下方新建一个 dockview 组并渲染同一文件
+- **AND** 新面板成为激活面板
+
+#### Scenario: 复制文件路径
+
+- **WHEN** 用户选择“复制文件路径”
+- **THEN** 系统将面板对应的源文件绝对路径写入剪贴板
+- **AND** 显示复制成功提示
+- **AND** 面板没有文件路径时该菜单项禁用
+
+#### Scenario: 关闭其他与关闭全部
+
+- **WHEN** 用户选择“关闭其他”
+- **THEN** 系统只保留当前标签页所在组中的当前面板，关闭同一组内其他面板
+- **WHEN** 用户选择“关闭全部”
+- **THEN** 系统关闭所有日志面板并显示空编辑器占位
+
+### Requirement: 面板操作的命令与快捷键
+
+系统 SHALL 在命令面板注册分屏和关闭当前面板命令，并为分屏提供键盘快捷键。关闭当前面板不得使用浏览器保留的 `Ctrl/Cmd + W`。
+
+#### Scenario: 快捷键分屏
+
+- **WHEN** 用户按下 `Ctrl/Cmd + \`
+- **THEN** 当前激活面板向右分屏
+- **WHEN** 用户按下 `Ctrl/Cmd + Shift + \`
+- **THEN** 当前激活面板向下分屏
+
+#### Scenario: 关闭当前面板
+
+- **WHEN** 用户按下 `Alt + W` 或执行“关闭当前面板”命令
+- **THEN** 当前激活面板关闭
+- **AND** 若该文件已无其他面板引用，则释放其文件会话

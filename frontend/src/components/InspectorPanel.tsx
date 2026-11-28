@@ -387,7 +387,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       </svg>
       <span className="text-[10px] uppercase font-black tracking-wider opacity-60">{title}</span>
       {count !== undefined && (
-        <span className="ml-2 text-[9px] bg-black/40 px-1.5 py-0.5 rounded text-gray-500 font-mono border border-white/5">
+        <span className="ml-2 text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
           {count}
         </span>
       )}
@@ -396,8 +396,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   if (!activeFile) {
     return (
-      <div className="flex-1 flex items-center justify-center text-[11px] text-theme-muted italic select-none">
-        未打开文件
+      <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center select-none">
+        <div className="w-10 h-10 rounded-lg border border-theme-subtle bg-theme-elevated flex items-center justify-center text-theme-muted">
+          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth="1.5"
+              d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+            />
+          </svg>
+        </div>
+        <div>
+          <p className="text-xs font-medium text-theme-secondary">未打开文件</p>
+          <p className="text-[11px] text-theme-muted mt-1 leading-relaxed">
+            打开日志文件后，这里会显示摘要、图层、书签和级别统计。
+          </p>
+        </div>
       </div>
     );
   }
@@ -463,7 +478,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   onClick={onUndo}
                   disabled={!canUndo}
-                  className={`w-6 h-6 flex items-center justify-center rounded ${canUndo ? 'hover:bg-theme-elevated text-theme-primary' : 'opacity-30 cursor-not-allowed text-gray-600'}`}
+                  className={`w-6 h-6 flex items-center justify-center rounded ${canUndo ? 'hover:bg-theme-elevated text-theme-primary' : 'opacity-30 cursor-not-allowed text-theme-muted'}`}
                   title="撤销 (Ctrl+Z)"
                 >
                   <svg
@@ -483,7 +498,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   onClick={onRedo}
                   disabled={!canRedo}
-                  className={`w-6 h-6 flex items-center justify-center rounded ${canRedo ? 'hover:bg-theme-elevated text-theme-primary' : 'opacity-30 cursor-not-allowed text-gray-600'}`}
+                  className={`w-6 h-6 flex items-center justify-center rounded ${canRedo ? 'hover:bg-theme-elevated text-theme-primary' : 'opacity-30 cursor-not-allowed text-theme-muted'}`}
                   title="重做 (Ctrl+Y)"
                 >
                   <svg
@@ -580,7 +595,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           }
                         }}
                         placeholder="输入预设名称..."
-                        className="w-full bg-theme-base border border-blue-500 text-[11px] px-2 py-1.5 rounded text-white outline-none mb-2"
+                        className="w-full bg-theme-base border border-blue-500 text-[11px] px-2 py-1.5 rounded text-theme-primary outline-none mb-2"
                       />
                       <div className="flex gap-1.5">
                         <button
@@ -641,7 +656,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               />
             </svg>
             <span className="text-[10px] uppercase font-black tracking-wider opacity-60">书签</span>
-            <span className="ml-2 text-[9px] bg-black/40 px-1.5 py-0.5 rounded text-gray-500 font-mono border border-white/5">
+            <span className="ml-2 text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
               {Object.keys(bookmarks).length}
             </span>
             {Object.keys(bookmarks).length > 0 && (

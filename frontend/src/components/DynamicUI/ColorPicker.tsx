@@ -62,6 +62,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
   };
 
   const displayHex = hexDraft ?? selectedColor.toUpperCase();
+  const hexInvalid = hexDraft !== null && hexDraft.trim() !== '' && !HEX_RE.test(hexDraft);
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -71,8 +72,10 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
             key={c}
             type="button"
             title={c}
+            aria-label={c}
+            aria-pressed={selectedColor.toLowerCase() === c}
             onClick={() => handleSwatch(c)}
-            className={`w-5 h-5 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer ${
+            className={`w-5 h-5 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
               selectedColor.toLowerCase() === c ? 'ring-2 ring-blue-500 ring-offset-1' : ''
             }`}
             style={{ backgroundColor: c }}
@@ -82,14 +85,15 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
 
       {recent.length > 0 && (
         <div className="flex items-center gap-1 flex-wrap">
-          <span className="text-[9px] text-gray-500 uppercase tracking-wide shrink-0">最近</span>
+          <span className="text-[9px] text-theme-muted uppercase tracking-wide shrink-0">最近</span>
           {recent.slice(0, RECENT_COLORS_LIMIT).map((c) => (
             <button
               key={c}
               type="button"
               title={c}
+              aria-label={`最近使用颜色 ${c}`}
               onClick={() => handleSwatch(c)}
-              className="w-4 h-4 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer"
+              className="w-4 h-4 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               style={{ backgroundColor: c }}
             />
           ))}
@@ -97,18 +101,22 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
       )}
 
       <div className="flex items-center space-x-2">
-        <div
-          className="w-6 h-6 rounded border border-[#444] cursor-pointer relative overflow-hidden group shrink-0"
+        <button
+          type="button"
           onClick={() => inputRef.current?.click()}
+          aria-label="选择颜色"
+          title="选择颜色"
+          className="w-6 h-6 rounded border border-theme-default cursor-pointer relative overflow-hidden group shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           style={{ backgroundColor: selectedColor }}
         >
-          <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors" />
-        </div>
+          <span className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors" />
+        </button>
 
         <input
           ref={inputRef}
           type="color"
           value={selectedColor}
+          aria-label="打开系统颜色选择器"
           onChange={(e) => {
             handleSwatch(e.target.value);
             setHexDraft(null);
@@ -121,16 +129,23 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
         <input
           type="text"
           value={displayHex}
+          aria-label="颜色 HEX 值"
+          aria-invalid={hexInvalid}
           onChange={(e) => handleHexChange(e.target.value)}
-          className="bg-dark-2 border border-[#444] px-1.5 py-0.5 text-[10px] rounded text-gray-300 w-20 focus:outline-none focus:border-blue-500 font-mono"
+          className={`bg-theme-base border px-1.5 py-0.5 text-[10px] rounded text-theme-primary w-20 focus:outline-none font-mono ${
+            hexInvalid
+              ? 'border-red-500 focus:border-red-500'
+              : 'border-theme-default focus:border-blue-500'
+          }`}
         />
 
         {typeof EyeDropper !== 'undefined' && (
           <button
             type="button"
             title="取色"
+            aria-label="取色"
             onClick={handleEyedropper}
-            className="p-1 text-gray-400 hover:text-blue-400 rounded hover:bg-white/5 transition-colors shrink-0"
+            className="p-1 text-theme-secondary hover:text-blue-400 rounded hover:bg-theme-hover transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
             <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
@@ -143,6 +158,12 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
           </button>
         )}
       </div>
+
+      {hexInvalid && (
+        <div className="text-[9px] text-red-500" role="alert">
+          请输入 #RRGGBB
+        </div>
+      )}
     </div>
   );
 };

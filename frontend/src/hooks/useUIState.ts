@@ -42,7 +42,7 @@ export interface UseUIStateReturn {
 
   // Sidebar
   sidebarWidth: number;
-  setSidebarWidth: (width: number) => void;
+  setSidebarWidth: Dispatch<SetStateAction<number>>;
 
   // Inspector (右侧操作台)
   inspectorWidth: number;

@@ -1,10 +1,7 @@
 /**
- * Ctrl+Shift+H 高亮选中文本快捷键验收测试（layer-interaction-redesign 阶段 2）
+ * 命令与快捷键验收测试。
  *
- * 追溯 spec: layer-interaction → "快捷键高亮选中文本"
- * - 命令注册：layer.highlightSelection，shortcut Ctrl+Shift+H，类别 图层
- * - 触发 action：以选中文本为 query、最近使用色为 color 创建 HIGHLIGHT 图层
- * - 无最近使用色时用默认推荐色
+ * 追溯 spec: shortcut-discovery / dockview-split（面板命令与快捷键）
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
@@ -20,11 +17,21 @@ const baseDeps = () => ({
   setActiveView: vi.fn(),
   setIsCommandPaletteVisible: vi.fn(),
   setIsSettingsVisible: vi.fn(),
+  setIsShortcutsVisible: vi.fn(),
   setIsDebugVisible: vi.fn(),
   addLayer: vi.fn(),
   activeFileId: 'f1',
-  activeFile: undefined,
+  activeFile: { id: 'f1', name: 'app.log', path: '/tmp/app.log' } as any,
   bookmarks: {},
+  onSplitPanel: vi.fn(),
+  onClosePanel: vi.fn(),
+  onCopyActiveFilePath: vi.fn(),
+  onToggleSidebar: vi.fn(),
+  onToggleInspector: vi.fn(),
+  onZoomIn: vi.fn(),
+  onZoomOut: vi.fn(),
+  onResetZoom: vi.fn(),
+  onToggleTheme: vi.fn(),
 });
 
 const mockSelection = (text: string) => {
@@ -33,7 +40,7 @@ const mockSelection = (text: string) => {
   } as unknown as Selection);
 };
 
-describe('useCommands Ctrl+Shift+H 高亮选中文本（快捷键高亮选中文本）', () => {
+describe('useCommands - 命令注册', () => {
   beforeEach(() => {
     localStorage.clear();
   });
@@ -42,13 +49,24 @@ describe('useCommands Ctrl+Shift+H 高亮选中文本（快捷键高亮选中文
     vi.restoreAllMocks();
   });
 
-  it('注册 layer.highlightSelection 命令（Ctrl+Shift+H，图层类）', () => {
+  it('注册 layer.highlightSelection 命令（Mod+Shift+H，图层类）', () => {
     const { result } = renderHook(() => useCommands(baseDeps()));
     const cmd = result.current.find((c) => c.id === 'layer.highlightSelection');
     expect(cmd).toBeTruthy();
-    expect(cmd?.shortcut).toBe('Ctrl+Shift+H');
+    expect(cmd?.shortcut).toContain('Shift');
+    expect(cmd?.shortcut).toContain('H');
     expect(cmd?.category).toBe('图层');
     expect(cmd?.label).toBeTruthy();
+  });
+
+  it('注册分屏、关闭面板与复制路径命令', () => {
+    const { result } = renderHook(() => useCommands(baseDeps()));
+    const ids = result.current.map((c) => c.id);
+
+    expect(ids).toContain('panel.splitRight');
+    expect(ids).toContain('panel.splitDown');
+    expect(ids).toContain('panel.close');
+    expect(ids).toContain('file.copyPath');
   });
 
   it('触发命令以选中文本为 query、最近使用色为 color 创建高亮图层', () => {
@@ -91,19 +109,40 @@ describe('useCommands Ctrl+Shift+H 高亮选中文本（快捷键高亮选中文
     expect(deps.addLayer).not.toHaveBeenCalled();
   });
 
-  it('快捷键监听：Ctrl+Shift+H 触发高亮选中文本', () => {
+  it('执行分屏、关闭与复制路径命令', () => {
+    const deps = baseDeps();
+    const { result } = renderHook(() => useCommands(deps));
+
+    result.current.find((c) => c.id === 'panel.splitRight')!.action();
+    result.current.find((c) => c.id === 'panel.splitDown')!.action();
+    result.current.find((c) => c.id === 'panel.close')!.action();
+    result.current.find((c) => c.id === 'file.copyPath')!.action();
+
+    expect(deps.onSplitPanel).toHaveBeenNthCalledWith(1, 'right');
+    expect(deps.onSplitPanel).toHaveBeenNthCalledWith(2, 'below');
+    expect(deps.onClosePanel).toHaveBeenCalled();
+    expect(deps.onCopyActiveFilePath).toHaveBeenCalled();
+  });
+});
+
+describe('useCommands - 快捷键监听', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('Ctrl+Shift+H 触发高亮选中文本', () => {
     addRecentColor('#a855f7');
     mockSelection('DB timeout');
     const deps = baseDeps();
     renderHook(() => useCommands(deps));
 
-    const e = new KeyboardEvent('keydown', {
-      key: 'h',
-      ctrlKey: true,
-      shiftKey: true,
-      bubbles: true,
-    });
-    window.dispatchEvent(e);
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'h', ctrlKey: true, shiftKey: true, bubbles: true }),
+    );
 
     expect(deps.addLayer).toHaveBeenCalledWith(LayerType.HIGHLIGHT, {
       query: 'DB timeout',
@@ -111,19 +150,80 @@ describe('useCommands Ctrl+Shift+H 高亮选中文本（快捷键高亮选中文
     });
   });
 
-  it('快捷键监听：Ctrl+Shift+H 不触发新建图层命令（不冲突）', () => {
-    mockSelection('');
+  it('F1 打开命令面板，? 打开快捷键面板', () => {
     const deps = baseDeps();
     renderHook(() => useCommands(deps));
 
-    const e = new KeyboardEvent('keydown', {
-      key: 'h',
-      ctrlKey: true,
-      shiftKey: true,
-      bubbles: true,
-    });
-    window.dispatchEvent(e);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }));
+    expect(deps.setIsCommandPaletteVisible).toHaveBeenCalledWith(true);
 
-    expect(deps.addLayer).not.toHaveBeenCalled();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', shiftKey: true, bubbles: true }));
+    expect(deps.setIsShortcutsVisible).toHaveBeenCalledWith(true);
+  });
+
+  it('Ctrl+\\ 向右分屏，Ctrl+Shift+\\ 向下分屏', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '\\',
+        code: 'Backslash',
+        ctrlKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onSplitPanel).toHaveBeenCalledWith('right');
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '|',
+        code: 'Backslash',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onSplitPanel).toHaveBeenCalledWith('below');
+  });
+
+  it('Alt+W 关闭当前面板，Ctrl+J 切换检视面板', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', altKey: true, bubbles: true }));
+    expect(deps.onClosePanel).toHaveBeenCalled();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', ctrlKey: true, bubbles: true }));
+    expect(deps.onToggleInspector).toHaveBeenCalled();
+  });
+
+  it('Ctrl+= / Ctrl+- / Ctrl+0 调整字体', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '=', ctrlKey: true, bubbles: true }));
+    expect(deps.onZoomIn).toHaveBeenCalled();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '-', ctrlKey: true, bubbles: true }));
+    expect(deps.onZoomOut).toHaveBeenCalled();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', ctrlKey: true, bubbles: true }));
+    expect(deps.onResetZoom).toHaveBeenCalled();
+  });
+
+  it('输入框聚焦时不触发单键入口', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: '?', shiftKey: true, bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }));
+
+    expect(deps.setIsShortcutsVisible).not.toHaveBeenCalled();
+    expect(deps.setIsCommandPaletteVisible).not.toHaveBeenCalled();
+    input.remove();
   });
 });

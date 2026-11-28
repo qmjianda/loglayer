@@ -45,7 +45,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
   ];
 
-  const visibleIcons = icons.filter((item) => item.id !== 'search');
+  const visibleIcons = icons;
 
   return (
     <div className="w-12 bg-theme-header flex flex-col items-center py-2 shrink-0 h-full border-r border-theme-subtle">
@@ -58,6 +58,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               ? 'text-theme-primary'
               : 'text-theme-muted hover:text-theme-secondary'
           }`}
+          aria-label={item.label}
+          title={item.label}
         >
           {activeView === item.id && (
             <div className="absolute left-0 w-0.5 h-full bg-theme-primary" />
@@ -84,6 +86,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               isWatching ? 'text-green-400' : 'text-theme-muted hover:text-theme-secondary'
             }`}
             title={isWatching ? '停止监视' : '实时监视文件 (Ctrl+Shift+T)'}
+            aria-label={isWatching ? '停止监视文件' : '实时监视文件'}
           >
             {isWatching && <div className="absolute left-0 w-0.5 h-full bg-green-400" />}
             <svg

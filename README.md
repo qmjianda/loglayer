@@ -153,16 +153,22 @@ Layer availability can be extended by trusted plugins. See [docs/LAYER_DEV_GUIDE
 | `F3` / `Shift + F3` | Next / previous search match |
 | `Ctrl/Cmd + G` | Go to line |
 | `F2` / `Shift + F2` | Next / previous bookmark |
-| `Ctrl/Cmd + H` | Open search history |
+| `Ctrl/Cmd + \` / `Ctrl/Cmd + Shift + \` | Split right / down |
+| `Alt + W` | Close the active log panel |
 | `Ctrl/Cmd + B` | Toggle the left sidebar |
+| `Ctrl/Cmd + J` | Toggle the right inspector |
+| `Ctrl/Cmd + =` / `-` / `0` | Zoom in / out / reset log font size |
 | `Ctrl/Cmd + O` / `Ctrl/Cmd + Shift + O` | Open file/folder picker / folder picker |
-| `Ctrl/Cmd + Shift + P` | Open the command palette |
+| `F1` or `Ctrl/Cmd + Shift + P` | Open the command palette |
+| `?` | Open the searchable keyboard shortcut panel |
 | `Ctrl/Cmd + Shift + T` | Start or stop file watching |
 | `Ctrl/Cmd + Shift + H` | Highlight selected text |
 | `Ctrl/Cmd + Shift + D` | Open diagnostics |
 | `Ctrl/Cmd + ,` | Open settings |
-| `Ctrl/Cmd + Z`, `Ctrl/Cmd + Y` | Undo / redo layer operations |
+| `Ctrl/Cmd + Z`, `Ctrl/Cmd + Shift + Z` | Undo / redo layer operations |
 | `Alt + C / W / R` | Toggle case / whole-word / regex search options |
+
+Right-click a tab for split, copy-path, close, close-others, and close-all actions; right-click a log row to copy the selection or full line, highlight, filter, expand JSON, or bookmark it. The file tree context menu can open, copy paths, refresh, close, or remove history entries. Clicking an existing bookmark opens its comment popover; search results paginate on demand and highlight matches.
 
 ### Workspace data and settings
 
@@ -366,16 +372,22 @@ python tools/package_offline.py --exe
 | `F3` / `Shift + F3` | 下一个 / 上一个搜索匹配 |
 | `Ctrl/Cmd + G` | 跳转到行 |
 | `F2` / `Shift + F2` | 下一个 / 上一个书签 |
-| `Ctrl/Cmd + H` | 打开搜索历史 |
+| `Ctrl/Cmd + \` / `Ctrl/Cmd + Shift + \` | 向右 / 向下分屏 |
+| `Alt + W` | 关闭当前日志面板 |
 | `Ctrl/Cmd + B` | 切换左侧边栏 |
+| `Ctrl/Cmd + J` | 切换右侧检视面板 |
+| `Ctrl/Cmd + =` / `-` / `0` | 放大 / 缩小 / 重置日志字体 |
 | `Ctrl/Cmd + O` / `Ctrl/Cmd + Shift + O` | 打开文件/文件夹选择器 / 文件夹选择器 |
-| `Ctrl/Cmd + Shift + P` | 打开命令面板 |
+| `F1` 或 `Ctrl/Cmd + Shift + P` | 打开命令面板 |
+| `?` | 打开可搜索的快捷键面板 |
 | `Ctrl/Cmd + Shift + T` | 开始或停止文件监视 |
 | `Ctrl/Cmd + Shift + H` | 高亮选中文本 |
 | `Ctrl/Cmd + Shift + D` | 打开诊断浮层 |
 | `Ctrl/Cmd + ,` | 打开设置 |
-| `Ctrl/Cmd + Z`、`Ctrl/Cmd + Y` | 撤销 / 重做图层操作 |
-| `Alt + C / W / R` | 切换大小写 / 全字 / 正则搜索选项 |
+| `Ctrl/Cmd + Z`、`Ctrl/Cmd + Shift + Z` | 撤销 / 重做图层操作 |
+| `Alt + C / W / R` | 查找框内切换大小写 / 全字 / 正则搜索选项 |
+
+标签页右键提供向右/向下分屏、复制文件路径、关闭、关闭其他和关闭全部；日志行右键提供复制选中内容、复制整行、高亮、过滤、展开 JSON 和书签操作。文件树右键可打开、复制路径、刷新、关闭文件或从历史移除。点击已有书签会打开注释浮层；搜索结果按需分页并高亮命中文本。
 
 ### 工作区数据与设置
 

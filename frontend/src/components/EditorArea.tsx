@@ -12,9 +12,12 @@ import {
   DockviewApi,
   IDockviewPanelProps,
   IWatermarkPanelProps,
+  GetTabContextMenuItemsParams,
 } from 'dockview-react';
 import 'dockview/dist/styles/dockview.css';
 import { LogViewer } from './LogViewer';
+import { buildTabContextMenuItems } from '../utils/editorPanels';
+import { copyTextWithFeedback } from '../utils/clipboard';
 import { EditorFindWidget } from './EditorFindWidget';
 import { FileLoadingSkeleton, IndexingOverlay, PendingFilesWall } from './LoadingOverlays';
 import { FileData, ProcessedCache } from '../hooks/useFileManagement';
@@ -232,8 +235,8 @@ const WelcomeWatermark: React.FC<IWatermarkPanelProps> = () => {
           d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
         />
       </svg>
-      <p className="text-sm font-medium">将日志文件拖拽至此处打开</p>
-      <p className="text-[10px] mt-2 text-theme-secondary">或点击浏览并打开文件/文件夹</p>
+      <p className="text-sm font-medium">从左侧资源管理器打开日志文件</p>
+      <p className="text-[10px] mt-2 text-theme-secondary">或点击此处浏览文件/文件夹</p>
     </button>
   );
 };
@@ -544,6 +547,14 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
     e.dataTransfer.dropEffect = 'move';
   }, []);
 
+  const getTabContextMenuItems = useCallback(
+    (params: GetTabContextMenuItemsParams) =>
+      buildTabContextMenuItems(params, (path) => {
+        void copyTextWithFeedback(path, '已复制文件路径', path);
+      }),
+    [],
+  );
+
   return (
     <EditorAreaContext.Provider value={contextValue}>
       <div
@@ -557,6 +568,7 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
           components={{ logViewer: LogViewerPanel }}
           watermarkComponent={WelcomeWatermark}
           defaultRenderer="always"
+          getTabContextMenuItems={getTabContextMenuItems}
         />
       </div>
     </EditorAreaContext.Provider>

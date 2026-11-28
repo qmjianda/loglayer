@@ -1,43 +1,59 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  FileText,
+  Keyboard,
+  Monitor,
+  Moon,
+  Palette,
+  Search,
+  SlidersHorizontal,
+  Sun,
+  X,
+} from 'lucide-react';
 import { useSettings, AppSettings } from '../hooks/useSettings';
 import { clearCache, setCacheConfig } from '../bridge_client';
+import { showToast } from './common/Toast';
 
 interface SettingsPanelProps {
   isOpen: boolean;
   onClose: () => void;
+  onOpenShortcuts?: () => void;
 }
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose }) => {
+type SettingsTab = 'appearance' | 'viewer' | 'search' | 'advanced';
+
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({
+  isOpen,
+  onClose,
+  onOpenShortcuts,
+}) => {
   const { settings: globalSettings, updateSetting: globalUpdate, resetToDefault } = useSettings();
-  const [activeTab, setActiveTab] = useState<string>('general');
+  const [activeTab, setActiveTab] = useState<SettingsTab>('appearance');
   const [localSettings, setLocalSettings] = useState<AppSettings | null>(null);
   const hasChanges = localSettings !== null;
 
   const currentSettings = localSettings ?? globalSettings;
 
   const handleChange = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    if (!localSettings) {
-      setLocalSettings({ ...globalSettings, [key]: value });
-    } else {
-      setLocalSettings({ ...localSettings, [key]: value });
-    }
+    setLocalSettings((prev) => ({ ...(prev ?? globalSettings), [key]: value }));
   };
 
   const saveSettings = () => {
     if (localSettings) {
-      Object.entries(localSettings).forEach(([key, value]) => {
-        globalUpdate(key as keyof AppSettings, value);
-      });
-      // 同步缓存大小配置到后端并触发 LRU 淘汰
+      (
+        Object.entries(localSettings) as [keyof AppSettings, AppSettings[keyof AppSettings]][]
+      ).forEach(([key, value]) => globalUpdate(key, value));
       setCacheConfig(localSettings.cacheSizeMB);
       setLocalSettings(null);
     }
+    showToast('设置已保存', 'success');
     onClose();
   };
 
   const handleClearCache = async () => {
     await clearCache();
     setLocalSettings(null);
+    showToast('缓存已清空', 'success', { description: '工作区配置和已打开文件不受影响' });
   };
 
   const cancel = () => {
@@ -48,122 +64,96 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose })
   const handleResetToDefault = () => {
     resetToDefault();
     setLocalSettings(null);
+    showToast('已恢复默认设置', 'success');
   };
 
-  const tabs = [
-    { id: 'general', label: '通用', icon: '⚙️' },
-    { id: 'appearance', label: '外观', icon: '🎨' },
-    { id: 'search', label: '搜索', icon: '🔍' },
-    { id: 'viewer', label: '查看器', icon: '📄' },
-    { id: 'layers', label: '图层', icon: '📑' },
-    { id: 'advanced', label: '高级', icon: '🔧' },
+  const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'appearance', label: '外观', icon: <Palette size={14} /> },
+    { id: 'viewer', label: '查看器', icon: <FileText size={14} /> },
+    { id: 'search', label: '搜索', icon: <Search size={14} /> },
+    { id: 'advanced', label: '高级', icon: <SlidersHorizontal size={14} /> },
   ];
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancel();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, cancel]);
 
   if (!isOpen) return null;
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
       onClick={cancel}
     >
       <div
-        className="bg-theme-surface border border-theme-default rounded-lg shadow-2xl w-[700px] h-[550px] overflow-hidden flex flex-col"
+        className="bg-theme-surface border border-theme-default rounded-lg shadow-2xl w-[720px] max-w-[calc(100vw-2rem)] h-[550px] max-h-[calc(100vh-2rem)] overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
+        data-testid="settings-panel"
       >
-        {/* 头部 */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-theme-subtle shrink-0">
           <h2 className="text-sm font-semibold text-theme-primary">设置</h2>
           <div className="flex items-center gap-2">
-            {hasChanges && <span className="text-xs text-yellow-500">有未保存的更改</span>}
-            <button onClick={cancel} className="text-theme-secondary hover:text-theme-primary">
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              </svg>
+            {hasChanges && <span className="text-xs text-yellow-600">有未保存的更改</span>}
+            <button
+              onClick={cancel}
+              className="p-1 rounded text-theme-muted hover:text-theme-primary hover:bg-theme-hover transition-colors"
+              aria-label="关闭设置"
+            >
+              <X size={16} />
             </button>
           </div>
         </div>
 
-        {/* 内容区 */}
         <div className="flex flex-1 overflow-hidden">
-          {/* 侧边栏 */}
-          <div className="w-40 border-r border-theme-subtle p-2 shrink-0">
+          <div className="w-40 border-r border-theme-subtle p-2 shrink-0 bg-theme-base/40">
             {tabs.map((tab) => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`w-full text-left px-3 py-2 text-sm rounded flex items-center gap-2 ${
+                className={`w-full text-left px-3 py-2 text-sm rounded flex items-center gap-2 transition-colors cursor-pointer ${
                   activeTab === tab.id
-                    ? 'bg-blue-600 text-theme-primary'
-                    : 'text-theme-secondary hover:bg-theme-hover'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-theme-secondary hover:bg-theme-hover hover:text-theme-primary'
                 }`}
               >
-                <span>{tab.icon}</span>
+                <span aria-hidden="true">{tab.icon}</span>
                 <span>{tab.label}</span>
               </button>
             ))}
           </div>
 
-          {/* 设置内容 */}
-          <div className="flex-1 overflow-y-auto p-4">
-            {/* 通用设置 */}
-            {activeTab === 'general' && (
-              <div className="space-y-6">
-                <Section title="启动">
-                  <Toggle
-                    label="自动打开上次文件"
-                    description="启动时自动打开上次关闭的文件"
-                    checked={currentSettings.autoOpenLastFile}
-                    onChange={(v) => handleChange('autoOpenLastFile', v)}
-                  />
-                  <Toggle
-                    label="记住窗口位置和大小"
-                    description="重启后恢复上次窗口状态"
-                    checked={currentSettings.rememberWindowPosition}
-                    onChange={(v) => handleChange('rememberWindowPosition', v)}
-                  />
-                </Section>
-
-                <Section title="文件">
-                  <Select
-                    label="文件编码"
-                    value={currentSettings.fileEncoding}
-                    options={[
-                      { value: 'utf-8', label: 'UTF-8' },
-                      { value: 'gbk', label: 'GBK (简体中文)' },
-                      { value: 'gb2312', label: 'GB2312' },
-                      { value: 'ascii', label: 'ASCII' },
-                    ]}
-                    onChange={(v) => handleChange('fileEncoding', v)}
-                  />
-                </Section>
-              </div>
-            )}
-
-            {/* 外观设置 */}
+          <div className="flex-1 overflow-y-auto custom-scrollbar p-4">
             {activeTab === 'appearance' && (
               <div className="space-y-6">
                 <Section title="主题">
                   <div className="flex gap-2">
-                    {(['dark', 'light', 'system'] as const).map((t) => (
+                    {(
+                      [
+                        { id: 'dark', label: '深色', icon: <Moon size={18} /> },
+                        { id: 'light', label: '浅色', icon: <Sun size={18} /> },
+                        { id: 'system', label: '跟随系统', icon: <Monitor size={18} /> },
+                      ] as const
+                    ).map((theme) => (
                       <button
-                        key={t}
-                        onClick={() => handleChange('theme', t)}
-                        className={`px-4 py-3 text-sm rounded border flex-1 ${
-                          currentSettings.theme === t
-                            ? 'border-blue-500 bg-blue-500/20 text-theme-primary'
-                            : 'border-theme-default text-theme-secondary hover:border-gray-500'
+                        key={theme.id}
+                        onClick={() => handleChange('theme', theme.id)}
+                        className={`px-4 py-3 text-sm rounded border flex-1 cursor-pointer transition-colors ${
+                          currentSettings.theme === theme.id
+                            ? 'border-blue-500 bg-blue-500/10 text-theme-primary'
+                            : 'border-theme-default text-theme-secondary hover:border-blue-400'
                         }`}
                       >
-                        <div className="text-center">
-                          <div className="text-lg mb-1">
-                            {t === 'dark' ? '🌙' : t === 'light' ? '☀️' : '💻'}
-                          </div>
-                          <div>{t === 'dark' ? '深色' : t === 'light' ? '亮色' : '跟随系统'}</div>
+                        <div className="flex flex-col items-center gap-1">
+                          <span aria-hidden="true">{theme.icon}</span>
+                          <span>{theme.label}</span>
                         </div>
                       </button>
                     ))}
@@ -212,30 +202,42 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose })
               </div>
             )}
 
-            {/* 搜索设置 */}
+            {activeTab === 'viewer' && (
+              <div className="space-y-6">
+                <Section title="文本显示">
+                  <Toggle
+                    label="自动换行"
+                    description="长行自动换行显示（关闭滚动缩放）"
+                    checked={currentSettings.wordWrap}
+                    onChange={(v) => handleChange('wordWrap', v)}
+                  />
+                  <Toggle
+                    label="显示空白字符"
+                    description="显示空格和制表符"
+                    checked={currentSettings.showWhitespace}
+                    onChange={(v) => handleChange('showWhitespace', v)}
+                  />
+                </Section>
+                <p className="text-xs text-theme-muted leading-relaxed">
+                  日志视图使用虚拟滚动，屏幕外的行不会渲染。字体大小与行高会立即作用于所有日志面板。
+                </p>
+              </div>
+            )}
+
             {activeTab === 'search' && (
               <div className="space-y-6">
                 <Section title="默认搜索选项">
                   <Toggle
                     label="默认使用正则表达式"
-                    description="搜索框默认启用正则模式"
+                    description="新打开的查找框默认启用正则模式"
                     checked={currentSettings.searchRegexDefault}
                     onChange={(v) => handleChange('searchRegexDefault', v)}
                   />
                   <Toggle
                     label="默认区分大小写"
-                    description="搜索框默认启用大小写敏感"
+                    description="新打开的查找框默认大小写敏感"
                     checked={currentSettings.searchCaseSensitiveDefault}
                     onChange={(v) => handleChange('searchCaseSensitiveDefault', v)}
-                  />
-                </Section>
-
-                <Section title="高亮">
-                  <Toggle
-                    label="高亮所有匹配"
-                    description="在文件中高亮所有搜索匹配项"
-                    checked={currentSettings.searchHighlightAll}
-                    onChange={(v) => handleChange('searchHighlightAll', v)}
                   />
                 </Section>
 
@@ -251,63 +253,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose })
               </div>
             )}
 
-            {/* 查看器设置 */}
-            {activeTab === 'viewer' && (
-              <div className="space-y-6">
-                <Section title="文本显示">
-                  <Toggle
-                    label="自动换行"
-                    description="长行自动换行显示"
-                    checked={currentSettings.wordWrap}
-                    onChange={(v) => handleChange('wordWrap', v)}
-                  />
-                  <Toggle
-                    label="显示空白字符"
-                    description="显示空格和制表符"
-                    checked={currentSettings.showWhitespace}
-                    onChange={(v) => handleChange('showWhitespace', v)}
-                  />
-                </Section>
-
-                <Section title="性能">
-                  <NumberInput
-                    label="虚拟滚动缓冲区"
-                    value={currentSettings.virtualScrollBuffer}
-                    min={100}
-                    max={1000}
-                    description="滚动时预加载的行数（越大越流畅但更占内存）"
-                    onChange={(v) => handleChange('virtualScrollBuffer', v)}
-                  />
-                </Section>
-              </div>
-            )}
-
-            {/* 图层设置 */}
-            {activeTab === 'layers' && (
-              <div className="space-y-6">
-                <Section title="图层">
-                  <Toggle
-                    label="打开文件时同步图层"
-                    description="重新打开文件时自动恢复上次图层"
-                    checked={currentSettings.syncLayersOnOpen}
-                    onChange={(v) => handleChange('syncLayersOnOpen', v)}
-                  />
-                </Section>
-              </div>
-            )}
-
-            {/* 高级设置 */}
             {activeTab === 'advanced' && (
               <div className="space-y-6">
-                <Section title="连接">
-                  <TextInput
-                    label="后端服务器地址"
-                    value={currentSettings.backendUrl}
-                    placeholder="http://127.0.0.1:12345"
-                    onChange={(v) => handleChange('backendUrl', v)}
-                  />
-                </Section>
-
                 <Section title="开发者">
                   <Toggle
                     label="调试模式"
@@ -315,15 +262,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose })
                     checked={currentSettings.debugMode}
                     onChange={(v) => handleChange('debugMode', v)}
                   />
-                </Section>
-
-                <Section title="数据">
-                  <button
-                    onClick={resetToDefault}
-                    className="px-4 py-2 text-sm bg-red-600 hover:bg-red-500 text-theme-primary rounded"
-                  >
-                    重置所有设置为默认
-                  </button>
                 </Section>
 
                 <Section title="缓存">
@@ -338,9 +276,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose })
                   />
                   <button
                     onClick={handleClearCache}
-                    className="px-4 py-2 text-sm bg-orange-600 hover:bg-orange-500 text-theme-primary rounded"
+                    className="px-4 py-2 text-sm bg-orange-600 hover:bg-orange-500 text-white rounded cursor-pointer transition-colors"
                   >
                     清空缓存
+                  </button>
+                </Section>
+
+                <Section title="重置">
+                  <button
+                    onClick={handleResetToDefault}
+                    className="px-4 py-2 text-sm bg-red-600 hover:bg-red-500 text-white rounded cursor-pointer transition-colors"
+                  >
+                    恢复所有默认设置
                   </button>
                 </Section>
               </div>
@@ -348,30 +295,43 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose })
           </div>
         </div>
 
-        {/* 底部按钮 */}
-        <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-theme-subtle shrink-0">
-          <button
-            onClick={onClose}
-            className="px-4 py-2 text-sm text-theme-secondary hover:text-theme-primary"
-          >
-            取消
-          </button>
-          <button
-            onClick={saveSettings}
-            className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-theme-primary rounded"
-          >
-            保存
-          </button>
+        <div className="flex items-center justify-between gap-2 px-4 py-3 border-t border-theme-subtle shrink-0">
+          {onOpenShortcuts ? (
+            <button
+              onClick={onOpenShortcuts}
+              className="flex items-center gap-1.5 px-2 py-1 text-xs text-theme-secondary hover:text-theme-primary hover:bg-theme-hover rounded transition-colors cursor-pointer"
+            >
+              <Keyboard size={13} />
+              键盘快捷键
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={cancel}
+              className="px-4 py-2 text-sm text-theme-secondary hover:text-theme-primary cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              onClick={saveSettings}
+              className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded cursor-pointer transition-colors"
+            >
+              保存
+            </button>
+          </div>
         </div>
       </div>
     </div>
   );
 };
 
-// 辅助组件
 const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <div>
-    <h3 className="text-xs font-semibold text-theme-muted uppercase mb-3">{title}</h3>
+    <h3 className="text-xs font-semibold text-theme-muted uppercase mb-3 tracking-wider">
+      {title}
+    </h3>
     <div className="space-y-3">{children}</div>
   </div>
 );
@@ -396,28 +356,6 @@ const Toggle: React.FC<{
   </label>
 );
 
-const Select: React.FC<{
-  label: string;
-  value: string;
-  options: { value: string; label: string }[];
-  onChange: (v: string) => void;
-}> = ({ label, value, options, onChange }) => (
-  <div>
-    <div className="text-sm text-theme-primary mb-1">{label}</div>
-    <select
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className="w-full bg-theme-base border border-theme-default rounded px-3 py-2 text-sm text-theme-primary"
-    >
-      {options.map((opt) => (
-        <option key={opt.value} value={opt.value}>
-          {opt.label}
-        </option>
-      ))}
-    </select>
-  </div>
-);
-
 const NumberInput: React.FC<{
   label: string;
   value: number;
@@ -435,29 +373,11 @@ const NumberInput: React.FC<{
         value={value}
         min={min}
         max={max}
-        onChange={(e) => onChange(Number(e.target.value))}
+        onChange={(e) => onChange(Math.min(max, Math.max(min, Number(e.target.value) || min)))}
         className="w-20 bg-theme-base border border-theme-default rounded px-2 py-1 text-sm text-theme-primary"
       />
       {unit && <span className="text-xs text-theme-muted">{unit}</span>}
     </div>
     {description && <div className="text-xs text-theme-muted mt-1">{description}</div>}
-  </div>
-);
-
-const TextInput: React.FC<{
-  label: string;
-  value: string;
-  placeholder?: string;
-  onChange: (v: string) => void;
-}> = ({ label, value, placeholder, onChange }) => (
-  <div>
-    <div className="text-sm text-theme-primary mb-1">{label}</div>
-    <input
-      type="text"
-      value={value}
-      placeholder={placeholder}
-      onChange={(e) => onChange(e.target.value)}
-      className="w-full bg-theme-base border border-theme-default rounded px-3 py-2 text-sm text-theme-primary"
-    />
   </div>
 );

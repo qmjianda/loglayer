@@ -48,8 +48,9 @@ export const ToastContainer: React.FC = () => {
       richColors
       toastOptions={{
         style: {
-          background: '#333',
-          color: '#fff',
+          background: 'var(--bg-elevated)',
+          color: 'var(--fg-primary)',
+          border: '1px solid var(--border-default)',
         },
       }}
     />

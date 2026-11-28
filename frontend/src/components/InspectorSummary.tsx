@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { FileData } from '../hooks/useFileManagement';
 import { LogLevelStats } from '../types';
+import { copyTextWithFeedback } from '../utils/clipboard';
 
 interface InspectorSummaryProps {
   activeFile: FileData;
@@ -34,13 +35,10 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
 
   const handleCopyPath = async () => {
     if (!activeFile.path) return;
-    try {
-      await navigator.clipboard.writeText(activeFile.path);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch (e) {
-      console.error('[InspectorSummary] Copy path error:', e);
-    }
+    const ok = await copyTextWithFeedback(activeFile.path, '已复制完整路径', activeFile.path);
+    if (!ok) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   };
 
   const total = LEVELS.reduce((sum, l) => sum + (logLevelStats[l.key] || 0), 0);

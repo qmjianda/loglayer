@@ -68,6 +68,24 @@ describe('ColorPicker 升级（颜色选择器能力）', () => {
     expect(screen.getByTitle('#654321')).toBeTruthy();
   });
 
+  it('颜色预览是可访问按钮，色板暴露选中状态', () => {
+    render(<ColorPicker selectedColor="#ef4444" onColorChange={() => {}} />);
+
+    expect(screen.getByRole('button', { name: '选择颜色' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '#ef4444' }).getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+  });
+
+  it('非法 HEX 显示错误提示并设置 aria-invalid', () => {
+    render(<ColorPicker selectedColor="#3b82f6" onColorChange={() => {}} />);
+    const hex = screen.getByLabelText('颜色 HEX 值');
+
+    fireEvent.change(hex, { target: { value: '#xyz' } });
+    expect(screen.getByText('请输入 #RRGGBB')).toBeTruthy();
+    expect(hex.getAttribute('aria-invalid')).toBe('true');
+  });
+
   it('无 EyeDropper 时不渲染取色器按钮', () => {
     render(<ColorPicker selectedColor="#3b82f6" onColorChange={() => {}} />);
     expect(screen.queryByTitle('取色')).toBeNull();

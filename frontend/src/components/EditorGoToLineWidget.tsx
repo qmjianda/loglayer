@@ -1,7 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 interface EditorGoToLineWidgetProps {
   totalLines: number;
+  /** 当前高亮行（1-based）；打开时预填并全选 */
+  currentLine?: number;
   onGo: (line: number) => void;
   onClose: () => void;
   /**
@@ -13,16 +15,18 @@ interface EditorGoToLineWidgetProps {
 
 export const EditorGoToLineWidget: React.FC<EditorGoToLineWidgetProps> = ({
   totalLines,
+  currentLine,
   onGo,
   onClose,
   focusRequest = 0,
 }) => {
-  const [value, setValue] = useState('');
+  const [value, setValue] = useState(currentLine && currentLine > 0 ? String(currentLine) : '');
   const inputRef = useRef<HTMLInputElement>(null);
   const lastFocusRequestRef = useRef(focusRequest);
 
   useEffect(() => {
     inputRef.current?.focus({ preventScroll: true });
+    inputRef.current?.select();
   }, []);
 
   // focusRequest 递增：重新聚焦已有输入框（不重建实例）
@@ -33,50 +37,68 @@ export const EditorGoToLineWidget: React.FC<EditorGoToLineWidgetProps> = ({
     inputRef.current?.select();
   }, [focusRequest]);
 
+  const parsed = parseInt(value, 10);
+  const isValid = !value || (parsed > 0 && parsed <= totalLines);
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
-      const lineNum = parseInt(value, 10);
-      if (!isNaN(lineNum) && lineNum > 0 && lineNum <= totalLines) {
-        onGo(lineNum);
+      e.preventDefault();
+      if (isValid && !Number.isNaN(parsed) && parsed > 0) {
+        onGo(parsed);
+      } else {
+        inputRef.current?.select();
       }
     } else if (e.key === 'Escape') {
+      e.preventDefault();
       onClose();
     }
   };
 
-  const isValid = !value || (parseInt(value, 10) > 0 && parseInt(value, 10) <= totalLines);
-
   return (
-    <div className="fixed top-0 left-1/2 -translate-x-1/2 z-[60] w-[400px] animate-in slide-in-from-top-4 duration-150">
-      <div className="bg-dark-1 shadow-2xl rounded-b border border-t-0 border-theme-default p-2">
+    <div
+      className="fixed top-0 left-1/2 -translate-x-1/2 z-[60] w-[400px] animate-in slide-in-from-top-4 duration-150"
+      role="dialog"
+      aria-label="跳转到行"
+      data-testid="goto-line-widget"
+    >
+      <div className="bg-theme-surface shadow-2xl rounded-b border border-t-0 border-theme-default p-2">
         <div
-          className={`flex items-center bg-theme-input border rounded overflow-hidden transition-colors ${isValid ? 'border-blue-500/50' : 'border-red-500'}`}
+          className={`flex items-center bg-theme-base border rounded overflow-hidden transition-colors ${
+            isValid ? 'border-blue-500/50' : 'border-red-500'
+          }`}
         >
-          <div className="px-2 text-gray-500 text-xs select-none">:</div>
+          <div className="px-2 text-theme-muted text-xs select-none" aria-hidden="true">
+            :
+          </div>
           <input
             ref={inputRef}
             type="text"
+            inputMode="numeric"
+            autoComplete="off"
             value={value}
+            aria-label="跳转到行"
+            aria-invalid={!isValid}
+            aria-describedby={!isValid ? 'goto-line-error' : undefined}
             onChange={(e) => setValue(e.target.value.replace(/[^0-9]/g, ''))}
             onKeyDown={handleKeyDown}
             placeholder={`输入行号 (1 到 ${totalLines.toLocaleString()})`}
-            className="bg-transparent text-white text-xs px-1 py-1.5 w-full focus:outline-none"
+            className="bg-transparent text-theme-primary text-xs px-1 py-1.5 w-full focus:outline-none placeholder:text-theme-muted"
           />
         </div>
         {!isValid && (
-          <div className="text-[10px] text-red-400 mt-1 px-1">
+          <div id="goto-line-error" className="text-[10px] text-red-500 mt-1 px-1" role="alert">
             行号必须在 1 到 {totalLines.toLocaleString()} 之间
           </div>
         )}
         <div className="mt-2 flex justify-between items-center px-1">
-          <span className="text-[10px] text-gray-500 uppercase tracking-tighter font-bold">
-            跳转到行
+          <span className="text-[10px] text-theme-muted uppercase tracking-tighter font-bold">
+            跳转到行 · 共 {totalLines.toLocaleString()} 行
           </span>
           <div className="flex space-x-2">
-            <span className="text-[9px] text-gray-600 bg-black/20 px-1 rounded flex items-center">
+            <span className="text-[9px] text-theme-muted bg-theme-elevated px-1 rounded flex items-center">
               ENTER 跳转
             </span>
-            <span className="text-[9px] text-gray-600 bg-black/20 px-1 rounded flex items-center">
+            <span className="text-[9px] text-theme-muted bg-theme-elevated px-1 rounded flex items-center">
               ESC 取消
             </span>
           </div>

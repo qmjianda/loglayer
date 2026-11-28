@@ -97,15 +97,17 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent) => {
     // 处理快捷键
     if (e.altKey) {
-      if (e.key === 'c' || e.key === 'C') {
+      // macOS 上 Option + 字母会改变 event.key，优先用物理键 code 判断
+      const code = e.code || '';
+      if (code === 'KeyC' || e.key === 'c' || e.key === 'C') {
         setConfig((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }));
         return;
       }
-      if (e.key === 'w' || e.key === 'W') {
+      if (code === 'KeyW' || e.key === 'w' || e.key === 'W') {
         setConfig((prev) => ({ ...prev, wholeWord: !prev.wholeWord }));
         return;
       }
-      if (e.key === 'r' || e.key === 'R') {
+      if (code === 'KeyR' || e.key === 'r' || e.key === 'R') {
         setConfig((prev) => ({ ...prev, regex: !prev.regex }));
         return;
       }
@@ -166,18 +168,18 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   };
 
   return (
-    <div className="p-4 flex flex-col h-full overflow-hidden select-none">
+    <div className="p-4 flex flex-col shrink-0 min-h-0 max-h-[60%] overflow-y-auto custom-scrollbar select-none border-b border-theme-subtle">
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-[11px] uppercase tracking-wider font-bold opacity-70">搜索</h2>
         {matchCount > 0 && (
           <div className="flex items-center space-x-1">
-            <span className="text-[10px] text-gray-500 font-mono">
+            <span className="text-[10px] text-theme-muted font-mono">
               {matchCount > 0 ? `${currentIndex + 1} / ${matchCount}` : '无结果'}
             </span>
-            <div className="flex ml-2 border-l border-white/10 pl-2">
+            <div className="flex ml-2 border-l border-theme-subtle pl-2">
               <button
                 onClick={() => onNavigate?.('prev')}
-                className="p-1 hover:bg-theme-input rounded text-gray-400 hover:text-white transition-colors cursor-pointer"
+                className="p-1 hover:bg-theme-input rounded text-theme-secondary hover:text-theme-primary transition-colors cursor-pointer"
                 title="上一个匹配项 (Shift+Enter)"
               >
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -191,7 +193,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               </button>
               <button
                 onClick={() => onNavigate?.('next')}
-                className="p-1 hover:bg-theme-input rounded text-gray-400 hover:text-white transition-colors cursor-pointer"
+                className="p-1 hover:bg-theme-input rounded text-theme-secondary hover:text-theme-primary transition-colors cursor-pointer"
                 title="下一个匹配项 (Enter)"
               >
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -226,14 +228,14 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             onKeyDown={handleKeyDown}
             onFocus={() => searchHistory.length > 0 && setShowHistory(true)}
             placeholder={config.regex ? '输入正则表达式...' : '搜索日志...'}
-            className="w-full bg-transparent text-white text-xs px-2 py-1.5 focus:outline-none pr-28"
+            className="w-full bg-transparent text-theme-primary text-xs px-2 py-1.5 focus:outline-none pr-28"
           />
 
           <div className="absolute right-1 flex items-center space-x-0.5">
             {inputValue && (
               <button
                 onClick={clearSearch}
-                className="w-5 h-5 flex items-center justify-center text-gray-500 hover:text-white cursor-pointer"
+                className="w-5 h-5 flex items-center justify-center text-theme-muted hover:text-theme-primary cursor-pointer"
                 title="清除"
               >
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -244,7 +246,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             {searchHistory.length > 0 && (
               <button
                 onClick={() => setShowHistory(!showHistory)}
-                className={`w-5 h-5 flex items-center justify-center rounded text-gray-400 hover:text-white cursor-pointer transition-colors ${showHistory ? 'text-blue-400' : ''}`}
+                className={`w-5 h-5 flex items-center justify-center rounded text-theme-secondary hover:text-theme-primary cursor-pointer transition-colors ${showHistory ? 'text-blue-400' : ''}`}
                 title="搜索历史"
               >
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -259,14 +261,14 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             )}
             <button
               onClick={() => setConfig((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))}
-              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.caseSensitive ? 'bg-blue-600 text-white shadow-inner' : 'text-gray-400 hover:bg-[#555]'}`}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.caseSensitive ? 'bg-blue-600 text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="区分大小写 (Alt+C)"
             >
               Aa
             </button>
             <button
               onClick={() => setConfig((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))}
-              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.wholeWord ? 'bg-blue-600 text-white shadow-inner' : 'text-gray-400 hover:bg-[#555]'}`}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.wholeWord ? 'bg-blue-600 text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="全字匹配 (Alt+W)"
             >
               <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -275,7 +277,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             </button>
             <button
               onClick={() => setConfig((prev) => ({ ...prev, regex: !prev.regex }))}
-              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.regex ? 'bg-blue-600 text-white shadow-inner' : 'text-gray-400 hover:bg-[#555]'}`}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.regex ? 'bg-blue-600 text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="使用正则表达式 (Alt+R)"
             >
               .*
@@ -287,13 +289,13 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
         {showHistory && searchHistory.length > 0 && (
           <div
             ref={historyRef}
-            className="absolute top-full left-0 right-0 mt-1 bg-dark-3 border border-white/10 rounded-lg shadow-xl z-50 max-h-60 overflow-y-auto custom-scrollbar"
+            className="absolute top-full left-0 right-0 mt-1 bg-theme-elevated border border-theme-subtle rounded-lg shadow-xl z-50 max-h-60 overflow-y-auto custom-scrollbar"
           >
-            <div className="flex items-center justify-between px-3 py-2 border-b border-white/5">
-              <span className="text-[10px] text-gray-500 uppercase font-bold">搜索历史</span>
+            <div className="flex items-center justify-between px-3 py-2 border-b border-theme-subtle">
+              <span className="text-[10px] text-theme-muted uppercase font-bold">搜索历史</span>
               <button
                 onClick={() => clearHistory()}
-                className="text-[9px] text-gray-500 hover:text-red-400 cursor-pointer transition-colors"
+                className="text-[9px] text-theme-muted hover:text-red-400 cursor-pointer transition-colors"
               >
                 清空
               </button>
@@ -306,7 +308,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                   onClick={() => handleHistoryClick(item)}
                 >
                   <div className="flex items-center gap-2 flex-1 min-w-0">
-                    <span className="text-[10px] text-gray-400 truncate font-mono">
+                    <span className="text-[10px] text-theme-secondary truncate font-mono">
                       {item.query}
                     </span>
                     <div className="flex gap-1 shrink-0">
@@ -323,7 +325,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[9px] text-gray-600">
+                    <span className="text-[9px] text-theme-muted">
                       {formatTimestamp(item.timestamp)}
                     </span>
                     <button
@@ -331,7 +333,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                         e.stopPropagation();
                         removeFromHistory(index);
                       }}
-                      className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center text-gray-500 hover:text-red-400 transition-all"
+                      className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center text-theme-muted hover:text-red-400 transition-all"
                     >
                       <svg
                         className="w-3 h-3"
@@ -376,21 +378,21 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               </svg>
               快捷键支持
             </div>
-            <div className="text-[10px] text-gray-500 leading-relaxed px-4.5 space-y-1">
+            <div className="text-[10px] text-theme-muted leading-relaxed px-4.5 space-y-1">
               <p>
                 按{' '}
-                <kbd className="bg-[#333] px-1 rounded border border-white/10 font-mono text-gray-300">
+                <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
                   Enter
                 </kbd>{' '}
                 跳转到下一个。使用{' '}
-                <kbd className="bg-[#333] px-1 rounded border border-white/10 font-mono text-gray-300">
+                <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
                   Shift+Enter
                 </kbd>{' '}
                 跳转到上一个。
               </p>
               <p>
                 使用{' '}
-                <kbd className="bg-[#333] px-1 rounded border border-white/10 font-mono text-gray-300">
+                <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
                   Alt + C/W/R
                 </kbd>{' '}
                 快速切换搜索选项。
@@ -405,7 +407,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               </svg>
               全局高亮
             </div>
-            <p className="text-[10px] text-gray-500 leading-relaxed px-4.5">
+            <p className="text-[10px] text-theme-muted leading-relaxed px-4.5">
               匹配项将在所有日志中以黄色突出显示，包括过滤后的视图。非持久性。
             </p>
           </div>

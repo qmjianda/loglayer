@@ -19,7 +19,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
     <div className="flex flex-col">
       {Object.keys(bookmarks).length === 0 ? (
         <div className="px-3 py-4 text-center">
-          <p className="text-[10px] text-gray-600 italic">暂无书签。点击行号区域可添加。</p>
+          <p className="text-[10px] text-theme-muted italic">暂无书签。点击行号区域可添加。</p>
         </div>
       ) : (
         Object.entries(bookmarks)
@@ -66,11 +66,11 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                   </button>
                 </div>
                 {preview ? (
-                  <div className="text-[10px] text-theme-muted font-mono truncate bg-black/20 rounded px-1.5 py-0.5 border border-white/5 italic">
+                  <div className="text-[10px] text-theme-muted font-mono truncate bg-theme-elevated rounded px-1.5 py-0.5 border border-theme-subtle italic">
                     {preview}
                   </div>
                 ) : (
-                  <div className="text-[9px] text-gray-700 italic">正在加载预览...</div>
+                  <div className="text-[9px] text-theme-muted italic">正在加载预览...</div>
                 )}
               </div>
             );

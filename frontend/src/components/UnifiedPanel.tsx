@@ -98,11 +98,13 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                 onFileClick={onOpenFileByPath}
                 activeFilePath={files.find((f) => f.id === activeFileId)?.path}
                 openedFiles={files}
+                onFileRemove={onFileRemove}
+                onFileRemoveFromHistory={onFileRemoveFromHistory}
               />
             ) : (
               <div className="p-8 text-center flex flex-col items-center justify-center gap-3">
                 <svg
-                  className="w-12 h-12 text-gray-700"
+                  className="w-12 h-12 text-theme-muted"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"

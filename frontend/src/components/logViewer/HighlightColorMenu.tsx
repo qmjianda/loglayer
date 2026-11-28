@@ -27,8 +27,10 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }
       onMouseLeave={() => setOpen(false)}
     >
       <button
-        className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-gray-200 flex items-center gap-2"
+        className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary flex items-center gap-2"
         onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-haspopup="true"
       >
         <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
@@ -39,7 +41,7 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }
           />
         </svg>
         高亮
-        <svg className="w-3 h-3 ml-auto text-gray-500" fill="currentColor" viewBox="0 0 20 20">
+        <svg className="w-3 h-3 ml-auto text-theme-muted" fill="currentColor" viewBox="0 0 20 20">
           <path
             fillRule="evenodd"
             d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
@@ -52,13 +54,14 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }
         <div className="absolute left-full top-0 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[1001] min-w-[132px] -mt-2 pt-3 -ml-1 pl-2.5">
           {recent.length > 0 && (
             <div className="mb-1.5">
-              <div className="text-[9px] text-gray-500 uppercase tracking-wide mb-1">最近</div>
+              <div className="text-[9px] text-theme-muted uppercase tracking-wide mb-1">最近</div>
               <div className="flex flex-wrap gap-1.5 w-[116px]">
                 {recent.slice(0, RECENT_COLORS_LIMIT).map((c) => (
                   <button
                     key={c}
                     type="button"
                     title={c}
+                    aria-label={c}
                     onClick={() => handlePick(c)}
                     className="w-4 h-4 shrink-0 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer"
                     style={{ backgroundColor: c }}
@@ -73,6 +76,7 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }
                 key={c}
                 type="button"
                 title={c}
+                aria-label={c}
                 onClick={() => handlePick(c)}
                 className="w-4 h-4 shrink-0 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer"
                 style={{ backgroundColor: c }}

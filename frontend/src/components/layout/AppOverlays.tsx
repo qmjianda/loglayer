@@ -30,6 +30,8 @@ export interface AppOverlaysProps {
   setIsCommandPaletteVisible: (v: boolean) => void;
   isSettingsVisible: boolean;
   setIsSettingsVisible: (v: boolean) => void;
+  /** 从设置面板跳转到快捷键面板 */
+  onOpenShortcuts: () => void;
   isDebugVisible: boolean;
   setIsDebugVisible: (v: boolean) => void;
   isShortcutsVisible: boolean;
@@ -39,6 +41,7 @@ export interface AppOverlaysProps {
   /** Ctrl+G 幂等守卫计数：已打开时递增 → 既有输入框重新聚焦 */
   goToLineFocusRequest: number;
   totalLines: number;
+  currentLine?: number;
   onGoToLine: (lineNum: number) => void;
 }
 
@@ -53,6 +56,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
   setIsCommandPaletteVisible,
   isSettingsVisible,
   setIsSettingsVisible,
+  onOpenShortcuts,
   isDebugVisible,
   setIsDebugVisible,
   isShortcutsVisible,
@@ -61,6 +65,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
   setIsGoToLineVisible,
   goToLineFocusRequest,
   totalLines,
+  currentLine,
   onGoToLine,
 }) => {
   return (
@@ -69,6 +74,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
       {isGoToLineVisible && (
         <EditorGoToLineWidget
           totalLines={totalLines}
+          currentLine={currentLine}
           onGo={onGoToLine}
           onClose={() => setIsGoToLineVisible(false)}
           focusRequest={goToLineFocusRequest}
@@ -99,7 +105,11 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
       />
 
       {/* 设置面板 */}
-      <SettingsPanel isOpen={isSettingsVisible} onClose={() => setIsSettingsVisible(false)} />
+      <SettingsPanel
+        isOpen={isSettingsVisible}
+        onClose={() => setIsSettingsVisible(false)}
+        onOpenShortcuts={onOpenShortcuts}
+      />
 
       {/* 诊断浮层（Ctrl+Shift+D） */}
       <DebugOverlay visible={isDebugVisible} onClose={() => setIsDebugVisible(false)} />

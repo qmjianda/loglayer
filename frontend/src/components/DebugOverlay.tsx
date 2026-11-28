@@ -83,7 +83,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
       onClick={onClose}
     >
       <div
-        className="bg-dark-2 border border-white/10 rounded-lg shadow-2xl w-[720px] max-h-[80vh] overflow-y-auto custom-scrollbar p-4 select-text"
+        className="bg-theme-surface border border-theme-default rounded-lg shadow-2xl w-[720px] max-h-[80vh] overflow-y-auto custom-scrollbar p-4 select-text"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between mb-3">
@@ -93,7 +93,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
           <div className="flex items-center gap-2">
             <button
               onClick={refresh}
-              className="text-[10px] px-2 py-0.5 bg-theme-input rounded hover:bg-[#555] cursor-pointer"
+              className="text-[10px] px-2 py-0.5 bg-theme-input rounded hover:bg-theme-hover cursor-pointer"
             >
               {refreshing ? '刷新中...' : '刷新'}
             </button>
@@ -112,7 +112,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
           {stats ? (
             <table className="w-full text-[10px] font-mono">
               <thead>
-                <tr className="text-gray-500">
+                <tr className="text-theme-muted">
                   <th className="text-left py-1">缓存</th>
                   <th className="text-right">内存命中</th>
                   <th className="text-right">SQLite命中</th>
@@ -150,7 +150,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
               </tbody>
             </table>
           ) : (
-            <div className="text-[10px] text-gray-600">加载中...</div>
+            <div className="text-[10px] text-theme-muted">加载中...</div>
           )}
         </div>
 
@@ -160,7 +160,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
           {diag && Object.entries(diag.sessions).length > 0 ? (
             <table className="w-full text-[10px] font-mono">
               <thead>
-                <tr className="text-gray-500">
+                <tr className="text-theme-muted">
                   <th className="text-left py-1">文件</th>
                   <th className="text-right">过滤</th>
                   <th className="text-right">搜索</th>
@@ -183,7 +183,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
               </tbody>
             </table>
           ) : (
-            <div className="text-[10px] text-gray-600">暂无管线数据</div>
+            <div className="text-[10px] text-theme-muted">暂无管线数据</div>
           )}
         </div>
 
@@ -217,7 +217,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
         {/* 事件流 */}
         <div>
           <div className="text-[10px] opacity-50 uppercase font-bold mb-2">事件流</div>
-          <div className="text-[10px] font-mono text-gray-400 max-h-32 overflow-y-auto custom-scrollbar space-y-0.5">
+          <div className="text-[10px] font-mono text-theme-secondary max-h-32 overflow-y-auto custom-scrollbar space-y-0.5">
             {events.map((e, i) => (
               <div key={i}>{e}</div>
             ))}

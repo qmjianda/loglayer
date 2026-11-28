@@ -8,7 +8,8 @@
  * - useBridge: 处理前端与 Python 后端的信号监听与数据同步。
  */
 
-import React, { useCallback, useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { Columns2, Search } from 'lucide-react';
 import { DockviewApi } from 'dockview-react';
 import { EditorArea } from './components/EditorArea';
 import { PluginWidgetSlot } from './components/PluginWidgetSlot';
@@ -32,6 +33,10 @@ import {
 } from './bridge_client';
 import { removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
+import { splitActivePanel, closeActivePanel } from './utils/editorPanels';
+import { copyTextWithFeedback } from './utils/clipboard';
+import { formatShortcut } from './constants/shortcuts';
+import { ToastContainer, showToast } from './components/common/Toast';
 
 // 导入自定义 Hooks
 import {
@@ -59,7 +64,7 @@ import { FILE_LOADING_MESSAGE } from './constants/statusMessages';
 
 const AppContent: React.FC = () => {
   // ===== 设置管理 (Settings Management) =====
-  const { settings, resolvedTheme } = useSettings();
+  const { settings, resolvedTheme, updateSetting } = useSettings();
 
   // ===== 响应式布局 (Responsive Layout) =====
   const responsive = useResponsive();
@@ -189,6 +194,11 @@ const AppContent: React.FC = () => {
   }, [clearSearch, activeFileId, setProcessedCache]);
 
   const [canvasSelectedText, setCanvasSelectedText] = useState('');
+  const selectionStats = useMemo(() => {
+    const text = canvasSelectedText.trim();
+    if (!text) return null;
+    return { lines: text.split(/\r?\n/).length, chars: text.length };
+  }, [canvasSelectedText]);
   const [isCommandPaletteVisible, setIsCommandPaletteVisible] = useState(false);
   const [isSettingsVisible, setIsSettingsVisible] = useState(false);
   const [isShortcutsVisible, setIsShortcutsVisible] = useState(false);
@@ -597,6 +607,50 @@ const AppContent: React.FC = () => {
     [files, setFiles, workspaceRoot],
   );
 
+  // ===== 应用级交互 =====
+  const toggleSidebar = useCallback(() => {
+    setSidebarWidth((width) => (width > 0 ? 0 : 288));
+  }, [setSidebarWidth]);
+
+  const toggleInspector = useCallback(() => {
+    setInspectorWidth((width) => (width > 0 ? 0 : 300));
+  }, [setInspectorWidth]);
+
+  const adjustFontSize = useCallback(
+    (delta: number) => {
+      const next = Math.min(24, Math.max(10, settings.fontSize + delta));
+      updateSetting('fontSize', next);
+      showToast(`字体大小 ${next}px`, 'info');
+    },
+    [settings.fontSize, updateSetting],
+  );
+
+  const resetFontSize = useCallback(() => {
+    updateSetting('fontSize', 12);
+    showToast('字体大小已重置为 12px', 'info');
+  }, [updateSetting]);
+
+  const zoomIn = useCallback(() => adjustFontSize(1), [adjustFontSize]);
+  const zoomOut = useCallback(() => adjustFontSize(-1), [adjustFontSize]);
+
+  const toggleTheme = useCallback(() => {
+    updateSetting('theme', resolvedTheme === 'dark' ? 'light' : 'dark');
+  }, [resolvedTheme, updateSetting]);
+
+  const handleSplitPanel = useCallback((direction: 'right' | 'below') => {
+    splitActivePanel(dockApiRef.current, direction);
+  }, []);
+
+  const handleClosePanel = useCallback(() => {
+    closeActivePanel(dockApiRef.current);
+  }, []);
+
+  const handleCopyActiveFilePath = useCallback(() => {
+    const path = activeFile?.path;
+    if (!path) return;
+    void copyTextWithFeedback(path, '已复制文件路径', path);
+  }, [activeFile?.path]);
+
   // ===== 命令面板 (Command Palette) =====
   const commands = useCommands({
     handleOpenFolder,
@@ -606,11 +660,21 @@ const AppContent: React.FC = () => {
     setActiveView,
     setIsCommandPaletteVisible,
     setIsSettingsVisible,
+    setIsShortcutsVisible,
     setIsDebugVisible,
     addLayer,
     activeFileId,
     activeFile,
     bookmarks,
+    onSplitPanel: handleSplitPanel,
+    onClosePanel: handleClosePanel,
+    onCopyActiveFilePath: handleCopyActiveFilePath,
+    onToggleSidebar: toggleSidebar,
+    onToggleInspector: toggleInspector,
+    onZoomIn: zoomIn,
+    onZoomOut: zoomOut,
+    onResetZoom: resetFontSize,
+    onToggleTheme: toggleTheme,
   });
 
   return (
@@ -644,8 +708,8 @@ const AppContent: React.FC = () => {
       />
 
       {/* 顶部标题栏 */}
-      <div className="h-9 bg-tertiary flex items-center px-4 border-b border-subtle shrink-0 justify-between">
-        <div className="flex items-center space-x-4">
+      <div className="h-9 bg-tertiary flex items-center px-3 border-b border-subtle shrink-0 gap-3">
+        <div className="flex items-center space-x-4 shrink-0">
           <span className="text-blue-400 font-black tracking-tighter flex items-center cursor-default">
             <svg className="w-5 h-5 mr-2" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 2L2 7l10 5 10-5-10-5-10-5zM2 17l10 5 10-5-10-5-10 5zM2 12l10 5 10-5-10-5-10 5z" />
@@ -653,14 +717,38 @@ const AppContent: React.FC = () => {
             LogLayer
           </span>
         </div>
-        <div className="flex items-center gap-3">
-          <div className="text-[10px] text-gray-500 font-mono truncate max-w-xs">
+
+        {/* 命令中心：让主要操作无需记忆快捷键即可发现 */}
+        <button
+          type="button"
+          onClick={() => setIsCommandPaletteVisible(true)}
+          className="hidden sm:flex items-center gap-2 min-w-0 flex-1 max-w-md mx-auto px-2.5 py-1 rounded bg-theme-base border border-theme-default text-theme-muted hover:text-theme-secondary hover:border-theme-subtle transition-colors cursor-pointer"
+          title={`搜索命令 (${formatShortcut('Mod+Shift+P')})`}
+        >
+          <Search size={12} className="shrink-0" />
+          <span className="text-[11px] truncate">搜索命令…</span>
+          <kbd className="ml-auto shrink-0 text-[9px] font-mono px-1 py-0.5 rounded border border-theme-subtle text-theme-muted">
+            {formatShortcut('Mod+Shift+P')}
+          </kbd>
+        </button>
+
+        <div className="flex items-center gap-2 shrink-0 ml-auto">
+          <div className="text-[10px] text-theme-muted font-mono truncate max-w-[14rem]">
             {fileName || (isProcessing ? `${FILE_LOADING_MESSAGE}...` : '就绪')}
             {files.length > 1 && ` (+${files.length - 1})`}
           </div>
+          <button
+            onClick={() => handleSplitPanel('right')}
+            disabled={!activeFileId}
+            className="p-1 rounded text-theme-muted hover:text-theme-primary hover:bg-theme-elevated disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+            title={`向右分屏 (${formatShortcut('Mod+\\')})`}
+            aria-label="向右分屏"
+          >
+            <Columns2 size={14} />
+          </button>
           {/* 右侧操作台折叠按钮（与左侧 sidebar 折叠对称） */}
           <button
-            onClick={() => setInspectorWidth((w) => (w > 0 ? 0 : 300))}
+            onClick={toggleInspector}
             className={`p-1 rounded transition-colors ${inspectorWidth > 0 ? 'text-theme-muted hover:text-theme-primary hover:bg-theme-elevated' : 'text-theme-muted'}`}
             title={inspectorWidth > 0 ? '折叠右侧操作台' : '展开右侧操作台'}
           >
@@ -841,9 +929,12 @@ const AppContent: React.FC = () => {
         operationStatus={operationStatus}
         searchMatchCount={searchMatchCount}
         currentLine={highlightedIndex !== null ? highlightedIndex + 1 : undefined}
+        selectionStats={selectionStats}
+        hasActiveFile={Boolean(activeFile)}
         pendingCliFiles={pendingCliFiles}
         isWatching={isWatching}
         hasNewContent={hasNewContent}
+        onGoToLine={() => setIsGoToLineVisible(true)}
         onOpenSettings={() => setIsSettingsVisible(true)}
         onOpenShortcuts={() => setIsShortcutsVisible(true)}
       />
@@ -860,6 +951,10 @@ const AppContent: React.FC = () => {
         setIsCommandPaletteVisible={setIsCommandPaletteVisible}
         isSettingsVisible={isSettingsVisible}
         setIsSettingsVisible={setIsSettingsVisible}
+        onOpenShortcuts={() => {
+          setIsSettingsVisible(false);
+          setIsShortcutsVisible(true);
+        }}
         isDebugVisible={isDebugVisible}
         setIsDebugVisible={setIsDebugVisible}
         isShortcutsVisible={isShortcutsVisible}
@@ -868,11 +963,14 @@ const AppContent: React.FC = () => {
         setIsGoToLineVisible={setIsGoToLineVisible}
         goToLineFocusRequest={goToLineFocusRequest}
         totalLines={activeFile?.lineCount || 0}
+        currentLine={highlightedIndex !== null ? highlightedIndex + 1 : undefined}
         onGoToLine={(lineNum) => {
           handleJumpToLine(lineNum - 1, activeFile?.lineCount || 0);
           setIsGoToLineVisible(false);
         }}
       />
+
+      <ToastContainer />
     </div>
   );
 };

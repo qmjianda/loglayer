@@ -1,4 +1,5 @@
 import React from 'react';
+import { SHORTCUTS, formatShortcut } from '../constants/shortcuts';
 
 const layerGroups = [
   {
@@ -22,47 +23,28 @@ const layerGroups = [
   },
 ];
 
-const shortcuts = [
-  ['Ctrl / Cmd + F', '打开或聚焦当前面板的查找框'],
-  ['F3 / Shift + F3', '下一个 / 上一个搜索匹配'],
-  ['Enter / Shift + Enter', '查找框中下一个 / 上一个匹配'],
-  ['Ctrl / Cmd + G', '打开跳转到行'],
-  ['F2 / Shift + F2', '下一个 / 上一个书签'],
-  ['Ctrl / Cmd + H', '打开搜索历史'],
-  ['Ctrl / Cmd + B', '切换左侧边栏'],
-  ['Ctrl / Cmd + O', '打开文件/文件夹选择器'],
-  ['Ctrl / Cmd + Shift + O', '打开文件夹选择器'],
-  ['Ctrl / Cmd + Shift + P', '打开命令面板'],
-  ['Ctrl / Cmd + Shift + T', '开始或停止文件监视'],
-  ['Ctrl / Cmd + Shift + H', '高亮选中的文本'],
-  ['Ctrl / Cmd + Shift + D', '打开诊断浮层'],
-  ['Ctrl / Cmd + ,', '打开设置'],
-  ['Ctrl / Cmd + Z / Y', '撤销 / 重做图层操作'],
-  ['Alt + C / W / R', '切换大小写 / 全字 / 正则搜索选项'],
-];
-
 const GuideCard: React.FC<{
   index: string;
   title: string;
   accent: string;
   children: React.ReactNode;
 }> = ({ index, title, accent, children }) => (
-  <section className="bg-dark-1 p-5 rounded-lg border border-white/5">
+  <section className="bg-theme-surface p-5 rounded-lg border border-theme-subtle">
     <h3 className={`text-sm font-bold ${accent} mb-3 flex items-center`}>
-      <span className="w-6 h-6 rounded-md bg-white/5 flex items-center justify-center mr-2 text-xs">
+      <span className="w-6 h-6 rounded-md bg-theme-elevated flex items-center justify-center mr-2 text-xs">
         {index}
       </span>
       {title}
     </h3>
-    <div className="text-xs text-gray-400 space-y-2 leading-relaxed">{children}</div>
+    <div className="text-xs text-theme-secondary space-y-2 leading-relaxed">{children}</div>
   </section>
 );
 
 export const HelpPanel: React.FC = () => {
   return (
-    <div className="p-8 flex flex-col h-full overflow-y-auto custom-scrollbar bg-dark-2 text-gray-300 select-text">
+    <div className="p-8 flex flex-col h-full overflow-y-auto custom-scrollbar bg-theme-base text-theme-primary select-text">
       <div className="max-w-4xl mx-auto w-full">
-        <header className="mb-8 border-b border-white/10 pb-6">
+        <header className="mb-8 border-b border-theme-subtle pb-6">
           <h2 className="text-2xl font-black text-blue-400 mb-2 flex items-center tracking-tight">
             <svg className="w-8 h-8 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
@@ -72,7 +54,7 @@ export const HelpPanel: React.FC = () => {
             </svg>
             LogLayer 使用手册
           </h2>
-          <p className="text-sm text-gray-400 leading-relaxed">
+          <p className="text-sm text-theme-secondary leading-relaxed">
             LogLayer v0.1.0 是运行在本机的浏览器日志分析工具。它通过索引、虚拟化渲染和
             ripgrep，帮助你浏览、搜索和标记大型日志文件；原始文件始终保持不变。
           </p>
@@ -81,27 +63,38 @@ export const HelpPanel: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-10">
           <GuideCard index="1" title="打开文件与工作区" accent="text-blue-400">
             <p>
-              在<strong className="text-gray-200">工作区</strong>
-              视图中打开文件或文件夹，也可以将文件拖入窗口。
+              在<strong className="text-theme-primary">工作区</strong>
+              视图中打开文件或文件夹；也可以从系统文件管理器复制路径后，用“浏览并打开”定位。
             </p>
             <p>
               打开文件夹会建立工作区并列出其中的日志文件；文件不会全部自动加载，点击需要分析的文件即可打开。
             </p>
             <p>首次打开文件会建立行偏移索引，大文件可能需要等待；之后可复用工作区缓存。</p>
+            <p>
+              文件树支持右键打开、复制路径、刷新目录、关闭文件或从历史移除；行也可用 Enter/Space
+              打开，用左右方向键展开或折叠文件夹。
+            </p>
           </GuideCard>
 
           <GuideCard index="2" title="搜索与定位" accent="text-cyan-400">
             <p>
-              <strong className="text-gray-200">Ctrl/Cmd + F</strong> 打开当前编辑面板的查找框，左侧
-              <strong className="text-gray-200">搜索</strong>视图提供当前文件的搜索结果列表。
+              <strong className="text-theme-primary">Ctrl/Cmd + F</strong>{' '}
+              打开当前编辑面板的查找框，左侧
+              <strong className="text-theme-primary">搜索</strong>视图提供当前文件的搜索结果列表。
             </p>
             <p>查找框支持“高亮”和“过滤”模式，并可切换正则、区分大小写、全字匹配。</p>
-            <p>搜索范围是当前激活文件，不是整个工作区；匹配结果可直接跳转到对应行。</p>
+            <p>
+              左侧搜索结果按需分页并虚拟滚动，命中文本会高亮；点击结果跳转，滚动到底部自动加载下一页。
+            </p>
+            <p>
+              Ctrl/Cmd + G 会预填当前行并全选；直接输入新行号即可覆盖。JSON 行右键可选择“展开
+              JSON”。
+            </p>
           </GuideCard>
 
           <GuideCard index="3" title="图层分析" accent="text-purple-400">
             <p>
-              在右侧操作台点击<strong className="text-gray-200">添加图层</strong>
+              在右侧操作台点击<strong className="text-theme-primary">添加图层</strong>
               ，配置后可启用、禁用、拖拽排序，并使用撤销/重做。
             </p>
             <p>图层按顺序组合：处理图层改变可见内容，显示图层只改变视觉呈现。</p>
@@ -109,12 +102,23 @@ export const HelpPanel: React.FC = () => {
           </GuideCard>
 
           <GuideCard index="4" title="书签与文件监视" accent="text-amber-400">
-            <p>点击日志行号区域添加或移除书签；右侧书签面板可添加备注、跳转和清空书签。</p>
+            <p>
+              点击日志行号区域添加书签；再次点击已有书签会打开注释浮层，可编辑备注或移除书签。右侧书签面板可跳转和清空书签。
+            </p>
             <p>使用 F2 / Shift + F2 在书签之间移动，命令面板中的“导出书签”可保存 JSON。</p>
             <p>
               文件监视每 2
               秒检查一次文件变化，检测到变化后显示提示；当前版本不会自动重新索引文件内容。
             </p>
+          </GuideCard>
+
+          <GuideCard index="5" title="分屏与复制" accent="text-emerald-400">
+            <p>
+              右键日志标签页可向右/向下分屏、复制文件路径、关闭当前面板或其他面板；分屏布局会随工作区保存。
+            </p>
+            <p>选中日志文本后可复制选中内容；右键行菜单可复制整行。复制成功会在右下角显示提示。</p>
+            <p>JSON 行右键可展开 JSON 树，节点支持键盘展开/折叠，悬停叶子值可复制原始值。</p>
+            <p>使用 Ctrl/Cmd + = / - / 0 调整日志字体大小，或按 F1 从命令面板查找全部操作。</p>
           </GuideCard>
         </div>
 
@@ -126,11 +130,11 @@ export const HelpPanel: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5 text-xs">
               {layerGroups.map((group) => (
                 <div key={group.title}>
-                  <h4 className="text-gray-200 font-semibold mb-2">{group.title}</h4>
-                  <ul className="space-y-2 text-gray-400">
+                  <h4 className="text-theme-primary font-semibold mb-2">{group.title}</h4>
+                  <ul className="space-y-2 text-theme-secondary">
                     {group.items.map(([name, description]) => (
                       <li key={name}>
-                        <strong className="text-gray-300">{name}：</strong>
+                        <strong className="text-theme-primary">{name}：</strong>
                         {description}
                       </li>
                     ))}
@@ -138,16 +142,16 @@ export const HelpPanel: React.FC = () => {
                 </div>
               ))}
             </div>
-            <p className="text-[11px] text-gray-500 mt-5 border-t border-white/10 pt-4">
+            <p className="text-[11px] text-theme-muted mt-5 border-t border-theme-subtle pt-4">
               图层只在视图和处理管线中生效，不会写回原始日志。受信任插件还可以向添加图层菜单和状态栏注册扩展能力。
             </p>
           </section>
 
-          <section className="bg-dark-1 p-6 rounded-lg border border-white/5">
+          <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
             <h3 className="text-sm font-black text-green-400 mb-4 uppercase tracking-widest">
               工作区数据与设置
             </h3>
-            <div className="text-xs text-gray-400 space-y-3 leading-relaxed">
+            <div className="text-xs text-theme-secondary space-y-3 leading-relaxed">
               <p>
                 选择工作区后，文件历史、打开状态、图层、书签和编辑器布局会保存到工作区目录的
                 <code className="text-green-400 mx-1">.loglayer/workspace.db</code>。
@@ -163,34 +167,34 @@ export const HelpPanel: React.FC = () => {
             </div>
           </section>
 
-          <section className="bg-dark-1 p-6 rounded-lg border border-white/5">
-            <h3 className="text-sm font-black text-gray-300 mb-4 uppercase tracking-widest">
+          <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
+            <h3 className="text-sm font-black text-theme-primary mb-4 uppercase tracking-widest">
               常用快捷键
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2">
-              {shortcuts.map(([keys, description]) => (
+              {SHORTCUTS.map((shortcut) => (
                 <div
-                  key={keys}
-                  className="bg-black/30 p-2.5 rounded border border-white/5 flex justify-between items-center gap-3"
+                  key={shortcut.id}
+                  className="bg-theme-base p-2.5 rounded border border-theme-subtle flex justify-between items-center gap-3"
                 >
-                  <span className="text-xs text-gray-400">{description}</span>
-                  <kbd className="shrink-0 text-[10px] font-mono bg-white/10 px-2 py-1 rounded text-gray-200">
-                    {keys}
+                  <span className="text-xs text-theme-secondary">{shortcut.description}</span>
+                  <kbd className="shrink-0 text-[10px] font-mono bg-theme-elevated px-2 py-1 rounded text-theme-primary">
+                    {formatShortcut(shortcut.keys)}
                   </kbd>
                 </div>
               ))}
             </div>
-            <p className="text-[11px] text-gray-500 mt-4">
+            <p className="text-[11px] text-theme-muted mt-4">
               macOS 使用 Command；查找框内 Enter / Shift + Enter 可移动匹配项，Esc
               会先收起查找框，再清空搜索。
             </p>
           </section>
 
-          <section className="bg-dark-1 p-6 rounded-lg border border-white/5">
+          <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
             <h3 className="text-sm font-black text-orange-400 mb-4 uppercase tracking-widest">
               服务与 API
             </h3>
-            <div className="text-xs text-gray-400 space-y-2 leading-relaxed">
+            <div className="text-xs text-theme-secondary space-y-2 leading-relaxed">
               <p>
                 LogLayer 由本地 FastAPI 服务和浏览器前端组成。默认地址为
                 <code className="text-orange-300 mx-1">http://127.0.0.1:12345</code>，开发前端地址为
@@ -209,11 +213,11 @@ export const HelpPanel: React.FC = () => {
             </div>
           </section>
 
-          <section className="bg-dark-1 p-6 rounded-lg border border-white/5">
+          <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
             <h3 className="text-sm font-black text-red-300 mb-4 uppercase tracking-widest">
               性能与已知限制
             </h3>
-            <ul className="text-xs text-gray-400 space-y-2 leading-relaxed list-disc pl-5">
+            <ul className="text-xs text-theme-secondary space-y-2 leading-relaxed list-disc pl-5">
               <li>日志内容采用 UTF-8 解码；非 UTF-8 文件可能出现替换字符或搜索结果不完整。</li>
               <li>
                 视图使用虚拟化渲染，但完整行偏移索引仍会占用内存；文件越大，建议预留更多内存。

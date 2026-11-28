@@ -44,6 +44,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
           value={value || ''}
           onChange={(e) => onChange(e.target.value)}
           placeholder={field.display_name}
+          aria-label={field.display_name}
         />
       );
 
@@ -69,10 +70,20 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         <input
           type="number"
           className="bg-primary border border-default px-2 py-1 text-[11px] rounded text-primary w-20 focus:outline-none focus:border-primary-color"
-          value={value || 0}
+          value={value ?? ''}
           min={field.min}
           max={field.max}
-          onChange={(e) => onChange(parseInt(e.target.value, 10))}
+          aria-label={field.display_name}
+          onChange={(e) => {
+            const parsed = parseInt(e.target.value, 10);
+            if (Number.isNaN(parsed)) {
+              onChange(field.min ?? 0);
+              return;
+            }
+            const min = field.min ?? Number.NEGATIVE_INFINITY;
+            const max = field.max ?? Number.POSITIVE_INFINITY;
+            onChange(Math.min(max, Math.max(min, parsed)));
+          }}
         />
       );
 
@@ -85,6 +96,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
             value={value || 100}
             min={field.min}
             max={field.max}
+            aria-label={field.display_name}
             onChange={(e) => onChange(parseInt(e.target.value, 10))}
           />
           <span className="text-[10px] text-info font-mono w-8 text-right">{value}%</span>
@@ -96,12 +108,12 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         <label className="flex items-center space-x-2 cursor-pointer group">
           <input
             type="checkbox"
-            className="hidden"
+            className="sr-only peer"
             checked={!!value}
             onChange={(e) => onChange(e.target.checked)}
           />
           <div
-            className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors ${value ? 'bg-primary-color border-primary-color' : 'border-default group-hover:border-muted'}`}
+            className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-1 ${value ? 'bg-primary-color border-primary-color' : 'border-default group-hover:border-muted'}`}
           >
             {value && (
               <svg
@@ -109,6 +121,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
+                aria-hidden="true"
               >
                 <path strokeWidth="4" d="M5 13l4 4L19 7" />
               </svg>
@@ -125,6 +138,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         <select
           className="bg-primary border border-default px-1 py-1 text-[11px] rounded text-primary focus:outline-none focus:border-primary-color"
           value={value || ''}
+          aria-label={field.display_name}
           onChange={(e) => onChange(e.target.value)}
         >
           {field.options?.map((opt) => {
@@ -163,13 +177,15 @@ export const InputMapper: React.FC<InputMapperProps> = ({
             return (
               <button
                 key={optValue}
+                type="button"
+                aria-pressed={isActive}
                 onClick={() => {
                   const newValue = isActive
                     ? (value as string[]).filter((v) => v !== optValue)
                     : [...((value as string[]) || []), optValue];
                   onChange(newValue);
                 }}
-                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                   isActive
                     ? 'bg-primary-color text-white'
                     : 'bg-tertiary text-muted hover:bg-hover hover:text-secondary'

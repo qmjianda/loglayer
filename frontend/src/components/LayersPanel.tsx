@@ -170,7 +170,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         </svg>
       ),
       folder: (
-        <svg className="w-4 h-4 text-gray-400" fill="currentColor" viewBox="0 0 20 20">
+        <svg className="w-4 h-4 text-theme-secondary" fill="currentColor" viewBox="0 0 20 20">
           <path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" />
         </svg>
       ),
@@ -196,7 +196,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         </svg>
       ),
       default: (
-        <svg className="w-3.5 h-3.5 text-gray-500" fill="currentColor" viewBox="0 0 24 24">
+        <svg className="w-3.5 h-3.5 text-theme-muted" fill="currentColor" viewBox="0 0 24 24">
           <path d="M4 6h16M4 12h16M4 18h16" />
         </svg>
       ),
@@ -247,6 +247,12 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     return (
       <div
         key={layer.id}
+        data-testid={`layer-row-${layer.id}`}
+        role="treeitem"
+        aria-selected={isSelected}
+        aria-level={depth + 1}
+        aria-expanded={isFolder ? !layer.isCollapsed : undefined}
+        tabIndex={0}
         draggable={!isEditing && !isInputActive && !isReadOnly}
         onDragStart={(e) => (isReadOnly ? e.preventDefault() : handleDragStart(e, layer.id))}
         onDragEnd={handleDragEnd}
@@ -258,8 +264,23 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           }
         }}
         onDrop={(e) => handleDropLocal(e, layer.id)}
-        className={`flex flex-col border-b border-[#111] relative group transition-all duration-200 select-none overflow-hidden
-          ${isSelected ? 'bg-dark-3' : 'bg-dark-1 hover:bg-dark-3'}
+        onKeyDown={(e) => {
+          const target = e.target as HTMLElement;
+          if (target.closest('input, textarea, select, button')) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (isReadOnly) return;
+            onSelect(selectedId === layer.id ? null : layer.id);
+            if (layer.isCollapsed) onUpdate(layer.id, { isCollapsed: false });
+          } else if (e.key === 'F2' && !isReadOnly) {
+            e.preventDefault();
+            setEditingId(layer.id);
+            setEditValue(layer.name);
+            setIsInputActive(true);
+          }
+        }}
+        className={`layer-row flex flex-col border-b border-theme-subtle relative group transition-all duration-200 select-none overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset
+          ${isSelected ? 'bg-theme-elevated' : 'bg-theme-surface hover:bg-theme-elevated'}
           ${isDragOver && dropPosition === 'inside' ? 'bg-blue-500/15 ring-2 ring-blue-500/50 ring-inset' : ''}
           ${effectivelyDisabled ? 'opacity-40' : ''}`}
       >
@@ -296,10 +317,12 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         >
           {/* Collapse toggle arrow（仅文件夹；非文件夹属性区已固定，无需折叠） */}
           {isFolder && (
-            <div
-              className={`no-drag w-5 h-5 flex items-center justify-center shrink-0 text-gray-500 transition-transform cursor-pointer hover:text-gray-300
+            <button
+              type="button"
+              className={`no-drag w-5 h-5 flex items-center justify-center shrink-0 text-theme-muted transition-transform cursor-pointer hover:text-theme-primary rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500
               ${layer.isCollapsed ? '-rotate-90' : ''}`}
-              title="折叠"
+              title={layer.isCollapsed ? '展开' : '折叠'}
+              aria-label={layer.isCollapsed ? '展开分组' : '折叠分组'}
               onClick={(e) => {
                 e.stopPropagation();
                 onUpdate(layer.id, { isCollapsed: !layer.isCollapsed });
@@ -312,11 +335,15 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                   clipRule="evenodd"
                 />
               </svg>
-            </div>
+            </button>
           )}
 
           {/* Drag Handle Icon (visible on hover) */}
-          <div className="w-4 h-5 flex items-center justify-center shrink-0 cursor-grab active:cursor-grabbing text-gray-700 group-hover:text-gray-500 transition-colors">
+          <div
+            className="w-4 h-5 flex items-center justify-center shrink-0 cursor-grab active:cursor-grabbing text-theme-muted group-hover:text-theme-secondary transition-colors"
+            title="拖拽排序"
+            aria-hidden="true"
+          >
             <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
               <path d="M7 7a1 1 0 100-2 1 1 0 000 2zm3 0a1 1 0 100-2 1 1 0 000 2zm3 0a1 1 0 100-2 1 1 0 000 2zm-6 4a1 1 0 100-2 1 1 0 000 2zm3 0a1 1 0 100-2 1 1 0 000 2zm3 0a1 1 0 100-2 1 1 0 000 2z" />
             </svg>
@@ -335,7 +362,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             {isEditing ? (
               <input
                 autoFocus
-                className="no-drag w-full bg-theme-base border border-blue-500 text-[11px] px-1 rounded text-white h-6 outline-none shadow-[0_0_5px_rgba(59,130,246,0.3)]"
+                className="no-drag w-full bg-theme-base border border-blue-500 text-[11px] px-1 rounded text-theme-primary h-6 outline-none shadow-[0_0_5px_rgba(59,130,246,0.3)]"
                 value={editValue}
                 onChange={(e) => setEditValue(e.target.value)}
                 onBlur={saveName}
@@ -350,7 +377,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
               />
             ) : (
               <span
-                className={`text-[11px] truncate leading-tight flex-1 ${isFolder ? 'font-bold text-gray-300' : 'text-gray-400'} ${isSelected ? 'text-white' : ''}`}
+                className={`text-[11px] truncate leading-tight flex-1 ${isFolder ? 'font-bold text-theme-primary' : 'text-theme-secondary'} ${isSelected ? 'text-theme-primary' : ''}`}
               >
                 {layer.name}
               </span>
@@ -358,13 +385,13 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             {!isFolder && matchPreview && (
               <span
                 data-testid={`layer-preview-${layer.id}`}
-                className="text-[9px] text-gray-600 truncate max-w-[90px] shrink ml-1.5 font-mono"
+                className="text-[9px] text-theme-muted truncate max-w-[90px] shrink ml-1.5 font-mono"
               >
                 {matchPreview}
               </span>
             )}
             {!isFolder && layerCount > 0 && (
-              <span className="text-[9px] bg-black/40 px-1.5 py-0.5 rounded text-gray-500 font-mono ml-2 shrink-0 border border-white/5">
+              <span className="text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono ml-2 shrink-0 border border-theme-subtle">
                 {layerCount.toLocaleString()}
               </span>
             )}
@@ -380,8 +407,9 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 setEditValue(layer.name);
                 setIsInputActive(true);
               }}
-              className="p-1.5 text-gray-400 hover:text-blue-400 hover:bg-white/5 rounded transition-colors"
+              className="p-1.5 text-theme-secondary hover:text-blue-400 hover:bg-theme-hover rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               title="重命名"
+              aria-label="重命名"
             >
               <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -397,8 +425,9 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 e.stopPropagation();
                 onToggle(layer.id);
               }}
-              className={`p-1.5 ${layer.enabled ? 'text-blue-500' : 'text-gray-400'} hover:bg-white/5 rounded`}
+              className={`p-1.5 ${layer.enabled ? 'text-blue-500' : 'text-theme-secondary'} hover:bg-theme-hover rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500`}
               title={layer.enabled ? '禁用' : '启用'}
+              aria-label={layer.enabled ? '禁用' : '启用'}
             >
               <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24">
                 <path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" />
@@ -409,8 +438,9 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 e.stopPropagation();
                 onRemove(layer.id);
               }}
-              className="p-1.5 text-gray-400 hover:text-red-400 hover:bg-red-500/10 rounded transition-colors"
+              className="p-1.5 text-theme-secondary hover:text-red-400 hover:bg-red-500/10 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               title="删除"
+              aria-label="删除"
             >
               <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -452,6 +482,8 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   return (
     <div
       className="flex flex-col select-none"
+      role="tree"
+      aria-label="图层列表"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onSelect(null);

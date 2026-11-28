@@ -18,6 +18,7 @@ import { computeViewportTranslateY } from '../utils/viewportTranslate';
 import { useVirtualScroll } from '../hooks/useVirtualScroll';
 import { PerformanceIndicator } from './PerformanceIndicator';
 import { FILE_LOADING_MESSAGE, SEARCHING_MESSAGE } from '../constants/statusMessages';
+import { copyTextWithFeedback } from '../utils/clipboard';
 
 interface LogViewerProps {
   totalLines: number;
@@ -117,6 +118,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     x: number;
     y: number;
     text: string;
+    lineContent?: string;
     lineIndex?: number;
   } | null>(null);
   const [commentPopover, setCommentPopover] = useState<{
@@ -614,10 +616,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const index = lineEl ? Number(lineEl.dataset.logIndex) : null;
     const sel = window.getSelection();
     const selectedText = sel ? sel.toString().trim() : '';
+    const line = index !== null ? bridgedLines.get(index) : undefined;
+    const lineContent =
+      typeof line === 'string' ? line : ((line as LogLine | undefined)?.content ?? '');
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
       text: selectedText,
+      lineContent,
       lineIndex: index ?? undefined,
     });
   };
@@ -722,7 +728,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                     isHighlighted={highlightedIndex === windowStart + i}
                     wordWrap={wordWrap}
                     fontFamily={fontFamily}
-                    onToggleBookmark={onToggleBookmark}
                     searchQuery={searchQuery}
                     searchConfig={searchConfig}
                     rawLineCount={rawCount}
@@ -752,9 +757,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
               {contextMenu.text && (
                 <>
                   <button
-                    className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-gray-200"
+                    className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                     onClick={() => {
-                      navigator.clipboard.writeText(contextMenu.text);
+                      void copyTextWithFeedback(contextMenu.text, '已复制选中内容');
                       setContextMenu(null);
                     }}
                   >
@@ -770,7 +775,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                     }}
                   />
                   <button
-                    className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-gray-200"
+                    className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                     onClick={() => {
                       onAddLayer?.(LayerType.FILTER, { query: contextMenu.text });
                       setContextMenu(null);
@@ -778,22 +783,22 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                   >
                     以此过滤
                   </button>
-                  {detectJson(contextMenu.text).valid && (
-                    <button
-                      className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-gray-200"
-                      onClick={() => {
-                        setExpandedJsonLine(contextMenu.lineIndex ?? null);
-                        setContextMenu(null);
-                      }}
-                    >
-                      展开 JSON
-                    </button>
-                  )}
                   <div className="h-[1px] bg-theme-subtle my-1" />
                 </>
               )}
+              {detectJson(contextMenu.text || contextMenu.lineContent || '').valid && (
+                <button
+                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                  onClick={() => {
+                    setExpandedJsonLine(contextMenu.lineIndex ?? null);
+                    setContextMenu(null);
+                  }}
+                >
+                  展开 JSON
+                </button>
+              )}
               <button
-                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-gray-200"
+                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                 onClick={() => {
                   const line = bridgedLines.get(contextMenu.lineIndex!);
                   const phys =
@@ -807,12 +812,11 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 切换书签
               </button>
               <button
-                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-gray-200"
+                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                 onClick={() => {
                   const line = bridgedLines.get(contextMenu.lineIndex!);
-                  navigator.clipboard.writeText(
-                    typeof line === 'string' ? line : (line as LogLine)?.content || '',
-                  );
+                  const text = typeof line === 'string' ? line : (line as LogLine)?.content || '';
+                  void copyTextWithFeedback(text, '已复制整行');
                   setContextMenu(null);
                 }}
               >

@@ -39,8 +39,8 @@ export class ErrorBoundary extends Component<Props, State> {
       }
 
       return (
-        <div className="flex flex-col items-center justify-center h-full bg-dark-2 text-gray-300 p-8">
-          <div className="max-w-lg w-full bg-dark-1 rounded-lg border border-red-900/50 p-6">
+        <div className="flex flex-col items-center justify-center h-full bg-theme-base text-theme-primary p-8">
+          <div className="max-w-lg w-full bg-theme-surface rounded-lg border border-red-500/40 p-6">
             <div className="flex items-center gap-3 mb-4">
               <div className="w-10 h-10 rounded-full bg-red-900/30 flex items-center justify-center">
                 <svg
@@ -59,11 +59,11 @@ export class ErrorBoundary extends Component<Props, State> {
               </div>
               <div>
                 <h2 className="text-lg font-semibold text-red-300">渲染错误</h2>
-                <p className="text-xs text-gray-500">LogViewer 组件发生错误</p>
+                <p className="text-xs text-theme-muted">LogViewer 组件发生错误</p>
               </div>
             </div>
 
-            <div className="bg-black/30 rounded p-3 mb-4 max-h-32 overflow-auto">
+            <div className="bg-theme-base rounded p-3 mb-4 max-h-32 overflow-auto">
               <pre className="text-xs text-red-300 font-mono whitespace-pre-wrap">
                 {this.state.error?.message || 'Unknown error'}
               </pre>

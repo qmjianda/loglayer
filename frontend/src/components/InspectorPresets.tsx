@@ -15,7 +15,7 @@ export const InspectorPresets: React.FC<InspectorPresetsProps> = ({
   if (presets.length === 0) {
     return (
       <div className="px-3 py-4 text-center">
-        <p className="text-[10px] text-gray-600 italic">暂无预设，可在图层区保存当前配置。</p>
+        <p className="text-[10px] text-theme-muted italic">暂无预设，可在图层区保存当前配置。</p>
       </div>
     );
   }
