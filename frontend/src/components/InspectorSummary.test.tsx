@@ -5,11 +5,13 @@
  * - 统计拉取中显示骨架条（非空白）
  * - 统计完成后骨架替换为真实数据
  */
-import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { afterEach, describe, it, expect } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { InspectorSummary } from './InspectorSummary';
 import type { FileData } from '../hooks/useFileManagement';
 import type { LogLevelStats } from '../types';
+
+afterEach(cleanup);
 
 const activeFile: FileData = {
   id: 'f1',
@@ -51,5 +53,32 @@ describe('InspectorSummary 统计骨架（统计加载骨架）', () => {
     expect(screen.queryByTestId('summary-skeleton')).toBeNull();
     expect(screen.getByTestId('summary-stats')).toBeTruthy();
     expect(screen.getByText(/ERROR/)).toBeTruthy();
+  });
+});
+
+describe('InspectorSummary 级别快速过滤', () => {
+  const stats: LogLevelStats = {
+    FATAL: 0,
+    ERROR: 3,
+    WARN: 2,
+    INFO: 10,
+    DEBUG: 0,
+    TRACE: 0,
+  };
+
+  it('点击级别标签触发切换并显示选中态', () => {
+    const onToggleLevel = vi.fn();
+    render(
+      <InspectorSummary
+        activeFile={activeFile}
+        logLevelStats={stats}
+        activeLevels={['ERROR']}
+        onToggleLevel={onToggleLevel}
+      />,
+    );
+    const error = screen.getByRole('button', { name: 'ERROR 3' });
+    expect(error.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(error);
+    expect(onToggleLevel).toHaveBeenCalledWith('ERROR');
   });
 });

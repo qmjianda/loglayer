@@ -9,13 +9,14 @@ import { Sidebar } from '../Sidebar';
 import { UnifiedPanel } from '../UnifiedPanel';
 import { SearchPanel } from '../SearchPanel';
 import { SearchResultsPanel } from '../SearchResultsPanel';
+import { WorkspaceSearchPanel } from '../WorkspaceSearchPanel';
 import { PluginWidgetSlot } from '../PluginWidgetSlot';
 import type { FileData } from '../../hooks/useFileManagement';
 import type { SearchConfig, LogLayer } from '../../types';
 
 export interface SidebarViewProps {
-  activeView: 'main' | 'search' | 'help';
-  setActiveView: (v: 'main' | 'search' | 'help') => void;
+  activeView: 'main' | 'search' | 'workspace' | 'help';
+  setActiveView: (v: 'main' | 'search' | 'workspace' | 'help') => void;
   sidebarWidth: number;
   setSidebarWidth: (w: number) => void;
   isMobile: boolean;
@@ -41,6 +42,11 @@ export interface SidebarViewProps {
   onFindNavigate: (direction: 'next' | 'prev') => void;
   onJumpToLine: (idx: number) => void;
   onJumpToRank: (rank: number) => Promise<number>;
+  onWorkspaceResult: (path: string, line: number) => void;
+  recentFiles: import('../../hooks/useRecentFiles').RecentFile[];
+  onOpenRecent: (path: string, name: string) => void;
+  onRemoveRecent: (path: string) => void;
+  onClearRecent: () => void;
 }
 
 export const SidebarView: React.FC<SidebarViewProps> = ({
@@ -71,6 +77,11 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
   onFindNavigate,
   onJumpToLine,
   onJumpToRank,
+  onWorkspaceResult,
+  recentFiles,
+  onOpenRecent,
+  onRemoveRecent,
+  onClearRecent,
 }) => {
   return (
     <>
@@ -127,6 +138,10 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
             onFileActivate={onFileActivate}
             onFileRemove={onFileRemove}
             onFileRemoveFromHistory={onFileRemoveFromHistory}
+            recentFiles={recentFiles}
+            onOpenRecent={onOpenRecent}
+            onRemoveRecent={onRemoveRecent}
+            onClearRecent={onClearRecent}
           />
         )}
 
@@ -156,6 +171,11 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
               }}
             />
           </>
+        )}
+
+        {/* 工作区搜索视图 */}
+        {activeView === 'workspace' && (
+          <WorkspaceSearchPanel workspaceRoot={workspaceRoot} onOpenResult={onWorkspaceResult} />
         )}
 
         {/* 插件固定槽位：sidebar（无插件时渲染 null） */}

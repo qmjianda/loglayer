@@ -279,6 +279,18 @@ def search_ripgrep(data: dict = Body(...)):
     )
 
 
+@app.post("/api/search_workspace")
+def search_workspace(data: dict = Body(...)):
+    return bridge.search_workspace(
+        data.get("root", ""),
+        data.get("query", ""),
+        data.get("regex", False),
+        data.get("case_sensitive", False),
+        data.get("whole_word", False),
+        data.get("max_results", 1000),
+    )
+
+
 @app.post("/api/close_file")
 def close_file(data: dict = Body(...)):
     bridge.close_file(data["file_id"])
@@ -513,6 +525,16 @@ def export_logs(data: dict = Body(...)):
     )
 
     return {"success": success, "path": output_path if success else None}
+
+
+@app.post("/api/export_visible_content")
+def export_visible_content(data: dict = Body(...)):
+    """渲染当前可见行并返回内容，供浏览器下载。"""
+    return bridge.export_visible_content(
+        data.get("file_id", ""),
+        data.get("format", "txt"),
+        data.get("include_line_numbers", True),
+    )
 
 
 # Serve Frontend

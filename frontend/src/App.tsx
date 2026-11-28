@@ -20,6 +20,7 @@ import { IndexingOverlay } from './components/LoadingOverlays';
 import { InspectorDock } from './components/layout/InspectorDock';
 import { SidebarView } from './components/layout/SidebarView';
 import { AppOverlays } from './components/layout/AppOverlays';
+import { FilterBar } from './components/FilterBar';
 import { LayerType, LogLine } from './types';
 import { ProcessedCache } from './hooks/useFileManagement';
 import {
@@ -31,12 +32,16 @@ import {
   setCacheConfig,
   removeWorkspaceFile,
 } from './bridge_client';
-import { removeFromSet } from './utils';
+import { basename, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
 import { splitActivePanel, closeActivePanel } from './utils/editorPanels';
 import { copyTextWithFeedback } from './utils/clipboard';
 import { formatShortcut } from './constants/shortcuts';
 import { ToastContainer, showToast } from './components/common/Toast';
+import { exportVisibleContent } from './bridge_client';
+import { downloadTextFile } from './utils/download';
+import { getQuickLevels, toggleQuickLevel } from './utils/levelFilter';
+import { useRecentFiles } from './hooks/useRecentFiles';
 
 // 导入自定义 Hooks
 import {
@@ -65,6 +70,7 @@ import { FILE_LOADING_MESSAGE } from './constants/statusMessages';
 const AppContent: React.FC = () => {
   // ===== 设置管理 (Settings Management) =====
   const { settings, resolvedTheme, updateSetting } = useSettings();
+  const { recentFiles, addRecentFile, removeRecentFile, clearRecentFiles } = useRecentFiles();
 
   // ===== 响应式布局 (Responsive Layout) =====
   const responsive = useResponsive();
@@ -103,6 +109,10 @@ const AppContent: React.FC = () => {
 
   // dockview API ref（由 EditorArea onReady 注入）
   const dockApiRef = useRef<DockviewApi | null>(null);
+  const [closedPanels, setClosedPanels] = useState<
+    { fileId: string; path: string; name: string }[]
+  >([]);
+  const pendingJumpRef = useRef<{ path: string; line: number } | null>(null);
 
   // 便捷访问器：获取当前激活文件的基础统计信息
   const fileName = activeFile?.name || '';
@@ -433,6 +443,15 @@ const AppContent: React.FC = () => {
       setIsProcessing(false);
       setOperationStatus(null);
       markFileLoaded(fileId);
+      if (info.path) addRecentFile(info.path, info.name);
+      const pendingJump = pendingJumpRef.current;
+      if (pendingJump) {
+        const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
+        if (info.path && normalize(info.path) === normalize(pendingJump.path)) {
+          pendingJumpRef.current = null;
+          setTimeout(() => handleJumpToLine(pendingJump.line - 1, info.lineCount), 0);
+        }
+      }
       // 文件加载完成后会话已建立：补拉级别统计（首次 fetch 可能早于 session 就绪）
       refreshLogLevelStats(fileId);
       setIndexingFileIds((prev) => removeFromSet(prev, fileId));
@@ -601,6 +620,11 @@ const AppContent: React.FC = () => {
     handleOpenFileByPath,
   });
 
+  useEffect(() => {
+    setClosedPanels([]);
+    pendingJumpRef.current = null;
+  }, [workspaceRoot?.path]);
+
   // 从历史中删除文件（前端列表移除 + 后端持久化删除）
   const handleFileRemoveFromHistory = useCallback(
     (fileId: string) => {
@@ -660,6 +684,109 @@ const AppContent: React.FC = () => {
     void copyTextWithFeedback(path, '已复制文件路径', path);
   }, [activeFile?.path]);
 
+  const activeLevels = useMemo(() => getQuickLevels(layers), [layers]);
+
+  const handleToggleLevel = useCallback(
+    (level: string) => {
+      updateLayers((prev) => toggleQuickLevel(prev, level), true);
+    },
+    [updateLayers],
+  );
+
+  const handleRemoveFilterLayer = useCallback(
+    (id: string) => {
+      updateLayers((prev) => prev.filter((layer) => layer.id !== id));
+    },
+    [updateLayers],
+  );
+
+  const handleSelectFilterLayer = useCallback(
+    (id: string) => {
+      setSelectedLayerId(id);
+      if (inspectorWidth === 0) setInspectorWidth(300);
+    },
+    [setSelectedLayerId, inspectorWidth, setInspectorWidth],
+  );
+
+  const handleClearSearchFilter = useCallback(() => {
+    setSearchConfig((prev) => ({ ...prev, mode: 'highlight' }));
+  }, [setSearchConfig]);
+
+  const handleExportVisible = useCallback(
+    async (format: 'txt' | 'json' | 'csv') => {
+      if (!activeFileId) return;
+      const result = await exportVisibleContent(activeFileId, format, true);
+      if (result.error || !result.content) {
+        showToast('导出失败', 'error', { description: result.error ?? '没有可导出的内容' });
+        return;
+      }
+      const mime =
+        format === 'json'
+          ? 'application/json;charset=utf-8'
+          : format === 'csv'
+            ? 'text/csv;charset=utf-8'
+            : 'text/plain;charset=utf-8';
+      downloadTextFile(result.content, result.filename ?? `logs.${format}`, mime);
+      showToast(
+        result.truncated ? '导出完成（已截断）' : '导出完成',
+        result.truncated ? 'warning' : 'success',
+        {
+          description: `${result.lineCount?.toLocaleString() ?? ''} 行${
+            result.truncated ? '，仅导出前 100,000 行' : ''
+          }`,
+        },
+      );
+    },
+    [activeFileId],
+  );
+
+  const handleReopenClosedPanel = useCallback(() => {
+    const [entry] = closedPanels;
+    if (!entry) return;
+    setClosedPanels((prev) => prev.slice(1));
+    const existing = files.find((file) => file.path === entry.path || file.id === entry.fileId);
+    if (existing) {
+      handleFileActivateWithLoad(existing.id);
+      return;
+    }
+    if (entry.path) handleOpenFileByPath(entry.path, entry.name);
+  }, [closedPanels, files, handleFileActivateWithLoad, handleOpenFileByPath]);
+
+  const handleWorkspaceResult = useCallback(
+    (path: string, line: number) => {
+      const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
+      const existing = files.find((file) => file.path && normalize(file.path) === normalize(path));
+      if (existing) {
+        handleFileActivateWithLoad(existing.id);
+        if (existing.lineCount > 0) {
+          handleJumpToLine(line - 1, existing.lineCount);
+        } else {
+          pendingJumpRef.current = { path, line };
+        }
+        return;
+      }
+      pendingJumpRef.current = { path, line };
+      handleOpenFileByPath(path, basename(path));
+    },
+    [files, handleFileActivateWithLoad, handleJumpToLine, handleOpenFileByPath],
+  );
+
+  const handleEditorFileClosed = useCallback(
+    (fileId: string) => {
+      const file = files.find((item) => item.id === fileId);
+      if (file?.path && file.wasOpen !== false) {
+        setClosedPanels((prev) =>
+          [
+            { fileId, path: file.path as string, name: file.name },
+            ...prev.filter((entry) => entry.path !== file.path),
+          ].slice(0, 20),
+        );
+      }
+      handleFileClosed(fileId);
+    },
+    [files, handleFileClosed],
+  );
+
   // ===== 命令面板 (Command Palette) =====
   const commands = useCommands({
     handleOpenFolder,
@@ -684,6 +811,9 @@ const AppContent: React.FC = () => {
     onZoomOut: zoomOut,
     onResetZoom: resetFontSize,
     onToggleTheme: toggleTheme,
+    canReopenClosed: closedPanels.length > 0,
+    onReopenClosed: handleReopenClosedPanel,
+    onExportVisible: handleExportVisible,
   });
 
   return (
@@ -822,6 +952,11 @@ const AppContent: React.FC = () => {
           onFindNavigate={findNextSearchMatchWithJump}
           onJumpToLine={(idx) => handleJumpToLine(idx, activeFile?.lineCount || 0)}
           onJumpToRank={jumpToRank}
+          onWorkspaceResult={handleWorkspaceResult}
+          recentFiles={recentFiles}
+          onOpenRecent={handleOpenFileByPath}
+          onRemoveRecent={removeRecentFile}
+          onClearRecent={clearRecentFiles}
         />
 
         {/* 主内容区域：显示日志视图或帮助文档 */}
@@ -834,6 +969,14 @@ const AppContent: React.FC = () => {
               <PluginWidgetSlot
                 slot="editor_toolbar"
                 className="flex items-center gap-2 px-2 py-1 border-b border-subtle bg-theme-base shrink-0"
+              />
+              <FilterBar
+                layers={layers}
+                searchQuery={searchQuery}
+                searchConfig={searchConfig}
+                onSelectLayer={handleSelectFilterLayer}
+                onRemoveLayer={handleRemoveFilterLayer}
+                onClearSearchFilter={handleClearSearchFilter}
               />
               {/* 中间编辑器区域（dockview 分屏承载） */}
               <EditorArea
@@ -864,7 +1007,7 @@ const AppContent: React.FC = () => {
                 onSelectedTextChange={setCanvasSelectedText}
                 onFindNavigate={findNextSearchMatchWithJump}
                 onFileActivated={(fileId) => setActiveFileId(fileId)}
-                onFileClosed={handleFileClosed}
+                onFileClosed={handleEditorFileClosed}
                 onApiReady={(api) => {
                   dockApiRef.current = api;
                 }}
@@ -894,6 +1037,8 @@ const AppContent: React.FC = () => {
           saveStatus={saveStatus}
           logLevelStats={logLevelStats}
           statsLoading={statsLoading}
+          activeLevels={activeLevels}
+          onToggleLevel={handleToggleLevel}
           onLayerRemove={(id) =>
             updateLayers((prev) => prev.filter((l) => l.id !== id && l.groupId !== id))
           }

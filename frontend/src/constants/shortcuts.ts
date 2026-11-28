@@ -33,6 +33,7 @@ export const SHORTCUTS: ShortcutDefinition[] = [
   { id: 'search.prev', keys: 'Shift+F3', description: '上一个匹配', category: '导航' },
 
   { id: 'search.find', keys: 'Mod+F', description: '打开或聚焦当前面板查找框', category: '搜索' },
+  { id: 'search.workspace', keys: 'Mod+Shift+F', description: '工作区搜索', category: '搜索' },
   { id: 'search.case', keys: 'Alt+C', description: '查找框内切换大小写敏感', category: '搜索' },
   { id: 'search.wholeWord', keys: 'Alt+W', description: '查找框内切换全字匹配', category: '搜索' },
   { id: 'search.regex', keys: 'Alt+R', description: '查找框内切换正则表达式', category: '搜索' },
@@ -40,6 +41,12 @@ export const SHORTCUTS: ShortcutDefinition[] = [
   { id: 'panel.splitRight', keys: 'Mod+\\', description: '向右分屏', category: '面板' },
   { id: 'panel.splitDown', keys: 'Mod+Shift+\\', description: '向下分屏', category: '面板' },
   { id: 'panel.close', keys: 'Alt+W', description: '关闭当前面板', category: '面板' },
+  {
+    id: 'panel.reopenClosed',
+    keys: 'Mod+Alt+T',
+    description: '重新打开关闭的标签',
+    category: '面板',
+  },
   { id: 'view.sidebar', keys: 'Mod+B', description: '切换左侧边栏', category: '面板' },
   { id: 'view.inspector', keys: 'Mod+J', description: '切换右侧检视面板', category: '面板' },
   { id: 'view.zoomIn', keys: 'Mod+=', description: '放大日志字体', category: '面板' },

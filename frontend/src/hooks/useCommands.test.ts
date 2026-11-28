@@ -32,6 +32,9 @@ const baseDeps = () => ({
   onZoomOut: vi.fn(),
   onResetZoom: vi.fn(),
   onToggleTheme: vi.fn(),
+  canReopenClosed: false,
+  onReopenClosed: vi.fn(),
+  onExportVisible: vi.fn(),
 });
 
 const mockSelection = (text: string) => {
@@ -67,6 +70,9 @@ describe('useCommands - 命令注册', () => {
     expect(ids).toContain('panel.splitDown');
     expect(ids).toContain('panel.close');
     expect(ids).toContain('file.copyPath');
+    expect(ids).toContain('file.exportTxt');
+    expect(ids).toContain('panel.reopenClosed');
+    expect(ids).toContain('view.workspace');
   });
 
   it('触发命令以选中文本为 query、最近使用色为 color 创建高亮图层', () => {
@@ -122,6 +128,33 @@ describe('useCommands - 命令注册', () => {
     expect(deps.onSplitPanel).toHaveBeenNthCalledWith(2, 'below');
     expect(deps.onClosePanel).toHaveBeenCalled();
     expect(deps.onCopyActiveFilePath).toHaveBeenCalled();
+  });
+
+  it('执行导出与重开关闭标签命令', () => {
+    const deps = baseDeps();
+    deps.canReopenClosed = true;
+    const { result } = renderHook(() => useCommands(deps));
+
+    result.current.find((c) => c.id === 'file.exportJson')!.action();
+    result.current.find((c) => c.id === 'panel.reopenClosed')!.action();
+
+    expect(deps.onExportVisible).toHaveBeenCalledWith('json');
+    expect(deps.onReopenClosed).toHaveBeenCalled();
+  });
+
+  it('无关闭历史时快捷键不触发重开', () => {
+    const deps = baseDeps();
+    deps.canReopenClosed = false;
+    renderHook(() => useCommands(deps));
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 't',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onReopenClosed).not.toHaveBeenCalled();
   });
 });
 
@@ -196,6 +229,47 @@ describe('useCommands - 快捷键监听', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', ctrlKey: true, bubbles: true }));
     expect(deps.onToggleInspector).toHaveBeenCalled();
+  });
+
+  it('Ctrl+Shift+F 打开工作区搜索，Ctrl+Alt+T 重开关闭标签', () => {
+    const deps = baseDeps();
+    deps.canReopenClosed = true;
+    renderHook(() => useCommands(deps));
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'F',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.setActiveView).toHaveBeenCalledWith('workspace');
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 't',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onReopenClosed).toHaveBeenCalled();
+  });
+
+  it('无关闭历史时快捷键不触发重开', () => {
+    const deps = baseDeps();
+    deps.canReopenClosed = false;
+    renderHook(() => useCommands(deps));
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 't',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onReopenClosed).not.toHaveBeenCalled();
   });
 
   it('Ctrl+= / Ctrl+- / Ctrl+0 调整字体', () => {

@@ -7,6 +7,8 @@ interface InspectorSummaryProps {
   activeFile: FileData;
   logLevelStats: LogLevelStats;
   loading?: boolean;
+  activeLevels?: string[];
+  onToggleLevel?: (level: string) => void;
 }
 
 const LEVELS: { key: keyof LogLevelStats; label: string; color: string }[] = [
@@ -30,6 +32,8 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
   activeFile,
   logLevelStats,
   loading = false,
+  activeLevels = [],
+  onToggleLevel,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -142,12 +146,18 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
             {LEVELS.map((l) => {
               const count = logLevelStats[l.key] || 0;
               if (count === 0) return null;
+              const selected = activeLevels.includes(String(l.key));
               return (
-                <div
+                <button
                   key={l.key}
-                  className={`${l.color} h-full`}
+                  type="button"
+                  onClick={() => onToggleLevel?.(String(l.key))}
+                  disabled={!onToggleLevel}
+                  aria-pressed={selected}
+                  className={`${l.color} h-full border-0 p-0 ${selected ? 'ring-1 ring-inset ring-white/70' : ''} ${onToggleLevel ? 'cursor-pointer' : 'cursor-default'}`}
                   style={{ width: `${(count / Math.max(total, 1)) * 100}%` }}
-                  title={`${l.label}: ${count.toLocaleString()} 行`}
+                  title={`${l.label}: ${count.toLocaleString()} 行${onToggleLevel ? '（点击过滤）' : ''}`}
+                  aria-label={`${l.label} ${count.toLocaleString()} 行`}
                 />
               );
             })}
@@ -155,11 +165,28 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
           <div className="flex flex-wrap gap-x-2.5 gap-y-0.5">
             {LEVELS.map((l) => {
               const count = logLevelStats[l.key] || 0;
+              const selected = activeLevels.includes(String(l.key));
               return (
-                <span key={l.key} className="flex items-center gap-1 text-[9px] text-theme-muted">
+                <button
+                  key={l.key}
+                  type="button"
+                  onClick={() => onToggleLevel?.(String(l.key))}
+                  disabled={!onToggleLevel || count === 0}
+                  aria-pressed={selected}
+                  className={`flex items-center gap-1 text-[9px] rounded px-1 py-0.5 transition-colors ${
+                    selected
+                      ? 'bg-blue-500/15 text-theme-primary ring-1 ring-blue-500/40'
+                      : 'text-theme-muted'
+                  } ${onToggleLevel && count > 0 ? 'hover:bg-theme-hover cursor-pointer' : 'cursor-default disabled:opacity-60'}`}
+                  title={
+                    count > 0
+                      ? `点击${selected ? '移除' : '添加'} ${l.label} 等级过滤`
+                      : `${l.label} 无匹配`
+                  }
+                >
                   <span className={`w-1.5 h-1.5 rounded-full ${l.color}`} />
                   {l.label} {count.toLocaleString()}
-                </span>
+                </button>
               );
             })}
           </div>

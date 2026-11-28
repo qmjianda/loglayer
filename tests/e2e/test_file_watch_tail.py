@@ -115,7 +115,7 @@ def test_filtered_append_never_offers_empty_tail_jump(page, tmp_path):
     page.keyboard.press("Control+f")
     page.locator('input[placeholder="查找"]:visible').fill("ERROR")
     page.get_by_role("button", name="高亮").click()
-    expect(page.get_by_role("button", name="过滤")).to_be_visible()
+    expect(page.get_by_role("button", name="过滤", exact=True)).to_be_visible()
     page.keyboard.press("Escape")
 
     with log.open("a", encoding="utf-8") as stream:

@@ -965,6 +965,22 @@ export const LogViewer: React.FC<LogViewerProps> = ({
               >
                 复制整行
               </button>
+              <button
+                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                onClick={() => {
+                  const line = bridgedLines.get(contextMenu.lineIndex!);
+                  const content =
+                    typeof line === 'string' ? line : (line as LogLine)?.content || '';
+                  const physical =
+                    line && typeof line !== 'string'
+                      ? (line as LogLine).index
+                      : (contextMenu.lineIndex ?? 0);
+                  void copyTextWithFeedback(`${physical + 1}: ${content}`, '已复制整行（含行号）');
+                  setContextMenu(null);
+                }}
+              >
+                复制整行（含行号）
+              </button>
             </div>,
             document.body,
           )}

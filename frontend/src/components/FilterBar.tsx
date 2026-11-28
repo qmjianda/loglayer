@@ -1,0 +1,104 @@
+import React from 'react';
+import { Clock3, Filter, Layers, ListFilter, Replace, Search, X } from 'lucide-react';
+import type { LogLayer, SearchConfig } from '../types';
+import { LayerType } from '../types';
+import { getQuickLevels, isFilteringLayer, isQuickLevelLayer } from '../utils/levelFilter';
+
+interface FilterBarProps {
+  layers: LogLayer[];
+  searchQuery: string;
+  searchConfig: SearchConfig;
+  onSelectLayer: (id: string) => void;
+  onRemoveLayer: (id: string) => void;
+  onClearSearchFilter: () => void;
+}
+
+const LAYER_ICONS: Partial<Record<LayerType, React.ReactNode>> = {
+  FILTER: <ListFilter size={11} />,
+  LEVEL: <Layers size={11} />,
+  RANGE: <ListFilter size={11} />,
+  TIME_RANGE: <Clock3 size={11} />,
+  TRANSFORM: <Replace size={11} />,
+};
+
+function layerLabel(layer: LogLayer): string {
+  if (isQuickLevelLayer(layer)) {
+    const levels = getQuickLevels([layer]);
+    return `等级：${levels.join(' / ') || '无'}`;
+  }
+  const config = layer.config || {};
+  const detail =
+    (typeof config.query === 'string' && config.query) ||
+    (typeof config.pattern === 'string' && config.pattern) ||
+    (Array.isArray(config.levels) && config.levels.join(' / ')) ||
+    '';
+  return detail ? `${layer.name}：${detail}` : layer.name;
+}
+
+export const FilterBar: React.FC<FilterBarProps> = ({
+  layers,
+  searchQuery,
+  searchConfig,
+  onSelectLayer,
+  onRemoveLayer,
+  onClearSearchFilter,
+}) => {
+  const activeLayers = layers.filter(isFilteringLayer);
+  const searchFiltering = searchConfig.mode === 'filter' && Boolean(searchQuery.trim());
+  if (activeLayers.length === 0 && !searchFiltering) return null;
+
+  return (
+    <div
+      className="flex items-center gap-1.5 px-2 py-1 border-b border-theme-subtle bg-theme-surface text-[10px] text-theme-secondary overflow-x-auto custom-scrollbar shrink-0"
+      data-testid="filter-bar"
+      aria-label="当前过滤条件"
+    >
+      <span className="flex items-center gap-1 text-theme-muted shrink-0">
+        <Filter size={11} />
+        过滤
+      </span>
+
+      {searchFiltering && (
+        <span className="flex items-center gap-1 rounded border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-300 px-1.5 py-0.5 shrink-0">
+          <Search size={10} />
+          搜索：{searchQuery.trim()}
+          <button
+            type="button"
+            onClick={onClearSearchFilter}
+            className="ml-0.5 rounded hover:bg-blue-500/20 p-0.5"
+            aria-label="取消搜索过滤"
+            title="取消搜索过滤（保留搜索词）"
+          >
+            <X size={10} />
+          </button>
+        </span>
+      )}
+
+      {activeLayers.map((layer) => (
+        <span
+          key={layer.id}
+          className="flex items-center gap-1 rounded border border-theme-default bg-theme-elevated px-1.5 py-0.5 shrink-0 max-w-[260px]"
+        >
+          <button
+            type="button"
+            onClick={() => onSelectLayer(layer.id)}
+            className="flex items-center gap-1 min-w-0 hover:text-theme-primary"
+            title={`打开图层配置：${layer.name}`}
+          >
+            {LAYER_ICONS[layer.type] ?? <Layers size={11} />}
+            <span className="truncate">{layerLabel(layer)}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onRemoveLayer(layer.id)}
+            className="rounded hover:bg-red-500/15 hover:text-red-500 p-0.5"
+            aria-label={`移除过滤图层 ${layer.name}`}
+            title="移除该过滤图层"
+          >
+            <X size={10} />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
+};

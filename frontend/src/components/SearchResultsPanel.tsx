@@ -8,8 +8,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
 import { RotateCw } from 'lucide-react';
 import { getSearchMatchesRange, readProcessedLines, physicalToVisualIndex } from '../bridge_client';
-import { renderWithIsolation } from '../rendering/registry';
 import { SkeletonRows } from './common/SkeletonRows';
+import { HighlightedText } from './common/HighlightedText';
 import type { SearchConfig } from '../types';
 
 interface SearchResultsPanelProps {
@@ -32,43 +32,7 @@ const ResultLine: React.FC<{ line: string; query: string; config: SearchConfig }
   line,
   query,
   config,
-}) => {
-  const segments = useMemo(() => {
-    if (!query) return [];
-    return renderWithIsolation('HIGHLIGHT', line, {
-      query,
-      regex: config.regex,
-      caseSensitive: config.caseSensitive,
-      wholeWord: config.wholeWord ?? false,
-      color: '#fbbf24',
-      opacity: 100,
-      isSearch: true,
-    }).segments;
-  }, [line, query, config]);
-
-  if (segments.length === 0) return <>{line}</>;
-  const parts: React.ReactNode[] = [];
-  let cursor = 0;
-  [...segments]
-    .sort((a, b) => a.start - b.start)
-    .forEach((segment, index) => {
-      if (segment.start > cursor) {
-        parts.push(line.slice(cursor, segment.start));
-      }
-      parts.push(
-        <span
-          key={`${segment.start}-${index}`}
-          style={{ backgroundColor: segment.color, opacity: segment.opacity / 100 }}
-          className="rounded-sm text-slate-900 font-medium"
-        >
-          {line.slice(segment.start, segment.end)}
-        </span>,
-      );
-      cursor = Math.max(cursor, segment.end);
-    });
-  if (cursor < line.length) parts.push(line.slice(cursor));
-  return <>{parts}</>;
-};
+}) => <HighlightedText content={line} query={query} config={config} />;
 
 export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
   fileId,

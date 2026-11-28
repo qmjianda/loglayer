@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { FileTree } from './FileTree';
 import { FileData } from '../hooks/useFileManagement';
+import type { RecentFile } from '../hooks/useRecentFiles';
 
 interface UnifiedPanelProps {
   // Workspace
@@ -14,10 +15,14 @@ interface UnifiedPanelProps {
   onFileActivate: (fileId: string) => void;
   onFileRemove: (fileId: string) => void;
   onFileRemoveFromHistory: (fileId: string) => void;
+  recentFiles?: RecentFile[];
+  onOpenRecent?: (path: string, name: string) => void;
+  onRemoveRecent?: (path: string) => void;
+  onClearRecent?: () => void;
 }
 
 // 简化后的 Section ID（左侧回归纯导航）
-type SectionId = 'explorer' | 'history';
+type SectionId = 'explorer' | 'recent' | 'history';
 
 export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
   workspaceRoot,
@@ -28,9 +33,14 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
   onFileActivate,
   onFileRemove,
   onFileRemoveFromHistory,
+  recentFiles = [],
+  onOpenRecent,
+  onRemoveRecent,
+  onClearRecent,
 }) => {
   const [collapsedSections, setCollapsedSections] = useState<Record<SectionId, boolean>>({
     explorer: false,
+    recent: false,
     history: false,
   });
 
@@ -125,7 +135,94 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
         )}
       </div>
 
-      {/* 2. 历史文件（wasOpen=false，仅列表，点击重新打开） */}
+      {/* 2. 最近文件（全局 localStorage，跨工作区可用） */}
+      {recentFiles.length > 0 && (
+        <div className="shrink-0 border-t border-theme-subtle">
+          <div
+            className="flex items-center px-3 py-2 bg-header cursor-pointer hover:bg-theme-elevated select-none shrink-0"
+            onClick={() => toggleSection('recent')}
+          >
+            <svg
+              className={`w-3 h-3 mr-2 transition-transform ${collapsedSections.recent ? '' : 'rotate-90'}`}
+              fill="currentColor"
+              viewBox="0 0 20 20"
+            >
+              <path
+                fillRule="evenodd"
+                d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
+                clipRule="evenodd"
+              />
+            </svg>
+            <span className="text-[10px] uppercase font-black tracking-wider opacity-60">
+              最近文件
+            </span>
+            <span className="ml-auto text-[9px] text-theme-muted">{recentFiles.length}</span>
+            {onClearRecent && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onClearRecent();
+                }}
+                className="ml-2 text-[9px] text-theme-muted hover:text-red-500"
+                title="清空最近文件"
+              >
+                清空
+              </button>
+            )}
+          </div>
+          {!collapsedSections.recent && (
+            <div className="overflow-y-auto custom-scrollbar bg-theme-surface max-h-44">
+              {recentFiles.map((file) => (
+                <div
+                  key={file.path}
+                  className="flex items-center py-1 px-2 cursor-pointer select-none group transition-colors hover:bg-theme-hover text-theme-secondary"
+                  data-testid="recent-file"
+                  onClick={() => onOpenRecent?.(file.path, file.name)}
+                  title={file.path}
+                >
+                  <svg
+                    className="w-3 h-3 mr-2 shrink-0 opacity-50"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  <span className="text-[11px] truncate flex-1">{file.name}</span>
+                  {onRemoveRecent && (
+                    <button
+                      type="button"
+                      className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-red-500/20 hover:text-red-400 text-theme-muted"
+                      title="从最近文件中移除"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onRemoveRecent(file.path);
+                      }}
+                    >
+                      <svg
+                        className="w-3 h-3"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth="2"
+                          d="M6 18L18 6M6 6l12 12"
+                        />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 3. 历史文件（wasOpen=false，仅列表，点击重新打开） */}
       <div className="shrink-0 border-t border-theme-subtle">
         <div
           className="flex items-center px-3 py-2 bg-header cursor-pointer hover:bg-theme-elevated select-none shrink-0"

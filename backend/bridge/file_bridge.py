@@ -520,6 +520,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             "name": self._provider.get_name(resolved_path),
                             "size": session.size,
                             "lineCount": len(session.line_offsets),
+                            "path": resolved_path,
                         }
                     ),
                 )
@@ -538,6 +539,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             "name": self._provider.get_name(resolved_path),
                             "size": 0,
                             "lineCount": 0,
+                            "path": resolved_path,
                         }
                     ),
                 )
@@ -622,6 +624,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     "name": name,
                     "size": session.size,
                     "lineCount": line_count,
+                    "path": session.path,
                 }
             ),
         )
@@ -1164,6 +1167,103 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         stats = self._calculate_log_level_stats(session.path)
         timing("stats.total", file_id, t0)
         return json.dumps(stats)
+
+    def search_workspace(
+        self,
+        root: str,
+        query: str,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        whole_word: bool = False,
+        max_results: int = 1000,
+    ) -> dict:
+        """使用 ripgrep 搜索整个工作区，按文件分组返回匹配行。"""
+        if not root or not os.path.isdir(root):
+            return {"error": "工作区目录不存在"}
+        if not query:
+            return {"files": [], "total": 0, "truncated": False}
+        if not self._rg_path or not os.path.isfile(self._rg_path):
+            return {"error": "ripgrep 不可用"}
+        try:
+            limit = max(1, min(int(max_results), 5000))
+        except (TypeError, ValueError):
+            limit = 1000
+        cmd = [
+            self._rg_path,
+            "--line-number",
+            "--no-heading",
+            "--with-filename",
+            "--color",
+            "never",
+        ]
+        if not regex:
+            cmd.append("--fixed-strings")
+        if not case_sensitive:
+            cmd.append("--ignore-case")
+        if whole_word:
+            cmd.append("--word-regexp")
+        cmd.extend(["--", query, root])
+
+        files: dict[str, dict] = {}
+        total = 0
+        truncated = False
+        started = time.monotonic()
+        process = None
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=get_creationflags(),
+            )
+            assert process.stdout is not None
+            for raw in process.stdout:
+                if total >= limit:
+                    truncated = True
+                    break
+                line = raw.rstrip("\r\n")
+                match = re.match(r"^(.*?):(\d+):(.*)$", line)
+                if not match:
+                    continue
+                path, line_number, content = match.groups()
+                absolute = os.path.abspath(path)
+                entry = files.setdefault(
+                    absolute,
+                    {"path": absolute, "name": os.path.basename(absolute), "matches": []},
+                )
+                entry["matches"].append({"line": int(line_number), "content": content})
+                total += 1
+            if truncated:
+                process.terminate()
+            process.wait(timeout=5)
+        except Exception as error:
+            return {"error": f"工作区搜索失败: {error}"}
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+        return {
+            "root": root,
+            "query": query,
+            "files": list(files.values()),
+            "total": total,
+            "truncated": truncated,
+            "durationMs": round((time.monotonic() - started) * 1000),
+        }
+
+    def export_visible_content(
+        self, file_id: str, format: str = "txt", include_line_numbers: bool = True
+    ) -> dict:
+        """内存渲染当前可见行，供前端浏览器下载。"""
+        from loglayer.export import LogExporter
+
+        session = self._sessions.get(file_id)
+        if session is None:
+            return {"error": "文件未打开"}
+        exporter = LogExporter(file_id, session.path)
+        return exporter.render_visible_content(self, format, include_line_numbers)
 
     def reload_plugins(self) -> bool:
         return self._registry.reload_plugins()

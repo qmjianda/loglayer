@@ -92,7 +92,7 @@ export const HelpPanel: React.FC = () => {
             </p>
             <p>
               Ctrl/Cmd + G 会预填当前行并全选；直接输入新行号即可覆盖。JSON 行右键可选择“展开
-              JSON”。
+              JSON”。Ctrl/Cmd + Shift + F 在工作区所有文件中搜索。
             </p>
           </GuideCard>
 
@@ -103,6 +103,10 @@ export const HelpPanel: React.FC = () => {
             </p>
             <p>图层按顺序组合：处理图层改变可见内容，显示图层只改变视觉呈现。</p>
             <p>可将当前图层组合保存为预设，在其他文件上复用。</p>
+            <p>
+              右侧级别统计可直接点击：ERROR/WARN
+              等会切换快速等级过滤，编辑器上方的过滤条可逐项移除。
+            </p>
           </GuideCard>
 
           <GuideCard index="4" title="书签与文件监视" accent="text-amber-400">
@@ -123,6 +127,10 @@ export const HelpPanel: React.FC = () => {
             <p>选中日志文本后可复制选中内容；右键行菜单可复制整行。复制成功会在右下角显示提示。</p>
             <p>JSON 行右键可展开 JSON 树，节点支持键盘展开/折叠，悬停叶子值可复制原始值。</p>
             <p>使用 Ctrl/Cmd + = / - / 0 调整日志字体大小，或按 F1 从命令面板查找全部操作。</p>
+            <p>
+              命令面板可把当前过滤视图导出为 TXT/JSON/CSV；标签会显示监视/过滤状态，Ctrl/Cmd + Alt +
+              T 可重新打开最近关闭的标签。侧栏“最近文件”跨工作区保留最近打开的日志。
+            </p>
           </GuideCard>
         </div>
 

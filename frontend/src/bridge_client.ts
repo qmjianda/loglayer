@@ -502,6 +502,90 @@ export function signalReady(): void {
   if (fileBridge) fileBridge.ready();
 }
 
+export interface WorkspaceSearchMatch {
+  line: number;
+  content: string;
+}
+
+export interface WorkspaceSearchFile {
+  path: string;
+  name: string;
+  matches: WorkspaceSearchMatch[];
+}
+
+export interface WorkspaceSearchResult {
+  root?: string;
+  query?: string;
+  files: WorkspaceSearchFile[];
+  total: number;
+  truncated: boolean;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface WorkspaceSearchOptions {
+  regex?: boolean;
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  maxResults?: number;
+}
+
+export async function searchWorkspace(
+  root: string,
+  query: string,
+  options: WorkspaceSearchOptions = {},
+): Promise<WorkspaceSearchResult> {
+  try {
+    const response = await fetch(`${BACKEND_URL}/api/search_workspace`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        root,
+        query,
+        regex: options.regex ?? false,
+        case_sensitive: options.caseSensitive ?? false,
+        whole_word: options.wholeWord ?? false,
+        max_results: options.maxResults ?? 1000,
+      }),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return (await response.json()) as WorkspaceSearchResult;
+  } catch (e) {
+    return { files: [], total: 0, truncated: false, error: `工作区搜索失败: ${e}` };
+  }
+}
+
+export interface ExportVisibleContentResult {
+  content?: string;
+  filename?: string;
+  truncated?: boolean;
+  lineCount?: number;
+  format?: string;
+  error?: string;
+}
+
+export async function exportVisibleContent(
+  fileId: string,
+  format: 'txt' | 'json' | 'csv',
+  includeLineNumbers = true,
+): Promise<ExportVisibleContentResult> {
+  try {
+    const response = await fetch(`${BACKEND_URL}/api/export_visible_content`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        file_id: fileId,
+        format,
+        include_line_numbers: includeLineNumbers,
+      }),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return (await response.json()) as ExportVisibleContentResult;
+  } catch (e) {
+    return { error: `导出失败: ${e}` };
+  }
+}
+
 export async function getSearchMatchesRange(
   fileId: string,
   startRank: number,

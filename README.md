@@ -160,6 +160,8 @@ Layer availability can be extended by trusted plugins. See [docs/LAYER_DEV_GUIDE
 | `Ctrl/Cmd + =` / `-` / `0` | Zoom in / out / reset log font size |
 | `Ctrl/Cmd + O` / `Ctrl/Cmd + Shift + O` | Open file/folder picker / folder picker |
 | `F1` or `Ctrl/Cmd + Shift + P` | Open the command palette |
+| `Ctrl/Cmd + Shift + F` | Search the whole workspace |
+| `Ctrl/Cmd + Alt + T` | Reopen the most recently closed tab |
 | `?` | Open the searchable keyboard shortcut panel |
 | `Ctrl/Cmd + Shift + T` | Start or stop file watching |
 | `Ctrl/Cmd + Shift + H` | Highlight selected text |
@@ -168,7 +170,7 @@ Layer availability can be extended by trusted plugins. See [docs/LAYER_DEV_GUIDE
 | `Ctrl/Cmd + Z`, `Ctrl/Cmd + Shift + Z` | Undo / redo layer operations |
 | `Alt + C / W / R` | Toggle case / whole-word / regex search options |
 
-Right-click a tab for split, copy-path, close, close-others, and close-all actions; right-click a log row to copy the selection or full line, highlight, filter, expand JSON, or bookmark it. The file tree context menu can open, copy paths, refresh, close, or remove history entries. Clicking an existing bookmark opens its comment popover; search results paginate on demand and highlight matches.
+The level summary is interactive: click ERROR/WARN/etc. to toggle a quick level filter, and use the filter bar above the editor to remove active filters. Recent files and tab watch/filter badges are available in the workspace sidebar. Export the filtered view as TXT/JSON/CSV from the command palette. Right-click a tab for split, copy-path, close, close-others, and close-all actions; right-click a log row to copy the selection, full line, or line with number, highlight, filter, expand JSON, or bookmark it. The file tree context menu can open, copy paths, refresh, close, or remove history entries. Clicking an existing bookmark opens its comment popover; search results paginate on demand and highlight matches.
 
 ### Workspace data and settings
 
@@ -379,6 +381,8 @@ python tools/package_offline.py --exe
 | `Ctrl/Cmd + =` / `-` / `0` | 放大 / 缩小 / 重置日志字体 |
 | `Ctrl/Cmd + O` / `Ctrl/Cmd + Shift + O` | 打开文件/文件夹选择器 / 文件夹选择器 |
 | `F1` 或 `Ctrl/Cmd + Shift + P` | 打开命令面板 |
+| `Ctrl/Cmd + Shift + F` | 搜索整个工作区 |
+| `Ctrl/Cmd + Alt + T` | 重新打开最近关闭的标签 |
 | `?` | 打开可搜索的快捷键面板 |
 | `Ctrl/Cmd + Shift + T` | 开始或停止文件监视 |
 | `Ctrl/Cmd + Shift + H` | 高亮选中文本 |
@@ -387,7 +391,7 @@ python tools/package_offline.py --exe
 | `Ctrl/Cmd + Z`、`Ctrl/Cmd + Shift + Z` | 撤销 / 重做图层操作 |
 | `Alt + C / W / R` | 查找框内切换大小写 / 全字 / 正则搜索选项 |
 
-标签页右键提供向右/向下分屏、复制文件路径、关闭、关闭其他和关闭全部；日志行右键提供复制选中内容、复制整行、高亮、过滤、展开 JSON 和书签操作。文件树右键可打开、复制路径、刷新、关闭文件或从历史移除。点击已有书签会打开注释浮层；搜索结果按需分页并高亮命中文本。
+级别统计可直接点击切换快速等级过滤，编辑器上方会汇总当前搜索/图层过滤条件并可逐项移除。侧栏提供最近文件，标签会显示监视/过滤状态；命令面板可导出当前过滤视图为 TXT/JSON/CSV。标签页右键提供向右/向下分屏、复制文件路径、关闭、关闭其他和关闭全部；日志行右键提供复制选中内容、复制整行、复制整行（含行号）、高亮、过滤、展开 JSON 和书签操作。文件树右键可打开、复制路径、刷新、关闭文件或从历史移除。点击已有书签会打开注释浮层；搜索结果按需分页并高亮命中文本。
 
 ### 工作区数据与设置
 

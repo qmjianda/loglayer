@@ -19,7 +19,7 @@ interface UseCommandsDeps {
   handleToggleWatch: () => void;
   findNextSearchMatchWithJump: (direction: 'next' | 'prev') => void;
   setIsGoToLineVisible: (v: boolean) => void;
-  setActiveView: (v: 'main' | 'search' | 'help') => void;
+  setActiveView: (v: 'main' | 'search' | 'workspace' | 'help') => void;
   setIsCommandPaletteVisible: (v: boolean) => void;
   setIsSettingsVisible: (v: boolean) => void;
   setIsShortcutsVisible: (v: boolean) => void;
@@ -37,6 +37,9 @@ interface UseCommandsDeps {
   onZoomOut: () => void;
   onResetZoom: () => void;
   onToggleTheme: () => void;
+  canReopenClosed: boolean;
+  onReopenClosed: () => void;
+  onExportVisible: (format: 'txt' | 'json' | 'csv') => void;
 }
 
 export const useCommands = ({
@@ -62,6 +65,9 @@ export const useCommands = ({
   onZoomOut,
   onResetZoom,
   onToggleTheme,
+  canReopenClosed,
+  onReopenClosed,
+  onExportVisible,
 }: UseCommandsDeps) => {
   const commands: Command[] = [
     {
@@ -70,6 +76,35 @@ export const useCommands = ({
       shortcut: formatShortcut('Mod+O'),
       category: '文件',
       action: handleOpenFolder,
+    },
+    {
+      id: 'file.exportTxt',
+      label: '导出当前视图 (TXT)',
+      category: '文件',
+      action: () => onExportVisible('txt'),
+      enabled: Boolean(activeFileId),
+    },
+    {
+      id: 'file.exportJson',
+      label: '导出当前视图 (JSON)',
+      category: '文件',
+      action: () => onExportVisible('json'),
+      enabled: Boolean(activeFileId),
+    },
+    {
+      id: 'file.exportCsv',
+      label: '导出当前视图 (CSV)',
+      category: '文件',
+      action: () => onExportVisible('csv'),
+      enabled: Boolean(activeFileId),
+    },
+    {
+      id: 'panel.reopenClosed',
+      label: '重新打开关闭的标签',
+      shortcut: formatShortcut('Mod+Alt+T'),
+      category: '面板',
+      action: onReopenClosed,
+      enabled: canReopenClosed,
     },
     {
       id: 'file.copyPath',
@@ -142,6 +177,13 @@ export const useCommands = ({
       label: '切换深浅主题',
       category: '视图',
       action: onToggleTheme,
+    },
+    {
+      id: 'view.workspace',
+      label: '工作区搜索',
+      shortcut: formatShortcut('Mod+Shift+F'),
+      category: '视图',
+      action: () => setActiveView('workspace'),
     },
     {
       id: 'view.main',
@@ -268,6 +310,18 @@ export const useCommands = ({
         return;
       }
 
+      if (matchesShortcut(e, 'Mod+Shift+F')) {
+        e.preventDefault();
+        setActiveView('workspace');
+        return;
+      }
+
+      if (matchesShortcut(e, 'Mod+Alt+T')) {
+        e.preventDefault();
+        if (canReopenClosed) onReopenClosed();
+        return;
+      }
+
       if (e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         setIsShortcutsVisible(true);
@@ -363,6 +417,9 @@ export const useCommands = ({
     onZoomIn,
     onZoomOut,
     onResetZoom,
+    setActiveView,
+    canReopenClosed,
+    onReopenClosed,
   ]);
 
   return commands;

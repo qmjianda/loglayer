@@ -50,6 +50,8 @@ interface InspectorPanelProps {
 
   // 统计摘要
   logLevelStats: LogLevelStats;
+  activeLevels?: string[];
+  onToggleLevel?: (level: string) => void;
   /** [perf-deepening] 统计拉取中（驱动 InspectorSummary 骨架屏） */
   statsLoading?: boolean;
 }
@@ -83,6 +85,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onClearBookmarks,
   onJumpToBookmark,
   logLevelStats,
+  activeLevels,
+  onToggleLevel,
   statsLoading,
 }) => {
   // 各折叠区状态（默认：图层展开，其余折叠）
@@ -456,6 +460,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <InspectorSummary
             activeFile={activeFile}
             logLevelStats={logLevelStats}
+            activeLevels={activeLevels}
+            onToggleLevel={onToggleLevel}
             loading={statsLoading}
           />
         )}

@@ -36,6 +36,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
       fill: false,
     },
     {
+      id: 'workspace',
+      icon: (
+        <>
+          <path d="M3 7v10a2 2 0 002 2h7" />
+          <path d="M3 7a2 2 0 012-2h4l2 2h6a2 2 0 012 2v3" />
+          <circle cx="17" cy="17" r="3" />
+          <path d="M19.5 19.5L22 22" />
+        </>
+      ),
+      label: '工作区搜索',
+      fill: false,
+    },
+    {
       id: 'help',
       icon: (
         <path d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />

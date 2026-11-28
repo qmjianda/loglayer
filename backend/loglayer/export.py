@@ -3,6 +3,7 @@ Log Export Layer - 日志导出功能
 支持将过滤后的日志导出为 CSV, JSON, TXT 格式
 """
 import os
+import io
 import json
 import csv
 from datetime import datetime
@@ -58,132 +59,140 @@ class LogExporter:
             print(f"[LogExporter] Error: {e}")
             return False
     
+    def _render_csv(self, lines: List[Dict], include_line_numbers: bool) -> str:
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        header = (["line_number"] if include_line_numbers else []) + [
+            "original_index", "content",
+        ]
+        writer.writerow(header)
+        for i, line in enumerate(lines):
+            row = ([i + 1] if include_line_numbers else []) + [
+                line.get("index", 0), line.get("content", ""),
+            ]
+            writer.writerow(row)
+        return buf.getvalue()
+
     def _export_csv(self, lines: List[Dict], output_path: str, include_line_numbers: bool) -> bool:
-        """导出为 CSV 格式"""
         try:
-            with open(output_path, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                
-                # 写入表头
-                header = []
-                if include_line_numbers:
-                    header.append('line_number')
-                header.extend(['original_index', 'content'])
-                writer.writerow(header)
-                
-                # 写入数据
-                for i, line in enumerate(lines):
-                    row = []
-                    if include_line_numbers:
-                        row.append(i + 1)
-                    row.extend([
-                        line.get('index', 0),
-                        line.get('content', '')
-                    ])
-                    writer.writerow(row)
-            
+            with open(output_path, "w", newline="", encoding="utf-8") as f:
+                f.write(self._render_csv(lines, include_line_numbers))
             return True
         except Exception as e:
             print(f"[LogExporter] CSV export error: {e}")
             return False
-    
-    def _export_json(self, lines: List[Dict], output_path: str, include_timestamps: bool) -> bool:
-        """导出为 JSON 格式"""
-        try:
-            export_data = {
-                'source_file': self.file_name,
-                'exported_at': datetime.now().isoformat() if include_timestamps else None,
-                'total_lines': len(lines),
-                'lines': []
+
+    def _render_json(self, lines: List[Dict], include_timestamps: bool) -> str:
+        export_data = {
+            "source_file": self.file_name,
+            "exported_at": datetime.now().isoformat() if include_timestamps else None,
+            "total_lines": len(lines),
+            "lines": [],
+        }
+        for i, line in enumerate(lines):
+            line_data = {
+                "line_number": i + 1,
+                "original_index": line.get("index", 0),
+                "content": line.get("content", ""),
             }
-            
-            for i, line in enumerate(lines):
-                line_data = {
-                    'line_number': i + 1,
-                    'original_index': line.get('index', 0),
-                    'content': line.get('content', '')
-                }
-                
-                # 包含高亮信息
-                if line.get('highlights'):
-                    line_data['highlights'] = line['highlights']
-                
-                # 包含书签信息
-                if line.get('isMarked'):
-                    line_data['is_bookmarked'] = True
-                    if line.get('bookmarkComment'):
-                        line_data['bookmark_comment'] = line['bookmarkComment']
-                
-                export_data['lines'].append(line_data)
-            
-            with open(output_path, 'w', encoding='utf-8') as f:
-                json.dump(export_data, f, indent=2, ensure_ascii=False)
-            
+            if line.get("highlights"):
+                line_data["highlights"] = line["highlights"]
+            if line.get("isMarked"):
+                line_data["is_bookmarked"] = True
+                if line.get("bookmarkComment"):
+                    line_data["bookmark_comment"] = line["bookmarkComment"]
+            export_data["lines"].append(line_data)
+        return json.dumps(export_data, indent=2, ensure_ascii=False)
+
+    def _export_json(self, lines: List[Dict], output_path: str, include_timestamps: bool) -> bool:
+        try:
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(self._render_json(lines, include_timestamps))
             return True
         except Exception as e:
             print(f"[LogExporter] JSON export error: {e}")
             return False
-    
+
+    def _render_txt(self, lines: List[Dict], include_line_numbers: bool) -> str:
+        buf = io.StringIO()
+        for i, line in enumerate(lines):
+            if include_line_numbers:
+                buf.write(f"[{i + 1}] ")
+            buf.write(line.get("content", ""))
+            buf.write("\n")
+        return buf.getvalue()
+
     def _export_txt(self, lines: List[Dict], output_path: str, include_line_numbers: bool) -> bool:
-        """导出为 TXT 格式"""
         try:
-            with open(output_path, 'w', encoding='utf-8') as f:
-                for i, line in enumerate(lines):
-                    if include_line_numbers:
-                        f.write(f"[{i + 1}] ")
-                    f.write(line.get('content', ''))
-                    f.write('\n')
-            
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(self._render_txt(lines, include_line_numbers))
             return True
         except Exception as e:
             print(f"[LogExporter] TXT export error: {e}")
             return False
-    
-    def export_visible_lines(
-        self, 
-        bridge, 
-        output_path: str, 
-        format: str = 'txt',
-        include_line_numbers: bool = True
-    ) -> bool:
-        """
-        导出当前可见的日志行（应用过滤后的结果）
-        
-        Args:
-            bridge: FileBridge 实例
-            output_path: 输出文件路径
-            format: 导出格式
-            include_line_numbers: 是否包含行号
-        
-        Returns:
-            bool: 导出是否成功
-        """
+
+    def _collect_visible_lines(self, bridge, max_lines: int = 100000):
         if self.file_id not in bridge._sessions:
-            return False
-        
+            return [], False
         session = bridge._sessions[self.file_id]
         visible_indices = session.visible_indices
-        
+        lines_data = []
         if visible_indices is None:
-            # 没有过滤，导出所有行
             total_lines = len(session.line_offsets)
-            lines_data = []
-            for i in range(min(total_lines, 100000)):  # 限制最大导出量
+            truncated = total_lines > max_lines
+            for i in range(min(total_lines, max_lines)):
                 line_data = self._read_line_data(session, i)
                 if line_data:
                     lines_data.append(line_data)
         else:
-            # 导出过滤后的可见行
-            lines_data = []
-            for visual_idx in range(min(len(visible_indices), 100000)):
+            truncated = len(visible_indices) > max_lines
+            for visual_idx in range(min(len(visible_indices), max_lines)):
                 physical_idx = visible_indices[visual_idx]
                 line_data = self._read_line_data(session, physical_idx)
                 if line_data:
-                    line_data['visual_index'] = visual_idx
+                    line_data["visual_index"] = visual_idx
                     lines_data.append(line_data)
-        
+        return lines_data, truncated
+
+    def export_visible_lines(
+        self,
+        bridge,
+        output_path: str,
+        format: str = "txt",
+        include_line_numbers: bool = True,
+    ) -> bool:
+        """导出当前可见的日志行（应用过滤后的结果）。"""
+        lines_data, _ = self._collect_visible_lines(bridge)
         return self.export(lines_data, output_path, format, include_line_numbers)
-    
+
+    def render_visible_content(
+        self,
+        bridge,
+        format: str = "txt",
+        include_line_numbers: bool = True,
+    ) -> Dict[str, Any]:
+        """在内存中渲染当前可见行，供浏览器下载接口使用。"""
+        format = format.lower()
+        if format not in self.SUPPORTED_FORMATS:
+            return {"error": f"Unsupported format: {format}"}
+        lines_data, truncated = self._collect_visible_lines(bridge)
+        if not lines_data:
+            return {"error": "没有可导出的可见行"}
+        if format == "csv":
+            content = self._render_csv(lines_data, include_line_numbers)
+        elif format == "json":
+            content = self._render_json(lines_data, include_timestamps=False)
+        else:
+            content = self._render_txt(lines_data, include_line_numbers)
+        extension = format
+        return {
+            "content": content,
+            "filename": f"{self.file_name}_filtered.{extension}",
+            "truncated": truncated,
+            "lineCount": len(lines_data),
+            "format": format,
+        }
+
     def _read_line_data(self, session, physical_idx: int) -> Optional[Dict]:
         """读取单行数据"""
         try:

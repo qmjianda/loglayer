@@ -26,6 +26,8 @@ export interface InspectorDockProps {
   canRedo: boolean;
   saveStatus: 'idle' | 'saved';
   logLevelStats: LogLevelStats;
+  activeLevels?: string[];
+  onToggleLevel?: (level: string) => void;
   statsLoading?: boolean;
   onLayerRemove: (id: string) => void;
   onLayerToggle: (id: string) => void;
@@ -63,6 +65,8 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
   canRedo,
   saveStatus,
   logLevelStats,
+  activeLevels,
+  onToggleLevel,
   statsLoading,
   onLayerRemove,
   onLayerToggle,
@@ -138,6 +142,8 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
         onClearBookmarks={onClearBookmarks}
         onJumpToBookmark={onJumpToBookmark}
         logLevelStats={logLevelStats}
+        activeLevels={activeLevels}
+        onToggleLevel={onToggleLevel}
         statsLoading={statsLoading}
       />
 

@@ -13,7 +13,9 @@ import {
   IDockviewPanelProps,
   IWatermarkPanelProps,
   GetTabContextMenuItemsParams,
+  IDockviewPanelHeaderProps,
 } from 'dockview-react';
+import { ListFilter, X } from 'lucide-react';
 import 'dockview/dist/styles/dockview.css';
 import { LogViewer } from './LogViewer';
 import { buildTabContextMenuItems, splitPanel } from '../utils/editorPanels';
@@ -85,6 +87,50 @@ function resolveFile(
   }
   return undefined;
 }
+
+const LogViewerTab: React.FC<IDockviewPanelHeaderProps<LogViewerPanelParams>> = ({
+  api,
+  params,
+}) => {
+  const data = useContext(EditorAreaContext);
+  const file = resolveFile(data?.files || [], params);
+  const tab = useSearchStore((state) => state.tabs[api.id]);
+  const watching = file ? Boolean(data?.watchedFiles[file.id]) : false;
+  const filtering = tab?.config.mode === 'filter' && Boolean(tab.query.trim());
+
+  return (
+    <div
+      className="dv-default-tab"
+      data-testid="log-tab"
+      data-watch={watching ? 'true' : 'false'}
+      data-filtering={filtering ? 'true' : 'false'}
+      title={file?.name}
+    >
+      <span className="dv-default-tab-content flex items-center gap-1.5 min-w-0">
+        {watching && (
+          <span className="w-1.5 h-1.5 rounded-full bg-green-500 shrink-0" title="监视中" />
+        )}
+        <span className="truncate">{file?.name ?? '日志'}</span>
+        {filtering && (
+          <ListFilter size={10} className="text-blue-500 shrink-0" aria-label="搜索过滤中" />
+        )}
+      </span>
+      <div
+        className="dv-default-tab-action"
+        role="button"
+        tabIndex={-1}
+        aria-label="关闭标签"
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          api.close();
+        }}
+      >
+        <X size={12} className="dv-svg" />
+      </div>
+    </div>
+  );
+};
 
 // dockview `logViewer` 面板组件：经 params.fileId / params.uri 渲染现有 LogViewer
 const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ params, api }) => {
@@ -569,6 +615,7 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
           components={{ logViewer: LogViewerPanel }}
           watermarkComponent={WelcomeWatermark}
           defaultRenderer="always"
+          defaultTabComponent={LogViewerTab}
           getTabContextMenuItems={getTabContextMenuItems}
         />
       </div>
