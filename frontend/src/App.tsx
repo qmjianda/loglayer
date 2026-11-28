@@ -292,25 +292,34 @@ const AppContent: React.FC = () => {
   } = uiState;
 
   // ===== 文件监视 (File Watch) =====
-  const { isWatching, startWatching, stopWatching, hasNewContent, clearNewContent } = useFileWatch(
-    undefined,
-    (newLineCount, totalLines) => {
-      // Auto-scroll to bottom when new content arrives（用后即清，避免残留的
-      // scrollToIndex 在后续切换面板时被应用到别的文件）
-      if (totalLines > 0) {
-        setScrollToIndex(totalLines - 1);
-        setTimeout(() => setScrollToIndex(null), 150);
+  const { watched, statuses, startWatching, stopWatching } = useFileWatch(
+    files.filter((file) => file.wasOpen !== false).map((file) => file.id),
+    ({ fileId, lineCount, rawLineCount, matchCount, size, generation, change }) => {
+      if (generation > 0 && change !== 'append') invalidateBookmarkCache(fileId);
+      setBridgedCount(fileId, lineCount);
+      setFiles((prev) =>
+        prev.map((file) =>
+          file.id === fileId ? { ...file, lineCount, rawCount: rawLineCount, size } : file,
+        ),
+      );
+      setProcessedCache((prev) => ({
+        ...prev,
+        [fileId]: { layerStats: {}, ...prev[fileId], searchMatchCount: matchCount },
+      }));
+      if (activeFileId === fileId) {
+        setIsSearching(false);
+        setIsProcessing(false);
+        refreshLogLevelStats(fileId);
       }
     },
   );
-
+  const isWatching = !!activeFileId && !!watched[activeFileId];
+  const activeWatch = activeFileId ? statuses[activeFileId] : undefined;
   const handleToggleWatch = useCallback(() => {
-    if (isWatching) {
-      stopWatching();
-    } else if (activeFileId) {
-      startWatching(activeFileId);
-    }
-  }, [isWatching, activeFileId, startWatching, stopWatching]);
+    if (!activeFileId) return;
+    if (watched[activeFileId]) stopWatching(activeFileId);
+    else startWatching(activeFileId);
+  }, [activeFileId, watched, startWatching, stopWatching]);
 
   // ===== 书签数据管理 (Bookmarks Data Management) =====
   // 集中管理当前文件的书签状态、备注和预览
@@ -321,7 +330,7 @@ const AppContent: React.FC = () => {
     updateComment: handleUpdateBookmarkComment,
     clear: handleClearBookmarks,
     jumpTo: handleJumpToBookmark,
-  } = useBookmarks(activeFileId);
+  } = useBookmarks(activeFileId, activeWatch?.generation);
 
   // ===== 书签快捷键导航 (Bookmark Shortcuts) =====
   useBookmarkLogic({
@@ -802,7 +811,7 @@ const AppContent: React.FC = () => {
           searchMatchCount={searchMatchCount}
           currentMatchNumber={currentMatchNumber}
           isWatching={isWatching}
-          hasNewContent={hasNewContent}
+          hasNewContent={false}
           onToggleWatch={handleToggleWatch}
           onOpenSettings={() => setIsSettingsVisible(true)}
           onOpenFileByPath={handleOpenFileByPath}
@@ -843,7 +852,8 @@ const AppContent: React.FC = () => {
                 highlightedIndex={highlightedIndex}
                 settings={settings}
                 resolvedTheme={resolvedTheme}
-                hasNewContent={hasNewContent}
+                watchStatuses={statuses}
+                watchedFiles={watched}
                 bookmarks={bookmarks}
                 restoreState={restoreState}
                 onOpen={handleOpenFolder}
@@ -852,12 +862,6 @@ const AppContent: React.FC = () => {
                 onToggleBookmark={handleToggleBookmark}
                 onUpdateBookmarkComment={handleUpdateBookmarkComment}
                 onSelectedTextChange={setCanvasSelectedText}
-                onScrollToNewContent={() => {
-                  clearNewContent();
-                  if (activeFile?.lineCount) {
-                    setScrollToIndex(activeFile.lineCount - 1);
-                  }
-                }}
                 onFindNavigate={findNextSearchMatchWithJump}
                 onFileActivated={(fileId) => setActiveFileId(fileId)}
                 onFileClosed={handleFileClosed}
@@ -933,7 +937,7 @@ const AppContent: React.FC = () => {
         hasActiveFile={Boolean(activeFile)}
         pendingCliFiles={pendingCliFiles}
         isWatching={isWatching}
-        hasNewContent={hasNewContent}
+        watchState={activeWatch?.state}
         onGoToLine={() => setIsGoToLineVisible(true)}
         onOpenSettings={() => setIsSettingsVisible(true)}
         onOpenShortcuts={() => setIsShortcutsVisible(true)}

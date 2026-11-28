@@ -40,6 +40,7 @@ def compute_search_matches(
     file_path: str,
     search_config: Optional[dict],
     is_cancelled=None,
+    bounded_input=None,
 ) -> "array.array":
     """独立计算搜索匹配的物理行号，与过滤管线完全解耦。
 
@@ -70,15 +71,16 @@ def compute_search_matches(
     if search_config.get("wholeWord"):
         cmd.append("-w")
     cmd.append(search_config["query"])
-    cmd.append(file_path)
+    cmd.append("-" if bounded_input is not None else file_path)
 
     matching_physicals = array.array("I")
     sp = None
     try:
-        sp = subprocess.Popen(
+        start = bounded_input.start if bounded_input is not None else subprocess.Popen
+        sp = start(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if bounded_input is not None else subprocess.PIPE,
             text=False,
             creationflags=get_creationflags(),
         )
@@ -98,7 +100,13 @@ def compute_search_matches(
             except Exception:
                 pass
         sp.wait(timeout=5)
+        if bounded_input is not None:
+            bounded_input.finish()
+            if sp.returncode not in (0, 1):
+                raise OSError(f"Search failed (ripgrep exit {sp.returncode})")
     except Exception as e:
+        if bounded_input is not None:
+            raise
         print(f"[Search] compute_search_matches error: {e}")
     finally:
         # 取消/异常路径兜底：确保 rg 子进程被回收，不残留孤儿进程
@@ -114,5 +122,7 @@ def compute_search_matches(
                     sp.kill()
                 except Exception:
                     pass
+        if bounded_input is not None:
+            bounded_input.finish()
 
     return matching_physicals

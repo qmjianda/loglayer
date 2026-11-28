@@ -22,6 +22,16 @@
 - [openspec/](../openspec/) - 能力规范、活跃变更与归档
 - [openspec/backlog.md](../openspec/backlog.md) - 待决策项
 
+## 文件监视读取说明
+
+普通日志会话继续使用独占的 mmap 映射；切入监视读取后，已在运行的索引任务和读请求退出，再释放映射，改用会话独占的文件句柄批量读取。每次读取限定在已提交的文件范围内：例如原末行被续写时，旧视图依然只读到原 EOF。遇到短读或无法确认旧范围仍对应原内容，后端返回 `file_view_unavailable`，而不是把新字节填进旧索引。
+
+轮询结合文件身份、大小、高精度时间及文件头和原 EOF 附近的固定大小样本判断变化。样本不是完整性校验，不能发现所有发生在轮询间隙、又绕过采样范围的同文件改写。仅按大小校验的旧索引缓存不作为追加基线，首次监视需要重建。
+
+Windows 监视句柄允许将旧日志改名后在原路径创建新日志。Windows 的 `os.replace` 仍可能拒绝覆盖已打开的目标文件；建议写入方采用“先改名、后新建”的轮转方式。
+
+`POST /api/check_file_watch` 接收已打开文件的 `file_id`，启动或合并一次后台检查，返回最近状态。`fileWatchUpdated` WebSocket 事件返回相同结构；断线可用轮询结果对账。`sessionId` 区分关闭重开，`revision` 在内容提交时递增，`generation` 在重建时递增，`appendedTotal` 仅在同一代内累计新增物理行。状态为 `updating`、`ready` 或 `unavailable`；状态可在同一内容版本内变化，不能仅按 `revision` 忽略状态转换。`rawLineCount`、`lineCount`、`matchCount` 和 `size` 描述最后一次提交的结果。
+
 ---
 
-*最后更新: 2026-11-07*
+*最后更新: 2026-11-19*

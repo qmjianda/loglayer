@@ -36,6 +36,8 @@ from loglayer.cache_store import CacheStore
 from search_mixin import SearchPipeline, BookmarkPipeline
 
 from .signal import Signal
+from .bounded_input import BoundedInput
+from .file_watch import WatchReader, build_watch_candidate, capture_index_baseline
 from .session import LogSession
 from .search_matching import intersect_sorted_indices
 from .utils import (
@@ -81,6 +83,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def __init__(self):
         super().__init__()
+        self.fileWatchUpdated = Signal(object)
         self._sessions = {}
         self._registry = LayerRegistry()
         self._rg_path = self._get_rg_path()
@@ -476,8 +479,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
     def open_file(self, file_id: str, file_path: str) -> bool:
         t0_open = timing_start()
         try:
-            if file_id in self._sessions:
-                self._sessions[file_id].close(self)
+            self.close_file(file_id)
 
             # 解析文件路径（Path 规范化 + 裸文件名基于 cwd 归一化）
             resolved_path = resolve_file_path(file_path)
@@ -499,15 +501,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             t0_lookup = timing_start()
             offsets = self._cache.get_offsets(resolved_path)
             timing("open_file.cache_lookup", file_id, t0_lookup, f"hit={offsets is not None}")
+            session.file_obj, session.mmap, session.size = self._provider.open_session_mapping(
+                resolved_path
+            )
             if offsets is not None:
                 t0_hit = timing_start()
-                meta = self._provider.open_mmap(resolved_path)
-                self._provider.set_line_offsets(resolved_path, offsets)
-                session.size = meta.size_bytes
-                session.line_offsets = offsets
-                session.mmap = self._provider.get_mmap(resolved_path)
-                session.file_obj = self._provider.get_file_obj(resolved_path)
+                # 缓存数组可被其他会话引用，监视追加只允许修改会话自己的偏移表。
+                session.line_offsets = offsets[:]
                 session.from_cache = True
+                # 旧缓存只验证大小，不能作为追加监视的已知内容基线。
                 self._sessions[file_id] = session
                 print(f"[Cache] Hit: {resolved_path} ({len(session.line_offsets)} lines)")
                 self.restore_bookmarks(file_id)
@@ -524,12 +526,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 timing("open_file.cache_hit", file_id, t0_hit)
                 return True
 
-            try:
-                session.size = os.path.getsize(resolved_path)
-            except OSError:
-                session.size = 0
-
             if session.size == 0:
+                session.watch_baseline = capture_index_baseline(session.file_obj, 0)
                 session.line_offsets = array.array("Q")
                 self._sessions[file_id] = session
                 self.restore_bookmarks(file_id)
@@ -547,10 +545,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 return True
 
             t0_miss = timing_start()
-            meta = self._provider.open_mmap(resolved_path)
-            session.size = meta.size_bytes
-            session.mmap = self._provider.get_mmap(resolved_path)
-            session.file_obj = self._provider.get_file_obj(resolved_path)
+            watch_baseline = capture_index_baseline(session.file_obj, session.size)
             self._sessions[file_id] = session
             self.restore_bookmarks(file_id)
             self.operationStarted.emit(file_id, "indexing")
@@ -561,7 +556,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             )
             session.workers["indexing"] = worker
             worker.finished.connect(
-                lambda offsets: self._on_indexing_finished(file_id, offsets)
+                lambda offsets: self._on_indexing_finished(
+                    file_id, offsets, expected_session=session, watch_baseline=watch_baseline
+                )
             )
             worker.progress.connect(
                 lambda p: self.operationProgress.emit(file_id, "indexing", p)
@@ -577,7 +574,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             print(f"Error opening file: {e}")
             return False
 
-    def _on_indexing_finished(self, file_id, result):
+    def _on_indexing_finished(self, file_id, result, *, expected_session=None, watch_baseline=None):
         t0 = timing_start()
         # Handle both old format (list) and new format (dict with partial support)
         if isinstance(result, dict):
@@ -598,6 +595,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if file_id not in self._sessions:
             return
         session = self._sessions[file_id]
+        if session.closed or (expected_session is not None and session is not expected_session):
+            return
+        if not is_partial:
+            session.watch_baseline = watch_baseline
 
         # Update offsets - for partial, we still need to set what we have
         if offsets:
@@ -635,7 +636,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if not getattr(session, "from_cache", False):
             path = session.path
             offsets_snapshot = session.line_offsets
-            self._cache.cache_offsets_memory(path, offsets_snapshot)
+            self._cache.cache_offsets_memory(path, offsets_snapshot[:])
             threading.Thread(
                 target=self._write_cache,
                 args=(path, offsets_snapshot),
@@ -673,6 +674,13 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         return new_layers
 
     def sync_layers(self, file_id: str, layers_json: str, search_json: str) -> bool:
+        session = self._sessions.get(file_id)
+        if session is None:
+            return False
+        with session.read_lock:
+            return self._sync_layers(file_id, layers_json, search_json)
+
+    def _sync_layers(self, file_id: str, layers_json: str, search_json: str) -> bool:
         """
         同步处理层配置。
         触发完整的 PipelineWorker 重新计算可见行。
@@ -789,6 +797,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if file_id not in self._sessions:
             return
         session = self._sessions[file_id]
+        session.analysis_version += 1
+        if session.watch_reader is not None:
+            session.watch_dirty = True
+            self.check_file_watch(file_id)
+            return
         if "pipeline" in session.workers:
             self._retire_worker(session.workers["pipeline"])
         if "stats" in session.workers:
@@ -1177,6 +1190,13 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if file_id not in self._sessions:
             return
         session = self._sessions[file_id]
+        with session.read_lock:
+            if session.closed or session.watch_reader is not None:
+                return
+            self._commit_pipeline_result(session, visible_indices, search_matches)
+
+    def _commit_pipeline_result(self, session, visible_indices, search_matches):
+        file_id = session.id
         session.base_visible_indices = visible_indices
         session.search_matches = search_matches
         session.processing_cache.clear()
@@ -1213,22 +1233,195 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     # Search methods have been moved to SearchMixin
 
-    def read_processed_lines(self, file_id: str, start_line: int, count: int) -> str:
+    def check_file_watch(self, file_id: str) -> dict:
+        session = self._sessions.get(file_id)
+        if session is None:
+            return {"error": "File not open"}
+        with session.read_lock:
+            if session.closed or self._sessions.get(file_id) is not session:
+                return {"error": "File not open"}
+            indexer = session.workers.get("indexing")
+            if indexer and indexer.isRunning():
+                return {**session.watch_status, "state": "updating"}
+            if session.watch_task is None or session.watch_task.done():
+                previous = session.watch_status
+                if session.watch_task is None:
+                    previous = {**previous, "state": "updating"}
+                session.watch_task = self.executor.submit(self._refresh_watched_file, session)
+                return dict(previous)
+            return {**session.watch_status, "state": "updating"}
+
+    def _refresh_watched_file(self, session) -> None:
+        candidate = None
+        try:
+            with session.read_lock:
+                if session.closed or self._sessions.get(session.id) is not session:
+                    return
+                baseline = session.watch_baseline
+                layers, search = session.layer_instances, session.search_config
+                analysis_version = session.analysis_version
+                analysis_changed = session.watch_analysis_version != analysis_version
+                layer_configs = json.loads(json.dumps(session.layers))
+                session.watch_dirty = False
+            candidate = build_watch_candidate(session.path, baseline)
+            visible = matches = None
+            if (candidate.change != "unchanged" or analysis_changed) and (
+                layers or (search or {}).get("query")
+            ):
+                # Create separate layer instances: pipeline reset/process may mutate them.
+                with session.read_lock:
+                    analysis_layers = []
+                    for config in layer_configs:
+                        if not config.get("enabled") or self._registry.is_rendering_layer(config["type"]):
+                            continue
+                        layer = self._registry.create_layer_instance(config["type"], config["config"])
+                        if layer is not None:
+                            analysis_layers.append(layer)
+                bounded = BoundedInput(candidate.handle, candidate.snapshot.size)
+                worker = PipelineWorker(
+                    self._rg_path, session.path, analysis_layers, search, bounded_input=bounded,
+                )
+                results = []
+                errors = []
+                worker.finished.connect(lambda *result: results.append(result))
+                worker.error.connect(errors.append)
+                worker.run()
+                if not results:
+                    raise OSError(errors[0] if errors else "No analysis result")
+                visible, matches = results[0]
+            with session.read_lock:
+                if session.closed or self._sessions.get(session.id) is not session:
+                    return
+                candidate.validate(session.path)
+                if analysis_version != session.analysis_version:
+                    session.watch_dirty = True
+                    return
+                if not session.use_watch_reader():
+                    raise OSError("File reader is not ready")
+                for name in ("pipeline", "stats"):
+                    self._retire_worker(session.workers.pop(name, None))
+                snapshot = candidate.snapshot
+                change = candidate.change
+                new_lines = candidate.delta.new_lines if change == "append" else 0
+                if change != "unchanged" or analysis_changed:
+                    if change == "append":
+                        session.line_offsets.extend(candidate.delta.offsets)
+                    elif change != "unchanged":
+                        session.line_offsets = candidate.delta.offsets
+                    old_handle = session.file_obj
+                    session.file_obj = candidate.handle
+                    session.watch_reader = WatchReader(candidate.handle)
+                    candidate = None
+                    old_handle.close()
+                    session.size = snapshot.size
+                    session.watch_baseline = snapshot
+                    session.base_visible_indices = visible
+                    session.search_matches = matches
+                    self._apply_search_filter(session)
+                    session.watch_analysis_version = analysis_version
+                    session.processing_cache.clear()
+                    session.rendering_cache.clear()
+                    if change in ("replace", "rewrite", "truncate"):
+                        self._invalidate_bookmarks_for_replaced_file(session)
+                    if self._cache is not None:
+                        self._cache.invalidate(session.path)
+                self._publish_watch_status(session, snapshot, change, new_lines, analysis_changed)
+        except Exception as error:
+            with session.read_lock:
+                if not session.closed and self._sessions.get(session.id) is session:
+                    session.watch_status = {
+                        **session.watch_status, "state": "unavailable", "message": str(error),
+                        "sequence": session.watch_status["sequence"] + 1,
+                    }
+                    self.fileWatchUpdated.emit(dict(session.watch_status))
+        finally:
+            if candidate is not None:
+                candidate.handle.close()
+            with session.read_lock:
+                if session.watch_dirty and not session.closed and self._sessions.get(session.id) is session:
+                    session.watch_task = self.executor.submit(self._refresh_watched_file, session)
+
+    def _publish_watch_status(self, session, snapshot, change, new_lines=0, analysis_changed=False) -> None:
+        status = session.watch_status
+        reset = change not in ("append", "unchanged")
+        session.watch_status = {
+            **status, "state": "ready", "message": "",
+            "change": status["change"] if change == "unchanged" else change,
+            "revision": status["revision"] + (change != "unchanged" or analysis_changed),
+            "sequence": status["sequence"] + 1,
+            "generation": status["generation"] + reset,
+            "appendedTotal": 0 if reset else status["appendedTotal"] + new_lines,
+            "rawLineCount": len(session.line_offsets),
+            "lineCount": len(session.line_offsets) if session.visible_indices is None else len(session.visible_indices),
+            "size": snapshot.size,
+            "matchCount": 0 if session.search_matches is None else len(session.search_matches),
+        }
+        self.fileWatchUpdated.emit(dict(session.watch_status))
+
+    def _invalidate_bookmarks_for_replaced_file(self, session) -> None:
+        layer = self._get_bookmark_layer(session)
+        if layer is None or not layer.bookmarks:
+            return
+        _, store = self._session_and_store(session.id)
+        if store is not None:
+            key = self._to_stored_path(str(store.root), session.path)
+            archive_key = f"bookmarks.invalidated.{key}.{session.instance_id}.{session.watch_status['generation']}"
+            try:
+                store.put(archive_key, json.dumps(layer.bookmarks))
+            except Exception as error:
+                print(f"[Bookmark] Archive error: {error}")
+        layer.clear_all()
+        for config in session.layers:
+            if config.get("id") == layer.id:
+                config.setdefault("config", {})["bookmarks"] = {}
+        self._persist_bookmarks(session.id)
+
+    def read_processed_lines(
+        self, file_id: str, start_line: int, count: int, *,
+        session_id: str | None = None, revision: int | None = None,
+    ) -> str:
+        return self._read_session_view(
+            file_id, self._read_processed_lines, start_line, count,
+            session_id=session_id, revision=revision,
+        )
+
+    def _read_session_view(self, file_id, read, *args, session_id=None, revision=None) -> str:
+        session = self._sessions.get(file_id)
+        if session is None:
+            return "[]"
+        with session.read_lock:
+            if session.closed:
+                return "[]"
+            if (session_id is not None and session.instance_id != session_id) or (
+                revision is not None and session.watch_status["revision"] != revision
+            ):
+                return json.dumps({"error": "stale_file_view"})
+            reader = session.watch_reader
+            try:
+                if reader is not None:
+                    reader.validate(session.watch_baseline)
+                result = read(session, *args)
+                if reader is not None:
+                    reader.validate(session.watch_baseline)
+                return result
+            except OSError:
+                # 本次请求可能已填入部分渲染缓存，不能让它成为下次结果。
+                session.rendering_cache.clear()
+                return json.dumps({"error": "file_view_unavailable"})
+
+    def _read_processed_lines(self, session, start_line: int, count: int) -> str:
+        file_id = session.id
         t0 = timing_start()
         # LOGLAYER_DEBUG 门控：关闭时零开销（不拼接字符串）
         _debug = os.environ.get("LOGLAYER_DEBUG") == "1"
-        if file_id not in self._sessions:
-            if _debug:
-                print(f"[Read] fileId={file_id} range=[{start_line},{start_line+count}) total=0 mmap=None v_indices=None cacheHit=0 skipped=0")
-            return "[]"
-        session = self._sessions[file_id]
         try:
-            if session.mmap is None or getattr(session.mmap, "closed", False):
+            if session.watch_reader is None and (
+                session.mmap is None or getattr(session.mmap, "closed", False)
+            ):
                 if _debug:
                     mmap_state = "None" if session.mmap is None else "closed"
                     print(f"[Read] fileId={file_id} range=[{start_line},{start_line+count}) total=0 mmap={mmap_state} v_indices=None cacheHit=0 skipped=0")
                 return "[]"
-            _ = len(session.mmap)  # 验证 mmap 仍然有效
             if start_line < 0:
                 if _debug:
                     print(f"[Read] fileId={file_id} range=[{start_line},{start_line+count}) total=0 mmap=ok v_indices=None cacheHit=0 skipped=0")
@@ -1263,7 +1456,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         if real_idx + 1 < len(offsets)
                         else session.size
                     )
-                    chunk = session.mmap[start_off:end_off]
+                    chunk = session.read_bytes(start_off, end_off, 10001)
                     if len(chunk) > 10000:
                         chunk = chunk[:10000] + b"... [truncated]"
                     content = (
@@ -1371,11 +1564,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def get_lines_by_indices(self, file_id: str, indices: list) -> str:
         """获取指定索引的行内容（纯文本）"""
-        if file_id not in self._sessions:
-            return "[]"
-        session = self._sessions[file_id]
+        return self._read_session_view(file_id, self._get_lines_by_indices, indices)
+
+    def _get_lines_by_indices(self, session, indices: list) -> str:
         try:
-            if session.mmap is None:
+            if session.mmap is None and session.watch_reader is None:
                 return "[]"
             results = []
             offsets = session.line_offsets
@@ -1388,9 +1581,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     end_off = (
                         offsets[idx + 1] if idx + 1 < len(offsets) else session.size
                     )
-                    chunk = session.mmap[start_off:end_off]
-                    if len(chunk) > 200:
-                        chunk = chunk[:200]  # 截断为200字符
+                    chunk = session.read_bytes(start_off, end_off, 200)
                     content = (
                         chunk.decode("utf-8", errors="replace")
                         .replace("\r", "")
@@ -1402,7 +1593,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     continue
             return json.dumps(results)
         except (ValueError, RuntimeError) as e:
-            print(f"get_lines_by_indices error for {file_id}: {e}")
+            print(f"get_lines_by_indices error for {session.id}: {e}")
             return "[]"
 
     def ready(self):
@@ -1417,31 +1608,27 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         whole_word: bool = False,
         mode: str = "highlight",
     ) -> bool:
-        if file_id not in self._sessions:
+        session = self._sessions.get(file_id)
+        if session is None:
             return False
-        session = self._sessions[file_id]
-        if not query:
-            session.search_config = None
-        else:
-            session.search_config = {
-                "query": query,
-                "regex": regex,
-                "caseSensitive": case_sensitive,
-                "wholeWord": whole_word,
-                "mode": mode,
-            }
-        self._start_pipeline(file_id, session.layer_instances)
+        with session.read_lock:
+            if not query:
+                session.search_config = None
+            else:
+                session.search_config = {
+                    "query": query,
+                    "regex": regex,
+                    "caseSensitive": case_sensitive,
+                    "wholeWord": whole_word,
+                    "mode": mode,
+                }
+            self._start_pipeline(file_id, session.layer_instances)
         return True
 
     def close_file(self, file_id: str):
-        if file_id in self._sessions:
-            session = self._sessions[file_id]
+        session = self._sessions.pop(file_id, None)
+        if session is not None:
             session.close(self)
-            try:
-                self._provider.close(session.path)
-            except Exception as e:
-                print(f"[Bridge] Provider close error for {session.path}: {e}")
-            del self._sessions[file_id]
 
     def select_files(self) -> str:
         # 桌面壳插槽：注入对象需实现 create_file_dialog(kind, allow_multiple, file_types)

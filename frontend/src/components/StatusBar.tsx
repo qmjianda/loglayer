@@ -33,6 +33,7 @@ interface StatusBarProps {
   performanceMetrics?: PerformanceMetrics;
   isWatching?: boolean;
   hasNewContent?: boolean;
+  watchState?: 'ready' | 'updating' | 'unavailable';
   onGoToLine?: () => void;
   onOpenSettings?: () => void;
   onOpenShortcuts?: () => void;
@@ -54,6 +55,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   performanceMetrics,
   isWatching,
   hasNewContent,
+  watchState,
   onGoToLine,
   onOpenSettings,
   onOpenShortcuts,
@@ -130,7 +132,15 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
             </span>
-            <span className="text-xs">{hasNewContent ? '新内容可用' : '监视中'}</span>
+            <span className="text-xs">
+              {watchState === 'unavailable'
+                ? '暂无法更新'
+                : watchState === 'updating'
+                  ? '日志更新中'
+                  : hasNewContent
+                    ? '新内容可用'
+                    : '监视中'}
+            </span>
           </div>
         )}
 
@@ -139,11 +149,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             const data = widgetData[w.type];
             if (!data) return null;
 
-            const input: WidgetRenderInput = {
-              data,
-              config: w.config,
-              widget: w,
-            };
+            const input: WidgetRenderInput = { data, config: w.config, widget: w };
             const rendered = renderWidgetWithIsolation(w.renderer_id, input);
 
             const text = rendered?.text ?? data.text ?? w.display_name;

@@ -49,6 +49,7 @@ class Signal {
 class WebBridge implements FileBridgeAPI {
   // Signals
   fileLoaded = new Signal();
+  fileWatchUpdated = new Signal();
   pipelineFinished = new Signal();
   statsFinished = new Signal();
   operationStarted = new Signal();
@@ -223,11 +224,19 @@ class WebBridge implements FileBridgeAPI {
       signal,
     );
   }
-  async read_processed_lines(fileId: string, start: number, count: number) {
+  async read_processed_lines(
+    fileId: string,
+    start: number,
+    count: number,
+    sessionId?: string,
+    revision?: number,
+  ) {
     const res = await this.get('read_processed_lines', {
       file_id: fileId,
       start_line: start,
       count: count,
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(revision !== undefined ? { revision } : {}),
     });
     return JSON.stringify(res);
   }
@@ -344,11 +353,20 @@ export async function readProcessedLines(
   fileId: string,
   start: number,
   count: number,
+  sessionId?: string,
+  revision?: number,
 ): Promise<any[]> {
   if (!fileBridge) return [];
   try {
-    const jsonStr = await fileBridge.read_processed_lines(fileId, start, count);
-    return JSON.parse(jsonStr) as any[];
+    const jsonStr = await fileBridge.read_processed_lines(
+      fileId,
+      start,
+      count,
+      sessionId,
+      revision,
+    );
+    const data = JSON.parse(jsonStr);
+    return Array.isArray(data) ? data : [];
   } catch (e) {
     console.error(`Failed to read processed lines:`, e);
     return [];

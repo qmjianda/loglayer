@@ -25,7 +25,7 @@ export function invalidateBookmarkCache(fileId: string): void {
   cache.delete(fileId);
 }
 
-export const useBookmarks = (activeFileId: string | null) => {
+export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) => {
   const [bookmarks, setBookmarks] = useState<Record<number, string>>({});
   const [previews, setPreviews] = useState<Record<number, string>>({});
   const [isLoading, setIsLoading] = useState(false);
@@ -35,6 +35,8 @@ export const useBookmarks = (activeFileId: string | null) => {
 
   // 记录当前请求对应的 fileId，防止旧文件的异步响应覆盖新文件状态
   const fileIdRef = useRef<string | null>(activeFileId);
+  const generationRef = useRef(fileGeneration);
+  generationRef.current = fileGeneration;
 
   const fetchBookmarks = useCallback(async () => {
     if (!activeFileId) {
@@ -53,7 +55,7 @@ export const useBookmarks = (activeFileId: string | null) => {
     try {
       setIsLoading(true);
       const b = await getBookmarks(activeFileId);
-      if (fileIdRef.current !== activeFileId) return; // 竞态：已切换文件，丢弃
+      if (fileIdRef.current !== activeFileId || generationRef.current !== fileGeneration) return;
 
       setBookmarks(b);
       cache.set(activeFileId, { bookmarks: b, previews: {} });
@@ -76,7 +78,7 @@ export const useBookmarks = (activeFileId: string | null) => {
           });
         }
       }
-      if (fileIdRef.current !== activeFileId) return; // 竞态：已切换文件，丢弃
+      if (fileIdRef.current !== activeFileId || generationRef.current !== fileGeneration) return;
       setPreviews(newPreviews);
       cache.set(activeFileId, { bookmarks: b, previews: newPreviews });
     } catch (e) {
@@ -84,7 +86,7 @@ export const useBookmarks = (activeFileId: string | null) => {
     } finally {
       setIsLoading(false);
     }
-  }, [activeFileId]);
+  }, [activeFileId, fileGeneration]);
 
   useEffect(() => {
     fileIdRef.current = activeFileId;

@@ -16,8 +16,9 @@ import {
 } from 'dockview-react';
 import 'dockview/dist/styles/dockview.css';
 import { LogViewer } from './LogViewer';
-import { buildTabContextMenuItems } from '../utils/editorPanels';
+import { buildTabContextMenuItems, splitPanel } from '../utils/editorPanels';
 import { copyTextWithFeedback } from '../utils/clipboard';
+import type { FileWatchStatus } from '../hooks/useFileWatch';
 import { EditorFindWidget } from './EditorFindWidget';
 import { FileLoadingSkeleton, IndexingOverlay, PendingFilesWall } from './LoadingOverlays';
 import { FileData, ProcessedCache } from '../hooks/useFileManagement';
@@ -53,7 +54,8 @@ interface EditorAreaData {
   highlightedIndex: number | null;
   settings: AppSettings;
   resolvedTheme: 'dark' | 'light';
-  hasNewContent: boolean;
+  watchStatuses: Record<string, FileWatchStatus>;
+  watchedFiles: Record<string, true>;
   /** 当前激活文件的书签（视觉行号 → 注释），供前端渲染书签样式（2.8 数据/视觉分离） */
   bookmarks: Record<number, string>;
   restoreState: RestoreState;
@@ -63,7 +65,6 @@ interface EditorAreaData {
   onToggleBookmark: (lineIndex: number) => void;
   onUpdateBookmarkComment: (lineIndex: number, comment: string) => void;
   onSelectedTextChange: (text: string) => void;
-  onScrollToNewContent: () => void;
   /** find widget 导航回调（App 级 findNextSearchMatch，走 activePanelId，仅激活面板触发） */
   onFindNavigate: (direction: 'next' | 'prev') => void;
 }
@@ -158,8 +159,8 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
           resolvedTheme={data.resolvedTheme}
           rawLineCount={file.rawCount}
           showVirtualLineNumbers={data.settings.showVirtualLineNumbers}
-          hasNewContent={data.hasNewContent}
-          onScrollToNewContent={data.onScrollToNewContent}
+          watchStatus={data.watchStatuses[fileId]}
+          watching={!!data.watchedFiles[fileId]}
         />
 
         {/* 每面板独立 find widget：读本面板 tab 状态，定位面板右上角 */}
@@ -487,7 +488,8 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       highlightedIndex: props.highlightedIndex,
       settings: props.settings,
       resolvedTheme: props.resolvedTheme,
-      hasNewContent: props.hasNewContent,
+      watchStatuses: props.watchStatuses,
+      watchedFiles: props.watchedFiles,
       bookmarks: props.bookmarks,
       restoreState: props.restoreState,
       onOpen: props.onOpen,
@@ -496,7 +498,6 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       onToggleBookmark: props.onToggleBookmark,
       onUpdateBookmarkComment: props.onUpdateBookmarkComment,
       onSelectedTextChange: props.onSelectedTextChange,
-      onScrollToNewContent: props.onScrollToNewContent,
       onFindNavigate: props.onFindNavigate,
     }),
     [
@@ -515,7 +516,8 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       props.highlightedIndex,
       props.settings,
       props.resolvedTheme,
-      props.hasNewContent,
+      props.watchStatuses,
+      props.watchedFiles,
       props.bookmarks,
       props.restoreState,
       props.onOpen,
@@ -524,7 +526,6 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       props.onToggleBookmark,
       props.onUpdateBookmarkComment,
       props.onSelectedTextChange,
-      props.onScrollToNewContent,
       props.onFindNavigate,
     ],
   );

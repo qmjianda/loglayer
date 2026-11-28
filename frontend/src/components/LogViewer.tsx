@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
+import type { FileWatchStatus } from '../hooks/useFileWatch';
 import { createPortal } from 'react-dom';
 import { LogLine, LogLayer, LayerType } from '../types';
 import { readProcessedLines } from '../bridge_client';
@@ -45,8 +46,8 @@ interface LogViewerProps {
   bookmarks?: Record<number, string>;
   settings?: AppSettings;
   resolvedTheme?: 'dark' | 'light';
-  hasNewContent?: boolean;
-  onScrollToNewContent?: () => void;
+  watching?: boolean;
+  watchStatus?: FileWatchStatus;
   /** 原始文件行数（物理行号显示与虚拟列折叠判定；缺省时退化为 totalLines） */
   rawLineCount?: number;
   /** 设置项：显示虚拟行号（默认 true） */
@@ -96,8 +97,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   bookmarks = EMPTY_BOOKMARKS,
   settings,
   resolvedTheme = 'dark',
-  hasNewContent = false,
-  onScrollToNewContent,
+  watching = false,
+  watchStatus,
   rawLineCount,
   showVirtualLineNumbers = true,
 }) => {
@@ -108,6 +109,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const [scrollLeft, setScrollLeft] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const [follow, setFollow] = useState(false);
+  const [pendingLines, setPendingLines] = useState(0);
+  const [tailChanged, setTailChanged] = useState(false);
+  const [rebuildMessage, setRebuildMessage] = useState('');
+  const committedView = useRef<FileWatchStatus | undefined>(undefined);
+  const previousGeometry = useRef({ totalLines, maxScroll: 0 });
+  const viewSession = watchStatus?.sessionId;
+  const viewRevision = watchStatus?.revision;
+  const fetchVersion = useRef('');
+  const viewKey = `${fileId}:${viewSession ?? ''}:${viewRevision ?? ''}`;
 
   // 同步 viewportHeight 到 ref，供原生 scroll 监听读取
   useEffect(() => {
@@ -180,6 +191,63 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       ? (scrollTop / maxPhysicalScroll) * maxLogicalScroll
       : scrollTop;
 
+  const jumpToTail = () => {
+    const element = containerRef.current;
+    if (!element || !element.clientHeight) return;
+    element.scrollTop = maxPhysicalScroll;
+    setScrollTop(element.scrollTop);
+    setPendingLines(0);
+    setTailChanged(false);
+  };
+
+  useLayoutEffect(() => {
+    const oldGeometry = previousGeometry.current;
+    previousGeometry.current = { totalLines, maxScroll: maxPhysicalScroll };
+    fetchVersion.current = viewKey;
+    if (!watchStatus || watchStatus.state !== 'ready') return;
+    const old = committedView.current;
+    if (old?.sessionId === watchStatus.sessionId && old.revision === watchStatus.revision) return;
+    committedView.current = watchStatus;
+    lastFetchRef.current = { start: -1, end: -1 };
+    pendingFetchRef.current = { start: -1, end: -1 };
+    lastGapFetchRef.current = { start: -1, end: -1 };
+    const el = containerRef.current;
+    const rebuilt = watchStatus.generation !== (old?.generation ?? 0);
+    if (rebuilt) {
+      setBridgedLines(new Map());
+      if (el && el.clientHeight) {
+        el.scrollTop = 0;
+        setScrollTop(0);
+      }
+      setPendingLines(0);
+      setTailChanged(false);
+      setRebuildMessage(
+        watchStatus.change === 'truncate'
+          ? '文件已截断'
+          : watchStatus.change === 'replace'
+            ? '文件已轮转'
+            : '文件已重新索引',
+      );
+      return;
+    }
+    const added = watchStatus.appendedTotal - (old?.appendedTotal ?? 0);
+    const contentChanged =
+      watchStatus.rawLineCount !== old?.rawLineCount || watchStatus.size !== old?.size;
+    if (!(added > 0 || (old && contentChanged && watchStatus.change === 'append'))) return;
+    setRebuildMessage('');
+    if (
+      follow &&
+      el?.clientHeight &&
+      totalLines > oldGeometry.totalLines &&
+      el.scrollTop >= oldGeometry.maxScroll - 1
+    ) {
+      jumpToTail();
+    } else {
+      setPendingLines((count) => count + added);
+      setTailChanged(added === 0);
+    }
+  });
+
   const topVisibleLine = Math.max(0, Math.floor(logicalScrollTop / lineHeight));
   const visibleRows = Math.max(1, Math.ceil(viewportHeight / lineHeight));
 
@@ -194,12 +262,25 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
   useEffect(() => {
     setWindowStart((prev) => {
-      if (Math.abs(desiredWindowStart - prev) >= windowBuffer * 0.5) {
+      if (
+        prev > maxWindowStart ||
+        topVisibleLine < prev ||
+        Math.min(totalLines, topVisibleLine + visibleRows + 1) > prev + windowSize ||
+        Math.abs(desiredWindowStart - prev) >= windowBuffer * 0.5
+      ) {
         return desiredWindowStart;
       }
       return prev;
     });
-  }, [desiredWindowStart, windowBuffer]);
+  }, [
+    desiredWindowStart,
+    maxWindowStart,
+    topVisibleLine,
+    totalLines,
+    visibleRows,
+    windowBuffer,
+    windowSize,
+  ]);
 
   const windowEnd = Math.min(totalLines, windowStart + windowSize);
   // 窗口内渲染的行数
@@ -409,8 +490,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
     (async () => {
       try {
-        const lines = await readProcessedLines(fileId, start, end - start);
-        if (!mountedRef.current) return;
+        const lines = await readProcessedLines(
+          fileId,
+          start,
+          end - start,
+          viewSession,
+          viewRevision,
+        );
+        if (!mountedRef.current || fetchVersion.current !== viewKey) return;
         const hasNull = lines.some((l) => l == null);
         const ok = lines.length === expected && !hasNull;
         if (ok) {
@@ -461,7 +548,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         console.error('Failed to fetch lines:', e);
       }
     })();
-  }, [windowStart, windowSize, fileId, totalLines, updateTrigger]);
+  }, [
+    windowStart,
+    windowSize,
+    fileId,
+    totalLines,
+    updateTrigger,
+    viewKey,
+    viewSession,
+    viewRevision,
+  ]);
 
   // D2：渲染窗口覆盖对账——校验 [windowStart, windowEnd) 是否全部命中缓存，缺口子区间合并补拉
   useEffect(() => {
@@ -496,8 +592,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const t0 = performance.now();
     (async () => {
       try {
-        const lines = await readProcessedLines(fileId, gapStart, gapEnd - gapStart);
-        if (!mountedRef.current) return;
+        const lines = await readProcessedLines(
+          fileId,
+          gapStart,
+          gapEnd - gapStart,
+          viewSession,
+          viewRevision,
+        );
+        if (!mountedRef.current || fetchVersion.current !== viewKey) return;
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
           // eslint-disable-next-line no-console
@@ -526,7 +628,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         console.error('Failed to reconcile gaps:', e);
       }
     })();
-  }, [bridgedLines, windowStart, windowEnd, fileId, totalLines]);
+  }, [
+    bridgedLines,
+    windowStart,
+    windowEnd,
+    fileId,
+    totalLines,
+    viewKey,
+    viewSession,
+    viewRevision,
+  ]);
 
   // === 可视范围上报 ===
   useEffect(() => {
@@ -667,6 +778,38 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
   return (
     <div className="flex-1 relative min-w-0 min-h-0">
+      {watching && (
+        <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2 rounded-md border border-theme-default bg-theme-surface px-2 py-1 text-xs text-theme-primary shadow-md">
+          <span role="status">
+            {watchStatus?.state === 'unavailable'
+              ? '暂无法更新 · 保留上次结果'
+              : !watchStatus || watchStatus.state === 'updating'
+                ? '更新中'
+                : pendingLines > 0
+                  ? `新增 ${pendingLines.toLocaleString()} 行（原始日志）`
+                  : tailChanged
+                    ? '末行已更新'
+                    : rebuildMessage || '监视中 · 已同步'}
+          </span>
+          <button
+            type="button"
+            aria-pressed={follow}
+            onClick={() => setFollow((value) => !value)}
+            className="cursor-pointer rounded px-2 py-1 hover:bg-theme-base focus-visible:outline focus-visible:outline-2"
+          >
+            自动跟随{follow ? '：开' : '：关'}
+          </button>
+          {totalLines > 0 && pendingLines > 0 && (
+            <button
+              type="button"
+              onClick={jumpToTail}
+              className="cursor-pointer rounded px-2 py-1 hover:bg-theme-base focus-visible:outline focus-visible:outline-2"
+            >
+              回到末尾
+            </button>
+          )}
+        </div>
+      )}
       <div
         ref={containerRef}
         data-logviewer="true"
@@ -694,7 +837,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 {SEARCHING_MESSAGE}... {totalLines.toLocaleString()} 行待处理
               </>
             ) : (
-              <>Loading lines...</>
+              <>{watchStatus?.state === 'ready' ? '没有可见的日志行' : 'Loading lines...'}</>
             )}
           </div>
         )}
@@ -880,23 +1023,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             </div>,
             document.body,
           )}
-
-        {hasNewContent && onScrollToNewContent && (
-          <button
-            className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-green-600 hover:bg-green-500 text-white px-4 py-2 rounded-full shadow-lg z-[1000] flex items-center gap-2 animate-bounce"
-            onClick={() => onScrollToNewContent()}
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M19 14l-7 7m0 0l-7-7m7 7V3"
-              />
-            </svg>
-            <span>有新内容，点击滚动到底部</span>
-          </button>
-        )}
 
         <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
           {totalLines > 0 &&

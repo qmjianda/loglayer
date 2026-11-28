@@ -1,9 +1,12 @@
 """LogSession：单个文件的会话状态（索引、缓存、图层、Worker 管理）。"""
 
 import array
+import threading
+import uuid
 from typing import Optional
 
 from .cache import LRUCache
+from .file_watch import FileSnapshot, WatchReader
 
 
 class LogSession:
@@ -15,6 +18,20 @@ class LogSession:
         self.mmap = None  # type: ignore[assignment]
         self.size = 0
         self.line_offsets = array.array("Q")
+        self.watch_baseline: FileSnapshot | None = None
+        self.watch_reader: WatchReader | None = None
+        self.read_lock = threading.RLock()
+        self.closed = False
+        self.instance_id = uuid.uuid4().hex
+        self.watch_task = None
+        self.analysis_version = 0
+        self.watch_analysis_version = -1
+        self.watch_dirty = False
+        self.watch_status = {
+            "fileId": file_id, "sessionId": self.instance_id, "revision": 0, "sequence": 0,
+            "generation": 0, "appendedTotal": 0, "state": "ready", "change": "unchanged",
+            "rawLineCount": 0, "lineCount": 0, "matchCount": 0, "size": 0,
+        }
         self.visible_indices = None
         self.base_visible_indices = None  # 仅图层过滤后的可见集（过滤模式求交的基准）
         self.search_matches = None  # 匹配行的物理行号（有序 array），非视觉索引
@@ -44,6 +61,11 @@ class LogSession:
         return {**self.processing_cache, **dict(self.rendering_cache.items())}
 
     def close(self, bridge=None):
+        with self.read_lock:
+            self.closed = True
+            indexer = self.workers.get("indexing")
+            mapping, handle = self.mmap, self.file_obj
+            self.mmap = self.file_obj = self.watch_reader = None
         for name, worker in list(self.workers.items()):
             if bridge:
                 bridge._retire_worker(worker)
@@ -52,15 +74,35 @@ class LogSession:
                     worker.stop()
                     worker.wait()
         self.workers.clear()
-        if self.mmap:
+
+        def release():
+            if indexer and indexer.isRunning():
+                indexer.wait()
             try:
-                self.mmap.close()
-            except:
-                pass
-            self.mmap = None
-        if self.file_obj:
-            try:
-                self.file_obj.close()
-            except:
-                pass
-            self.file_obj = None
+                if mapping is not None:
+                    mapping.close()
+            finally:
+                if handle is not None:
+                    handle.close()
+
+        if indexer and indexer.isRunning():
+            threading.Thread(target=release, daemon=True).start()
+        else:
+            release()
+
+    def use_watch_reader(self) -> bool:
+        with self.read_lock:
+            indexer = self.workers.get("indexing")
+            if self.closed or self.file_obj is None or (indexer and indexer.isRunning()):
+                return False
+            if self.watch_reader is None:
+                if self.mmap is not None:
+                    self.mmap.close()
+                    self.mmap = None
+                self.watch_reader = WatchReader(self.file_obj)
+            return True
+
+    def read_bytes(self, start: int, end: int, limit: int) -> bytes:
+        if self.watch_reader is not None:
+            return self.watch_reader.read(start, end, self.size, limit)
+        return self.mmap[start:min(end, start + limit)]

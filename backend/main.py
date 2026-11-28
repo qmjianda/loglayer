@@ -130,6 +130,7 @@ def broadcast_signal(signal_name, *args):
 
 # Connect signals
 bridge.fileLoaded.connect(lambda *args: broadcast_signal("fileLoaded", *args))
+bridge.fileWatchUpdated.connect(lambda *args: broadcast_signal("fileWatchUpdated", *args))
 bridge.pipelineFinished.connect(
     lambda *args: broadcast_signal("pipelineFinished", *args)
 )
@@ -201,9 +202,14 @@ def sync_decorations(data: dict = Body(...)):
 
 
 @app.get("/api/read_processed_lines")
-def read_processed_lines(file_id: str, start_line: int, count: int):
+def read_processed_lines(
+    file_id: str, start_line: int, count: int,
+    session_id: str | None = None, revision: int | None = None,
+):
     # Returns raw string from bridge, FastAPI will wrap it in JSON correctly
-    return json.loads(bridge.read_processed_lines(file_id, start_line, count))
+    return json.loads(bridge.read_processed_lines(
+        file_id, start_line, count, session_id=session_id, revision=revision,
+    ))
 
 
 @app.post("/api/get_lines_by_indices")
@@ -464,6 +470,15 @@ def get_file_info(file_id: str):
         }
     except Exception as e:
         return {"error": str(e)}
+
+
+class FileWatchRequest(BaseModel):
+    file_id: str
+
+
+@app.post("/api/check_file_watch")
+def check_file_watch(data: FileWatchRequest):
+    return bridge.check_file_watch(data.file_id)
 
 
 @app.get("/api/log_level_stats")

@@ -144,7 +144,13 @@ export interface FileBridgeAPI {
     signal?: AbortSignal,
   ): Promise<boolean>;
   sync_decorations(fileId: string, layersJson: string): Promise<boolean>;
-  read_processed_lines(fileId: string, start: number, count: number): Promise<string>;
+  read_processed_lines(
+    fileId: string,
+    start: number,
+    count: number,
+    sessionId?: string,
+    revision?: number,
+  ): Promise<string>;
 
   // Platform operations
   has_native_dialogs(): Promise<boolean>;
@@ -175,6 +181,10 @@ export interface FileBridgeAPI {
 
   // Signals
   fileLoaded: { connect: (cb: (fileId: string, payloadJson: string) => void) => void };
+  fileWatchUpdated?: {
+    connect: (cb: (status: import('./hooks/useFileWatch').FileWatchStatus) => void) => void;
+    disconnect: (cb: (status: import('./hooks/useFileWatch').FileWatchStatus) => void) => void;
+  };
   pipelineFinished: {
     connect: (cb: (fileId: string, newTotal: number, matchCount: number) => void) => void;
   };

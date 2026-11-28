@@ -10,7 +10,7 @@ describe('HelpPanel', () => {
     expect(screen.getByText('LogLayer v0.1.0 · 首个公开版本 · 本地服务模式')).toBeTruthy();
     expect(screen.getByText(/\.loglayer\/workspace\.db/)).toBeTruthy();
     expect(screen.getByText(/\.loglayer\/cache\.db/)).toBeTruthy();
-    expect(screen.getByText(/当前版本不会自动重新索引文件内容/)).toBeTruthy();
+    expect(screen.getByText(/约每 1.2 秒检查一次变化/)).toBeTruthy();
     expect(screen.getByText(/服务与 API/)).toBeTruthy();
   });
 });

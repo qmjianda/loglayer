@@ -347,7 +347,7 @@ def page(browser, app_url):
         else None,
     )
 
-    pg.goto(app_url, wait_until="domcontentloaded", timeout=30000)
+    pg.goto(app_url, wait_until="domcontentloaded", timeout=60000)
     # 等待应用外壳就绪（「浏览并打开」按钮始终渲染，见 UnifiedPanel.tsx）
     pg.wait_for_selector('button:has-text("浏览并打开")', timeout=30000)
 

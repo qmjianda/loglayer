@@ -84,6 +84,20 @@ class LocalFileProvider(ILogStreamProvider):
         self._line_offsets: dict = {}
         self._encoding: dict = {}
 
+    @staticmethod
+    def open_session_mapping(uri: str):
+        """返回由调用会话独占的句柄和映射，不放入路径缓存。"""
+        from .local_file import open_log_reader
+
+        handle = open_log_reader(uri)
+        try:
+            size = os.fstat(handle.fileno()).st_size
+            mapping = mmap.mmap(handle.fileno(), size, access=mmap.ACCESS_READ) if size else None
+            return handle, mapping, size
+        except BaseException:
+            handle.close()
+            raise
+
     def open(self, uri: str) -> FileMetadata:
         path = Path(uri)
         if not path.exists():

@@ -1,126 +1,147 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBackendUrl } from '../utils';
+import { initBridge } from '../bridge_client';
 
-export interface FileInfo {
-  path: string;
-  size: number;
-  mtime: number;
+export interface FileWatchStatus {
+  fileId: string;
+  sessionId: string;
+  revision: number;
+  sequence: number;
+  generation: number;
+  appendedTotal: number;
+  state: 'ready' | 'updating' | 'unavailable';
+  change: string;
+  rawLineCount: number;
   lineCount: number;
-}
-
-export interface UseFileWatchReturn {
-  isWatching: boolean;
-  startWatching: (fileId: string) => void;
-  stopWatching: () => void;
-  hasNewContent: boolean;
-  newContentCount: number;
-  clearNewContent: () => void;
+  matchCount: number;
+  size: number;
 }
 
 export function useFileWatch(
-  onNewContent?: (fileInfo: FileInfo) => void,
-  onNewLines?: (newLineCount: number, totalLines: number) => void,
-): UseFileWatchReturn {
-  const [isWatching, setIsWatching] = useState(false);
-  const [hasNewContent, setHasNewContent] = useState(false);
-  const [newContentCount, setNewContentCount] = useState(0);
-  const fileIdRef = useRef<string | null>(null);
-  const lastMtimeRef = useRef<number>(0);
-  const lastLineCountRef = useRef<number>(0);
-  const intervalRef = useRef<number | null>(null);
-  // 切换被监视文件后，首次检查只记录基线，不触发"新内容"（避免切 tab 误报并自动滚动）
-  const firstCheckRef = useRef(true);
+  openIds: readonly string[],
+  onCommit: (status: FileWatchStatus) => void,
+) {
+  const [watched, setWatched] = useState<Record<string, true>>({});
+  const [statuses, setStatuses] = useState<Record<string, FileWatchStatus>>({});
+  const jobs = useRef(new Map<string, AbortController>());
+  const committed = useRef(new Map<string, FileWatchStatus>());
+  const latest = useRef(new Map<string, FileWatchStatus>());
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
 
-  const checkForChanges = useCallback(async () => {
-    const fileId = fileIdRef.current;
-    if (!fileId) return;
-
-    try {
-      const backendUrl = getBackendUrl();
-      const res = await fetch(`${backendUrl}/api/file_info?file_id=${fileId}`);
-      const data = await res.json();
-
-      if (data.error) return;
-
-      const mtime = data.mtime;
-      const lineCount = data.lineCount;
-
-      // 首次检查：仅记录基线，不触发回调（防止 startWatching 后立即误报新内容）
-      if (firstCheckRef.current) {
-        firstCheckRef.current = false;
-        lastMtimeRef.current = mtime;
-        lastLineCountRef.current = lineCount;
-        return;
-      }
-
-      if (mtime !== lastMtimeRef.current || lineCount !== lastLineCountRef.current) {
-        const newLines = Math.max(0, lineCount - lastLineCountRef.current);
-
-        if (newLines > 0 || mtime !== lastMtimeRef.current) {
-          setHasNewContent(true);
-          setNewContentCount((prev) => prev + newLines);
-          lastMtimeRef.current = mtime;
-          lastLineCountRef.current = lineCount;
-
-          onNewContent?.(data);
-
-          if (newLines > 0) {
-            onNewLines?.(newLines, lineCount);
-          }
-        }
-      }
-    } catch (err) {
-      console.error('[FileWatch] Error checking for changes:', err);
+  const accept = useCallback((data: FileWatchStatus, polled: boolean) => {
+    const id = data.fileId;
+    const previous = latest.current.get(id);
+    if (previous && previous.sessionId !== data.sessionId && !polled) return;
+    if (
+      previous?.sessionId === data.sessionId &&
+      (previous.sequence > data.sequence ||
+        (previous.sequence === data.sequence && data.state === 'updating'))
+    )
+      return;
+    latest.current.set(id, data);
+    const applied = committed.current.get(id);
+    if (
+      data.state === 'ready' &&
+      (applied?.sessionId !== data.sessionId || applied.revision < data.revision)
+    ) {
+      committed.current.set(id, data);
+      onCommitRef.current(data);
     }
-  }, [onNewContent, onNewLines]);
-
-  const startWatching = useCallback(
-    (fileId: string) => {
-      fileIdRef.current = fileId;
-      setIsWatching(true);
-      setHasNewContent(false);
-      setNewContentCount(0);
-      firstCheckRef.current = true;
-
-      // Check immediately
-      checkForChanges();
-
-      // Poll every 2 seconds
-      intervalRef.current = window.setInterval(checkForChanges, 2000);
-    },
-    [checkForChanges],
-  );
-
-  const stopWatching = useCallback(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-    fileIdRef.current = null;
-    setIsWatching(false);
-    setHasNewContent(false);
-    setNewContentCount(0);
+    setStatuses((prev) => ({ ...prev, [id]: data }));
   }, []);
 
+  const stopWatching = useCallback((id: string) => {
+    jobs.current.get(id)?.abort();
+    jobs.current.delete(id);
+    setWatched((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  const startWatching = useCallback(
+    (id: string) => {
+      if (jobs.current.has(id)) return;
+      const controller = new AbortController();
+      let timer: number | undefined;
+      controller.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+      jobs.current.set(id, controller);
+      setWatched((prev) => ({ ...prev, [id]: true }));
+      const poll = async () => {
+        try {
+          const response = await fetch(`${getBackendUrl()}/api/check_file_watch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file_id: id }),
+            signal: controller.signal,
+          });
+          const data = (await response.json()) as FileWatchStatus;
+          if (controller.signal.aborted) return;
+          if (!response.ok || data.fileId !== id) throw new Error('Watch unavailable');
+          accept(data, true);
+        } catch {
+          if (!controller.signal.aborted) {
+            setStatuses((prev) => ({
+              ...prev,
+              [id]: { ...prev[id], fileId: id, state: 'unavailable' },
+            }));
+          }
+        } finally {
+          if (!controller.signal.aborted) {
+            timer = window.setTimeout(() => void poll(), 1200);
+          }
+        }
+      };
+      void poll();
+    },
+    [accept],
+  );
+
   useEffect(() => {
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
+    for (const id of jobs.current.keys()) {
+      if (!openIds.includes(id)) stopWatching(id);
+    }
+    for (const id of committed.current.keys()) {
+      if (!openIds.includes(id)) committed.current.delete(id);
+    }
+    for (const id of latest.current.keys()) {
+      if (!openIds.includes(id)) {
+        latest.current.delete(id);
+        setStatuses((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
       }
+    }
+  }, [openIds, stopWatching]);
+
+  useEffect(() => {
+    let disposed = false;
+    let signal: import('../types').FileBridgeAPI['fileWatchUpdated'];
+    const onUpdate = (data: FileWatchStatus) => {
+      if (latest.current.get(data.fileId)?.sessionId === data.sessionId) accept(data, false);
+    };
+    void initBridge().then((api) => {
+      if (disposed || !api) return;
+      signal = api.fileWatchUpdated;
+      signal?.connect(onUpdate);
+    });
+    return () => {
+      disposed = true;
+      signal?.disconnect(onUpdate);
+    };
+  }, [accept]);
+
+  useEffect(() => {
+    const current = jobs.current;
+    return () => {
+      current.forEach((controller) => controller.abort());
+      current.clear();
     };
   }, []);
 
-  const clearNewContent = useCallback(() => {
-    setHasNewContent(false);
-    setNewContentCount(0);
-  }, []);
-
-  return {
-    isWatching,
-    startWatching,
-    stopWatching,
-    hasNewContent,
-    newContentCount,
-    clearNewContent,
-  };
+  return { watched, statuses, startWatching, stopWatching };
 }

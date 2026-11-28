@@ -121,6 +121,7 @@ class PipelineWorker(CustomThread):
         skip_filter=False,
         precomputed_visible=None,
         precomputed_matches=None,
+        bounded_input=None,
     ):
         super().__init__()
         self.finished = Signal(object, object)
@@ -135,6 +136,7 @@ class PipelineWorker(CustomThread):
         self.precomputed_matches = precomputed_matches  # 搜索缓存命中时跳过 rg 计算
         self._is_running = True
         self._processes = []
+        self.bounded_input = bounded_input
         # 管线阶段计时（可观测，3.4）：filter_ms/search_ms 由 run() 填充
         self.timing = {"filter_ms": 0.0, "search_ms": 0.0, "total_ms": 0.0}
 
@@ -162,6 +164,7 @@ class PipelineWorker(CustomThread):
                     self.file_path,
                     self.search,
                     is_cancelled=self.is_cancelled,
+                    bounded_input=self.bounded_input,
                 )
             self.timing["search_ms"] = round((time.perf_counter() - t_search0) * 1000, 1)
 
@@ -196,7 +199,7 @@ class PipelineWorker(CustomThread):
 
                 cmd.extend(args)
                 if is_first:
-                    cmd.append(self.file_path)
+                    cmd.append("-" if self.bounded_input is not None else self.file_path)
                 else:
                     cmd.append("-")
                 return cmd
@@ -216,14 +219,16 @@ class PipelineWorker(CustomThread):
             self._processes = []
             last_stdout = None
             for i, cmd in enumerate(cmd_chain):
-                p = subprocess.Popen(
-                    cmd,
-                    stdin=last_stdout if i > 0 else None,
+                options = dict(
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL if self.bounded_input is not None else subprocess.PIPE,
                     bufsize=1024 * 1024,
                     creationflags=get_creationflags(),
                 )
+                if i == 0 and self.bounded_input is not None:
+                    p = self.bounded_input.start(cmd, **options)
+                else:
+                    p = subprocess.Popen(cmd, stdin=last_stdout if i > 0 else None, **options)
                 self._processes.append(p)
                 if i > 0 and last_stdout:
                     last_stdout.close()
@@ -266,6 +271,12 @@ class PipelineWorker(CustomThread):
                     if line_count % 10000 == 0:
                         self.progress.emit(0)
 
+            if self.bounded_input is not None:
+                for process in self._processes:
+                    process.wait()
+                    if process.returncode not in (0, 1):
+                        raise OSError(f"Filter failed (ripgrep exit {process.returncode})")
+                self.bounded_input.finish()
             self.timing["filter_ms"] = round(
                 max(0, (time.perf_counter() - t_start - self.timing["search_ms"] / 1000) * 1000), 1
             )
@@ -278,6 +289,12 @@ class PipelineWorker(CustomThread):
                 self.error.emit(str(e))
         finally:
             self._cleanup_processes()
+            if self.bounded_input is not None:
+                try:
+                    self.bounded_input.finish()
+                except OSError:
+                    # The primary pipeline error was already emitted.
+                    pass
 
     def _cleanup_processes(self, timeout=PROCESS_CLEANUP_TIMEOUT):
         """安全清理所有子进程"""
