@@ -207,9 +207,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <Section title="文本显示">
                   <Toggle
                     label="自动换行"
-                    description="长行自动换行显示（关闭滚动缩放）"
-                    checked={currentSettings.wordWrap}
-                    onChange={(v) => handleChange('wordWrap', v)}
+                    description="虚拟滚动暂不支持可变行高，当前不可用"
+                    checked={false}
+                    disabled
+                    onChange={() => undefined}
                   />
                   <Toggle
                     label="显示空白字符"
@@ -340,14 +341,18 @@ const Toggle: React.FC<{
   label: string;
   description?: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (v: boolean) => void;
-}> = ({ label, description, checked, onChange }) => (
-  <label className="flex items-start gap-3 cursor-pointer">
+}> = ({ label, description, checked, disabled = false, onChange }) => (
+  <label
+    className={`flex items-start gap-3 ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+  >
     <input
       type="checkbox"
       checked={checked}
+      disabled={disabled}
       onChange={(e) => onChange(e.target.checked)}
-      className="mt-1 w-4 h-4 rounded accent-blue-500"
+      className="mt-1 w-4 h-4 rounded accent-blue-500 disabled:cursor-not-allowed"
     />
     <div>
       <div className="text-sm text-theme-primary">{label}</div>

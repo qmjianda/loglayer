@@ -10,7 +10,8 @@
  * @returns 基础名称
  */
 export function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path;
+  const normalized = path.replace(/[/\\]+$/, '');
+  return normalized.split(/[/\\]/).pop() || path;
 }
 
 /**

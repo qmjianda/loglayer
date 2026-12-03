@@ -1,13 +1,13 @@
 /**
  * SearchResultsPanel - 搜索结果列表
  *
- * 按 rank 区间分批拉取匹配物理行号 + 行内容预览，使用 Virtuoso 虚拟化，
- * 滚动到底部时按需加载下一页。
+ * 按 rank 分批请求匹配行（visual index + 预览内容 + 隐藏标记），
+ * 使用 Virtuoso 虚拟化，滚动到底部时按需加载下一页。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
 import { RotateCw } from 'lucide-react';
-import { getSearchMatchesRange, readProcessedLines, physicalToVisualIndex } from '../bridge_client';
+import { getSearchResultsPage } from '../bridge_client';
 import { SkeletonRows } from './common/SkeletonRows';
 import { HighlightedText } from './common/HighlightedText';
 import type { SearchConfig } from '../types';
@@ -24,6 +24,8 @@ interface SearchResultsPanelProps {
 interface ResultRow {
   rank: number;
   line: string;
+  visualIndex: number;
+  hidden: boolean;
 }
 
 const PAGE_SIZE = 50;
@@ -72,32 +74,19 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     const seq = seqRef.current;
 
     try {
-      const physicalLines = await getSearchMatchesRange(fileId, offset, PAGE_SIZE);
+      const page = await getSearchResultsPage(fileId, offset, PAGE_SIZE);
       if (seq !== seqRef.current) return;
-      if (physicalLines.length === 0) {
-        loadedCountRef.current = matchCount;
-        setLoadedCount(matchCount);
+      if (page.length === 0) {
+        setError('加载搜索结果失败');
         return;
       }
 
-      const visualIndexes = await Promise.all(
-        physicalLines.map((physical) => physicalToVisualIndex(fileId, physical)),
-      );
-      if (seq !== seqRef.current) return;
-
-      const minV = Math.min(...visualIndexes);
-      const maxV = Math.max(...visualIndexes);
-      const lines = await readProcessedLines(fileId, minV, maxV - minV + 1);
-      if (seq !== seqRef.current) return;
-
-      const rows: ResultRow[] = visualIndexes.map((v, i) => {
-        const raw = lines[v - minV];
-        const content =
-          raw && typeof raw !== 'string'
-            ? ((raw as { content?: string }).content ?? '')
-            : ((raw as string | undefined) ?? '');
-        return { rank: offset + i, line: content };
-      });
+      const rows: ResultRow[] = page.map((row) => ({
+        rank: row.rank,
+        line: row.content,
+        visualIndex: row.visualIndex,
+        hidden: row.hidden,
+      }));
 
       setResults((prev) => {
         const next = [...prev];
@@ -106,7 +95,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
         });
         return next;
       });
-      loadedCountRef.current = offset + physicalLines.length;
+      loadedCountRef.current = offset + page.length;
       setLoadedCount(loadedCountRef.current);
     } catch (e) {
       if (seq === seqRef.current) {
@@ -200,11 +189,20 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
             itemContent={(_index, row) => (
               <button
                 key={row.rank}
-                onClick={() => onJumpToLine(row.rank)}
-                className={`w-full text-left px-3 py-1 border-b border-theme-subtle hover:bg-theme-hover transition-colors cursor-pointer ${
-                  row.rank === currentRank ? 'bg-blue-500/10' : ''
-                }`}
-                title={`跳转到第 ${row.rank + 1} 个匹配`}
+                onClick={() => {
+                  if (!row.hidden) onJumpToLine(row.rank);
+                }}
+                disabled={row.hidden}
+                className={`w-full text-left px-3 py-1 border-b border-theme-subtle transition-colors ${
+                  row.hidden
+                    ? 'opacity-60 cursor-not-allowed'
+                    : 'hover:bg-theme-hover cursor-pointer'
+                } ${row.rank === currentRank ? 'bg-blue-500/10' : ''}`}
+                title={
+                  row.hidden
+                    ? `该匹配被当前过滤层隐藏\n${row.line}`
+                    : `跳转到第 ${row.rank + 1} 个匹配\n${row.line}`
+                }
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="text-[9px] text-theme-muted font-mono shrink-0">
@@ -213,6 +211,9 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                   <span className="text-[10px] text-theme-secondary truncate font-mono">
                     <ResultLine line={row.line || ' '} query={query} config={config} />
                   </span>
+                  {row.hidden && (
+                    <span className="text-[8px] text-theme-muted shrink-0">已隐藏</span>
+                  )}
                 </div>
               </button>
             )}

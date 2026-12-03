@@ -43,4 +43,11 @@ describe('SettingsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     expect(await screen.findByText('设置已保存')).toBeTruthy();
   });
+  it('自动换行在可变行高前禁用', () => {
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '查看器' }));
+    const checkbox = screen.getByRole('checkbox', { name: /自动换行/ }) as HTMLInputElement;
+    expect(checkbox.disabled).toBe(true);
+    expect(screen.getByText('虚拟滚动暂不支持可变行高，当前不可用')).toBeTruthy();
+  });
 });

@@ -92,7 +92,9 @@ def get_log_files_recursive(folder_path):
     """Utility to find log files in a directory recursively."""
     log_files = []
     try:
-        for root, _, files in os.walk(folder_path):
+        for root, dirs, files in os.walk(folder_path):
+            # 内部工作区配置/缓存不是用户日志，递归与列表都不展示。
+            dirs[:] = [d for d in dirs if d != ".loglayer"]
             for file in files:
                 if (
                     file.lower().endswith((".log", ".txt", ".json", ".csv", ".md"))
@@ -118,6 +120,8 @@ def get_directory_contents(folder_path):
         path = Path(folder_path)
         for entry in path.iterdir():
             try:
+                if entry.name == ".loglayer":
+                    continue
                 is_dir = entry.is_dir()
                 items.append(
                     {

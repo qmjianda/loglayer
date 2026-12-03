@@ -75,4 +75,14 @@ describe('WorkspaceSearchPanel', () => {
     expect(await screen.findByText('搜索失败')).toBeTruthy();
     expect(screen.getByText('重试')).toBeTruthy();
   });
+  it('加载中重复 Enter 不发起并发请求', async () => {
+    vi.mocked(searchWorkspace).mockClear();
+    vi.mocked(searchWorkspace).mockReturnValue(new Promise(() => {}));
+    render(<WorkspaceSearchPanel workspaceRoot={root} onOpenResult={vi.fn()} />);
+    const input = screen.getByLabelText('搜索工作区日志');
+    fireEvent.change(input, { target: { value: 'ERROR' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(searchWorkspace).toHaveBeenCalledTimes(1));
+  });
 });

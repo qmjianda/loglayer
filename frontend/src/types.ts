@@ -167,6 +167,7 @@ export interface FileBridgeAPI {
   get_search_match_index(fileId: string, rank: number): Promise<number>;
   get_nearest_search_rank(fileId: string, currentIndex: number, direction: string): Promise<number>;
   get_search_matches_range(fileId: string, startRank: number, count: number): Promise<string>;
+  get_search_results_page(fileId: string, startRank: number, count: number): Promise<string>;
 
   // Registry operations
   get_layer_registry(): Promise<string>;

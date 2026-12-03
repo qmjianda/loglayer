@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchHistory, SearchHistoryItem } from '../hooks/useSearchHistory';
-import { isSQLLikeQuery, parseSQLQuery } from '../utils/sqlParser';
 
 interface SearchPanelProps {
   onSearch: (query: string) => void;
@@ -11,7 +10,7 @@ interface SearchPanelProps {
   matchCount?: number;
   currentIndex?: number;
   onNavigate?: (direction: 'next' | 'prev') => void;
-  /** 外部当前搜索词（find widget 同步过来）；挂载时用其初始化输入框，避免首帧清空 */
+  /** 外部当前搜索词（切换 tab / find widget）；变化时同步到输入框且不回写 */
   externalQuery?: string;
 }
 
@@ -27,43 +26,39 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   const [inputValue, setInputValue] = useState(externalQuery);
   const [isRegexValid, setIsRegexValid] = useState(true);
   const [showHistory, setShowHistory] = useState(false);
-  const [sqlError, setSqlError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
   const isFirstRenderRef = useRef(true);
+  const externalSyncRef = useRef(false);
+  const inputValueRef = useRef(inputValue);
+  inputValueRef.current = inputValue;
+  const onSearchRef = useRef(onSearch);
+  onSearchRef.current = onSearch;
 
   const { searchHistory, addToHistory, removeFromHistory, clearHistory } = useSearchHistory();
 
-  // 搜索触发：统一防抖已在 useSearch（250ms）单层处理，此处直接透传，无第二层防抖
+  // 外部查询（切换 tab / find widget）同步到输入框，但不回写 onSearch，
+  // 否则会用旧面板的词覆盖新面板的查询并重置其导航位置。
+  useEffect(() => {
+    if (inputValueRef.current === externalQuery) return;
+    externalSyncRef.current = true;
+    setInputValue(externalQuery);
+  }, [externalQuery]);
+
+  // 搜索触发：统一防抖已在 useSearch（250ms）单层处理，此处直接透传，无第二层防抖。
+  // 仅响应输入变化，不因 onSearch 身份变化重复提交。
   useEffect(() => {
     // 首帧：inputValue 来自 externalQuery，不触发 onSearch('')，避免覆盖 find widget 的搜索
     if (isFirstRenderRef.current) {
       isFirstRenderRef.current = false;
       return;
     }
-
-    if (!inputValue) {
-      onSearch('');
-      setSqlError(null);
+    if (externalSyncRef.current) {
+      externalSyncRef.current = false;
       return;
     }
-
-    // Check if it's a SQL-like query
-    if (isSQLLikeQuery(inputValue)) {
-      const result = parseSQLQuery(inputValue);
-      if (result.error) {
-        setSqlError(result.error);
-        onSearch('');
-        return;
-      }
-      setSqlError(null);
-      onSearch(result.regex);
-    } else {
-      // Regular search
-      setSqlError(null);
-      onSearch(inputValue);
-    }
-  }, [inputValue, onSearch]);
+    onSearchRef.current(inputValue);
+  }, [inputValue]);
 
   // 正则合法性校验
   useEffect(() => {
@@ -174,7 +169,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
         {matchCount > 0 && (
           <div className="flex items-center space-x-1">
             <span className="text-[10px] text-theme-muted font-mono">
-              {matchCount > 0 ? `${currentIndex + 1} / ${matchCount}` : '无结果'}
+              {matchCount > 0 ? `${currentIndex} / ${matchCount}` : '无结果'}
             </span>
             <div className="flex ml-2 border-l border-theme-subtle pl-2">
               <button
@@ -359,77 +354,79 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
         {!isRegexValid && (
           <div className="absolute -bottom-4 left-0 text-[9px] text-red-400">无效的正则表达式</div>
         )}
-        {sqlError && (
-          <div className="absolute -bottom-4 left-0 text-[9px] text-red-400">
-            SQL 语法错误: {sqlError}
-          </div>
-        )}
       </div>
 
-      <div className="flex-1 overflow-y-auto custom-scrollbar">
-        <div className="text-[10px] opacity-40 uppercase font-bold mb-3 tracking-tighter">
-          搜索技巧
-        </div>
-        <div className="space-y-4">
-          <div className="group">
-            <div className="flex items-center text-[11px] text-blue-400 font-bold mb-1">
-              <svg className="w-3 h-3 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path d="M13 10V3L4 14h7v7l9-11h-7z" strokeWidth="2" />
-              </svg>
-              快捷键支持
-            </div>
-            <div className="text-[10px] text-theme-muted leading-relaxed px-4.5 space-y-1">
-              <p>
-                按{' '}
-                <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
-                  Enter
-                </kbd>{' '}
-                跳转到下一个。使用{' '}
-                <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
-                  Shift+Enter
-                </kbd>{' '}
-                跳转到上一个。
-              </p>
-              <p>
-                使用{' '}
-                <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
-                  Alt + C/W/R
-                </kbd>{' '}
-                快速切换搜索选项。
-              </p>
-            </div>
+      {matchCount === 0 && (
+        <div className="flex-1 overflow-y-auto custom-scrollbar">
+          <div className="text-[10px] opacity-40 uppercase font-bold mb-3 tracking-tighter">
+            搜索技巧
           </div>
+          <div className="space-y-4">
+            <div className="group">
+              <div className="flex items-center text-[11px] text-blue-400 font-bold mb-1">
+                <svg
+                  className="w-3 h-3 mr-1.5"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path d="M13 10V3L4 14h7v7l9-11h-7z" strokeWidth="2" />
+                </svg>
+                快捷键支持
+              </div>
+              <div className="text-[10px] text-theme-muted leading-relaxed px-4.5 space-y-1">
+                <p>
+                  按{' '}
+                  <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
+                    Enter
+                  </kbd>{' '}
+                  跳转到下一个。使用{' '}
+                  <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
+                    Shift+Enter
+                  </kbd>{' '}
+                  跳转到上一个。
+                </p>
+                <p>
+                  使用{' '}
+                  <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
+                    Alt + C/W/R
+                  </kbd>{' '}
+                  快速切换搜索选项。
+                </p>
+              </div>
+            </div>
 
-          <div className="group">
-            <div className="flex items-center text-[11px] text-yellow-500 font-bold mb-1">
-              <svg className="w-3 h-3 mr-1.5" fill="currentColor" viewBox="0 0 24 24">
-                <path d="M12 2L2 7l10 5 10-5-10-5z" />
-              </svg>
-              全局高亮
+            <div className="group">
+              <div className="flex items-center text-[11px] text-yellow-500 font-bold mb-1">
+                <svg className="w-3 h-3 mr-1.5" fill="currentColor" viewBox="0 0 24 24">
+                  <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                </svg>
+                全局高亮
+              </div>
+              <p className="text-[10px] text-theme-muted leading-relaxed px-4.5">
+                匹配项将在所有日志中以黄色突出显示，包括过滤后的视图。非持久性。
+              </p>
             </div>
-            <p className="text-[10px] text-theme-muted leading-relaxed px-4.5">
-              匹配项将在所有日志中以黄色突出显示，包括过滤后的视图。非持久性。
-            </p>
-          </div>
 
-          <div className="p-3 bg-blue-500/5 border border-blue-500/10 rounded-lg">
-            <p className="text-[10px] text-blue-400 italic flex items-start">
-              <svg
-                className="w-3 h-3 mr-1.5 mt-0.5 shrink-0"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeWidth="2.5"
-                  d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                />
-              </svg>
-              从图层面板使用"高亮图层"可创建永久的多颜色规则。
-            </p>
+            <div className="p-3 bg-blue-500/5 border border-blue-500/10 rounded-lg">
+              <p className="text-[10px] text-blue-400 italic flex items-start">
+                <svg
+                  className="w-3 h-3 mr-1.5 mt-0.5 shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeWidth="2.5"
+                    d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+                从图层面板使用"高亮图层"可创建永久的多颜色规则。
+              </p>
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

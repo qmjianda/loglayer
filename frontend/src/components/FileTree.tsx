@@ -178,7 +178,11 @@ const TreeNode: React.FC<any> = ({
           className={`flex items-center hover:bg-theme-hover group transition-colors relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset ${
             isActive ? 'bg-theme-active text-theme-primary' : 'text-theme-primary'
           }`}
-          style={{ paddingLeft: `${level * 12 + 12}px` }}
+          style={{
+            paddingLeft: `${level * 12 + 12}px`,
+            contentVisibility: 'auto',
+            containIntrinsicSize: 'auto 24px',
+          }}
           onClick={toggle}
           onKeyDown={(e) => {
             if ((e.target as HTMLElement).closest('button')) return;

@@ -206,7 +206,9 @@ class LogExporter:
                 else session.size
             )
             
-            content = session.mmap[start_off:end_off].decode('utf-8', errors='replace').strip()
+            content = session.read_bytes(start_off, end_off, end_off - start_off).decode(
+                'utf-8', errors='replace'
+            ).strip()
             
             return {
                 'index': physical_idx,

@@ -233,6 +233,11 @@ def get_search_matches_range(file_id: str, start_rank: int, count: int):
     return json.loads(bridge.get_search_matches_range(file_id, start_rank, count))
 
 
+@app.get("/api/get_search_results_page")
+def get_search_results_page(file_id: str, start_rank: int, count: int):
+    return json.loads(bridge.get_search_results_page(file_id, start_rank, count))
+
+
 @app.get("/api/get_layer_registry")
 def get_layer_registry():
     return bridge._registry.get_all_types()

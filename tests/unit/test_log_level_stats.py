@@ -114,15 +114,15 @@ def test_sum_equals_lines_with_level(stats_bridge, tmp_path):
 
 
 def _spy_rg(monkeypatch):
-    """包装 subprocess.run，统计真实 rg 调用次数。"""
+    """包装 subprocess.Popen，统计真实 rg 调用次数（流式扫描）。"""
     calls = []
-    real_run = subprocess.run
+    real_popen = subprocess.Popen
 
-    def fake_run(*args, **kwargs):
+    def fake_popen(*args, **kwargs):
         calls.append(args)
-        return real_run(*args, **kwargs)
+        return real_popen(*args, **kwargs)
 
-    monkeypatch.setattr(file_bridge_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(file_bridge_module.subprocess, "Popen", fake_popen)
     return calls
 
 

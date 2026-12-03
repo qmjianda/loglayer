@@ -207,6 +207,7 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
           showVirtualLineNumbers={data.settings.showVirtualLineNumbers}
           watchStatus={data.watchStatuses[fileId]}
           watching={!!data.watchedFiles[fileId]}
+          isActive={isPanelActive}
         />
 
         {/* 每面板独立 find widget：读本面板 tab 状态，定位面板右上角 */}
@@ -407,16 +408,23 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
           });
       }
 
-      // 激活面板变化 → 通知外部更新 activeFileId，并同步 per-tab 搜索激活面板
-      api.onDidActivePanelChange((e) => {
+      const syncActivePanel = (panel: typeof api.activePanel) => {
         const file = resolveFile(
           propsRef.current.files,
-          e.panel?.params as LogViewerPanelParams | undefined,
+          panel?.params as LogViewerPanelParams | undefined,
         );
         propsRef.current.onFileActivated(file?.id ?? null);
+        useSearchStore.getState().setActivePanel(panel?.id ?? null);
+      };
 
-        // 防御：布局恢复/切组可能短暂无活动面板
-        useSearchStore.getState().setActivePanel(e.panel?.id ?? null);
+      // 激活面板变化 → 通知外部更新 activeFileId，并同步 per-tab 搜索激活面板
+      api.onDidActivePanelChange((e) => syncActivePanel(e.panel));
+
+      // 切换 group 时若其 active tab 未变化，onDidActivePanelChange 可能不触发；
+      // 监听 group 激活事件，确保分屏焦点切换后搜索/检查器跟随当前面板。
+      api.onDidActiveGroupChange(() => {
+        const panel = api.activePanel;
+        if (panel) syncActivePanel(panel);
       });
 
       // 面板关闭 → 若无其他面板引用同一文件，则释放会话

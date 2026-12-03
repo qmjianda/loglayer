@@ -31,6 +31,7 @@ import {
   getLinesByIndices,
   setCacheConfig,
   removeWorkspaceFile,
+  physicalToVisualIndex,
 } from './bridge_client';
 import { basename, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
@@ -449,7 +450,10 @@ const AppContent: React.FC = () => {
         const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
         if (info.path && normalize(info.path) === normalize(pendingJump.path)) {
           pendingJumpRef.current = null;
-          setTimeout(() => handleJumpToLine(pendingJump.line - 1, info.lineCount), 0);
+          setTimeout(async () => {
+            const visual = await physicalToVisualIndex(fileId, pendingJump.line - 1);
+            handleJumpToLine(visual >= 0 ? visual : pendingJump.line - 1, info.lineCount);
+          }, 0);
         }
       }
       // 文件加载完成后会话已建立：补拉级别统计（首次 fetch 可能早于 session 就绪）
@@ -549,8 +553,7 @@ const AppContent: React.FC = () => {
 
     // 处理从 CLI 启动时传入的文件夹路径
     onWorkspaceOpened: (path) => {
-      const folderName = path.split(/[/\\]/).pop() || path;
-      setWorkspaceRoot({ path, name: folderName });
+      setWorkspaceRoot({ path, name: basename(path) });
     },
   });
 
@@ -619,6 +622,12 @@ const AppContent: React.FC = () => {
     openRemotePicker,
     handleOpenFileByPath,
   });
+
+  // 切换文件时清除上一文件的行号指示，避免空文件状态栏显示旧行号。
+  useEffect(() => {
+    setHighlightedIndex(null);
+    setScrollToIndex(null);
+  }, [activeFileId, setHighlightedIndex, setScrollToIndex]);
 
   useEffect(() => {
     setClosedPanels([]);
@@ -759,7 +768,9 @@ const AppContent: React.FC = () => {
       if (existing) {
         handleFileActivateWithLoad(existing.id);
         if (existing.lineCount > 0) {
-          handleJumpToLine(line - 1, existing.lineCount);
+          void physicalToVisualIndex(existing.id, line - 1).then((visual) => {
+            handleJumpToLine(visual >= 0 ? visual : line - 1, existing.lineCount);
+          });
         } else {
           pendingJumpRef.current = { path, line };
         }

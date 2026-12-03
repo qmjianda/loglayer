@@ -1,0 +1,122 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { SearchPanel } from './SearchPanel';
+
+afterEach(cleanup);
+
+const config = { regex: false, caseSensitive: false, wholeWord: false };
+const noopSetConfig = () => {};
+
+describe('SearchPanel 查询语义', () => {
+  it('字面查询包含等号时不改写', () => {
+    const onSearch = vi.fn();
+    render(<SearchPanel onSearch={onSearch} config={config} setConfig={noopSetConfig} />);
+    fireEvent.change(screen.getByPlaceholderText('搜索日志...'), {
+      target: { value: 'status = 500' },
+    });
+    expect(onSearch).toHaveBeenLastCalledWith('status = 500');
+  });
+
+  it('字面查询包含 AND 时不改写成正则', () => {
+    const onSearch = vi.fn();
+    render(<SearchPanel onSearch={onSearch} config={config} setConfig={noopSetConfig} />);
+    fireEvent.change(screen.getByPlaceholderText('搜索日志...'), {
+      target: { value: 'A AND B' },
+    });
+    expect(onSearch).toHaveBeenLastCalledWith('A AND B');
+  });
+
+  it('外部查询变化时同步输入且不回写旧词', () => {
+    const onSearch = vi.fn();
+    const { rerender } = render(
+      <SearchPanel
+        onSearch={onSearch}
+        config={config}
+        setConfig={noopSetConfig}
+        externalQuery="ERROR"
+      />,
+    );
+    onSearch.mockClear();
+
+    rerender(
+      <SearchPanel
+        onSearch={onSearch}
+        config={config}
+        setConfig={noopSetConfig}
+        externalQuery="WARN"
+      />,
+    );
+
+    const input = screen.getByPlaceholderText('搜索日志...') as HTMLInputElement;
+    expect(input.value).toBe('WARN');
+    expect(onSearch).not.toHaveBeenCalledWith('ERROR');
+    expect(onSearch).not.toHaveBeenCalledWith('');
+  });
+
+  it('计数使用 1 基当前序号，不重复加一', () => {
+    render(
+      <SearchPanel
+        onSearch={vi.fn()}
+        config={config}
+        setConfig={noopSetConfig}
+        matchCount={75}
+        currentIndex={10}
+      />,
+    );
+    expect(screen.getByText('10 / 75')).toBeTruthy();
+    expect(screen.queryByText('11 / 75')).toBeNull();
+  });
+
+  it('无当前匹配时显示 0/N', () => {
+    render(
+      <SearchPanel
+        onSearch={vi.fn()}
+        config={config}
+        setConfig={noopSetConfig}
+        matchCount={75}
+        currentIndex={0}
+      />,
+    );
+    expect(screen.getByText('0 / 75')).toBeTruthy();
+  });
+  it('onSearch 身份变化不回写当前词', () => {
+    const first = vi.fn();
+    const { rerender } = render(
+      <SearchPanel
+        onSearch={first}
+        config={config}
+        setConfig={noopSetConfig}
+        externalQuery="ERROR"
+      />,
+    );
+    first.mockClear();
+    const second = vi.fn();
+    rerender(
+      <SearchPanel
+        onSearch={second}
+        config={config}
+        setConfig={noopSetConfig}
+        externalQuery="ERROR"
+      />,
+    );
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+  });
+  it('有匹配时隐藏搜索技巧，清空后恢复', () => {
+    const { rerender } = render(
+      <SearchPanel
+        onSearch={vi.fn()}
+        config={config}
+        setConfig={noopSetConfig}
+        matchCount={3}
+        currentIndex={1}
+      />,
+    );
+    expect(screen.queryByText('搜索技巧')).toBeNull();
+
+    rerender(
+      <SearchPanel onSearch={vi.fn()} config={config} setConfig={noopSetConfig} matchCount={0} />,
+    );
+    expect(screen.getByText('搜索技巧')).toBeTruthy();
+  });
+});

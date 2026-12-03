@@ -1,7 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SearchResultsPanel } from './SearchResultsPanel';
-import { getSearchMatchesRange, physicalToVisualIndex, readProcessedLines } from '../bridge_client';
+import { getSearchResultsPage } from '../bridge_client';
 
 vi.mock('react-virtuoso', () => ({
   Virtuoso: ({ data, itemContent }: any) => (
@@ -14,23 +14,22 @@ vi.mock('react-virtuoso', () => ({
 }));
 
 vi.mock('../bridge_client', () => ({
-  getSearchMatchesRange: vi.fn(),
-  physicalToVisualIndex: vi.fn(),
-  readProcessedLines: vi.fn(),
+  getSearchResultsPage: vi.fn(),
 }));
 
-const physical = Array.from({ length: 50 }, (_, i) => i + 1);
+const pageRows = Array.from({ length: 50 }, (_, i) => ({
+  rank: i,
+  visualIndex: i,
+  content: `match ${i}`,
+  hidden: false,
+}));
 
 describe('SearchResultsPanel 分页', () => {
   beforeEach(() => {
-    vi.mocked(getSearchMatchesRange).mockReset().mockResolvedValue(physical);
-    vi.mocked(physicalToVisualIndex)
-      .mockReset()
-      .mockImplementation(async (_fileId, index) => index);
-    vi.mocked(readProcessedLines)
-      .mockReset()
-      .mockResolvedValue(physical.map((_, i) => ({ content: `match ${i}` })) as any);
+    vi.mocked(getSearchResultsPage).mockReset().mockResolvedValue(pageRows);
   });
+
+  afterEach(cleanup);
 
   it('初始只请求第一页，不自动拉取全部分页', async () => {
     render(
@@ -44,12 +43,12 @@ describe('SearchResultsPanel 分页', () => {
       />,
     );
 
-    await waitFor(() => expect(getSearchMatchesRange).toHaveBeenCalledTimes(1));
-    expect(getSearchMatchesRange).toHaveBeenCalledWith('f1', 0, 50);
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
+    expect(getSearchResultsPage).toHaveBeenCalledWith('f1', 0, 50);
     expect(screen.getByText('50 / 500')).toBeTruthy();
   });
 
-  it('点击结果跳转到对应 rank', async () => {
+  it('点击结果跳转到对应 visual index', async () => {
     const onJump = vi.fn();
     render(
       <SearchResultsPanel
@@ -62,8 +61,58 @@ describe('SearchResultsPanel 分页', () => {
       />,
     );
 
-    await waitFor(() => expect(getSearchMatchesRange).toHaveBeenCalled());
-    fireEvent.click(screen.getByTitle('跳转到第 1 个匹配'));
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalled());
+    fireEvent.click(screen.getByTitle(/^跳转到第 1 个匹配/));
     expect(onJump).toHaveBeenCalledWith(0);
+  });
+
+  it('批量页只调用一次，隐藏结果不可跳转', async () => {
+    vi.mocked(getSearchResultsPage).mockResolvedValue([
+      { rank: 0, visualIndex: 3, content: 'visible MATCH', hidden: false },
+      { rank: 1, visualIndex: -1, content: 'hidden MATCH', hidden: true },
+    ]);
+    const onJump = vi.fn();
+    render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="MATCH"
+        matchCount={2}
+        currentRank={-1}
+        onJumpToLine={onJump}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
+    expect(getSearchResultsPage).toHaveBeenCalledWith('f1', 0, 50);
+
+    fireEvent.click(screen.getByTitle(/^跳转到第 1 个匹配/));
+    expect(onJump).toHaveBeenCalledWith(0);
+
+    const hidden = screen.getByTitle(/^该匹配被当前过滤层隐藏/) as HTMLButtonElement;
+    expect(hidden.disabled).toBe(true);
+    fireEvent.click(hidden);
+    expect(onJump).toHaveBeenCalledTimes(1);
+  });
+  it('结果 tooltip 包含完整内容，隐藏结果标注原因', async () => {
+    vi.mocked(getSearchResultsPage).mockResolvedValue([
+      { rank: 0, visualIndex: 0, content: 'a very long match content', hidden: false },
+      { rank: 1, visualIndex: -1, content: 'hidden match content', hidden: true },
+    ]);
+    render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={2}
+        currentRank={-1}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
+    expect(screen.getByTitle(/^跳转到第 1 个匹配/).getAttribute('title')).toContain(
+      'a very long match content',
+    );
+    expect(screen.getByTitle(/^该匹配被当前过滤层隐藏/).getAttribute('title')).toContain(
+      'hidden match content',
+    );
   });
 });

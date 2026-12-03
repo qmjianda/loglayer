@@ -300,7 +300,11 @@ export const useCommands = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
+      const isInputTarget =
+        target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+      // 命令面板是全局导航入口，输入框聚焦时也允许打开；
+      // 其它快捷键（包括单键 ?）仍让位给文本输入。
+      if (isInputTarget && !matchesShortcut(e, 'F1') && !matchesShortcut(e, 'Mod+Shift+P')) {
         return;
       }
 

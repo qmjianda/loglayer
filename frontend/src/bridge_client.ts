@@ -275,6 +275,14 @@ class WebBridge implements FileBridgeAPI {
     });
     return JSON.stringify(res);
   }
+  async get_search_results_page(fileId: string, start: number, count: number) {
+    const res = await this.get('get_search_results_page', {
+      file_id: fileId,
+      start_rank: start,
+      count: count,
+    });
+    return JSON.stringify(res);
+  }
   async get_layer_registry() {
     return JSON.stringify(await this.get('get_layer_registry'));
   }
@@ -528,6 +536,7 @@ export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
   wholeWord?: boolean;
   maxResults?: number;
+  signal?: AbortSignal;
 }
 
 export async function searchWorkspace(
@@ -547,10 +556,14 @@ export async function searchWorkspace(
         whole_word: options.wholeWord ?? false,
         max_results: options.maxResults ?? 1000,
       }),
+      signal: options.signal,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return (await response.json()) as WorkspaceSearchResult;
   } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') {
+      return { files: [], total: 0, truncated: false, error: '' };
+    }
     return { files: [], total: 0, truncated: false, error: `工作区搜索失败: ${e}` };
   }
 }
@@ -596,6 +609,28 @@ export async function getSearchMatchesRange(
     const json = await fileBridge.get_search_matches_range(fileId, startRank, count);
     return JSON.parse(json);
   } catch (e) {
+    return [];
+  }
+}
+
+export interface SearchResultPageRow {
+  rank: number;
+  visualIndex: number;
+  content: string;
+  hidden: boolean;
+}
+
+export async function getSearchResultsPage(
+  fileId: string,
+  startRank: number,
+  count: number,
+): Promise<SearchResultPageRow[]> {
+  if (!fileBridge) return [];
+  try {
+    const json = await fileBridge.get_search_results_page(fileId, startRank, count);
+    return JSON.parse(json);
+  } catch (e) {
+    console.error('[Bridge] getSearchResultsPage error:', e);
     return [];
   }
 }

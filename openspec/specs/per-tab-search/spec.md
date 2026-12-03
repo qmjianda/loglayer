@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change logviewer-architecture-revamp. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: 面板级独立搜索状态
 系统 SHALL 以面板（Tab）为单位维护独立搜索状态，包括搜索词、搜索配置（大小写/整词/正则/模式）、当前匹配位置（rank）；切换面板时各自状态互不干扰，切换后自动恢复该面板上次的搜索词与导航位置。搜索高亮、匹配计数、当前匹配导航与匹配行样式 SHALL 按**本面板**的完整搜索配置（含大小写、整词、正则）计算，前后端语义一致，不使用激活面板的搜索状态。
 
@@ -91,3 +93,22 @@ TBD - created by archiving change logviewer-architecture-revamp. Update Purpose 
 - **THEN** 日志视图滚动使匹配行定位到视口正中
 - **AND** 当前行以高亮标记，匹配文本可见
 
+### Requirement: 侧边栏搜索输入跟随活动面板
+
+系统 SHALL 让侧边栏搜索输入随激活面板的搜索词同步；切换面板不得用旧输入覆盖目标面板的查询或重置其导航位置。
+
+#### Scenario: 切换 tab 不串写查询
+
+- **WHEN** 面板 A 搜索 `ERROR`，切到搜索 `WARN` 的面板 B
+- **THEN** 侧边栏输入显示 `WARN`
+- **AND** 面板 A 仍保存 `ERROR`，面板 B 仍保存 `WARN`
+
+#### Scenario: 切回恢复
+
+- **WHEN** 从面板 B 切回面板 A
+- **THEN** 输入显示 `ERROR`，当前匹配位置保持
+
+#### Scenario: 外部搜索同步
+
+- **WHEN** 通过 find widget 或命令改变某面板搜索词
+- **THEN** 侧边栏输入同步显示该词

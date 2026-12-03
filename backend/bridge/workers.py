@@ -122,6 +122,7 @@ class PipelineWorker(CustomThread):
         precomputed_visible=None,
         precomputed_matches=None,
         bounded_input=None,
+        line_base: int = 0,
     ):
         super().__init__()
         self.finished = Signal(object, object)
@@ -137,6 +138,7 @@ class PipelineWorker(CustomThread):
         self._is_running = True
         self._processes = []
         self.bounded_input = bounded_input
+        self.line_base = line_base
         # 管线阶段计时（可观测，3.4）：filter_ms/search_ms 由 run() 填充
         self.timing = {"filter_ms": 0.0, "search_ms": 0.0, "total_ms": 0.0}
 
@@ -165,6 +167,7 @@ class PipelineWorker(CustomThread):
                     self.search,
                     is_cancelled=self.is_cancelled,
                     bounded_input=self.bounded_input,
+                    line_base=self.line_base,
                 )
             self.timing["search_ms"] = round((time.perf_counter() - t_search0) * 1000, 1)
 
@@ -248,7 +251,7 @@ class PipelineWorker(CustomThread):
                     if len(parts) < 2:
                         continue
                     try:
-                        physical_idx = int(parts[0]) - 1
+                        physical_idx = int(parts[0]) - 1 + self.line_base
                         content = parts[1]
                     except ValueError:
                         continue

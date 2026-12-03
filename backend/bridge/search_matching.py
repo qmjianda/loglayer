@@ -41,6 +41,7 @@ def compute_search_matches(
     search_config: Optional[dict],
     is_cancelled=None,
     bounded_input=None,
+    line_base: int = 0,
 ) -> "array.array":
     """独立计算搜索匹配的物理行号，与过滤管线完全解耦。
 
@@ -62,15 +63,14 @@ def compute_search_matches(
         "--color",
         "never",
     ]
-    if search_config.get("regex"):
-        cmd.append("-e")
-    else:
-        cmd.append("-F")
+    # 先追加所有开关，再追加 pattern：-e/--regexp 的下一项就是 pattern，
+    # 若中间插入 -i/-w，rg 会把选项当作 pattern，导致搜索静默失效。
+    pattern_flag = "-e" if search_config.get("regex") else "-F"
     if not search_config.get("caseSensitive"):
         cmd.append("-i")
     if search_config.get("wholeWord"):
         cmd.append("-w")
-    cmd.append(search_config["query"])
+    cmd.extend([pattern_flag, search_config["query"]])
     cmd.append("-" if bounded_input is not None else file_path)
 
     matching_physicals = array.array("I")
@@ -93,7 +93,7 @@ def compute_search_matches(
                 if parts[0].isdigit():
                     # rg --line-number 输出天然按行号升序且每行至多一次，
                     # 直接 append 到 array('I')（4B/元素），避免 set() 的高内存开销
-                    matching_physicals.append(int(parts[0]) - 1)
+                    matching_physicals.append(int(parts[0]) - 1 + line_base)
         if is_cancelled and is_cancelled():
             try:
                 sp.terminate()
@@ -102,12 +102,23 @@ def compute_search_matches(
         sp.wait(timeout=5)
         if bounded_input is not None:
             bounded_input.finish()
-            if sp.returncode not in (0, 1):
-                raise OSError(f"Search failed (ripgrep exit {sp.returncode})")
-    except Exception as e:
-        if bounded_input is not None:
-            raise
-        print(f"[Search] compute_search_matches error: {e}")
+        returncode = getattr(sp, "returncode", 0)
+        if is_cancelled and is_cancelled():
+            return matching_physicals
+        if returncode not in (0, 1):
+            stderr = b""
+            try:
+                if getattr(sp, "stderr", None) is not None:
+                    stderr = sp.stderr.read() or b""
+            except Exception:
+                pass
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            raise OSError(
+                f"Search failed (ripgrep exit {returncode})"
+                + (f": {detail}" if detail else "")
+            )
+    except Exception:
+        raise
     finally:
         # 取消/异常路径兜底：确保 rg 子进程被回收，不残留孤儿进程
         if sp is not None and sp.poll() is None:

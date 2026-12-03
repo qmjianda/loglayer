@@ -296,3 +296,54 @@ def test_watch_append_invalidates_reopen_cache(bridge, watched_file):
     if worker:
         worker.wait(5)
     assert len(session.line_offsets) == 2
+
+def test_append_uses_incremental_range_and_line_base(bridge, watched_file, monkeypatch):
+    client, path = watched_file
+    session = bridge._sessions["watch"]
+    assert session.use_watch_reader()
+    assert bridge.sync_layers("watch", json.dumps([{
+        "id": "only-error", "type": "FILTER", "enabled": True,
+        "config": {"query": "ERROR", "regex": False, "caseSensitive": True},
+    }]), json.dumps({"query": "timeout", "mode": "filter"}))
+    if session.watch_task:
+        session.watch_task.result(5)
+
+    calls = []
+    original = file_bridge.PipelineWorker
+
+    class SpyWorker(original):
+        def __init__(self, *args, **kwargs):
+            calls.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(file_bridge, "PipelineWorker", SpyWorker)
+    old_size = path.stat().st_size
+    with path.open("ab") as writer:
+        writer.write(b"ERROR timeout\nINFO timeout\n")
+    check(client)
+    session.watch_task.result(5)
+
+    assert calls, "追加应触发增量分析"
+    incremental = [c for c in calls if c.get("bounded_input") is not None]
+    assert incremental, "追加分析必须使用 bounded input"
+    assert incremental[-1]["bounded_input"].begin == old_size
+    assert incremental[-1]["line_base"] == 1
+    assert session.watch_status["state"] == "ready"
+    assert list(session.visible_indices) == [1]
+
+
+def test_duplicate_sync_does_not_trigger_full_analysis(bridge, watched_file):
+    client, _ = watched_file
+    session = bridge._sessions["watch"]
+    assert session.use_watch_reader()
+    layers = json.dumps([{
+        "id": "only-error", "type": "FILTER", "enabled": True,
+        "config": {"query": "ERROR", "regex": False, "caseSensitive": True},
+    }])
+    search = json.dumps({"query": "timeout", "mode": "filter"})
+    assert bridge.sync_layers("watch", layers, search)
+    if session.watch_task:
+        session.watch_task.result(5)
+    version = session.analysis_version
+    assert bridge.sync_layers("watch", layers, search)
+    assert session.analysis_version == version, "相同配置重复同步不应触发全量分析"

@@ -52,6 +52,8 @@ interface LogViewerProps {
   rawLineCount?: number;
   /** 设置项：显示虚拟行号（默认 true） */
   showVirtualLineNumbers?: boolean;
+  /** 当前面板是否为激活面板（监视浮层只在激活面板显示） */
+  isActive?: boolean;
 }
 
 // 浏览器滚动容器安全高度上限（Chrome ~33.5M px），留余量
@@ -60,6 +62,19 @@ const MAX_SCROLL_HEIGHT = 30_000_000;
 // 滚动位置持久化：key 为稳定文件标识（uri）。LogViewer 因 fileId 变化/面板重建
 // 而重挂载时，恢复此前进度，避免"每次切 tab / 加书签就跳回首行"。
 const LOGVIEWER_SCROLL_STORE = new Map<string, { scrollTop: number }>();
+const LOGVIEWER_SCROLL_STORE_LIMIT = 256;
+
+function rememberScrollPosition(key: string | undefined, scrollTop: number) {
+  if (!key) return;
+  // 长期打开大量文件时保持有界；Map 的插入顺序即 LRU 顺序。
+  LOGVIEWER_SCROLL_STORE.delete(key);
+  LOGVIEWER_SCROLL_STORE.set(key, { scrollTop });
+  while (LOGVIEWER_SCROLL_STORE.size > LOGVIEWER_SCROLL_STORE_LIMIT) {
+    const oldest = LOGVIEWER_SCROLL_STORE.keys().next().value;
+    if (oldest === undefined) break;
+    LOGVIEWER_SCROLL_STORE.delete(oldest);
+  }
+}
 
 // 渲染依赖引用稳定（React.memo 生效前提）：默认空配置用 module 级冻结常量，
 // 重渲染间引用恒定，避免「未配置图层/书签」时每次新建对象导致 LogRow 浅比较失效。
@@ -101,6 +116,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   watchStatus,
   rawLineCount,
   showVirtualLineNumbers = true,
+  isActive = true,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportHeightRef = useRef(0);
@@ -158,7 +174,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const gutterWidth = computeGutterWidth(rawCount, totalLines, virtualVisible, fontSize);
 
   const lineHeight = settings?.lineHeight ?? LINE_HEIGHT;
-  const wordWrap = settings?.wordWrap ?? false;
+  // 行高固定的虚拟滚动与多行内容不兼容；在可变行高实现前强制关闭，避免行重叠。
+  const wordWrap = false;
   const showWhitespace = settings?.showWhitespace ?? false;
   const showLineNumbers = settings?.showLineNumbers ?? true;
   const showRuler = settings?.showRuler ?? true;
@@ -331,7 +348,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         rafId = 0;
         const top = el.scrollTop;
         const left = el.scrollLeft;
-        if (scrollKey) LOGVIEWER_SCROLL_STORE.set(scrollKey, { scrollTop: top });
+        rememberScrollPosition(scrollKey, top);
         if (viewportHeightRef.current === 0) {
           const h = el.clientHeight;
           if (h > 0) setViewportHeight(h);
@@ -415,7 +432,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     return () => {
       if (scrollKey) {
         const el = containerRef.current;
-        if (el) LOGVIEWER_SCROLL_STORE.set(scrollKey, { scrollTop: el.scrollTop });
+        if (el) rememberScrollPosition(scrollKey, el.scrollTop);
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -774,11 +791,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
   // === 渲染 ===
   const isContentReady = fileId && totalLines > 0 && viewportHeight > 0;
+  const isEmptyView = !!fileId && totalLines === 0 && !isSearching;
   const showLoading = fileId && !isContentReady;
 
   return (
     <div className="flex-1 relative min-w-0 min-h-0">
-      {watching && (
+      {watching && isActive && (
         <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2 rounded-md border border-theme-default bg-theme-surface px-2 py-1 text-xs text-theme-primary shadow-md">
           <span role="status">
             {watchStatus?.state === 'unavailable'
@@ -837,7 +855,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 {SEARCHING_MESSAGE}... {totalLines.toLocaleString()} 行待处理
               </>
             ) : (
-              <>{watchStatus?.state === 'ready' ? '没有可见的日志行' : 'Loading lines...'}</>
+              <>{isEmptyView ? '没有可见的日志行' : 'Loading lines...'}</>
             )}
           </div>
         )}

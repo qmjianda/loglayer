@@ -5,8 +5,9 @@ import threading
 
 
 class BoundedInput:
-    def __init__(self, handle, end: int):
+    def __init__(self, handle, end: int, start: int = 0):
         self.handle = handle
+        self.begin = start
         self.end = end
         self.feeders = []
         self.errors = []
@@ -16,8 +17,8 @@ class BoundedInput:
 
         def feed():
             try:
-                self.handle.seek(0)
-                remaining = self.end
+                self.handle.seek(self.begin)
+                remaining = self.end - self.begin
                 while remaining:
                     chunk = self.handle.read(min(remaining, 1024 * 1024))
                     if not chunk:

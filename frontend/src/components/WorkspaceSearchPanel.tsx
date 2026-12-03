@@ -27,9 +27,19 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seqRef = useRef(0);
+  const loadingRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    loadingRef.current = false;
+    setLoading(false);
     setResult(null);
     setLastQuery('');
     setError(null);
@@ -41,7 +51,11 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
 
   const runSearch = useCallback(async () => {
     const target = query.trim();
-    if (!workspaceRoot || !target) return;
+    if (!workspaceRoot || !target || loadingRef.current) return;
+    loadingRef.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const seq = ++seqRef.current;
     setLoading(true);
     setError(null);
@@ -50,8 +64,10 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
       regex: config.regex,
       caseSensitive: config.caseSensitive,
       wholeWord: config.wholeWord,
+      signal: controller.signal,
     });
-    if (seq !== seqRef.current) return;
+    if (seq !== seqRef.current || controller.signal.aborted) return;
+    loadingRef.current = false;
     setLoading(false);
     if (response.error) {
       setError(response.error);
@@ -203,6 +219,7 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
                     type="button"
                     onClick={() => onOpenResult(file.path, match.line)}
                     className="w-full text-left px-3 py-1 hover:bg-theme-hover border-b border-theme-subtle/60 cursor-pointer"
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 32px' }}
                     data-testid="workspace-result"
                     title={`打开 ${file.name}:${match.line}`}
                   >

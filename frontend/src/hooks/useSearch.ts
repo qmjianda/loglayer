@@ -234,12 +234,15 @@ export function useSearch({
         // Use backend to find nearest match rank from current line
         nextRank = await getNearestSearchRank(activeFileId, effectiveCurrentIndex, direction);
       } else {
-        // Sequential navigation - requires matchCount to be > 0
-        if (searchMatchCount === 0) return -1;
-
+        // Sequential navigation. Even if searchMatchCount is stale/0, a
+        // new search should still ask the backend for rank 0 (first match)
+        // instead of giving up — pipelineFinished may fire before React
+        // commits the new match count.
         if (currentMatchRank === -1) {
           // If no current match, jump to first/last based on direction
-          nextRank = direction === 'next' ? 0 : searchMatchCount - 1;
+          nextRank = direction === 'next' ? 0 : Math.max(0, searchMatchCount - 1);
+        } else if (searchMatchCount <= 0) {
+          nextRank = 0;
         } else {
           if (direction === 'next') {
             nextRank = (currentMatchRank + 1) % searchMatchCount;

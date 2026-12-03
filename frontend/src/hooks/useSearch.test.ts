@@ -13,14 +13,18 @@ import { SEARCH_DEBOUNCE_MS } from './useDebouncedValue';
 
 vi.mock('../bridge_client', () => ({
   syncAll: vi.fn(),
+  getSearchMatchIndex: vi.fn(),
+  getNearestSearchRank: vi.fn(),
 }));
 
-import { syncAll } from '../bridge_client';
+import { syncAll, getSearchMatchIndex, getNearestSearchRank } from '../bridge_client';
 import { useSearchStore } from '../store/searchStore';
 import { LayerType } from '../types';
 import type { LogLayer } from '../types';
 
 const mockSyncAll = syncAll as ReturnType<typeof vi.fn>;
+const mockGetSearchMatchIndex = getSearchMatchIndex as ReturnType<typeof vi.fn>;
+const mockGetNearestSearchRank = getNearestSearchRank as ReturnType<typeof vi.fn>;
 
 const baseProps = () => ({
   activeFileId: 'f1',
@@ -127,5 +131,24 @@ describe('useSearch 数据层配置防抖（配置生效策略）', () => {
       },
       expect.any(AbortSignal),
     );
+  });
+  it('新搜索在 matchCount 尚未提交时仍请求第一条匹配', async () => {
+    mockGetSearchMatchIndex.mockResolvedValue(7);
+    const { result } = renderHook((p) => useSearch(p), {
+      initialProps: { ...baseProps(), searchMatchCount: 0 },
+    });
+
+    act(() => {
+      useSearchStore.getState().setQuery('p1', 'ERROR');
+    });
+
+    let index = -1;
+    await act(async () => {
+      index = await result.current.findNextSearchMatch('next');
+    });
+
+    expect(mockGetSearchMatchIndex).toHaveBeenCalledWith('f1', 0);
+    expect(index).toBe(7);
+    expect(result.current.currentMatchRank).toBe(0);
   });
 });

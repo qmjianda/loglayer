@@ -286,7 +286,7 @@ describe('useCommands - 快捷键监听', () => {
     expect(deps.onResetZoom).toHaveBeenCalled();
   });
 
-  it('输入框聚焦时不触发单键入口', () => {
+  it('输入框聚焦时不触发问号快捷键', () => {
     const deps = baseDeps();
     renderHook(() => useCommands(deps));
     const input = document.createElement('input');
@@ -294,10 +294,39 @@ describe('useCommands - 快捷键监听', () => {
     input.focus();
 
     input.dispatchEvent(new KeyboardEvent('keydown', { key: '?', shiftKey: true, bubbles: true }));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }));
 
     expect(deps.setIsShortcutsVisible).not.toHaveBeenCalled();
-    expect(deps.setIsCommandPaletteVisible).not.toHaveBeenCalled();
+    input.remove();
+  });
+  it('输入框聚焦时 Mod+Shift+P/F1 仍打开命令面板', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'P',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.setIsCommandPaletteVisible).toHaveBeenCalledWith(true);
+    deps.setIsCommandPaletteVisible.mockClear();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }));
+    expect(deps.setIsCommandPaletteVisible).toHaveBeenCalledWith(true);
+    input.remove();
+  });
+
+  it('输入框内问号按普通字符处理', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }));
+    expect(deps.setIsShortcutsVisible).not.toHaveBeenCalled();
     input.remove();
   });
 });

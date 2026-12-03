@@ -6,6 +6,7 @@ utils/cache/signal/search_matching/workers/session。
 
 import os
 import sys
+import bisect
 import mmap
 import array
 import json
@@ -39,7 +40,7 @@ from .signal import Signal
 from .bounded_input import BoundedInput
 from .file_watch import WatchReader, build_watch_candidate, capture_index_baseline
 from .session import LogSession
-from .search_matching import intersect_sorted_indices
+from .search_matching import compute_search_matches, intersect_sorted_indices
 from .utils import (
     timing_start,
     timing,
@@ -101,6 +102,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         self._stats_cache_hits = 0
         self._stats_cache_misses = 0
         self._stats_generation = 0
+        # 最近一次已发布统计（按 realpath），供 watch append 增量合并
+        self._stats_latest = {}
         # 工作区统一持久化存储（`.loglayer/workspace.db`，惰性初始化随工作区切换）
         self._workspace_store = None
         self._ensure_cache()
@@ -693,8 +696,24 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session = self._sessions[file_id]
         try:
             incoming = json.loads(layers_json)
-            session.layers = self._merge_system_layers(session, incoming)
-            session.search_config = json.loads(search_json) if search_json else None
+            next_layers = self._merge_system_layers(session, incoming)
+            next_search = json.loads(search_json) if search_json else None
+
+            # 相同配置的重复同步（例如 watch 更新 lineCount 后 useSearch 再次
+            # syncAll）不应递增 analysis_version 或触发全量重算。
+            old_search_hash = (
+                compute_query_hash(session.search_config) if session.search_config else ""
+            )
+            new_search_hash = compute_query_hash(next_search) if next_search else ""
+            if (
+                session.watch_reader is not None
+                and compute_layers_hash(session.layers) == compute_layers_hash(next_layers)
+                and old_search_hash == new_search_hash
+            ):
+                return True
+
+            session.layers = next_layers
+            session.search_config = next_search
 
             # 分离处理层和渲染层实例
             session.layer_instances = []
@@ -995,14 +1014,19 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             return None
 
     def _scan_log_level_stats(self, file_path: str) -> dict:
-        """单次 rg 扫描，按行归并级别（一行只计最高优先级）。"""
+        """单次 rg 扫描，按行归并级别（一行只计最高优先级）。
+
+        使用 Popen 流式读取：rg 对 1.3GB 文件可能输出上千万行匹配，
+        capture_output 会把全部输出留在内存，峰值可达 GB 级。
+        """
         results = {level: 0 for level in _LOG_LEVELS}
+        process = None
         try:
             pattern = "\\b(" + "|".join(_LOG_LEVELS) + ")\\b"
             cmd = [
                 self._rg_path,
-                "-i",  # case insensitive
-                "-o",  # 每处匹配输出一行，避免整行输出放大管道数据量
+                "-i",
+                "-o",
                 "--line-number",
                 "--no-filename",
                 "--color",
@@ -1011,54 +1035,138 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 pattern,
                 file_path,
             ]
-            result = subprocess.run(
+            process = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 creationflags=get_creationflags(),
-                timeout=30,
             )
-            # returncode 0 = 有匹配；1 = 无匹配；其他为错误
-            if result.returncode in (0, 1):
-                current_line = -1
-                best_rank = -1
-                best_level = None
-                for raw_line in result.stdout.splitlines():
-                    line_no_str, sep, token = raw_line.partition(":")
-                    if not sep:
-                        continue
-                    try:
-                        line_no = int(line_no_str)
-                    except ValueError:
-                        continue
-                    level = token.strip().upper()
-                    rank = _LOG_LEVEL_PRIORITY.get(level)
-                    if rank is None:
-                        continue
-                    if line_no != current_line:
-                        if best_level is not None:
-                            results[best_level] += 1
-                        current_line = line_no
-                        best_rank = rank
-                        best_level = level
-                    elif rank < best_rank:
-                        best_rank = rank
-                        best_level = level
-                if best_level is not None:
-                    results[best_level] += 1
-            else:
+            current_line = -1
+            best_rank = -1
+            best_level = None
+            assert process.stdout is not None
+            for raw_line in process.stdout:
+                line_no_str, sep, token = raw_line.partition(":")
+                if not sep:
+                    continue
+                try:
+                    line_no = int(line_no_str)
+                except ValueError:
+                    continue
+                level = token.strip().upper()
+                rank = _LOG_LEVEL_PRIORITY.get(level)
+                if rank is None:
+                    continue
+                if line_no != current_line:
+                    if best_level is not None:
+                        results[best_level] += 1
+                    current_line = line_no
+                    best_rank = rank
+                    best_level = level
+                elif rank < best_rank:
+                    best_rank = rank
+                    best_level = level
+            if best_level is not None:
+                results[best_level] += 1
+            process.wait(timeout=30)
+            if process.returncode not in (0, 1):
+                stderr = b""
+                try:
+                    if process.stderr is not None:
+                        stderr = process.stderr.read() or b""
+                except Exception:
+                    pass
                 print(
-                    f"[LogLevelStats] rg error (rc={result.returncode}): {result.stderr[:200]}"
+                    "[LogLevelStats] rg failed "
+                    f"({process.returncode}): "
+                    f"{stderr.decode('utf-8', errors='replace').strip()}"
                 )
-            for level in _LOG_LEVELS:
-                timing(f"stats.level.{level}", "", None, f"count={results[level]}")
-        except Exception as e:
-            print(f"[LogLevelStats] Error calculating stats: {e}")
-            return {level: 0 for level in _LOG_LEVELS}
-
+        except Exception as error:
+            print(f"[LogLevelStats] Error: {error}")
+        finally:
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=2)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+        for level in _LOG_LEVELS:
+            timing(f"stats.level.{level}", "", None, f"count={results[level]}")
         return results
+
+    def _remember_latest_stats(
+        self, file_path: str, stats: dict, size: int | None = None
+    ) -> None:
+        """记录最近一次已发布统计及其对应文件大小，供追加增量合并。"""
+        try:
+            real_path = os.path.realpath(file_path)
+            if size is None:
+                size = os.stat(real_path).st_size
+        except OSError:
+            return
+        with self._stats_cache_lock:
+            self._stats_latest[real_path] = (size, dict(stats))
+
+    def update_log_level_stats_append(
+        self, file_path: str, old_size: int, new_size: int, handle
+    ) -> bool:
+        """基于已发布统计合并 [old_size, new_size) 新增行的级别计数。
+
+        返回 False 表示没有可用的旧统计或范围无效，调用方保持旧缓存，
+        后续 get_log_level_stats 会回退全量计算。
+        """
+        if new_size <= old_size:
+            return False
+        try:
+            real_path = os.path.realpath(file_path)
+        except OSError:
+            return False
+        with self._stats_cache_lock:
+            entry = self._stats_latest.get(real_path)
+            if entry is None or entry[0] != old_size:
+                return False
+            base = entry[1]
+        try:
+            handle.seek(old_size)
+            chunk = handle.read(new_size - old_size)
+        except Exception:
+            return False
+        if len(chunk) != new_size - old_size:
+            return False
+        stats = dict(base)
+        for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+            best_rank = None
+            best_level = None
+            for match in re.finditer(
+                r"\b(" + "|".join(_LOG_LEVELS) + r")\b", raw_line, re.IGNORECASE
+            ):
+                level = match.group(1).upper()
+                rank = _LOG_LEVEL_PRIORITY.get(level)
+                if rank is None:
+                    continue
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_level = level
+            if best_level is not None:
+                stats[best_level] += 1
+        # 只有当前文件仍是本次已提交大小时才写缓存，避免把旧统计写到新键。
+        try:
+            info = os.stat(real_path)
+        except OSError:
+            return False
+        if info.st_size != new_size:
+            return False
+        with self._stats_cache_lock:
+            self._stats_latest[real_path] = (new_size, dict(stats))
+            self._stats_cache[(real_path, new_size, info.st_mtime_ns)] = dict(stats)
+            self._trim_stats_cache_locked()
+        return True
 
     def _calculate_log_level_stats(self, file_path: str) -> dict:
         """计算文件级级别统计（按行计，带缓存与并发去重）。
@@ -1088,6 +1196,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             if cached is not None:
                 self._stats_cache[key] = cached  # 命中后移到末尾（LRU）
                 self._stats_cache_hits += 1
+                self._stats_latest[key[0]] = (key[1], dict(cached))
                 return dict(cached)
 
             inflight = self._stats_inflight.get(key)
@@ -1107,6 +1216,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 cached = self._stats_cache.get(key)
                 if cached is not None:
                     self._stats_cache_hits += 1
+                    self._stats_latest[key[0]] = (key[1], dict(cached))
                     return dict(cached)
             return zero_stats
 
@@ -1117,6 +1227,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 if self._stats_generation == generation:
                     self._stats_cache[key] = stats
                     self._trim_stats_cache_locked()
+            self._remember_latest_stats(file_path, stats, size=key[1])
             return dict(stats)
         finally:
             with self._stats_cache_lock:
@@ -1141,6 +1252,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         real_path = os.path.realpath(file_path)
         with self._stats_cache_lock:
             self._stats_generation += 1
+            self._stats_latest.pop(real_path, None)
             for key in [k for k in self._stats_cache if k[0] == real_path]:
                 self._stats_cache.pop(key, None)
             for key, event in list(self._stats_inflight.items()):
@@ -1362,11 +1474,26 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 analysis_version = session.analysis_version
                 analysis_changed = session.watch_analysis_version != analysis_version
                 layer_configs = json.loads(json.dumps(session.layers))
+                old_line_count = len(session.line_offsets)
+                old_visible = session.base_visible_indices
+                old_matches = session.search_matches
                 session.watch_dirty = False
             candidate = build_watch_candidate(session.path, baseline)
             visible = matches = None
+            has_search = bool((search or {}).get("query"))
+            fast_append = (
+                candidate.change == "append"
+                and not analysis_changed
+                and not candidate.delta.touched_last_line
+                and baseline is not None
+            )
+            if fast_append and layers and old_visible is None:
+                fast_append = False
+            if fast_append and has_search and old_matches is None:
+                fast_append = False
+
             if (candidate.change != "unchanged" or analysis_changed) and (
-                layers or (search or {}).get("query")
+                layers or has_search
             ):
                 # Create separate layer instances: pipeline reset/process may mutate them.
                 with session.read_lock:
@@ -1377,18 +1504,68 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         layer = self._registry.create_layer_instance(config["type"], config["config"])
                         if layer is not None:
                             analysis_layers.append(layer)
-                bounded = BoundedInput(candidate.handle, candidate.snapshot.size)
-                worker = PipelineWorker(
-                    self._rg_path, session.path, analysis_layers, search, bounded_input=bounded,
-                )
-                results = []
-                errors = []
-                worker.finished.connect(lambda *result: results.append(result))
-                worker.error.connect(errors.append)
-                worker.run()
-                if not results:
-                    raise OSError(errors[0] if errors else "No analysis result")
-                visible, matches = results[0]
+                if fast_append:
+                    # 只分析 [旧 EOF, 新 EOF)；line_base 把分片行号平移为全局
+                    start_offset = baseline.size
+                    new_visible = None
+                    new_matches = None
+                    bounded = BoundedInput(
+                        candidate.handle,
+                        candidate.snapshot.size,
+                        start=start_offset,
+                    )
+                    if analysis_layers:
+                        worker = PipelineWorker(
+                            self._rg_path,
+                            session.path,
+                            analysis_layers,
+                            search,
+                            bounded_input=bounded,
+                            line_base=old_line_count,
+                        )
+                        results = []
+                        errors = []
+                        worker.finished.connect(lambda *result: results.append(result))
+                        worker.error.connect(errors.append)
+                        worker.run()
+                        if not results:
+                            raise OSError(errors[0] if errors else "No incremental analysis result")
+                        new_visible, new_matches = results[0]
+                    elif has_search:
+                        new_matches = compute_search_matches(
+                            self._rg_path,
+                            session.path,
+                            search,
+                            bounded_input=bounded,
+                            line_base=old_line_count,
+                        )
+                    if analysis_layers and new_visible is not None:
+                        visible = array.array("I", old_visible)
+                        visible.extend(new_visible)
+                    elif not analysis_layers:
+                        visible = None
+                    else:
+                        # 处理层存在但本次没有新增可见行：保留旧可见集
+                        visible = array.array("I", old_visible)
+                    if has_search:
+                        matches = array.array("I", old_matches)
+                        if new_matches:
+                            matches.extend(new_matches)
+                    else:
+                        matches = None
+                else:
+                    bounded = BoundedInput(candidate.handle, candidate.snapshot.size)
+                    worker = PipelineWorker(
+                        self._rg_path, session.path, analysis_layers, search, bounded_input=bounded,
+                    )
+                    results = []
+                    errors = []
+                    worker.finished.connect(lambda *result: results.append(result))
+                    worker.error.connect(errors.append)
+                    worker.run()
+                    if not results:
+                        raise OSError(errors[0] if errors else "No analysis result")
+                    visible, matches = results[0]
             with session.read_lock:
                 if session.closed or self._sessions.get(session.id) is not session:
                     return
@@ -1396,6 +1573,17 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 if analysis_version != session.analysis_version:
                     session.watch_dirty = True
                     return
+                if (
+                    candidate.change == "append"
+                    and baseline is not None
+                    and not candidate.delta.touched_last_line
+                ):
+                    self.update_log_level_stats_append(
+                        session.path,
+                        baseline.size,
+                        candidate.snapshot.size,
+                        candidate.handle,
+                    )
                 if not session.use_watch_reader():
                     raise OSError("File reader is not ready")
                 for name in ("pipeline", "stats"):
@@ -1423,6 +1611,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     session.rendering_cache.clear()
                     if change in ("replace", "rewrite", "truncate"):
                         self._invalidate_bookmarks_for_replaced_file(session)
+                        self.invalidate_stats(session.path)
                     if self._cache is not None:
                         self._cache.invalidate(session.path)
                 self._publish_watch_status(session, snapshot, change, new_lines, analysis_changed)
@@ -1661,6 +1850,76 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         except Exception as e:
             print(f"[Workspace] Error loading config: {e}")
             return ""
+
+    def get_search_results_page(self, file_id: str, start_rank: int, count: int) -> str:
+        """搜索分页预览：一次返回一页 rank 的可视索引、内容与过滤可见性。
+
+        只读取匹配行本身，不按首尾行号读取整段，避免稀疏匹配放大响应体。
+        """
+        session = self._sessions.get(file_id)
+        if session is None:
+            return "[]"
+        try:
+            start = max(0, int(start_rank))
+            limit = max(1, min(int(count), 200))
+        except (TypeError, ValueError):
+            start, limit = 0, 50
+        with session.read_lock:
+            matches = session.search_matches
+            if matches is None:
+                return "[]"
+            end = min(len(matches), start + limit)
+            visible = session.visible_indices
+            rows = []
+            for rank in range(start, end):
+                physical = int(matches[rank])
+                if visible is None:
+                    visual = physical
+                    hidden = False
+                else:
+                    pos = bisect.bisect_left(visible, physical)
+                    if pos < len(visible) and int(visible[pos]) == physical:
+                        visual = pos
+                        hidden = False
+                    else:
+                        visual = -1
+                        hidden = True
+                content = ""
+                try:
+                    if not hidden:
+                        raw = self._read_processed_lines(session, visual, 1)
+                        parsed = json.loads(raw)
+                        if parsed and isinstance(parsed[0], dict):
+                            content = str(parsed[0].get("content", ""))
+                    else:
+                        offsets = session.line_offsets
+                        if 0 <= physical < len(offsets):
+                            start_off = offsets[physical]
+                            end_off = (
+                                offsets[physical + 1]
+                                if physical + 1 < len(offsets)
+                                else session.size
+                            )
+                            chunk = session.read_bytes(start_off, end_off, 10001)
+                            if len(chunk) > 10000:
+                                chunk = chunk[:10000] + b"... [truncated]"
+                            content = (
+                                chunk.decode("utf-8", errors="replace")
+                                .replace("\r", "")
+                                .replace("\n", " ")
+                                .strip()
+                            )
+                except Exception:
+                    content = ""
+                rows.append(
+                    {
+                        "rank": rank,
+                        "visualIndex": visual,
+                        "content": content,
+                        "hidden": hidden,
+                    }
+                )
+            return json.dumps(rows, ensure_ascii=False)
 
     def get_lines_by_indices(self, file_id: str, indices: list) -> str:
         """获取指定索引的行内容（纯文本）"""
