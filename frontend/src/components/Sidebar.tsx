@@ -153,7 +153,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
           </svg>
           <span className="absolute left-14 bg-theme-surface text-theme-primary text-[10px] px-2 py-1 rounded hidden group-hover:block whitespace-nowrap z-50 shadow-lg">
-            设置
+            打开设置
           </span>
         </button>
       </div>

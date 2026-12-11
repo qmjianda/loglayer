@@ -81,6 +81,11 @@ def build_distributions() -> None:
             '[build] missing "build"; install dev deps: pip install -e ".[dev]"'
         )
     run([sys.executable, "-m", "build", "--outdir", str(RELEASE_DIR)])
+    artifacts = sorted(str(path) for path in RELEASE_DIR.iterdir())
+    try:
+        run([sys.executable, "-m", "twine", "check", *artifacts])
+    except subprocess.CalledProcessError:
+        raise SystemExit('[build] twine check failed; install dev deps: pip install -e ".[dev]"')
 
 
 def pick_free_port() -> int:

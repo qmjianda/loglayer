@@ -12,11 +12,7 @@ e2e 验收测试：右侧操作台（add-right-inspector-panel 变更）
 """
 
 import os
-import signal
-import subprocess
-import sys
 import tempfile
-import time
 
 import pytest
 
@@ -24,91 +20,7 @@ from . import helpers
 
 pytestmark = pytest.mark.e2e
 
-# 本项目 e2e 自带 servers/page fixtures（历史原因：conftest 曾以 1.3GB
-# large_test.log 预加载 backend；现已移除预加载，此 workaround 仍可用但不必要）。
-# 保留以降低改动风险；新测试请直接用 conftest 的 fixtures。
-
-
-@pytest.fixture(scope="session")
-def inspector_servers():
-    """启动 backend（无 CLI 大日志）+ vite，测试结束清理。"""
-    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    port_backend, port_vite = 12345, 3000
-
-    def port_open(port, timeout=40):
-        import socket
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=1):
-                    return True
-            except OSError:
-                time.sleep(0.3)
-        return False
-
-    procs = []
-    try:
-        backend = subprocess.Popen(
-            [sys.executable, "-m", "loglayer.cli", "--no-browser"],
-            cwd=project_root,
-            env={**os.environ, "PYTHONPATH": os.path.join(project_root, "backend")},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        procs.append(backend)
-        vite = subprocess.Popen(
-            ["npx", "vite", "--port", str(port_vite), "--strictPort"],
-            cwd=project_root,
-            env={**os.environ, "PYTHONPATH": os.path.join(project_root, "backend")},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        procs.append(vite)
-        if not port_open(port_backend):
-            raise RuntimeError("backend 未在 12345 就绪")
-        if not port_open(port_vite):
-            raise RuntimeError("vite 未在 3000 就绪")
-        yield
-    finally:
-        for p in procs:
-            if p.poll() is None:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    p.terminate()
-
-
-@pytest.fixture()
-def page(inspector_servers):
-    """新页面并监听前端错误（不依赖 conftest fixtures）。"""
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-        ctx.grant_permissions(["clipboard-read", "clipboard-write"])
-        pg = ctx.new_page()
-        collected: list = []
-        pg.on("pageerror", lambda e: collected.append(f"pageerror: {e}"))
-        pg.on(
-            "console",
-            lambda m: collected.append(f"console[{m.type}]: {m.text}")
-            if m.type == "error"
-            else None,
-        )
-        pg.goto("http://127.0.0.1:3000/", wait_until="networkidle", timeout=60000)
-        pg._collected_errors = collected  # type: ignore[attr-defined]
-        yield pg
-        ctx.close()
-        browser.close()
-
-
-@pytest.fixture()
-def frontend_errors(page):
-    return getattr(page, "_collected_errors", [])
-
+# 使用 conftest 的 servers/page/frontend_errors fixtures，避免重复启动服务。
 
 @pytest.fixture(scope="module")
 def two_log_files():
@@ -223,8 +135,8 @@ def test_inspector_layers_ui(page, two_log_files, frontend_errors):
     path = two_log_files["a"]
     _open(page, path)
 
-    # 图层区默认展开：处理层/渲染层分区存在
-    page.wait_for_selector(':text-is("处理层")', timeout=15000)
+    # 图层区默认展开
+    page.wait_for_selector(':text-is("图层")', timeout=15000)
 
     def layer_count_badge():
         # 图层区 SectionHeader 徽标（"图层"标题后的计数）
@@ -256,28 +168,27 @@ def test_inspector_layers_ui(page, two_log_files, frontend_errors):
 
 
 def test_inspector_preset_flow(page, two_log_files, frontend_errors):
-    """R4 预设：保存命名浮层 → 预设区新增；应用合并；删除。"""
+    """R4 预设：保存命名浮层 → 添加菜单出现预设；应用合并；删除。"""
     path = two_log_files["a"]
     _open(page, path)
 
-    # 预设区默认折叠 → 展开
-    presets_header = page.locator(':text-is("预设")').first
-    presets_header.click()
-    page.wait_for_selector(':text-is("默认预设")', timeout=5000)
-
-    # 保存为预设：浮层输入名称 → 确认
-    page.locator('button:has-text("保存为预设")').first.click()
+    # 保存为预设：工具条按钮 → 浮层输入名称 → 确认
+    page.locator('button[title="保存为预设"]').first.click()
     page.wait_for_selector('input[placeholder="输入预设名称..."]', timeout=5000)
     page.locator('input[placeholder="输入预设名称..."]').fill("e2e验收预设")
     page.locator('button:has-text("确认")').click()
-    page.wait_for_selector(':text-is("e2e验收预设")', timeout=5000)
 
-    # 应用（合并语义）：点击新预设条目 → 图层区应出现其图层（无前端错误即可验证链路）
-    preset_item = page.locator('div[title^="点击应用预设"]:has-text("e2e验收预设")').first
+    # 预设出现在“添加图层”下拉的预设分组
+    page.locator('button[title="添加图层"]').first.click()
+    page.wait_for_selector('button[title^="应用预设"]:has-text("e2e验收预设")', timeout=5000)
+
+    # 应用（合并语义）：点击预设条目，菜单关闭且无前端错误
+    preset_item = page.locator('button[title^="应用预设"]:has-text("e2e验收预设")').first
     preset_item.click(force=True)
     page.wait_for_timeout(1000)
 
-    # 删除预设（等其从 DOM 消失）
+    # 重新打开菜单，删除预设并等待 DOM 消失
+    page.locator('button[title="添加图层"]').first.click()
     page.locator('button[title="删除预设"]').first.click(force=True)
     page.wait_for_selector(':text-is("e2e验收预设")', state="detached", timeout=5000)
     assert page.locator(':text-is("e2e验收预设")').count() == 0, "删除后预设应消失"
@@ -373,8 +284,8 @@ def test_left_navigation_and_stats_removed(page, two_log_files, frontend_errors)
     page.wait_for_selector(':text-is("资源管理器")', timeout=15000)
     assert page.locator(':text-is("已打开")').count() == 0, "左侧不应再有'已打开'区"
 
-    # 统计区（操作台内）：展开显示占位文案
-    page.locator(':text-is("统计")').first.click()
-    page.wait_for_selector(':text-is("统计信息（第二版迭代）")', timeout=5000)
+    # 独立统计折叠区已移除：不应再有“统计”占位区
+    assert page.locator(':text-is("统计")').count() == 0, "独立统计区应已移除"
+    assert page.locator(':text-is("统计信息（第二版迭代）")').count() == 0
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"

@@ -42,6 +42,7 @@ dev = [
   "pytest>=8",
   "requests>=2.31",
   "ruff>=0.5",
+  "twine>=5",
 ]
 
 [project.scripts]
