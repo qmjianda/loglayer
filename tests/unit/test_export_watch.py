@@ -5,7 +5,7 @@ import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge import FileBridge
+from loglayer.bridge import FileBridge
 
 
 def test_export_works_after_watch_reader(tmp_path):

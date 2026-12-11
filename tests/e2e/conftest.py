@@ -21,7 +21,8 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BACKEND_MAIN = os.path.join(PROJECT_ROOT, "backend", "main.py")
+BACKEND_CMD = [sys.executable, "-m", "loglayer.cli", "--no-browser"]
+os.environ["PYTHONPATH"] = os.pathsep.join([os.path.join(PROJECT_ROOT, "backend"), os.environ.get("PYTHONPATH", "")])
 BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = 12345
 VITE_PORT = 3000
@@ -141,7 +142,7 @@ def kill_existing_servers():
             print(f"[e2e] Killing existing server on port {port}: pid={pid}")
             _kill_process_tree(pid)
     # 兜底：明确按命令行匹配（可能未绑定端口但进程存在）
-    for name in ("backend/main.py", "vite --port", "vite/bin/vite.js"):
+    for name in ("loglayer.cli", "vite --port", "vite/bin/vite.js"):
         try:
             out = subprocess.run(
                 ["pgrep", "-f", name],
@@ -255,7 +256,7 @@ def servers():
         time.sleep(1)
 
         backend = ServerProc(
-            [sys.executable, BACKEND_MAIN, "--no-ui"],
+            BACKEND_CMD,
             PROJECT_ROOT,
             os.path.join(proc_dir, "backend.log"),
         )

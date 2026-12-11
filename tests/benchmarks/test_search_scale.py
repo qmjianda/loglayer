@@ -4,7 +4,7 @@ import array
 import time
 import threading
 from pathlib import Path
-from backend.bridge import FileBridge, PipelineWorker
+from loglayer.bridge import FileBridge, PipelineWorker
 
 
 def test_search_scale():

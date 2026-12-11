@@ -1,12 +1,12 @@
 ## Purpose
 
-将 `backend/bridge.py` 按关注点物理拆分为 `backend/bridge/` 包（单一关注点对应单一文件），`bridge.py` 保留 `FileBridge` 门面并维持模块级导出兼容；纯结构重构，不改变行为；为拆分后的模块边界提供冒烟测试。
+将 `backend/loglayer/bridge/__init__.py` 按关注点物理拆分为 `backend/loglayer/bridge/` 包（单一关注点对应单一文件），`bridge.py` 保留 `FileBridge` 门面并维持模块级导出兼容；纯结构重构，不改变行为；为拆分后的模块边界提供冒烟测试。
 
 ## Requirements
 
 ### Requirement: bridge 模块物理拆分
 
-系统 SHALL 将 `backend/bridge.py` 按关注点拆分为 `backend/bridge/` 包，单一关注点对应单一文件，`bridge.py` 保留 `FileBridge` 门面并维持模块级导出兼容。
+系统 SHALL 将 `backend/loglayer/bridge/__init__.py` 按关注点拆分为 `backend/loglayer/bridge/` 包，单一关注点对应单一文件，`bridge.py` 保留 `FileBridge` 门面并维持模块级导出兼容。
 
 #### Scenario: 子模块可独立导入
 
@@ -18,7 +18,7 @@
 
 - **WHEN** 现有代码 `from bridge import FileBridge` 或类似导入
 - **THEN** 导入路径与使用方式与拆分前一致
-- **AND** `backend/main.py`、`search_mixin.py`、测试与 e2e 无需改动调用方式
+- **AND** `backend/loglayer/cli.py`、`backend/loglayer/search_mixin.py`、测试与 e2e 无需改动调用方式
 
 ### Requirement: 拆分不改变行为
 

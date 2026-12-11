@@ -13,15 +13,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 import pytest
 
 # 各子模块可独立导入且无循环依赖
-from bridge import cache as cache_module
-from bridge import signal as signal_module
-from bridge import utils as utils_module
-from bridge import search_matching as search_matching_module
-from bridge import workers as workers_module
-from bridge import session as session_module
-from bridge import file_bridge as file_bridge_module
+from loglayer.bridge import cache as cache_module
+from loglayer.bridge import signal as signal_module
+from loglayer.bridge import utils as utils_module
+from loglayer.bridge import search_matching as search_matching_module
+from loglayer.bridge import workers as workers_module
+from loglayer.bridge import session as session_module
+from loglayer.bridge import file_bridge as file_bridge_module
 
-import bridge
+import loglayer.bridge as bridge
 
 
 def test_submodules_importable():
@@ -114,7 +114,7 @@ def test_utils_functions_available():
 
 def test_remove_workspace_file_deletes_entry(tmp_path):
     """remove_workspace_file 删除后 get_files 不含该路径。"""
-    from bridge import FileBridge
+    from loglayer.bridge import FileBridge
 
     bridge = FileBridge()
     path = str(tmp_path / "hist.log")

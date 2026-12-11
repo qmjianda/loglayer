@@ -13,10 +13,10 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge import FileBridge
-from bridge.search_matching import compute_search_matches
-from bridge.workers import StatsWorker
-from bridge.utils import find_rg_binary
+from loglayer.bridge import FileBridge
+from loglayer.bridge.search_matching import compute_search_matches
+from loglayer.bridge.workers import StatsWorker
+from loglayer.bridge.utils import find_rg_binary
 from loglayer.core import LayerStage
 
 
@@ -107,7 +107,7 @@ class TestFindRgBinaryExecutable:
 class TestBridgeGetRgPath:
     def test_bridge_get_rg_path_returns_none_when_missing(self, monkeypatch):
         """_get_rg_path 在 find_rg_binary 返回 None 时应透传 None（不返回不存在的路径）。"""
-        monkeypatch.setattr("bridge.file_bridge.find_rg_binary", lambda dirs: None)
+        monkeypatch.setattr("loglayer.bridge.file_bridge.find_rg_binary", lambda dirs: None)
         bridge = FileBridge()
         assert bridge._rg_path is None
 

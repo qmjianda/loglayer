@@ -6,8 +6,8 @@ from io import BytesIO
 
 import pytest
 
-from bridge.file_watch import WatchReader, capture_snapshot, classify_change, scan_append
-from bridge.workers import IndexingWorker
+from loglayer.bridge.file_watch import WatchReader, capture_snapshot, classify_change, scan_append
+from loglayer.bridge.workers import IndexingWorker
 
 
 def committed_snapshot(path):

@@ -21,7 +21,7 @@ def test_bookmark_layer_serialization():
     print(f"Initialized with dict: {layer.bookmarks}")
     assert layer.bookmarks[10] == "Test Comment 10"
     assert layer.bookmarks[20] == ""
-    
+
     # 2. Test List Init (Compatibility)
     config_old = {
         "bookmarks": [10, 20],

@@ -22,7 +22,7 @@ class LargeFileProcessor:
         start_time = time.time()
         self.line_offsets = array.array('Q')
         self.line_offsets.append(0)
-        
+
         # Fast scan for newlines
         pos = 0
         while True:
@@ -32,17 +32,17 @@ class LargeFileProcessor:
             pos += 1
             if pos < self.size:
                 self.line_offsets.append(pos)
-        
+
         end_time = time.time()
         print(f"Indexed {len(self.line_offsets)} lines in {end_time - start_time:.4f}s")
 
     def get_line(self, line_number):
         if line_number < 0 or line_number >= len(self.line_offsets):
             return None
-        
+
         start = self.line_offsets[line_number]
         end = self.line_offsets[line_number + 1] if line_number + 1 < len(self.line_offsets) else self.size
-        
+
         return self._mmap[start:end].decode('utf-8', errors='replace').rstrip('\r\n')
 
     def close(self):
@@ -66,13 +66,13 @@ if __name__ == "__main__":
     test_file = "test_large.log"
     if not os.path.exists(test_file):
         generate_test_file(test_file, 0.1) # Starting with 100MB for safe demo
-    
+
     processor = LargeFileProcessor(test_file)
     processor.open()
     processor.index_lines()
-    
+
     # Test random access
     middle_line = len(processor.line_offsets) // 2
     print(f"Line {middle_line}: {processor.get_line(middle_line)}")
-    
+
     processor.close()

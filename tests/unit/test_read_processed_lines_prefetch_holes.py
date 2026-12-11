@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "backend"))
 
-from bridge import FileBridge
+from loglayer.bridge import FileBridge
 
 
 def _make_file(lines):

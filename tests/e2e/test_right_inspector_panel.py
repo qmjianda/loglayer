@@ -33,7 +33,6 @@ pytestmark = pytest.mark.e2e
 def inspector_servers():
     """启动 backend（无 CLI 大日志）+ vite，测试结束清理。"""
     project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    backend_main = os.path.join(project_root, "backend", "main.py")
     port_backend, port_vite = 12345, 3000
 
     def port_open(port, timeout=40):
@@ -50,8 +49,9 @@ def inspector_servers():
     procs = []
     try:
         backend = subprocess.Popen(
-            [sys.executable, backend_main, "--no-ui"],
+            [sys.executable, "-m", "loglayer.cli", "--no-browser"],
             cwd=project_root,
+            env={**os.environ, "PYTHONPATH": os.path.join(project_root, "backend")},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -60,6 +60,7 @@ def inspector_servers():
         vite = subprocess.Popen(
             ["npx", "vite", "--port", str(port_vite), "--strictPort"],
             cwd=project_root,
+            env={**os.environ, "PYTHONPATH": os.path.join(project_root, "backend")},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
             start_new_session=True,

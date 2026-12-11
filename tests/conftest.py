@@ -17,7 +17,7 @@ backend_path = os.path.join(project_root, "backend")
 if backend_path not in sys.path:
     sys.path.append(backend_path)
 
-from bridge import FileBridge, LogSession
+from loglayer.bridge import FileBridge, LogSession
 
 
 @pytest.fixture

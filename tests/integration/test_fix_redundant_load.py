@@ -2,7 +2,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from backend.bridge import FileBridge
+from loglayer.bridge import FileBridge
 
 
 def test_bridge_session_reloading():

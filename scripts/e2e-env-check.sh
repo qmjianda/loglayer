@@ -21,7 +21,7 @@ done
 
 # --- 3. Playwright ---
 if ! python3 -c "import playwright" >/dev/null 2>&1; then
-    crit "缺少 playwright 包: pip install playwright"
+    crit "缺少 playwright 包: pip install -e ".[dev]""
 else
     python3 -m playwright install chromium >/dev/null 2>&1 || true
     if ! ls ~/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then

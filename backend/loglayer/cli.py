@@ -3,10 +3,13 @@ import sys
 import json
 import asyncio
 import hashlib
+import socket
 import threading
+import time
+import webbrowser
+import urllib.request
 import uvicorn
 import argparse
-import time
 
 # Windows asyncio fix for [WinError 10054]
 if sys.platform == "win32":
@@ -18,14 +21,14 @@ if sys.platform == "win32":
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List
 from contextlib import asynccontextmanager
 
-# Import refactored bridge
-from bridge import FileBridge, get_log_files_recursive
+from loglayer import __version__
+from loglayer.bridge import FileBridge
+from loglayer.paths import resolve_www_dir
 
 # Global bridge instance
 bridge = FileBridge()
@@ -113,7 +116,7 @@ manager = ConnectionManager()
 # Setup Bridge Signals to WebSocket
 def broadcast_signal(signal_name, *args):
     """
-    Called from bridge threads/uvicorn threads to broadcast signals via WebSockets.
+    Called from backend threads/uvicorn threads to broadcast signals via WebSockets.
     """
     message = {"signal": signal_name, "args": args}
 
@@ -169,10 +172,15 @@ def get_platform():
     return bridge.get_platform_info()
 
 
+@app.get("/api/version")
+def get_version():
+    return {"version": __version__, "os": bridge.get_platform_info()}
+
+
 @app.get("/api/has_native_dialogs")
 def has_native_dialogs():
-    """检查是否支持原生文件对话框（用于 --no-ui 模式检测）"""
-    return hasattr(bridge, "window") and bridge.window is not None
+    """桌面壳已移除：前端统一使用远程路径选择器。"""
+    return False
 
 
 @app.post("/api/open_file")
@@ -206,7 +214,7 @@ def read_processed_lines(
     file_id: str, start_line: int, count: int,
     session_id: str | None = None, revision: int | None = None,
 ):
-    # Returns raw string from bridge, FastAPI will wrap it in JSON correctly
+    # Returns raw string from backend, FastAPI will wrap it in JSON correctly
     return json.loads(bridge.read_processed_lines(
         file_id, start_line, count, session_id=session_id, revision=revision,
     ))
@@ -542,12 +550,10 @@ def export_visible_content(data: dict = Body(...)):
     )
 
 
-# Serve Frontend
-base_dir = os.path.dirname(os.path.abspath(__file__))
-www_dir = os.path.join(base_dir, "www")
-
-if os.path.exists(www_dir):
-    app.mount("/", StaticFiles(directory=www_dir, html=True), name="static")
+# Serve Frontend（wheel 内 assets/www；源码模式回退仓库 dist/）
+www_dir = resolve_www_dir()
+if www_dir is not None:
+    app.mount("/", StaticFiles(directory=str(www_dir), html=True), name="static")
 
 
 def run_server(host, port):
@@ -557,7 +563,46 @@ def run_server(host, port):
         print(f"[ServerThread] Error: {e}")
 
 
-def start_app():
+def _is_loglayer_running(port: int) -> bool:
+    """探测端口上是否已有 LogLayer 实例（用 /api/version 避免误判其他服务）。"""
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/version", timeout=0.6
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+            return "version" in payload
+    except Exception:
+        return False
+
+
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _wait_ready(port: int, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _is_loglayer_running(port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _browser_url(host: str, port: int) -> str:
+    if host in ("0.0.0.0", "127.0.0.1", "localhost"):
+        return f"http://127.0.0.1:{port}"
+    return f"http://{host}:{port}"
+
+
+def main():
     parser = argparse.ArgumentParser(description="LogLayer - Log file viewer")
     parser.add_argument("paths", nargs="*", help="Files or folders to open")
     parser.add_argument("--port", type=int, default=12345, help="Backend server port")
@@ -568,48 +613,43 @@ def start_app():
         help="Backend server host (use 0.0.0.0 for external access)",
     )
     parser.add_argument(
-        "--no-ui", action="store_true", help="Start server only, no UI window"
+        "--no-browser",
+        action="store_true",
+        help="Do not open a browser window (server/Docker mode)",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"LogLayer {__version__}"
     )
     args = parser.parse_args()
 
-    port = args.port
     host = args.host
+    port = args.port
 
-    # Windows taskbar icon fix
-    if sys.platform == "win32":
-        try:
-            import ctypes
+    if _port_in_use(port):
+        if _is_loglayer_running(port):
+            url = _browser_url(host, port)
+            print(f"LogLayer is already running at {url}")
+            if not args.no_browser:
+                webbrowser.open(url)
+            return
+        port = _pick_free_port()
+        print(f"[Main] Port {args.port} is busy; using {port}")
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "qmjianda.loglayer.v1"
-            )
-        except:
-            pass
+    server = threading.Thread(target=run_server, args=(host, port), daemon=True)
+    server.start()
 
-    # Start server in thread
-    t = threading.Thread(
-        target=run_server,
-        args=(
-            host,
-            port,
-        ),
-        daemon=True,
-    )
-    t.start()
+    if not _wait_ready(port):
+        print(f"[Main] Server failed to start on {_browser_url(host, port)}")
+        sys.exit(1)
 
-    # Give server a moment to start
-    time.sleep(1)
-
-    if host == "127.0.0.1":
-        url = f"http://127.0.0.1:{port}"
+    url = _browser_url(host, port)
+    if www_dir is None:
+        print(f"Backend running on {url}")
+        print("Frontend not built; run `npm run dev` for http://localhost:3000")
     else:
-        url = f"http://{host}:{port}"
-    if not os.path.exists(www_dir):
-        # Development mode (Vite)
-        print(f"Backend running on http://127.0.0.1:{port}")
-        print(f"Opening dev frontend: http://localhost:3000")
-    else:
-        print(f"Starting LogLayer on {url}")
+        print(f"LogLayer running at {url}")
+        if not args.no_browser and host in ("127.0.0.1", "localhost", "0.0.0.0"):
+            webbrowser.open(url)
 
     # Handle CLI paths
     def on_ready():
@@ -633,12 +673,10 @@ def start_app():
     # Subscribe to frontendReady to load CLI paths
     bridge.frontendReady.connect(on_ready)
 
-    # --no-ui 为兼容保留的 no-op flag：服务模式是唯一运行方式
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        # User interrupted
         pass
     except BaseException as e:
         if not isinstance(e, KeyboardInterrupt):
@@ -649,7 +687,4 @@ def start_app():
 
 
 if __name__ == "__main__":
-    try:
-        start_app()
-    except BaseException as e:
-        print(f"[Main] Fatal error: {e}")
+    main()

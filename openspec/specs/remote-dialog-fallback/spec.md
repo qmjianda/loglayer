@@ -1,7 +1,7 @@
 # remote-dialog-fallback Specification
 
 ## Purpose
-保证在原生文件对话框不可用的远程模式（--no-ui 浏览器访问）下，用户仍能通过前端 RemotePathPicker 完成打开文件/文件夹操作，所有入口行为与桌面模式一致。
+保证在原生文件对话框不可用的远程模式（--no-browser 浏览器访问）下，用户仍能通过前端 RemotePathPicker 完成打开文件/文件夹操作，所有入口行为与桌面模式一致。
 ## Requirements
 ### Requirement: 打开文件夹入口统一回退
 

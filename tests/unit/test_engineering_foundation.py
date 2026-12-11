@@ -17,7 +17,7 @@ ESLINT_CONFIG = REPO_ROOT / "eslint.config.js"
 PRETTIERRC = REPO_ROOT / ".prettierrc.json"
 RUFF_TOML = REPO_ROOT / "ruff.toml"
 README = REPO_ROOT / "README.md"
-BACKEND_INIT = REPO_ROOT / "backend" / "__init__.py"
+BACKEND_INIT = REPO_ROOT / "backend" / "loglayer" / "__init__.py"
 CHANGELOG = REPO_ROOT / "CHANGELOG.md"
 
 
@@ -98,7 +98,7 @@ def test_version_baseline_synced():
     frontend_version = m.group(1)
     backend_init = BACKEND_INIT.read_text(encoding="utf-8")
     backend_m = re.search(r'__version__\s*=\s*"([^"]+)"', backend_init)
-    assert backend_m, "backend/__init__.py 缺少 __version__"
+    assert backend_m, "backend/loglayer/__init__.py 缺少 __version__"
     assert frontend_version == backend_m.group(1), (
         f"版本不同步: package.json={frontend_version} vs backend={backend_m.group(1)}"
     )

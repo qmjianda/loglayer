@@ -22,7 +22,7 @@ def fast_parsing(rg_path, file_path, query):
     # We match the line number at the start of the line: ^[0-9]+:
     # This works because we use -n in rg.
     # Wait, rg -o ignores the line number prefix? No, -n adds it.
-    
+
     # Actually, a better way is to use a regex that matches the line number plus a bit:
     # rg -n -o "^" -e "query" returns "123:" if query matches.
     cmd = [rg_path, "-n", "--no-heading", "--no-filename", "--color", "never", "-o", "^", "-e", query, file_path]
@@ -44,8 +44,8 @@ def fast_parsing(rg_path, file_path, query):
 if __name__ == "__main__":
     rg_path = r"bin/windows/rg.exe"
     test_file = r"tests/logs/large_test.log"
-    query = "test" 
-    
+    query = "test"
+
     if os.path.exists(test_file):
         print(f"Benchmarking Pipeline for {test_file}...")
         # Make sure query exists
@@ -57,6 +57,6 @@ if __name__ == "__main__":
 
         c1, d1 = current_parsing(rg_path, test_file, query)
         print(f"Current Parsing: {c1} matches, {d1:.4f}s")
-        
+
         c2, d2 = fast_parsing(rg_path, test_file, query)
         print(f"Fast Parsing: {c2} matches, {d2:.4f}s")

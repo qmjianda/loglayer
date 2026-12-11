@@ -19,8 +19,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-import bridge.file_bridge as file_bridge_module
-from bridge import FileBridge
+import loglayer.bridge.file_bridge as file_bridge_module
+from loglayer.bridge import FileBridge
 
 ZERO_KEYS = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL"]
 

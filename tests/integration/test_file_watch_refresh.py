@@ -4,8 +4,8 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-import main
-from bridge import file_bridge
+from loglayer import cli as main
+from loglayer.bridge import file_bridge
 
 
 @pytest.fixture

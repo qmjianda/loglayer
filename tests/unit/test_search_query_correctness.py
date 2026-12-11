@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge.search_matching import compute_search_matches
+from loglayer.bridge.search_matching import compute_search_matches
 
 
 @pytest.fixture

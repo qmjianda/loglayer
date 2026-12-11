@@ -5,7 +5,7 @@ def generate_test_file(path, size_gb=1.2):
     target_size = int(size_gb * 1024 * 1024 * 1024)
     current_size = 0
     buffer_lines = []
-    
+
     # Pre-generate some sample lines
     samples = [
         "[INFO] User logged in from IP 192.168.1.{i}",
@@ -15,9 +15,9 @@ def generate_test_file(path, size_gb=1.2):
         "[FATAL] System shutdown initiated by kernel. Panic code: 0x{i:04x}",
         "2026-01-29 20:52:{i:02d} [LOGLAYER] Processing large data chunk {i}..."
     ]
-    
+
     print(f"Generating {size_gb}GB test file at {path}...")
-    
+
     with open(path, 'w', encoding='utf-8') as f:
         i = 0
         while current_size < target_size:
@@ -35,5 +35,5 @@ if __name__ == "__main__":
     file_path = "large_test.log"
     if len(sys.argv) > 1:
         file_path = sys.argv[1]
-    
+
     generate_test_file(file_path, 1.2)

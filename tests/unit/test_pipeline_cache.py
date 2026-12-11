@@ -16,9 +16,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 import pytest
 
-import bridge as bridge_module
-import bridge.search_matching as search_matching_module
-from bridge import FileBridge
+import loglayer.bridge as bridge_module
+import loglayer.bridge.search_matching as search_matching_module
+from loglayer.bridge import FileBridge
 
 
 def _wait_until(predicate, timeout=10):

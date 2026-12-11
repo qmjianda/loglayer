@@ -18,7 +18,7 @@ from pathlib import Path
 # 添加后端路径
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge import PipelineWorker, IndexingWorker
+from loglayer.bridge import PipelineWorker, IndexingWorker
 from loglayer.core import LayerStage
 
 

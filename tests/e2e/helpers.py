@@ -33,7 +33,7 @@ def wait_for_tab(page, tab_name: str, timeout: int = 60000):
     page.wait_for_selector(f'.dv-tab:has-text("{tab_name}")', timeout=timeout)
 
 
-# ---------- 远程路径选择器（--no-ui 模式下打开文件） ----------
+# ---------- 远程路径选择器（--no-browser 模式下打开文件） ----------
 
 def open_file_via_picker(page, file_path: str, timeout: int = 60000):
     """通过前端 UI（远程路径选择器）打开指定文件。

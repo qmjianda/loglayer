@@ -26,13 +26,15 @@
 ## 开发命令
 
 ```bash
+npm ci                      # 前端依赖
+pip install -e ".[dev]"    # 后端 + 开发依赖（首次）
 npm run dev                 # 前端 Vite (port 3000)，代理 /api 与 /ws 到 127.0.0.1:12345
-python backend/main.py      # 后端本地服务 (port 12345)，服务模式是唯一运行方式
-python backend/main.py --no-ui   # 同上；--no-ui 为兼容保留的 no-op 参数（可用于e2e 测试，调试，验证效果等）
+loglayer --no-browser       # 后端本地服务 (port 12345)；自动开浏览器时省略 --no-browser
+python -m loglayer.cli --no-browser   # 未安装 console script 时的等价命令（PYTHONPATH=backend）
 ```
 
 - 前后端是两个独立进程，需各开一个终端。后端端口 `--port`（默认 12345），`--host 0.0.0.0` 可外部访问。
-- 生产模式后端从 `backend/www/` 挂载前端静态文件（`app.mount("/", StaticFiles(...))`，backend/main.py:491）。
+- 生产模式后端从包内 `backend/loglayer/assets/www/` 挂载前端静态文件（源码模式回退 `dist/`）。
 
 ## 测试
 
@@ -48,9 +50,9 @@ npm run e2e:env                  # 仅环境自检（依赖/内存/端口）
 
 - **e2e 默认被排除**：`tests/conftest.py` 用 `collect_ignore` 忽略，需显式指定目录。
 - **服务生命周期**：conftest 默认**强制杀掉**占用 12345/3000 的既有进程再启动（保证测最新代码）；设 `LOGLAYER_E2E_REUSE=1` 或 `--reuse` 才复用已在跑的实例（快，但需自行保证服务代码为最新）。**不会**自动复用已在跑的实例。
-- e2e 前置：`pip install playwright && python -m playwright install chromium`；大日志 `tests/logs/large_test.log`（1.3GB，gitignored）不存在时 heavy 测试被 skip，用 `python tests/benchmarks/gen_big_file.py` 生成。
+- e2e 前置：`pip install -e ".[dev]" && python -m playwright install chromium`；大日志 `tests/logs/large_test.log`（1.3GB，gitignored）不存在时 heavy 测试被 skip，用 `python tests/benchmarks/gen_big_file.py` 生成。
 - **大文件测试（heavy）内存要求高**：backend 索引 1.3GB 峰值 2.4GB+ 内存，WSL2 内存 <8GB 时可能被 OOM 杀死（表现为页面 crash / 连接被拒）。建议 `~/.wslconfig` 配 `memory=12GB`；`npm run e2e:env` 会检测并提示。
-- 测试直接 `import bridge` / `from loglayer import ...`，通过 `sys.path` 注入 `backend/`（tests/conftest.py、部分单测自行 insert）。
+- 测试直接 `from loglayer.bridge import ...`，通过 `sys.path` 注入 `backend/`（tests/conftest.py、部分单测自行 insert）。
 - **搜索/测试依赖自带 ripgrep 二进制**（`bin/<platform>/rg`，conftest `rg_path` fixture），勿依赖系统 `rg`，勿删除 `bin/` 目录。
 
 ## 构建 / 类型检查 / 质量门槛
@@ -67,10 +69,10 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 - tsconfig 的 `exclude` 包含 `**/*.spec.ts`、`**/*.test.ts`，测试文件不做类型检查。
 - 前端别名 `@/*` → `frontend/src/*`（tsconfig 与 vite 同时配置）。
 - **lint 门槛策略**：error 级必须为 0；存量 warning/ignore 规则按模块渐进收敛，新改动不得引入 error。
-- **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行后端 pytest + ruff、前端 tsc + eslint + prettier + vitest + build。本地全绿后再推送。
-- **版本同步**：`package.json` version 与 `backend/__init__.py` 的 `__version__` 手工同步（当前 0.1.0）；改动版本时两处一起改。
+- **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行后端 pytest + ruff、前端 tsc + eslint + prettier + vitest + build，以及 wheel 构建与安装冒烟测试。本地全绿后再推送。
+- **版本同步**：`package.json` version 与 `backend/loglayer/__init__.py` 的 `__version__` 手工同步（当前 0.1.0）；`pyproject.toml` 动态读取后者。
 - **CHANGELOG**：`npm run changelog`（git-cliff 全量）/ `npm run changelog:unreleased`（仅未发布改动）；发布打 tag 后重新生成。
-- 打包：`python tools/package_offline.py`（源码包）/ `--exe`（PyInstaller 独立可执行），输出 `dist_offline/`。
+- 打包/发布：`python tools/build_release.py` 生成 wheel/sdist 并做安装冒烟测试（输出 `dist_release/`）；tag `v*` 触发 PyPI + GHCR 发布。
 
 ## 架构地图（粗略快照，细节以代码为准）
 
@@ -96,7 +98,7 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 └────────────────────┘                                               │
 ```
 
-- **后端核心**：`backend/bridge/`（包，从原 `bridge.py` 拆分：`file_bridge.py` FileBridge 主类、`workers.py` 索引/管线/统计 Worker、`session.py` LogSession、`utils.py` 路径/文件工具、`cache.py` LRUCache、`signal.py` Signal、`search_matching.py` 搜索匹配纯函数）、`backend/main.py`（REST/WS 端点，含 `/api/diagnostics` 可观测接口）、`backend/loglayer/`（`core.py` 基类、`registry.py` 注册表、`builtin/` 内置图层、`cache_store.py` 统一缓存层、`cache_keys.py` 缓存 key）、`backend/plugins/`。
+- **后端核心**：`backend/loglayer/` 包：`bridge/`（`file_bridge.py` FileBridge 主类、`workers.py` Worker、`session.py` LogSession、`utils.py` 路径工具、`search_matching.py` 搜索匹配）、`cli.py`（FastAPI REST/WS 端点与命令行入口）、`core.py`/`registry.py`/`builtin/`（图层引擎）、`cache_store.py`/`cache_keys.py`（缓存）；`assets/` 为构建生成的前端与 rg 资源。
 - **前端核心**：`frontend/src/App.tsx`（编排层，~900 行：hooks 调用/状态/信号绑定）、`components/layout/`（布局子组件：`SidebarView` 侧栏+视图切换、`InspectorDock` 右侧检视、`AppOverlays` 浮层）、`hooks/useFileActions.ts`（文件打开编排）、`hooks/useCommands.ts`（命令面板）、`bridge_client.ts`、`components/LogViewer.tsx`（DOM 虚拟滚动，性能关键）、`rendering/`（渲染器注册表 `registry.ts` + 规则引擎 `ruleEngine.ts`，前端计算图层高亮/行样式）、`store/searchStore.ts`（zustand per-tab 搜索状态：词/配置/rank 按 panelId 独立）、`hooks/`。
 - **图层系统（重构后）**：数据层（FILTER/TRANSFORM）仍在后端 `sync_layers()` 管线；**渲染层（HIGHLIGHT/ROWTINT/LEVEL）执行移到前端**——后端只下发图层配置，前端渲染器按配置计算 segments/rowStyle（`renderWithIsolation` 错误隔离，坏渲染器仅失效该层不白屏）。新增渲染层照 `LAYER_DEV_GUIDE.md` 实现渲染器并注册 `frontend/src/rendering/registry.ts`；后端 registry 保留元数据（type/ui_schema/engine）供配置表单。
 - **per-tab 搜索**：搜索词/配置/rank 存 `searchStore`（key=panelId），切 tab 自动恢复；后端 `LogSession` 保持 per-file 权威，搜索缓存命中跳过 rg 扫描（`cache_store.py`）。
@@ -104,11 +106,11 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 - **书签**：数据在后端（KV 持久化行号列表），视觉在前端（`bookmarks` 数据驱动 ★/● 标记与行背景）。
 - **可观测**：`/api/diagnostics` 返回缓存 hit/miss 统计 + 各文件管线阶段耗时；前端 Ctrl+Shift+D 打开 Debug overlay。
 - **会话持久化**：`.loglayer/`（gitignored）存工作区配置。
-- **端口固定**：后端 12345、vite 3000，e2e 会复用已在跑的实例。
+- **端口**：后端默认 12345（占用时 CLI 自动选空闲端口）、vite 3000，e2e 会复用已在跑的实例。
 
 ## 关键接口
 
-### REST API（backend/main.py）
+### REST API（backend/loglayer/cli.py）
 ```
 POST /api/open_file              # 打开文件
 POST /api/close_file             # 关闭文件
@@ -122,7 +124,7 @@ GET  /api/log_level_stats        # 级别统计
 POST /api/export_logs            # 导出日志
 GET  /api/platform               # 平台信息
 GET  /api/get_layer_registry     # 图层注册表
-...（完整清单见 backend/main.py 的 @app 装饰器）
+...（完整清单见 backend/loglayer/cli.py 的 @app 装饰器）
 ```
 
 ### WebSocket 信号（/ws）

@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge.utils import get_directory_contents, get_log_files_recursive
+from loglayer.bridge.utils import get_directory_contents, get_log_files_recursive
 
 
 def test_directory_contents_hides_internal_loglayer(tmp_path):

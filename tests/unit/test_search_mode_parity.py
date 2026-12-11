@@ -18,8 +18,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge import FileBridge
-from bridge.search_matching import compute_search_matches, intersect_sorted_indices
+from loglayer.bridge import FileBridge
+from loglayer.bridge.search_matching import compute_search_matches, intersect_sorted_indices
 
 
 def _write_log(path, lines):

@@ -15,8 +15,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 import pytest
 
-from bridge import FileBridge, resolve_file_path
-from main import cli_file_id
+from loglayer.bridge import FileBridge, resolve_file_path
+from loglayer.cli import cli_file_id
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def test_cli_file_id_deterministic_across_processes(log_file):
         out = subprocess.run(
             [sys.executable, "-c",
              "import sys; sys.path.insert(0,'backend');"
-             f"from main import cli_file_id; print(cli_file_id({str(log_file)!r}))"],
+             f"from loglayer.cli import cli_file_id; print(cli_file_id({str(log_file)!r}))"],
             capture_output=True, text=True, env=env, check=True,
         ).stdout.strip()
         return out.splitlines()[-1]

@@ -71,7 +71,7 @@ export const useFileActions = ({
     [openFileInEditor],
   );
 
-  // 统一"打开文件夹"编排：原生对话框可用走原生选择，否则回退到远程路径选择器（--no-ui 模式）
+  // 统一"打开文件夹"编排：原生对话框可用走原生选择，否则回退到远程路径选择器（--no-browser 模式）
   const handleOpenFolder = useCallback(async () => {
     if (await hasNativeDialogs()) {
       const result = await handleNativeFolderSelect();

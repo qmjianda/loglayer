@@ -566,7 +566,7 @@ const AppContent: React.FC = () => {
   // 导航到下一个搜索匹配项，并自动滚动到底部/指定行已被移动到上方
 
   // ===== 远程路径选择器 (Remote Path Picker) =====
-  // 用于 --no-ui 模式下替代原生文件对话框
+  // 用于 --no-browser 模式下替代原生文件对话框
   const remotePathPicker = useRemotePathPicker();
   const {
     isOpen: isRemotePickerOpen,

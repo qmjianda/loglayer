@@ -267,7 +267,7 @@ def test_legacy_layout_without_panel_param_still_ctrl_f(page, two_log_files, fro
     _put_layout(page, folder_path, layout)
 
     # 切换到同一工作区触发会话重载：文件经 config 恢复、面板经 fromJSON 重建
-    # （Ctrl+Shift+O 在 --no-ui 下无远程回退，用 Ctrl+O 的 both 模式选择器选当前文件夹）
+    # （Ctrl+Shift+O 在 --no-browser 下无远程回退，用 Ctrl+O 的 both 模式选择器选当前文件夹）
     page.keyboard.press("Control+o")
     page.wait_for_selector(".rpp-input", timeout=10000)
     rpp_input = page.locator(".rpp-input").first

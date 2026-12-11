@@ -1,81 +1,86 @@
-# LogLayer 部署指南 (Deployment Guide)
+# LogLayer 部署指南
 
-本指南介绍如何在不同环境下部署和运行 LogLayer。
+LogLayer 以“本地 Python 服务 + 浏览器 UI”运行，推荐通过 PyPI 或 Docker 安装；源码运行仅用于开发。
 
-## 1. 软件打包 (Packaging)
+## 1. 安装方式
 
-使用项目提供的 `tools/package_offline.py` 脚本可以生成离线分发包。
-
-### 运行打包脚本
-```bash
-# 生成基础离线包（包含前端静态文件、后端源码和 ripgrep）
-python tools/package_offline.py
-
-# 生成当前构建平台的独立可执行文件（需安装 PyInstaller）
-python tools/package_offline.py --exe
-```
-
-生成的包位于 `dist_offline/` 目录。
-
-`--exe` 产物与构建平台相关：Windows 和 Linux 需要分别构建。基础离线包可以携带两个平台的
-ripgrep，但不能让一个 PyInstaller 可执行文件跨平台运行。
-
----
-
-## 2. Windows 平台部署
-
-### A. 使用独立可执行文件 (推荐)
-1. 进入 `dist_offline/` 目录。
-2. 运行 `LogLayer_Standalone/LogLayer.exe`（无需 Python 环境）。
-3. 浏览器访问 `http://127.0.0.1:12345`。
-
-### B. 从源码包运行 (需 Python 环境)
-1. 进入 `dist_offline/` 目录。
-2. 安装依赖：`pip install -r requirements.txt`
-3. 启动服务：`python app/main.py --no-ui`（`--no-ui` 为兼容保留的 no-op 参数）。
-4. 浏览器访问 `http://127.0.0.1:12345`。
-
----
-
-## 3. Linux 平台部署
-
-### A. 使用独立可执行文件 (推荐)
-1. 进入 `dist_offline/` 目录。
-2. 赋予执行权限：`chmod +x LogLayer_Standalone/LogLayer`
-3. 运行 `./LogLayer_Standalone/LogLayer`。
-4. 浏览器访问 `http://127.0.0.1:12345`。
-
-### B. 从源码包运行 (需 Python 环境)
-1. 进入 `dist_offline/` 目录。
-2. 安装依赖：`pip install -r requirements.txt`
-3. 启动服务：`python app/main.py --no-ui`。
-4. 浏览器访问 `http://127.0.0.1:12345`。
-
-> 注：后端已移除 pywebview 桌面壳依赖，无需安装 `webkit2gtk` 等系统库；
-> 应用以本地服务运行，通过浏览器访问。
-
----
-
-## 4. 网络访问与安全
-
-默认服务只监听 `127.0.0.1:12345`，且没有用户认证。只有在可信网络中才使用：
+### A. uv / pipx（推荐）
 
 ```bash
-python backend/main.py --no-ui --host 0.0.0.0 --port 12345
+uvx loglayer
+# 或
+pipx install loglayer
+loglayer
 ```
 
-`--host 0.0.0.0` 会暴露服务及其可读取的文件，请勿直接暴露到公网。
+`loglayer` 启动服务并自动打开浏览器。常用参数：
 
-## 5. 插件扩展 (Plugins)
+```bash
+loglayer path/to/log-directory   # 启动后打开指定工作区
+loglayer --port 12346            # 指定端口（占用时自动换端口）
+loglayer --no-browser            # 服务器/容器模式，不打开浏览器
+loglayer --host 0.0.0.0          # 允许外部访问（仅在可信网络使用）
+loglayer --version
+```
 
-LogLayer 源码模式从配置的插件目录加载插件；Frozen 模式从可执行文件同级的
-`plugins/` 目录加载插件，不依赖当前工作目录或 PyInstaller 内部路径。
-- 源码模式：新插件使用 `loglayer.plugin.json` manifest 和标准 entry point，示例见 `examples/plugins/demo-plugin/`。
-- Frozen 模式：将受信任插件放入 `LogLayer_Standalone/plugins/`，无需重新打包。
+默认地址：<http://127.0.0.1:12345>。若端口已被另一个 LogLayer 实例占用，会直接打开该实例；被其他程序占用时会选择空闲端口并打印实际地址。
 
-## 6. 常见问题 (FAQ)
+### B. Docker
 
-- **搜索或过滤失效**：检查 `app/bin/<platform>/` 目录下是否包含对应平台的 `rg`（ripgrep）二进制文件，或确认系统 `PATH` 中存在 `rg`。
-- **界面无法打开**：确认后端已启动，并访问 `http://127.0.0.1:12345`；同时检查端口是否被占用。
-- **依赖冲突**：建议在虚拟环境 (venv) 中进行打包操作。
-- **非 UTF-8 日志显示异常**：当前读取与搜索链路按 UTF-8 解码，非 UTF-8 文件可能出现替换字符。
+```bash
+docker run --rm -p 12345:12345 -v "$PWD:/workspace" ghcr.io/qmjianda/loglayer:latest
+```
+
+打开 <http://127.0.0.1:12345>。容器内只能访问挂载进 `/workspace` 的文件。
+
+### C. 源码运行（开发）
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+npm ci
+
+loglayer --no-browser            # 终端 1
+npm run dev                      # 终端 2
+```
+
+开发前端地址：<http://127.0.0.1:3000>。
+
+## 2. 构建与发布
+
+```bash
+python tools/build_release.py
+```
+
+脚本会：
+
+1. `npm run build` 构建前端；
+2. 把前端、Windows/Linux `ripgrep` 与许可证复制到 `backend/loglayer/assets/`；
+3. 生成 `dist_release/loglayer-<version>-py3-none-any.whl` 与 sdist；
+4. 在临时虚拟环境中安装 wheel，启动服务并检查 `/api/version` 与首页。
+
+发布流程由 tag 触发（`.github/workflows/release.yml`）：
+
+- 推送 `v*` tag → 构建 wheel/sdist → 发布 PyPI（Trusted Publishing）；
+- 同一提交构建并推送 `ghcr.io/<owner>/loglayer` 镜像；
+- 创建 GitHub Release 并附带 wheel/sdist。
+
+PyPI 首次发布前需要在 PyPI 项目设置中配置 Trusted Publisher（GitHub Actions、environment `pypi`）。
+
+## 3. 网络与安全
+
+默认只监听 `127.0.0.1:12345`，无用户认证。`--host 0.0.0.0` 会暴露服务及其可读取的文件，请勿直接暴露到公网。
+
+## 4. 插件
+
+- 已安装环境：通过 `loglayer.plugins` entry point 注册插件；
+- 源码运行：`examples/plugins/` 下的 manifest 插件会被加载；
+- 插件需要 `loglayer.plugin.json` manifest，并遵循 `docs/LAYER_DEV_GUIDE.md` 的契约。
+
+## 5. 常见问题
+
+- **搜索/过滤失效**：确认包内 `loglayer/assets/bin/<platform>/rg` 存在，或系统 `PATH` 中有 `rg`。
+- **浏览器没有自动打开**：手动访问命令输出的地址；服务器环境请使用 `--no-browser` 后自行访问。
+- **端口冲突**：LogLayer 会优先复用已运行的实例，否则自动选择空闲端口。
+- **非 UTF-8 日志**：当前读取与搜索链路按 UTF-8 解码，可能出现替换字符。

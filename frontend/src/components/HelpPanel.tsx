@@ -55,7 +55,7 @@ export const HelpPanel: React.FC = () => {
             LogLayer 使用手册
           </h2>
           <p className="text-sm text-theme-secondary leading-relaxed">
-            LogLayer v0.1.0 是运行在本机的浏览器日志分析工具。它通过索引、虚拟化渲染和
+            LogLayer v{__APP_VERSION__} 是运行在本机的浏览器日志分析工具。它通过索引、虚拟化渲染和
             ripgrep，帮助你浏览、搜索和标记大型日志文件；原始文件始终保持不变。
           </p>
         </header>
@@ -245,7 +245,7 @@ export const HelpPanel: React.FC = () => {
 
         <footer className="text-center pb-8 opacity-50">
           <div className="text-[10px] font-mono tracking-widest uppercase">
-            LogLayer v0.1.0 · 首个公开版本 · 本地服务模式
+            LogLayer v{__APP_VERSION__} · 本地服务模式
           </div>
         </footer>
       </div>

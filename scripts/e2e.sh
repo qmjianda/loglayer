@@ -41,9 +41,9 @@ fi
 # --- 2. 首次初始化（显式授权） ---
 if [ "$SETUP" -eq 1 ]; then
     echo "[e2e] --setup: 安装依赖并生成大日志..."
-    python3 -m pip install playwright >/dev/null 2>&1 || { echo "[e2e] pip install playwright 失败"; exit 2; }
+    python3 -m pip install -e ".[dev]" >/dev/null 2>&1 || { echo "[e2e] pip install -e .[dev] 失败"; exit 2; }
     python3 -m playwright install chromium || exit 2
-    npm install || exit 2
+    npm ci || exit 2
     if [ ! -f "$ROOT/tests/logs/large_test.log" ]; then
         echo "[e2e] 生成大日志（1.2GB，仅 heavy 需要）..."
         python3 tests/benchmarks/gen_big_file.py "$ROOT/tests/logs/large_test.log" || exit 2

@@ -40,8 +40,8 @@
 
 #### Scenario: 未安装 pywebview 时启动
 
-- **WHEN** 运行环境执行 `pip install -r requirements.txt`（不含 pywebview）后启动后端
-- **THEN** 后端正常监听 `--host`/`--port`（默认 127.0.0.1:12345），`backend/www` 存在时挂载前端静态文件
+- **WHEN** 运行环境执行 `pip install loglayer`（不含 pywebview）后启动后端
+- **THEN** 后端正常监听 `--host`/`--port`（默认 127.0.0.1:12345），`backend/loglayer/assets/www` 存在时挂载前端静态文件
 
 #### Scenario: 服务模式为唯一入口
 

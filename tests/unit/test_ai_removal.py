@@ -8,7 +8,7 @@ def test_backend_has_no_ai_package_or_routes():
     backend_ai = ROOT / "backend" / "ai"
     assert not backend_ai.exists()
 
-    from backend.main import app
+    from loglayer.cli import app
 
     assert all(not route.path.startswith("/api/ai/") for route in app.routes)
 

@@ -8,7 +8,7 @@ from array import array
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge import FileBridge
+from loglayer.bridge import FileBridge
 
 
 def _open_bridge_file(bridge, path, file_id="page"):

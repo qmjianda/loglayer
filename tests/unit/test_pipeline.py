@@ -1,7 +1,7 @@
 import pytest
 import os
 import threading
-from bridge import PipelineWorker
+from loglayer.bridge import PipelineWorker
 from loglayer.builtin.filter import FilterLayer
 from loglayer.builtin.level import LevelLayer
 from loglayer.core import LayerStage
@@ -11,7 +11,7 @@ class CustomLogicLayer(FilterLayer):
     stage = LayerStage.LOGIC
     display_name = "Custom Logic"
     description = "Test logic layer"
-    
+
     def filter_line(self, content, index=-1):
         return "failure" in content.lower()
 
@@ -26,25 +26,25 @@ def test_unified_pipeline_logic(bridge_instance, temp_log_file):
     ]
     with open(temp_log_file, "w", encoding="utf-8") as f:
         f.write("\n".join(content) + "\n")
-    
+
     # Setup layers
     filter_layer = FilterLayer({
-        "query": "Engine", 
-        "regex": False, 
-        "caseSensitive": False, 
+        "query": "Engine",
+        "regex": False,
+        "caseSensitive": False,
         "invert": False
     })
     level_layer = LevelLayer({"levels": ["ERROR", "WARN"]})
     logic_layer = CustomLogicLayer({})
-    
+
     layers = [filter_layer, level_layer, logic_layer]
-    
+
     rg_path = bridge_instance._get_rg_path()
     worker = PipelineWorker(rg_path, str(temp_log_file), layers)
-    
+
     finished_event = threading.Event()
     results = {}
-    
+
     def on_finished(visible, matches):
         results["visible"] = visible
         results["matches"] = matches
@@ -57,12 +57,12 @@ def test_unified_pipeline_logic(bridge_instance, temp_log_file):
     worker.finished.connect(on_finished)
     worker.error.connect(on_error)
     worker.start()
-    
+
     assert finished_event.wait(timeout=10.0)
     assert 'error' not in results
-    
+
     visible = results["visible"]
-    # Expected: 
+    # Expected:
     # Engine -> 1, 2, 4 (WARN, ERROR, INFO)
     # Level ERROR/WARN -> 1, 2
     # Logic "failure" -> 2

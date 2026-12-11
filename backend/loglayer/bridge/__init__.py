@@ -1,7 +1,6 @@
-"""bridge 包：从原 bridge.py 拆分（refactor-bridge-module）。
+"""bridge 包：文件会话、索引、管线与搜索实现。
 
-对外保持向后兼容：`from bridge import FileBridge, LogSession, ...` 与
-`from backend.bridge import ...` 两种导入路径均可工作。
+对外导入路径：`from loglayer.bridge import FileBridge, LogSession, ...`。
 """
 
 from .utils import (

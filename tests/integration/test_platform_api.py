@@ -4,7 +4,7 @@ import os
 # Add backend to path
 sys.path.append(os.path.join(os.getcwd(), 'backend'))
 
-from bridge import FileBridge
+from loglayer.bridge import FileBridge
 
 def test_platform_api():
     bridge = FileBridge()

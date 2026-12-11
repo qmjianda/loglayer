@@ -2,7 +2,16 @@
 
 本仓库采用 Conventional Commits 风格提交前缀（Feat:/Fix:/Perf:/Refactor:/Docs: 等）。
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
-package.json / backend/__init__.py 手工同步。
+package.json / backend/loglayer/__init__.py 手工同步。
+
+## [Unreleased]
+
+### Changed
+
+- 发布方式改为 PyPI（`uvx`/`pipx`）+ Docker（GHCR），移除 PyInstaller 与源码离线包。
+- 后端重构为 `loglayer` 包；CLI 支持自动打开浏览器、端口占用回退、`--version`、`--no-browser`。
+- 新增 `/api/version`；前端版本由构建期注入，不再硬编码。
+- 工作区搜索默认排除依赖/构建目录，并支持结果键盘导航。
 
 ## [0.1.0] - 2026-11-07
 
@@ -16,7 +25,7 @@ package.json / backend/__init__.py 手工同步。
 - 过滤、等级、范围、时间、相对时间、替换、高亮、行背景和书签图层。
 - 书签备注、F2/Shift+F2 导航、JSON 导出和工作区持久化。
 - 本地文件监视提示、诊断浮层、FastAPI `/docs` 和 WebSocket `/ws`。
-- Docker、源码离线包和 PyInstaller 独立程序打包路径。
+- Docker、PyPI wheel 与源码运行方式。
 
 ### Release checks
 

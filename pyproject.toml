@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loglayer"
+dynamic = ["version"]
+description = "High-performance local log analysis tool with a browser UI"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "qmjianda" }]
+keywords = ["log", "log-analysis", "ripgrep", "fastapi", "browser"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: System :: Logging",
+  "Topic :: Utilities",
+]
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+  "pydantic>=2",
+  "websockets>=12",
+  "psutil>=5.9",
+  "cachetools>=5",
+  "pluggy>=1.4",
+  "packaging>=23",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2",
+  "httpx>=0.27",
+  "playwright>=1.40",
+  "pytest>=8",
+  "requests>=2.31",
+  "ruff>=0.5",
+]
+
+[project.scripts]
+loglayer = "loglayer.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/qmjianda/loglayer"
+Repository = "https://github.com/qmjianda/loglayer"
+Issues = "https://github.com/qmjianda/loglayer/issues"
+
+[tool.setuptools]
+package-dir = { "" = "backend" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+include = ["loglayer*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "loglayer.__version__" }
+
+[tool.setuptools.package-data]
+loglayer = [
+  "assets/www/**/*",
+  "assets/bin/**/*",
+  "assets/licenses/**/*",
+]

@@ -51,4 +51,4 @@ backend 启动命令不得以 `tests/logs/large_test.log`（1.3GB）作为 CLI �
 #### Scenario: backend 以无文件参数启动
 
 - **WHEN** servers fixture 启动 backend
-- **THEN** 启动命令为 `python backend/main.py --no-ui`，不附带任何文件路径
+- **THEN** 启动命令为 `python -m loglayer.cli --no-browser`，不附带任何文件路径

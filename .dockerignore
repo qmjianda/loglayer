@@ -1,0 +1,16 @@
+.git
+.gitignore
+.github
+node_modules
+dist
+dist_release
+backend/loglayer/assets
+.loglayer
+openspec
+tests
+docs
+参考
+*.pyc
+__pycache__
+.env
+.env.*

@@ -14,7 +14,8 @@ pnpm-debug.log*
 node_modules/
 dist/
 dist-ssr/
-dist_offline/
+dist_release/
+backend/loglayer/assets/
 build/
 *.spec
 *.local
@@ -42,3 +43,5 @@ __pycache__/
 
 # Agent runtime state (OhMyOpenCode session continuation, etc.)
 .omo/
+
+*.egg-info/

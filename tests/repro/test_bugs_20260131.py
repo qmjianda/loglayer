@@ -3,7 +3,7 @@ import json
 import time
 import threading
 from pathlib import Path
-from backend.bridge import FileBridge, StatsWorker
+from loglayer.bridge import FileBridge, StatsWorker
 
 
 def test_empty_file():

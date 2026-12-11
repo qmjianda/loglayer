@@ -49,75 +49,74 @@ LogLayer is a local log viewer and analysis tool for developers, SREs, and opera
 
 ### Quick start
 
-#### Option 1: Docker
+#### Option 1: uv / pipx (recommended)
 
-Docker runs the local service and serves the built browser UI. Mount the directory that contains the logs:
+Requires Python 3.10+. `uv` can install Python automatically:
 
 ```bash
-docker build -t loglayer .
-docker run --rm -p 12345:12345 -v "$PWD:/workspace" loglayer
+uvx loglayer
+# or
+pipx install loglayer
+loglayer
 ```
 
-Open <http://127.0.0.1:12345>. In Docker, only files mounted into the container are available to LogLayer.
+`loglayer` starts the local service, opens the browser, and accepts `--port`, `--host`, `--no-browser`, and optional file/folder paths:
 
-#### Option 2: Build from source
+```bash
+loglayer path/to/log-directory
+loglayer --no-browser --port 12345
+```
+
+#### Option 2: Docker
+
+```bash
+docker run --rm -p 12345:12345 -v "$PWD:/workspace" ghcr.io/qmjianda/loglayer:latest
+```
+
+Open <http://127.0.0.1:12345>. Only files mounted into the container are visible.
+
+#### Option 3: From source (development)
 
 Requirements: Node.js 18+ and Python 3.10+.
 
 ```bash
 git clone https://github.com/qmjianda/loglayer.git
 cd loglayer
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
 npm ci
-python -m pip install -r requirements.txt
 ```
 
-Start the service and Vite frontend in separate terminals:
+Terminal 1:
 
 ```bash
-# Terminal 1
-python backend/main.py --no-ui
+loglayer --no-browser
+```
 
-# Terminal 2
+Terminal 2:
+
+```bash
 npm run dev
 ```
 
-Open <http://127.0.0.1:3000>. `--no-ui` is retained for compatibility; the service mode is the only runtime mode.
-
-You can pass one file or one folder to the backend command:
+Open <http://127.0.0.1:3000>. The backend also accepts one file or folder path:
 
 ```bash
-python backend/main.py path/to/app.log
-python backend/main.py path/to/log-directory
+loglayer path/to/app.log
+loglayer path/to/log-directory
 ```
 
-Opening a file also makes its parent directory the workspace. Opening a folder selects the workspace; files are opened from the browser UI as needed.
+Opening a file makes its parent directory the workspace; opening a folder selects the workspace without loading every file.
 
-#### Option 3: Production-style local service
-
-Build the frontend and copy the output to `backend/www`:
+#### Option 4: Build a wheel locally
 
 ```bash
-npm run build
-rm -rf backend/www
-cp -r dist backend/www
-python backend/main.py --no-ui
+python tools/build_release.py
+pip install dist_release/loglayer-*.whl
 ```
 
-Then open <http://127.0.0.1:12345>. On Windows, copy `dist` to `backend\www` with Explorer or `xcopy` instead of the Unix `rm`/`cp` commands.
-
-#### Option 4: Offline package
-
-```bash
-# Source package: target machine needs Python dependencies
-python tools/package_offline.py
-
-# Standalone package: requires PyInstaller during the build
-python tools/package_offline.py --exe
-```
-
-The output is written to `dist_offline/`. The source package starts with `python app/main.py --no-ui`. The standalone executable is platform-specific: build it separately on Windows and Linux. The package includes the bundled `ripgrep` binaries for both supported platforms.
-
-See [DEPLOY.md](DEPLOY.md) for packaging, standalone execution, and plugin deployment details.
+`tools/build_release.py` builds the frontend, bundles the Windows/Linux `ripgrep` binaries and licenses, creates wheel/sdist, and runs a clean-environment smoke test. Publishing is handled by the tag-driven GitHub Actions release workflow (PyPI + GHCR).
 
 ### Basic workflow
 
@@ -272,73 +271,74 @@ LogLayer 是一款运行在本机的浏览器日志查看与分析工具，面�
 
 ### 快速开始
 
-#### 方式一：Docker
+#### 方式一：uv / pipx（推荐）
 
-Docker 模式启动本地服务并提供浏览器界面。将包含日志的目录挂载到容器：
+需要 Python 3.10+；`uv` 可自动安装 Python：
 
 ```bash
-docker build -t loglayer .
-docker run --rm -p 12345:12345 -v "$PWD:/workspace" loglayer
+uvx loglayer
+# 或
+pipx install loglayer
+loglayer
+```
+
+`loglayer` 会启动本地服务并自动打开浏览器，支持 `--port`、`--host`、`--no-browser` 以及可选的文件/文件夹路径：
+
+```bash
+loglayer path/to/log-directory
+loglayer --no-browser --port 12345
+```
+
+#### 方式二：Docker
+
+```bash
+docker run --rm -p 12345:12345 -v "$PWD:/workspace" ghcr.io/qmjianda/loglayer:latest
 ```
 
 打开 <http://127.0.0.1:12345>。Docker 模式只能访问挂载到容器内的文件。
 
-#### 方式二：源码运行
+#### 方式三：源码运行（开发）
 
 环境要求：Node.js 18+、Python 3.10+。
 
 ```bash
 git clone https://github.com/qmjianda/loglayer.git
 cd loglayer
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
 npm ci
-python -m pip install -r requirements.txt
 ```
 
-在两个终端分别启动后端和 Vite 前端：
+终端 1：
 
 ```bash
-# 终端 1
-python backend/main.py --no-ui
+loglayer --no-browser
+```
 
-# 终端 2
+终端 2：
+
+```bash
 npm run dev
 ```
 
-打开 <http://127.0.0.1:3000>。`--no-ui` 为兼容保留，当前唯一运行方式就是服务模式。
-
-也可以从命令行传入一个文件或文件夹：
+打开 <http://127.0.0.1:3000>。后端也支持传入一个文件或文件夹：
 
 ```bash
-python backend/main.py path/to/app.log
-python backend/main.py path/to/log-directory
+loglayer path/to/app.log
+loglayer path/to/log-directory
 ```
 
-传入文件时，其父目录会成为工作区；传入文件夹时只选择工作区，不会自动打开全部文件，之后在浏览器界面按需打开。
+传入文件时，其父目录会成为工作区；传入文件夹时只选择工作区，不会自动打开全部文件。
 
-#### 方式三：本地生产式服务
+#### 方式四：本地构建 wheel
 
 ```bash
-npm run build
-rm -rf backend/www
-cp -r dist backend/www
-python backend/main.py --no-ui
+python tools/build_release.py
+pip install dist_release/loglayer-*.whl
 ```
 
-然后打开 <http://127.0.0.1:12345>。Windows 请使用资源管理器或 `xcopy` 将 `dist` 复制到 `backend\www`，不要执行 Unix 的 `rm`/`cp` 命令。
-
-#### 方式四：离线发布包
-
-```bash
-# 源码包：目标机器需要 Python 依赖
-python tools/package_offline.py
-
-# 独立程序：构建时需要 PyInstaller
-python tools/package_offline.py --exe
-```
-
-输出目录为 `dist_offline/`。源码包在该目录下使用 `python app/main.py --no-ui` 启动；独立程序与构建平台相关，需要分别在 Windows 和 Linux 上构建。发布包同时包含两个平台的 `ripgrep` 二进制。
-
-更多打包、独立程序和插件部署说明见 [DEPLOY.md](DEPLOY.md)。
+`tools/build_release.py` 会构建前端、打包 Windows/Linux 的 `ripgrep` 与许可证、生成 wheel/sdist，并在干净环境做启动冒烟测试。正式发布由 tag 触发的 GitHub Actions 完成（PyPI + GHCR）。
 
 ### 基本使用流程
 

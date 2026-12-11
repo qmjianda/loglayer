@@ -81,7 +81,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
         />
       )}
 
-      {/* 远程路径选择器 - 用于 --no-ui 模式替代原生对话框 */}
+      {/* 远程路径选择器 - 用于 --no-browser 模式替代原生对话框 */}
       <RemotePathPicker
         open={isRemotePickerOpen}
         onOpenChange={onRemotePickerClose}

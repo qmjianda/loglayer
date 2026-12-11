@@ -49,7 +49,7 @@ def test_registry_reload_uses_manifest_plugins_and_preserves_builtins(tmp_path):
 
 
 def test_rg_self_check_failure_does_not_block_plugin_discovery(monkeypatch):
-    import bridge as bridge_module
+    import loglayer.bridge as bridge_module
 
     monkeypatch.setattr(bridge_module.FileBridge, "_get_rg_path", lambda self: None)
 

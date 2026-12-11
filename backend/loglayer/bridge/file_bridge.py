@@ -5,7 +5,6 @@ utils/cache/signal/search_matching/workers/session。
 """
 
 import os
-import sys
 import bisect
 import mmap
 import array
@@ -35,7 +34,8 @@ from loglayer.workspace_store import WorkspaceStore
 from loglayer.cache_keys import compute_layers_hash, compute_query_hash
 from loglayer.cache_store import CacheStore
 from loglayer.rg_command import build_command, raise_for_returncode
-from search_mixin import SearchPipeline, BookmarkPipeline
+from loglayer.search_mixin import SearchPipeline, BookmarkPipeline
+from loglayer.paths import bin_candidates, repo_root
 
 from .signal import Signal
 from .bounded_input import BoundedInput
@@ -124,11 +124,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         self.executor = ThreadPoolExecutor(max_workers=self._executor_max_workers)
         self._zombie_workers = []
         self._zombie_cleanup_counter = 0  # 清理计数器
-        if getattr(sys, "frozen", False):
-            plugin_dir = Path(sys.executable).resolve().parent / "plugins"
-        else:
-            plugin_dir = Path(__file__).resolve().parents[2] / "examples" / "plugins"
-        self._registry.plugin_dir = plugin_dir
+        # 源码运行加载 examples/plugins；安装包由 entry point/用户目录提供插件。
+        self._registry.plugin_dir = repo_root() / "examples" / "plugins"
         self._registry.discover_plugins()
 
     def _cache_db_path(self) -> str:
@@ -475,15 +472,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def _get_rg_path(self):
         """定位可用的 ripgrep 二进制；找不到时返回 None（调用方需降级）。"""
-        if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-            base_dir = sys._MEIPASS
-        else:
-            # 拆分后本文件位于 backend/bridge/，向上两级回到 backend/
-            # （与拆分前 bridge.py 位于 backend/ 时的 dirname 行为一致）
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        bundled_bin = os.path.join(base_dir, "bin")
-        dev_bin = os.path.join(os.path.dirname(base_dir), "bin")
-        rg_path = find_rg_binary([bundled_bin, dev_bin])
+        rg_path = find_rg_binary(bin_candidates())
         if rg_path is None:
             print(
                 "[Bridge] ripgrep not found in bundled/dev dirs or PATH; "

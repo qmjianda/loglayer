@@ -6,7 +6,7 @@ from pathlib import Path
 
 # Add backend to path
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'backend'))
-from bridge import FileBridge
+from loglayer.bridge import FileBridge
 
 def test_large_file_indexing():
     bridge = FileBridge()
@@ -16,16 +16,16 @@ def test_large_file_indexing():
     with open(test_file, "w") as f:
         for i in range(5000):
             f.write(f"Line {i+1}: Some dummy data for testing virtualization limits.\n")
-    
+
     print(f"Created test file with 5000 lines.")
-    
+
     # Open file (async indexing)
     bridge.open_file(file_id, str(test_file.absolute()))
-    
+
     # Wait for indexing to finish (in reality it's a QThread, but for this test we'll wait)
     # Actually bridge._on_indexing_finished is called by signal.
     # In a script we might need to use a QEventLoop or just check session data.
-    
+
     import time
     timeout = 10
     while timeout > 0:
@@ -33,7 +33,7 @@ def test_large_file_indexing():
             break
         time.sleep(0.5)
         timeout -= 0.5
-    
+
     session = bridge._sessions[file_id]
     line_count = len(session.line_offsets)
     print(f"Indexed line count: {line_count}")
@@ -47,7 +47,7 @@ def test_large_file_indexing():
     # 有效行不应为 null，占位行若存在则为 None 且不压缩后续偏移
     assert lines[0] is not None and lines[0]['content'].startswith("Line 4501"), f"Line content mismatch: {lines[0]}"
     print("Backend virtualization check passed (can read beyond 1000 lines).")
-    
+
     # Clean up
     bridge.close_file(file_id)
     test_file.unlink()

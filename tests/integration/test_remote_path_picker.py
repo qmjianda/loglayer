@@ -14,7 +14,7 @@ import urllib.parse
 # 添加 backend 目录到路径
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
-from bridge import get_directory_contents
+from loglayer.bridge import get_directory_contents
 
 
 def test_get_directory_contents():
@@ -91,7 +91,7 @@ def test_api_endpoint():
             print(f"服务器状态: 运行中 (platform: {platform_info})")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
         print("⚠️ 服务器未运行，跳过 API 测试")
-        print("  请运行: python backend/main.py")
+        print("  请运行: python -m loglayer.cli")
         return
 
     # 测试 GET /api/list_directory
@@ -126,7 +126,7 @@ def test_api_endpoint():
     with urllib.request.urlopen(req) as response:
         has_dialogs = json.loads(response.read().decode("utf-8"))
     print(f"  原生对话框支持: {has_dialogs}")
-    print(f"  (--no-ui 模式下应为 false)")
+    print(f"  (--no-browser 模式下应为 false)")
 
     print("\n✅ 测试 3 通过!")
 

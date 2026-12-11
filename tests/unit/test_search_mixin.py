@@ -1,7 +1,7 @@
 import pytest
 import array
 import json
-from bridge import LogSession
+from loglayer.bridge import LogSession
 
 
 def test_physical_to_visual_index(bridge_instance, mock_session):
