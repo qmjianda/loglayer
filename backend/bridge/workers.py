@@ -10,6 +10,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from loglayer.core import LayerStage, ProcessedLine
+from loglayer.rg_command import (
+    base_args,
+    build_command,
+    pattern_args,
+    raise_for_returncode,
+)
 
 from .signal import Signal
 from .utils import get_creationflags
@@ -189,22 +195,17 @@ class PipelineWorker(CustomThread):
             # 3. Build Visibility Pipeline (NOT including global search)
             cmd_chain = []
 
-            def build_rg_cmd(args, is_first, is_last_native):
-                cmd = [
-                    self.rg_path,
-                    "--no-heading",
-                    "--no-filename",
-                    "--color",
-                    "never",
-                ]
-                if is_first:
-                    cmd.append("--line-number")
-
+            def build_rg_cmd(args, is_first):
+                cmd = [self.rg_path]
+                cmd.extend(base_args(line_number=is_first))
                 cmd.extend(args)
-                if is_first:
-                    cmd.append("-" if self.bounded_input is not None else self.file_path)
-                else:
-                    cmd.append("-")
+                target = (
+                    "-"
+                    if not is_first or self.bounded_input is not None
+                    else self.file_path
+                )
+                # 统一用 -- 分隔目标，路径以 - 开头也不会被当作选项
+                cmd.extend(["--", target])
                 return cmd
 
             for i, layer in enumerate(native_layers):
@@ -212,12 +213,11 @@ class PipelineWorker(CustomThread):
                 if not rg_args:
                     continue
                 is_first = len(cmd_chain) == 0
-                is_last_native = i == len(native_layers) - 1
-                cmd_chain.append(build_rg_cmd(rg_args, is_first, is_last_native))
+                cmd_chain.append(build_rg_cmd(rg_args, is_first))
 
             if not cmd_chain:
                 # Still need a process to feed the lines if we have logic layers but no native layers
-                cmd_chain.append(build_rg_cmd([""], True, True))
+                cmd_chain.append(build_rg_cmd(pattern_args(""), True))
 
             self._processes = []
             last_stdout = None
@@ -274,11 +274,33 @@ class PipelineWorker(CustomThread):
                     if line_count % 10000 == 0:
                         self.progress.emit(0)
 
-            if self.bounded_input is not None:
-                for process in self._processes:
+            # 读取结束后统一等待并检查退出码；下游优先，避免上游 SIGPIPE
+            # 掩盖真正的 rg 参数/正则错误。
+            failures = []
+            for process in reversed(self._processes):
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
                     process.wait()
-                    if process.returncode not in (0, 1):
-                        raise OSError(f"Filter failed (ripgrep exit {process.returncode})")
+                    failures.append(
+                        (2, b"ripgrep process did not exit after stdout closed")
+                    )
+                    continue
+                returncode = process.returncode or 0
+                if returncode in (0, 1, -13, 141):
+                    continue
+                stderr = b""
+                if getattr(process, "stderr", None) is not None:
+                    try:
+                        stderr = process.stderr.read() or b""
+                    except Exception:
+                        pass
+                failures.append((returncode, stderr))
+            if failures:
+                returncode, stderr = failures[0]
+                raise_for_returncode(returncode, stderr, "Filter")
+            if self.bounded_input is not None:
                 self.bounded_input.finish()
             self.timing["filter_ms"] = round(
                 max(0, (time.perf_counter() - t_start - self.timing["search_ms"] / 1000) * 1000), 1
@@ -356,6 +378,7 @@ class StatsWorker(CustomThread):
                         "query": layer.query,
                         "regex": getattr(layer, "regex", False),
                         "caseSensitive": getattr(layer, "caseSensitive", False),
+                        "wholeWord": getattr(layer, "wholeWord", False),
                     }
                 if layer.__class__.__name__ == "LevelLayer":
                     lvls = getattr(layer, "levels", [])
@@ -408,34 +431,30 @@ class StatsWorker(CustomThread):
             return None, None
         cmd_chain = []
         for f in parent_filters:
-            c = [self.rg_path, "--no-heading", "--no-filename", "--color", "never"]
-            if not f.get("caseSensitive"):
-                c.append("-i")
-            if not f.get("regex"):
-                c.append("-F")
-            c.append(f["query"])
-            cmd_chain.append(c)
-        final_cmd = [
+            cmd_chain.append(
+                build_command(
+                    self.rg_path,
+                    f["query"],
+                    regex=bool(f.get("regex")),
+                    case_sensitive=bool(f.get("caseSensitive")),
+                    whole_word=bool(f.get("wholeWord")),
+                )
+            )
+        final_cmd = build_command(
             self.rg_path,
-            "--line-number",
-            "--no-heading",
-            "--no-filename",
-            "--color",
-            "never",
-        ]
-        if not q_conf.get("caseSensitive"):
-            final_cmd.append("-i")
-        if not q_conf.get("regex"):
-            final_cmd.append("-F")
-        final_cmd.append(q_conf["query"])
+            q_conf["query"],
+            regex=bool(q_conf.get("regex")),
+            case_sensitive=bool(q_conf.get("caseSensitive")),
+            whole_word=bool(q_conf.get("wholeWord")),
+            line_number=True,
+        )
         count = 0
         distribution = [0] * 20
         procs = []
         try:
             if not cmd_chain:
-                final_cmd.append(self.file_path)
                 p_final = subprocess.Popen(
-                    final_cmd,
+                    final_cmd + ["--", self.file_path],
                     stdout=subprocess.PIPE,
                     text=True,
                     errors="ignore",
@@ -443,7 +462,7 @@ class StatsWorker(CustomThread):
                 )
                 procs.append(p_final)
             else:
-                head_cmd = cmd_chain[0] + [self.file_path]
+                head_cmd = cmd_chain[0] + ["--", self.file_path]
                 p_head = subprocess.Popen(
                     head_cmd, stdout=subprocess.PIPE, creationflags=get_creationflags()
                 )
@@ -451,7 +470,7 @@ class StatsWorker(CustomThread):
                 curr_p = p_head
                 for i in range(1, len(cmd_chain)):
                     p_next = subprocess.Popen(
-                        cmd_chain[i],
+                        cmd_chain[i] + ["--", "-"],
                         stdin=curr_p.stdout,
                         stdout=subprocess.PIPE,
                         creationflags=get_creationflags(),
@@ -460,7 +479,7 @@ class StatsWorker(CustomThread):
                     curr_p.stdout.close()
                     curr_p = p_next
                 p_final = subprocess.Popen(
-                    final_cmd,
+                    final_cmd + ["--", "-"],
                     stdin=curr_p.stdout,
                     stdout=subprocess.PIPE,
                     text=True,
@@ -482,12 +501,17 @@ class StatsWorker(CustomThread):
                         count += 1
             for p in procs:
                 try:
+                    p.wait(timeout=1)
+                except subprocess.TimeoutExpired:
                     p.terminate()
-                    p.wait(timeout=0.1)
-                except:
-                    pass
-        except Exception:
-            pass
+                    try:
+                        p.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                if p.returncode not in (0, 1, -13, 141):
+                    print(f"[Stats] rg failed (exit {p.returncode})")
+        except Exception as error:
+            print(f"[Stats] rg error: {error}")
         max_val = max(distribution) if any(v > 0 for v in distribution) else 0
         norm_dist = [v / max_val if max_val > 0 else 0 for v in distribution]
         return l_id, {"count": count, "distribution": norm_dist}

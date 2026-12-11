@@ -18,7 +18,8 @@ def sample(tmp_path):
         "Line 1 other\n"
         "Line 999990 MATCH\n"
         "status = 500 request failed\n"
-        "A AND B text\n",
+        "A AND B text\n"
+        "-ERROR prefixed\n",
         encoding="utf-8",
     )
     return path
@@ -70,6 +71,14 @@ def test_literal_equals_is_not_rewritten(rg_path, sample):
 def test_literal_boolean_words(rg_path, sample):
     matches = compute_search_matches(rg_path, str(sample), _cfg("A AND B"))
     assert list(matches) == [4]
+
+
+def test_literal_query_starting_with_dash(rg_path, sample):
+    """字面查询以 - 开头时必须按原文匹配，而不是被 rg 当成选项。"""
+    matches = compute_search_matches(
+        rg_path, str(sample), _cfg("-ERROR", caseSensitive=True)
+    )
+    assert list(matches) == [5]
 
 def test_line_base_offsets_matches(rg_path, sample):
     matches = compute_search_matches(

@@ -202,7 +202,12 @@ export const LogRow: React.FC<LogRowProps> = memo(
     };
 
     return (
-      <div className="log-row" data-log-index={index} style={rowStyleCSS}>
+      <div
+        className="log-row"
+        data-log-index={index}
+        data-highlighted={isHighlighted ? 'true' : undefined}
+        style={rowStyleCSS}
+      >
         {showLineNumbers && (
           <span className="log-row-gutter" style={gutterStyle}>
             <span

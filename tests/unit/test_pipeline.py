@@ -68,3 +68,46 @@ def test_unified_pipeline_logic(bridge_instance, temp_log_file):
     # Logic "failure" -> 2
     assert len(visible) == 1
     assert visible[0] == 2
+
+
+def _run_pipeline(rg_path, path, layers):
+    worker = PipelineWorker(rg_path, str(path), layers)
+    done = threading.Event()
+    results = {}
+
+    def on_finished(visible, matches):
+        results["visible"] = visible
+        results["matches"] = matches
+        done.set()
+
+    def on_error(message):
+        results["error"] = message
+        done.set()
+
+    worker.finished.connect(on_finished)
+    worker.error.connect(on_error)
+    worker.start()
+    assert done.wait(timeout=10.0)
+    return results
+
+
+def test_filter_literal_query_starting_with_dash(bridge_instance, tmp_path):
+    path = tmp_path / "dash.log"
+    path.write_text("-ERROR hit\nERROR miss\n", encoding="utf-8")
+    layer = FilterLayer(
+        {"query": "-ERROR", "regex": False, "caseSensitive": True, "invert": False}
+    )
+    results = _run_pipeline(bridge_instance._get_rg_path(), path, [layer])
+    assert "error" not in results
+    assert list(results["visible"]) == [0]
+
+
+def test_pipeline_reports_invalid_regex_error(bridge_instance, tmp_path):
+    path = tmp_path / "invalid.log"
+    path.write_text("ERROR line\n", encoding="utf-8")
+    layer = FilterLayer(
+        {"query": "[", "regex": True, "caseSensitive": False, "invert": False}
+    )
+    results = _run_pipeline(bridge_instance._get_rg_path(), path, [layer])
+    assert "error" in results
+    assert "ripgrep" in results["error"] or "regex" in results["error"]

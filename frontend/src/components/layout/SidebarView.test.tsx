@@ -6,13 +6,14 @@
  * - Requirement App.tsx 编排层瘦身：行为保持不变（回归由既有 e2e 承担）
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, cleanup } from '@testing-library/react';
+import { render, cleanup, screen, fireEvent } from '@testing-library/react';
 import { SidebarView } from './SidebarView';
 
 afterEach(cleanup);
 
 const baseProps = {
   activeView: 'main' as const,
+  panelView: 'main' as const,
   setActiveView: vi.fn(),
   sidebarWidth: 288,
   setSidebarWidth: vi.fn(),
@@ -38,7 +39,11 @@ const baseProps = {
   onFindNavigate: vi.fn(),
   onJumpToLine: vi.fn(),
   onJumpToRank: vi.fn(async () => -1),
-  onApplySuggestion: vi.fn(),
+  onWorkspaceResult: vi.fn(),
+  recentFiles: [],
+  onOpenRecent: vi.fn(),
+  onRemoveRecent: vi.fn(),
+  onClearRecent: vi.fn(),
 };
 
 describe('SidebarView 布局组件（3.1）', () => {
@@ -57,5 +62,69 @@ describe('SidebarView 布局组件（3.1）', () => {
     // 面板容器 div（含 border-r 类）存在
     const panel = container.querySelector('[class*="border-r"]');
     expect(panel).toBeTruthy();
+  });
+
+  it('帮助激活时侧栏仍渲染上一视图', () => {
+    render(
+      <SidebarView
+        {...baseProps}
+        activeView="help"
+        panelView="workspace"
+        workspaceRoot={{ path: '/tmp/ws', name: 'ws' }}
+      />,
+    );
+    expect(screen.getByRole('heading', { name: '工作区搜索' })).toBeTruthy();
+  });
+
+  it('底部设置按钮具备可访问名称、悬停提示并触发回调', () => {
+    const onOpenSettings = vi.fn();
+    render(<SidebarView {...baseProps} onOpenSettings={onOpenSettings} />);
+    const button = screen.getByRole('button', { name: '设置' });
+    expect(button.getAttribute('title')).toBe('设置');
+
+    fireEvent.click(button);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('宽度拖拽手柄可键盘调整并具备 separator 语义', () => {
+    const setSidebarWidth = vi.fn();
+    render(
+      <SidebarView {...baseProps} sidebarWidth={288} setSidebarWidth={setSidebarWidth} />,
+    );
+    const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
+    expect(handle.getAttribute('tabindex')).toBe('0');
+    expect(handle.getAttribute('aria-valuenow')).toBe('288');
+
+    fireEvent.keyDown(handle, { key: 'ArrowRight' });
+    expect(setSidebarWidth).toHaveBeenCalledWith(304);
+    fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+    expect(setSidebarWidth).toHaveBeenCalledWith(272);
+  });
+
+  it('键盘调整宽度时按 200-600 夹取', () => {
+    const setSidebarWidth = vi.fn();
+    const { rerender } = render(
+      <SidebarView {...baseProps} sidebarWidth={200} setSidebarWidth={setSidebarWidth} />,
+    );
+    fireEvent.keyDown(screen.getByRole('separator', { name: '调整侧栏宽度' }), {
+      key: 'ArrowLeft',
+    });
+    expect(setSidebarWidth).toHaveBeenLastCalledWith(200);
+
+    rerender(<SidebarView {...baseProps} sidebarWidth={600} setSidebarWidth={setSidebarWidth} />);
+    fireEvent.keyDown(screen.getByRole('separator', { name: '调整侧栏宽度' }), {
+      key: 'ArrowRight',
+    });
+    expect(setSidebarWidth).toHaveBeenLastCalledWith(600);
+  });
+
+  it('移动端侧栏绝对定位覆盖内容，不与编辑器争抢宽度', () => {
+    const { container } = render(<SidebarView {...baseProps} isMobile />);
+    // 面板容器不能同时带 relative：CSS 顺序下 relative 会覆盖 absolute，
+    // 导致移动端侧栏参与文档流并挤压编辑器。
+    const panel = container.querySelector('[class~="group/sidebar"]') as HTMLElement;
+    expect(panel).toBeTruthy();
+    expect(panel.className).toContain('absolute');
+    expect(panel.className).not.toContain('relative');
   });
 });

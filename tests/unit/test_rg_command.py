@@ -1,0 +1,102 @@
+"""统一 ripgrep 命令构造与错误上报验收测试（fix-search-ux-and-rg-integration）。"""
+
+import subprocess
+
+import pytest
+
+from loglayer.rg_command import (
+    RipgrepError,
+    build_command,
+    pattern_args,
+    raise_for_returncode,
+)
+
+
+def test_pattern_args_put_flags_before_explicit_pattern():
+    args = pattern_args(
+        "-ERROR", regex=False, case_sensitive=False, whole_word=True
+    )
+    assert args[-2:] == ["-e", "-ERROR"]
+    assert args.index("-e") == len(args) - 2
+    assert "-F" in args and "-i" in args and "-w" in args
+
+
+def test_build_command_separates_target_with_double_dash(tmp_path):
+    target = tmp_path / "a:b.log"
+    cmd = build_command(
+        "rg",
+        "ERROR",
+        regex=False,
+        case_sensitive=True,
+        target=str(target),
+        line_number=True,
+    )
+    assert cmd[cmd.index("-e") + 1] == "ERROR"
+    assert cmd[-2:] == ["--", str(target)]
+
+
+def test_build_command_can_disable_vcs_ignore(tmp_path):
+    """工作区搜索需要搜索被 .gitignore 排除的日志文件。"""
+    target = tmp_path / "logs"
+    cmd = build_command(
+        "rg",
+        "ERROR",
+        case_sensitive=True,
+        target=str(target),
+        no_ignore_vcs=True,
+    )
+    assert "--no-ignore-vcs" in cmd
+    assert cmd.index("--no-ignore-vcs") < cmd.index("-e")
+
+    default_cmd = build_command("rg", "ERROR", target=str(target))
+    assert "--no-ignore-vcs" not in default_cmd
+
+
+def test_build_command_accepts_stdin_target():
+    cmd = build_command(
+        "rg",
+        "ERROR",
+        regex=False,
+        case_sensitive=True,
+        target="-",
+        line_number=True,
+    )
+    assert cmd[-2:] == ["--", "-"]
+
+
+def test_leading_dash_literal_query_is_not_parsed_as_option(rg_path, tmp_path):
+    path = tmp_path / "dash.log"
+    path.write_text("ERROR plain\n-ERROR prefixed\n", encoding="utf-8")
+    cmd = build_command(
+        rg_path,
+        "-ERROR",
+        regex=False,
+        case_sensitive=True,
+        line_number=True,
+        target=str(path),
+    )
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert [line.split(":", 1)[0] for line in result.stdout.splitlines()] == ["2"]
+
+
+def test_invalid_regex_is_reported(rg_path, tmp_path):
+    path = tmp_path / "dash.log"
+    path.write_text("ERROR plain\n", encoding="utf-8")
+    cmd = build_command(
+        rg_path,
+        "[",
+        regex=True,
+        case_sensitive=True,
+        line_number=True,
+        target=str(path),
+    )
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    with pytest.raises(RipgrepError):
+        raise_for_returncode(result.returncode, result.stderr.encode(), "search")
+
+
+def test_raise_for_returncode_allows_no_match():
+    raise_for_returncode(1, b"", "search")
+    with pytest.raises(RipgrepError):
+        raise_for_returncode(2, b"regex parse error", "search")

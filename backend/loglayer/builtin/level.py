@@ -1,4 +1,5 @@
 
+from loglayer.rg_command import pattern_args
 from loglayer.ui import MultiSelectInput
 from loglayer.core import NativeFilterLayer
 
@@ -13,7 +14,9 @@ class LevelLayer(NativeFilterLayer):
     ]
 
     def get_rg_args(self) -> list:
-        if not self.levels: return ["-v", ".*"]  # Hide all if none selected
+        if not self.levels:
+            # Hide all if none selected
+            return pattern_args(".*", regex=True, case_sensitive=True, invert=True)
         # Combine levels into an OR regex
         pattern = "|".join(self.levels)
-        return ["-i", "-e", pattern]
+        return pattern_args(pattern, regex=True, case_sensitive=False)

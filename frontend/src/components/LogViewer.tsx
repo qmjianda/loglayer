@@ -59,6 +59,9 @@ interface LogViewerProps {
 // 浏览器滚动容器安全高度上限（Chrome ~33.5M px），留余量
 const MAX_SCROLL_HEIGHT = 30_000_000;
 
+// 右键菜单与视口边缘的最小间距（与 BookmarkPopover 一致）
+const CONTEXT_MENU_VIEWPORT_MARGIN = 8;
+
 // 滚动位置持久化：key 为稳定文件标识（uri）。LogViewer 因 fileId 变化/面板重建
 // 而重挂载时，恢复此前进度，避免"每次切 tab / 加书签就跳回首行"。
 const LOGVIEWER_SCROLL_STORE = new Map<string, { scrollTop: number }>();
@@ -122,7 +125,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const viewportHeightRef = useRef(0);
 
   const [scrollTop, setScrollTop] = useState(0);
-  const [scrollLeft, setScrollLeft] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [follow, setFollow] = useState(false);
@@ -155,6 +157,59 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     comment: string;
   } | null>(null);
   const [expandedJsonLine, setExpandedJsonLine] = useState<number | null>(null);
+
+  // 右键菜单按实际尺寸夹取到视口内，避免靠近右下角时被裁切（与 BookmarkPopover 一致）
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [contextMenuPosition, setContextMenuPosition] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setContextMenuPosition(null);
+      return;
+    }
+    const rect = contextMenuRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const maxLeft = Math.max(
+      CONTEXT_MENU_VIEWPORT_MARGIN,
+      window.innerWidth - rect.width - CONTEXT_MENU_VIEWPORT_MARGIN,
+    );
+    const maxTop = Math.max(
+      CONTEXT_MENU_VIEWPORT_MARGIN,
+      window.innerHeight - rect.height - CONTEXT_MENU_VIEWPORT_MARGIN,
+    );
+    setContextMenuPosition({
+      left: Math.min(Math.max(CONTEXT_MENU_VIEWPORT_MARGIN, contextMenu.x), maxLeft),
+      top: Math.min(Math.max(CONTEXT_MENU_VIEWPORT_MARGIN, contextMenu.y), maxTop),
+    });
+    // 菜单打开后聚焦第一项，键盘用户可直接用方向键导航
+    contextMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [contextMenu]);
+
+  // 点击菜单外部关闭（菜单自身已 stopPropagation，不会触发此逻辑）；
+  // Escape 在捕获阶段拦截，只关闭菜单，不触发全局 Escape（收起查找条/清空搜索）。
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [contextMenu]);
 
   // 当前渲染窗口（逻辑行区间）
   const [windowStart, setWindowStart] = useState(0);
@@ -347,14 +402,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         const top = el.scrollTop;
-        const left = el.scrollLeft;
         rememberScrollPosition(scrollKey, top);
         if (viewportHeightRef.current === 0) {
           const h = el.clientHeight;
           if (h > 0) setViewportHeight(h);
         }
         setScrollTop(top);
-        setScrollLeft(left);
       });
     };
     el.addEventListener('scroll', onScroll, { passive: true });
@@ -783,6 +836,28 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     onLineClick?.(index);
   };
 
+  // 右键菜单键盘导航：↑/↓ 循环移动焦点，Home/End 跳到首/末项
+  const handleContextMenuKeyDown = (e: React.KeyboardEvent) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = Array.from(
+      contextMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    let next = current;
+    if (e.key === 'ArrowDown') {
+      next = current < 0 ? 0 : (current + 1) % items.length;
+    } else if (e.key === 'ArrowUp') {
+      next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+    } else if (e.key === 'Home') {
+      next = 0;
+    } else if (e.key === 'End') {
+      next = items.length - 1;
+    }
+    items[next]?.focus();
+  };
+
   const handleDoubleClick = (e: React.MouseEvent) => {
     // 浏览器原生双击选词，这里不需要额外逻辑
     const rowEl = (e.target as HTMLElement).closest('[data-log-index]') as HTMLElement | null;
@@ -911,13 +986,21 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         {contextMenu &&
           createPortal(
             <div
+              ref={contextMenuRef}
+              role="menu"
+              aria-label="日志行操作"
               className="context-menu-popup fixed bg-theme-surface border border-theme-default shadow-2xl rounded py-1 min-w-[160px] z-[1000] text-[12px] select-none"
-              style={{ top: contextMenu.y, left: contextMenu.x }}
+              style={{
+                top: contextMenuPosition?.top ?? contextMenu.y,
+                left: contextMenuPosition?.left ?? contextMenu.x,
+              }}
               onMouseDown={(e) => e.stopPropagation()}
+              onKeyDown={handleContextMenuKeyDown}
             >
               {contextMenu.text && (
                 <>
                   <button
+                    role="menuitem"
                     className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                     onClick={() => {
                       void copyTextWithFeedback(contextMenu.text, '已复制选中内容');
@@ -927,6 +1010,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                     复制选中内容
                   </button>
                   <HighlightColorMenu
+                    asMenuItem
                     onPick={(color) => {
                       onAddLayer?.(LayerType.HIGHLIGHT, {
                         query: contextMenu.text,
@@ -936,6 +1020,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                     }}
                   />
                   <button
+                    role="menuitem"
                     className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                     onClick={() => {
                       onAddLayer?.(LayerType.FILTER, { query: contextMenu.text });
@@ -944,11 +1029,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                   >
                     以此过滤
                   </button>
-                  <div className="h-[1px] bg-theme-subtle my-1" />
+                  <div role="separator" className="h-[1px] bg-theme-subtle my-1" />
                 </>
               )}
               {detectJson(contextMenu.text || contextMenu.lineContent || '').valid && (
                 <button
+                  role="menuitem"
                   className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                   onClick={() => {
                     setExpandedJsonLine(contextMenu.lineIndex ?? null);
@@ -959,6 +1045,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 </button>
               )}
               <button
+                role="menuitem"
                 className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                 onClick={() => {
                   const line = bridgedLines.get(contextMenu.lineIndex!);
@@ -973,6 +1060,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 切换书签
               </button>
               <button
+                role="menuitem"
                 className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                 onClick={() => {
                   const line = bridgedLines.get(contextMenu.lineIndex!);
@@ -984,6 +1072,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 复制整行
               </button>
               <button
+                role="menuitem"
                 className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
                 onClick={() => {
                   const line = bridgedLines.get(contextMenu.lineIndex!);

@@ -14,8 +14,14 @@ import { PluginWidgetSlot } from '../PluginWidgetSlot';
 import type { FileData } from '../../hooks/useFileManagement';
 import type { SearchConfig, LogLayer } from '../../types';
 
+const SIDEBAR_MIN_WIDTH = 200;
+const SIDEBAR_MAX_WIDTH = 600;
+const RESIZE_KEY_STEP = 16;
+
 export interface SidebarViewProps {
   activeView: 'main' | 'search' | 'workspace' | 'help';
+  /** 侧栏面板实际渲染的视图；help 打开时仍保留上一视图 */
+  panelView: 'main' | 'search' | 'workspace';
   setActiveView: (v: 'main' | 'search' | 'workspace' | 'help') => void;
   sidebarWidth: number;
   setSidebarWidth: (w: number) => void;
@@ -42,7 +48,7 @@ export interface SidebarViewProps {
   onFindNavigate: (direction: 'next' | 'prev') => void;
   onJumpToLine: (idx: number) => void;
   onJumpToRank: (rank: number) => Promise<number>;
-  onWorkspaceResult: (path: string, line: number) => void;
+  onWorkspaceResult: (path: string, line: number, query: string, config: SearchConfig) => void;
   recentFiles: import('../../hooks/useRecentFiles').RecentFile[];
   onOpenRecent: (path: string, name: string) => void;
   onRemoveRecent: (path: string) => void;
@@ -51,6 +57,7 @@ export interface SidebarViewProps {
 
 export const SidebarView: React.FC<SidebarViewProps> = ({
   activeView,
+  panelView,
   setActiveView,
   sidebarWidth,
   setSidebarWidth,
@@ -97,24 +104,31 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
 
       {/* 侧边栏面板容器 */}
       <div
-        className={`bg-secondary border-r border-subtle flex flex-col shrink-0 shadow-lg relative group/sidebar 
-          ${isMobile ? 'absolute inset-y-0 left-10 z-40' : ''}`}
+        className={`bg-secondary border-r border-subtle flex flex-col shrink-0 shadow-lg group/sidebar
+          ${isMobile ? 'absolute inset-y-0 left-12 z-40' : 'relative'}`}
         style={{
           width: isMobile ? (sidebarWidth > 0 ? sidebarWidth : 280) : sidebarWidth,
           display: isMobile && sidebarWidth === 0 ? 'none' : 'flex',
         }}
       >
-        {/* 拖拽调整宽度的 Handle */}
+        {/* 拖拽/键盘调整宽度的 Handle：8px 命中区，聚焦时可见 */}
         <div
-          className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-blue-500/50 z-50 transition-colors opacity-0 group-hover/sidebar:opacity-100"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧栏宽度"
+          aria-valuenow={Math.max(SIDEBAR_MIN_WIDTH, sidebarWidth)}
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          tabIndex={0}
+          className="absolute top-0 right-0 -mr-1 h-full w-2 cursor-col-resize z-50 opacity-0 group-hover/sidebar:opacity-100 focus-visible:opacity-100 focus-visible:outline-none transition-opacity"
           onMouseDown={(e) => {
             e.preventDefault();
             const startX = e.clientX;
             const startWidth = sidebarWidth;
             const handleMouseMove = (moveEvent: MouseEvent) => {
               const newWidth = Math.max(
-                200,
-                Math.min(600, startWidth + (moveEvent.clientX - startX)),
+                SIDEBAR_MIN_WIDTH,
+                Math.min(SIDEBAR_MAX_WIDTH, startWidth + (moveEvent.clientX - startX)),
               );
               setSidebarWidth(newWidth);
             };
@@ -125,10 +139,23 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
             document.addEventListener('mousemove', handleMouseMove);
             document.addEventListener('mouseup', handleMouseUp);
           }}
-        />
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            e.preventDefault();
+            const delta = e.key === 'ArrowRight' ? RESIZE_KEY_STEP : -RESIZE_KEY_STEP;
+            setSidebarWidth(
+              Math.max(
+                SIDEBAR_MIN_WIDTH,
+                Math.min(SIDEBAR_MAX_WIDTH, sidebarWidth + delta),
+              ),
+            );
+          }}
+        >
+          <div className="absolute inset-y-0 right-1 w-1 bg-blue-500/50" />
+        </div>
 
         {/* 资源管理器视图：文件树 + 历史文件（纯导航） */}
-        {activeView === 'main' && (
+        {panelView === 'main' && (
           <UnifiedPanel
             workspaceRoot={workspaceRoot}
             onOpenFileByPath={onOpenFileByPath}
@@ -146,7 +173,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
         )}
 
         {/* 全局搜索视图 */}
-        {activeView === 'search' && (
+        {panelView === 'search' && (
           <>
             <SearchPanel
               onSearch={setSearchQuery}
@@ -174,7 +201,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
         )}
 
         {/* 工作区搜索视图 */}
-        {activeView === 'workspace' && (
+        {panelView === 'workspace' && (
           <WorkspaceSearchPanel workspaceRoot={workspaceRoot} onOpenResult={onWorkspaceResult} />
         )}
 

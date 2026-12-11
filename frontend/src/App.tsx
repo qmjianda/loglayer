@@ -21,7 +21,7 @@ import { InspectorDock } from './components/layout/InspectorDock';
 import { SidebarView } from './components/layout/SidebarView';
 import { AppOverlays } from './components/layout/AppOverlays';
 import { FilterBar } from './components/FilterBar';
-import { LayerType, LogLine } from './types';
+import { LayerType, LogLine, SearchConfig } from './types';
 import { ProcessedCache } from './hooks/useFileManagement';
 import {
   openFile,
@@ -33,7 +33,7 @@ import {
   removeWorkspaceFile,
   physicalToVisualIndex,
 } from './bridge_client';
-import { basename, removeFromSet } from './utils';
+import { basename, panelIdForFile, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
 import { splitActivePanel, closeActivePanel } from './utils/editorPanels';
 import { copyTextWithFeedback } from './utils/clipboard';
@@ -280,6 +280,7 @@ const AppContent: React.FC = () => {
   const {
     activeView,
     setActiveView,
+    sidebarView,
     sidebarWidth,
     setSidebarWidth,
     inspectorWidth,
@@ -762,9 +763,18 @@ const AppContent: React.FC = () => {
   }, [closedPanels, files, handleFileActivateWithLoad, handleOpenFileByPath]);
 
   const handleWorkspaceResult = useCallback(
-    (path: string, line: number) => {
+    (path: string, line: number, query: string, config: SearchConfig) => {
       const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
       const existing = files.find((file) => file.path && normalize(file.path) === normalize(path));
+      // 将产生结果的查询写入目标面板的 per-tab 状态：
+      // 面板尚未创建时 id 仍稳定（路径 hash），创建后自然复用。
+      if (query) {
+        const panelId = panelIdForFile(existing?.path ?? path);
+        const searchState = useSearchStore.getState();
+        searchState.ensureTab(panelId);
+        searchState.setQuery(panelId, query);
+        searchState.setConfig(panelId, { ...config, mode: 'highlight' });
+      }
       if (existing) {
         handleFileActivateWithLoad(existing.id);
         if (existing.lineCount > 0) {
@@ -857,14 +867,14 @@ const AppContent: React.FC = () => {
         multiple
       />
 
-      {/* 顶部标题栏 */}
-      <div className="h-9 bg-tertiary flex items-center px-3 border-b border-subtle shrink-0 gap-3">
-        <div className="flex items-center space-x-4 shrink-0">
-          <span className="text-blue-400 font-black tracking-tighter flex items-center cursor-default">
+      {/* 顶部标题栏：md+ 用对称三列网格，命令入口始终相对标题栏居中 */}
+      <div className="h-9 bg-tertiary flex sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,28rem)_minmax(0,1fr)] items-center px-3 border-b border-subtle shrink-0 gap-3">
+        <div className="flex items-center space-x-4 min-w-0">
+          <span className="text-blue-400 font-black tracking-tighter flex items-center cursor-default shrink-0">
             <svg className="w-5 h-5 mr-2" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 2L2 7l10 5 10-5-10-5-10-5zM2 17l10 5 10-5-10-5-10 5zM2 12l10 5 10-5-10-5-10 5z" />
             </svg>
-            LogLayer
+            <span className="inline sm:hidden md:inline">LogLayer</span>
           </span>
         </div>
 
@@ -872,7 +882,7 @@ const AppContent: React.FC = () => {
         <button
           type="button"
           onClick={() => setIsCommandPaletteVisible(true)}
-          className="hidden sm:flex items-center gap-2 min-w-0 flex-1 max-w-md mx-auto px-2.5 py-1 rounded bg-theme-base border border-theme-default text-theme-muted hover:text-theme-secondary hover:border-theme-subtle transition-colors cursor-pointer"
+          className="hidden sm:flex items-center gap-2 w-full max-w-md mx-auto min-w-0 px-2.5 py-1 rounded bg-theme-base border border-theme-default text-theme-muted hover:text-theme-secondary hover:border-theme-subtle transition-colors cursor-pointer"
           title={`搜索命令 (${formatShortcut('Mod+Shift+P')})`}
         >
           <Search size={12} className="shrink-0" />
@@ -882,8 +892,8 @@ const AppContent: React.FC = () => {
           </kbd>
         </button>
 
-        <div className="flex items-center gap-2 shrink-0 ml-auto">
-          <div className="text-[10px] text-theme-muted font-mono truncate max-w-[14rem]">
+        <div className="flex items-center gap-2 min-w-0 ml-auto md:justify-self-end">
+          <div className="text-[10px] text-theme-muted font-mono truncate max-w-[14rem] min-w-0 sm:hidden md:block">
             {fileName || (isProcessing ? `${FILE_LOADING_MESSAGE}...` : '就绪')}
             {files.length > 1 && ` (+${files.length - 1})`}
           </div>
@@ -937,6 +947,7 @@ const AppContent: React.FC = () => {
         {/* 左侧边栏与视图切换区（提取至 SidebarView） */}
         <SidebarView
           activeView={activeView}
+          panelView={sidebarView}
           setActiveView={setActiveView}
           sidebarWidth={sidebarWidth}
           setSidebarWidth={setSidebarWidth}

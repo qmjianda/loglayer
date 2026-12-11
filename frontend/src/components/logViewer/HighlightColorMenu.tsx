@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   RECOMMENDED_COLORS,
   RECENT_COLORS_LIMIT,
@@ -8,10 +8,21 @@ import {
 
 interface HighlightColorMenuProps {
   onPick: (color: string) => void;
+  /** 作为右键菜单项渲染时提供 menuitem 语义；独立使用时保持普通按钮 */
+  asMenuItem?: boolean;
 }
 
-export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }) => {
+// 色板子菜单宽度（min-w-[132px]）与视口边缘留白；右侧放不下时向左展开
+const SUBMENU_WIDTH = 132;
+const VIEWPORT_MARGIN = 8;
+
+export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
+  onPick,
+  asMenuItem = false,
+}) => {
   const [open, setOpen] = useState(false);
+  const [flipLeft, setFlipLeft] = useState(false);
+  const anchorRef = useRef<HTMLDivElement>(null);
   const recent = getRecentColors();
 
   const handlePick = (color: string) => {
@@ -20,15 +31,32 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }
     setOpen(false);
   };
 
+  // 依据锚点位置决定色板展开方向，避免在侧栏/视口右缘溢出
+  const updatePlacement = () => {
+    const rect = anchorRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setFlipLeft(window.innerWidth - rect.right < SUBMENU_WIDTH + VIEWPORT_MARGIN);
+  };
+
+  const handleOpen = () => {
+    updatePlacement();
+    setOpen(true);
+  };
+
   return (
     <div
+      ref={anchorRef}
       className="relative"
-      onMouseEnter={() => setOpen(true)}
+      onMouseEnter={handleOpen}
       onMouseLeave={() => setOpen(false)}
     >
       <button
+        role={asMenuItem ? 'menuitem' : undefined}
         className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary flex items-center gap-2"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          if (!open) updatePlacement();
+          setOpen((v) => !v);
+        }}
         aria-expanded={open}
         aria-haspopup="true"
       >
@@ -51,7 +79,12 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({ onPick }
       </button>
 
       {open && (
-        <div className="absolute left-full top-0 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[1001] min-w-[132px] -mt-2 pt-3 -ml-1 pl-2.5">
+        <div
+          data-testid="highlight-color-submenu"
+          className={`absolute top-0 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[1001] min-w-[132px] -mt-2 pt-3 ${
+            flipLeft ? 'right-full -mr-1 pr-2.5' : 'left-full -ml-1 pl-2.5'
+          }`}
+        >
           {recent.length > 0 && (
             <div className="mb-1.5">
               <div className="text-[9px] text-theme-muted uppercase tracking-wide mb-1">最近</div>

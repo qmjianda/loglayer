@@ -34,6 +34,7 @@ from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
 from loglayer.workspace_store import WorkspaceStore
 from loglayer.cache_keys import compute_layers_hash, compute_query_hash
 from loglayer.cache_store import CacheStore
+from loglayer.rg_command import build_command, raise_for_returncode
 from search_mixin import SearchPipeline, BookmarkPipeline
 
 from .signal import Signal
@@ -1023,18 +1024,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         process = None
         try:
             pattern = "\\b(" + "|".join(_LOG_LEVELS) + ")\\b"
-            cmd = [
+            cmd = build_command(
                 self._rg_path,
-                "-i",
-                "-o",
-                "--line-number",
-                "--no-filename",
-                "--color",
-                "never",
-                "-e",
                 pattern,
-                file_path,
-            ]
+                regex=True,
+                case_sensitive=False,
+                only_matching=True,
+                line_number=True,
+                target=file_path,
+            )
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1300,21 +1298,17 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             limit = max(1, min(int(max_results), 5000))
         except (TypeError, ValueError):
             limit = 1000
-        cmd = [
+        cmd = build_command(
             self._rg_path,
-            "--line-number",
-            "--no-heading",
-            "--with-filename",
-            "--color",
-            "never",
-        ]
-        if not regex:
-            cmd.append("--fixed-strings")
-        if not case_sensitive:
-            cmd.append("--ignore-case")
-        if whole_word:
-            cmd.append("--word-regexp")
-        cmd.extend(["--", query, root])
+            query,
+            regex=regex,
+            case_sensitive=case_sensitive,
+            whole_word=whole_word,
+            json_output=True,
+            target=root,
+            # 日志常被 .gitignore 排除：工作区搜索必须包含这些文件，否则静默漏结果
+            no_ignore_vcs=True,
+        )
 
         files: dict[str, dict] = {}
         total = 0
@@ -1325,7 +1319,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1333,26 +1327,56 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             )
             assert process.stdout is not None
             for raw in process.stdout:
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != "match":
+                    continue
                 if total >= limit:
                     truncated = True
                     break
-                line = raw.rstrip("\r\n")
-                match = re.match(r"^(.*?):(\d+):(.*)$", line)
-                if not match:
+                data = event.get("data") or {}
+                path_info = data.get("path") or {}
+                path = path_info.get("text")
+                line_number = data.get("line_number")
+                lines = data.get("lines") or {}
+                content = (lines.get("text") or "").rstrip("\r\n")
+                if not path or not isinstance(line_number, int):
                     continue
-                path, line_number, content = match.groups()
                 absolute = os.path.abspath(path)
                 entry = files.setdefault(
                     absolute,
                     {"path": absolute, "name": os.path.basename(absolute), "matches": []},
                 )
-                entry["matches"].append({"line": int(line_number), "content": content})
+                entry["matches"].append({"line": line_number, "content": content})
                 total += 1
             if truncated:
                 process.terminate()
-            process.wait(timeout=5)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            else:
+                process.wait(timeout=5)
+                stderr = ""
+                if process.stderr is not None:
+                    stderr = process.stderr.read() or ""
+                raise_for_returncode(process.returncode, stderr, "Workspace search")
         except Exception as error:
-            return {"error": f"工作区搜索失败: {error}"}
+            detail = str(error)
+            if "regex parse error" in detail.lower():
+                detail = f"搜索表达式无效: {detail}"
+            return {
+                "root": root,
+                "query": query,
+                "files": [],
+                "total": 0,
+                "truncated": False,
+                "error": f"工作区搜索失败: {detail}",
+                "durationMs": round((time.monotonic() - started) * 1000),
+            }
         finally:
             if process is not None and process.poll() is None:
                 process.kill()

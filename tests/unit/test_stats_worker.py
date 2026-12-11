@@ -72,3 +72,20 @@ def test_stats_worker_logic(bridge_instance, temp_log_file):
     
     # Verify l4 (Timeout) -> matches lines 1, 4 (within ERROR lines)
     assert stats['l4']['count'] == 2
+
+
+def test_stats_filter_literal_query_starting_with_dash(bridge_instance, tmp_path):
+    path = tmp_path / "dash.log"
+    path.write_text("-ERROR hit\nERROR miss\n-ERROR hit two\n", encoding="utf-8")
+    layer = FilterLayer("FILTER", "l1", "-ERROR", enabled=True)
+    layer.caseSensitive = True
+    worker = StatsWorker(str(bridge_instance._get_rg_path()), [layer], str(path), 3)
+    done = threading.Event()
+    results = {}
+
+    worker.finished.connect(lambda payload: (results.update(stats=json.loads(payload)), done.set()))
+    worker.error.connect(lambda message: (results.update(error=message), done.set()))
+    worker.start()
+    assert done.wait(timeout=5.0)
+    assert "error" not in results, results.get("error")
+    assert results["stats"]["l1"]["count"] == 2

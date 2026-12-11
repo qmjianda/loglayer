@@ -190,7 +190,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 clipRule="evenodd"
               />
             </svg>
-            <span>{searchMatchCount.toLocaleString()} matches</span>
+            <span>{searchMatchCount.toLocaleString()} 条匹配</span>
           </div>
         )}
 

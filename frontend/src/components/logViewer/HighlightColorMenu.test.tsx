@@ -5,7 +5,7 @@
  * - 子菜单含推荐色与最近使用色，最近使用色置顶
  * - 点选颜色即回调 onPick(color)，一步创建带色高亮
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { HighlightColorMenu } from './HighlightColorMenu';
 import { RECOMMENDED_COLORS, addRecentColor, getRecentColors } from '../../constants/colors';
@@ -13,6 +13,10 @@ import { RECOMMENDED_COLORS, addRecentColor, getRecentColors } from '../../const
 describe('HighlightColorMenu 右键色板子菜单（右键创建带色高亮）', () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('hover 按钮后展开推荐色板（16 色）', () => {
@@ -53,5 +57,27 @@ describe('HighlightColorMenu 右键色板子菜单（右键创建带色高亮）
     fireEvent.click(screen.getByTitle(RECOMMENDED_COLORS[2]));
 
     expect(getRecentColors()).toContain(RECOMMENDED_COLORS[2]);
+  });
+
+  it('右侧空间不足时向左展开色板，避免溢出视口', () => {
+    // 按钮右边缘距视口仅 80px，不足以容纳 132px 宽的色板
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      width: 120,
+      height: 24,
+      top: 76,
+      left: 1080,
+      right: 1200,
+      bottom: 100,
+      x: 1080,
+      y: 76,
+      toJSON: () => ({}),
+    } as DOMRect);
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+
+    render(<HighlightColorMenu onPick={vi.fn()} />);
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /高亮/ }));
+
+    const submenu = screen.getByTestId('highlight-color-submenu');
+    expect(submenu.className).toContain('right-full');
   });
 });

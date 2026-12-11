@@ -73,6 +73,33 @@ describe('EditorFindWidget 结构对齐（1.3）', () => {
     expect(hasErrorClass).toBe(false);
   });
 
+  it('正则模式语法非法时显示"正则无效"，而不是"无结果"', () => {
+    const { container } = render(
+      <EditorFindWidget
+        {...baseProps}
+        query="["
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        matchCount={0}
+      />,
+    );
+    expect(screen.getByText('正则无效')).toBeTruthy();
+    expect(screen.queryByText('无结果')).toBeNull();
+    expect(container.querySelector('.border-red-500')).toBeTruthy();
+  });
+
+  it('正则语法合法但无匹配时仍显示"无结果"', () => {
+    render(
+      <EditorFindWidget
+        {...baseProps}
+        query="a.*b"
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        matchCount={0}
+      />,
+    );
+    expect(screen.getByText('无结果')).toBeTruthy();
+    expect(screen.queryByText('正则无效')).toBeNull();
+  });
+
   it('输入框聚焦时带聚焦边框 class', () => {
     const { container } = render(<EditorFindWidget {...baseProps} />);
     const input = screen.getByPlaceholderText('查找');

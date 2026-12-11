@@ -129,7 +129,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <button
           onClick={onOpenSettings}
-          className="w-10 h-10 sm:w-12 sm:h-12 flex items-center justify-center text-theme-muted hover:text-theme-secondary transition-colors"
+          aria-label="设置"
+          title="设置"
+          className="w-10 h-10 sm:w-12 sm:h-12 flex items-center justify-center relative group text-theme-muted hover:text-theme-secondary transition-colors cursor-pointer"
         >
           <svg
             className="w-5 h-5 sm:w-6 sm:h-6"
@@ -150,6 +152,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
             />
           </svg>
+          <span className="absolute left-14 bg-theme-surface text-theme-primary text-[10px] px-2 py-1 rounded hidden group-hover:block whitespace-nowrap z-50 shadow-lg">
+            设置
+          </span>
         </button>
       </div>
     </div>

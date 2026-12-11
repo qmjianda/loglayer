@@ -52,4 +52,16 @@ describe('useUIState 快捷键（快捷键高亮选中文本）', () => {
     fireKey('h', { ctrl: true, shift: true });
     expect(props.onShowSearchHistory).not.toHaveBeenCalled();
   });
+
+  it('打开帮助时保留上一次侧栏视图', () => {
+    const { result } = renderHook(() => useUIState(baseProps()));
+    act(() => result.current.setActiveView('workspace'));
+    expect(result.current.sidebarView).toBe('workspace');
+
+    act(() => result.current.setActiveView('help'));
+    expect(result.current.sidebarView).toBe('workspace');
+
+    act(() => result.current.setActiveView('search'));
+    expect(result.current.sidebarView).toBe('search');
+  });
 });

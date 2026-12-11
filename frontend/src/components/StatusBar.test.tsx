@@ -56,4 +56,10 @@ describe('StatusBar', () => {
     renderBar({ selectionStats: null });
     expect(screen.queryByText(/已选/)).toBeNull();
   });
+
+  it('搜索匹配计数使用中文文案', () => {
+    renderBar({ searchMatchCount: 1234 });
+    expect(screen.getByText('1,234 条匹配')).toBeTruthy();
+    expect(screen.queryByText(/matches/)).toBeNull();
+  });
 });

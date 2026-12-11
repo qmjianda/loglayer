@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { useSearchStore } from '../store/searchStore';
 import { SEARCHING_MESSAGE } from '../constants/statusMessages';
 
@@ -126,7 +126,19 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
     }
   };
 
-  const hasError = !isSearching && query.trim().length > 0 && matchCount === 0;
+  // 正则语法校验：常见输入错误在输入侧即时反馈，避免与"0 个匹配"混淆。
+  // 注：后端 ripgrep 语法与 JS 存在少量差异，本校验只覆盖 JS 可判定的语法错误。
+  const isRegexInvalid = useMemo(() => {
+    if (!config.regex || query.trim().length === 0) return false;
+    try {
+      new RegExp(query);
+      return false;
+    } catch {
+      return true;
+    }
+  }, [config.regex, query]);
+
+  const hasError = !isSearching && !isRegexInvalid && query.trim().length > 0 && matchCount === 0;
 
   return (
     <div
@@ -169,7 +181,11 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
 
       <div
         className={`flex-1 flex items-center bg-theme-input border rounded overflow-hidden ml-1 transition-colors ${
-          hasError ? 'border-red-500' : isFocused ? 'border-theme-focus' : 'border-theme-default'
+          hasError || isRegexInvalid
+            ? 'border-red-500'
+            : isFocused
+              ? 'border-theme-focus'
+              : 'border-theme-default'
         }`}
       >
         <input
@@ -227,16 +243,19 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
 
       <div
         className={`flex items-center px-2 border-r border-theme-subtle text-[10px] font-mono min-w-[69px] justify-center shrink-0 select-none ${
-          hasError ? 'text-error' : 'text-theme-secondary'
+          hasError || isRegexInvalid ? 'text-error' : 'text-theme-secondary'
         }`}
+        title={isRegexInvalid ? '正则表达式语法无效' : undefined}
       >
-        {isSearching
-          ? SEARCHING_MESSAGE
-          : hasError
-            ? '无结果'
-            : matchCount > 0
-              ? `${currentMatch} / ${matchCount}`
-              : '0 / 0'}
+        {isRegexInvalid
+          ? '正则无效'
+          : isSearching
+            ? SEARCHING_MESSAGE
+            : hasError
+              ? '无结果'
+              : matchCount > 0
+                ? `${currentMatch} / ${matchCount}`
+                : '0 / 0'}
       </div>
 
       <div className="flex items-center shrink-0 select-none">

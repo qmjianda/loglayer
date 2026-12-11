@@ -15,7 +15,8 @@ import {
 } from 'react';
 import { useSearchStore } from '../store/searchStore';
 
-export type ActiveView = 'main' | 'search' | 'workspace' | 'help';
+export type SidebarView = 'main' | 'search' | 'workspace';
+export type ActiveView = SidebarView | 'help';
 
 export interface UseUIStateProps {
   undo: () => void;
@@ -39,6 +40,8 @@ export interface UseUIStateReturn {
   // View state
   activeView: ActiveView;
   setActiveView: (view: ActiveView) => void;
+  /** 侧栏实际渲染的视图；activeView 为 help 时保留上一次非帮助视图 */
+  sidebarView: SidebarView;
 
   // Sidebar
   sidebarWidth: number;
@@ -100,6 +103,13 @@ export function useUIState({
 }: UseUIStateProps): UseUIStateReturn {
   // View state
   const [activeView, setActiveView] = useState<ActiveView>('main');
+  const [lastSidebarView, setLastSidebarView] = useState<SidebarView>('main');
+
+  useEffect(() => {
+    if (activeView !== 'help') setLastSidebarView(activeView);
+  }, [activeView]);
+
+  const sidebarView: SidebarView = activeView === 'help' ? lastSidebarView : activeView;
 
   // Sidebar
   const [sidebarWidth, setSidebarWidth] = useState(288);
@@ -283,6 +293,7 @@ export function useUIState({
   return {
     activeView,
     setActiveView,
+    sidebarView,
     sidebarWidth,
     setSidebarWidth,
     inspectorWidth,

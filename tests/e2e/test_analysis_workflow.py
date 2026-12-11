@@ -16,6 +16,22 @@ def level_log(tmp_path):
 
 
 @pytest.mark.usefixtures("frontend_errors")
+def test_command_entry_is_horizontally_centered(page, frontend_errors):
+    button = page.locator('button[title^="搜索命令"]')
+    expect(button).to_be_visible()
+    delta = page.evaluate(
+        """() => {
+            const node = document.querySelector('button[title^="搜索命令"]');
+            if (!node) return 9999;
+            const rect = node.getBoundingClientRect();
+            return Math.abs((rect.left + rect.right) / 2 - window.innerWidth / 2);
+        }"""
+    )
+    assert delta <= 2, f"命令入口中心偏移 {delta}px"
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
 def test_click_level_stat_filters_and_removes_chip(page, level_log, frontend_errors):
     helpers.open_file_via_picker(page, str(level_log))
     view = page.locator('[data-logviewer="true"]:visible')
@@ -60,6 +76,17 @@ def test_workspace_search_opens_file_at_line(page, tmp_path, frontend_errors):
 
     expect(page.locator('.dv-tab:has-text("b.log")')).to_be_visible(timeout=15000)
     expect(page.get_by_text("ERROR beta deep")).to_be_visible(timeout=10000)
+    view = page.locator('[data-logviewer="true"]:visible')
+    expect(view.locator('mark', has_text="ERROR").first).to_be_visible(timeout=10000)
+    expect(view.locator('[data-highlighted="true"]')).to_have_count(1)
+
+    # 打开帮助不应清空侧栏的工作区搜索结果
+    page.get_by_role("button", name="帮助与 API").click()
+    expect(page.get_by_text("LogLayer 使用手册")).to_be_visible()
+    expect(results).to_have_count(2)
+    page.get_by_role("button", name="工作区搜索").click()
+    expect(page.locator('[data-logviewer="true"]:visible')).to_be_visible()
+    expect(results).to_have_count(2)
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
 

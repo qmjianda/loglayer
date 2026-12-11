@@ -4,6 +4,8 @@ import array
 import subprocess
 from typing import Optional
 
+from loglayer.rg_command import build_command, raise_for_returncode
+
 from .utils import get_creationflags
 
 
@@ -55,23 +57,17 @@ def compute_search_matches(
         print("[Search] rg unavailable, returning empty matches")
         return array.array("I")
 
-    cmd = [
+    # 统一构造：开关在前、模式经 -e 显式传入、目标经 -- 分隔，
+    # 字面查询以 - 开头也不会被 rg 当成选项。
+    cmd = build_command(
         rg_path,
-        "--line-number",
-        "--no-heading",
-        "--no-filename",
-        "--color",
-        "never",
-    ]
-    # 先追加所有开关，再追加 pattern：-e/--regexp 的下一项就是 pattern，
-    # 若中间插入 -i/-w，rg 会把选项当作 pattern，导致搜索静默失效。
-    pattern_flag = "-e" if search_config.get("regex") else "-F"
-    if not search_config.get("caseSensitive"):
-        cmd.append("-i")
-    if search_config.get("wholeWord"):
-        cmd.append("-w")
-    cmd.extend([pattern_flag, search_config["query"]])
-    cmd.append("-" if bounded_input is not None else file_path)
+        search_config["query"],
+        regex=bool(search_config.get("regex")),
+        case_sensitive=bool(search_config.get("caseSensitive")),
+        whole_word=bool(search_config.get("wholeWord")),
+        line_number=True,
+        target="-" if bounded_input is not None else file_path,
+    )
 
     matching_physicals = array.array("I")
     sp = None
@@ -112,11 +108,7 @@ def compute_search_matches(
                     stderr = sp.stderr.read() or b""
             except Exception:
                 pass
-            detail = stderr.decode("utf-8", errors="replace").strip()
-            raise OSError(
-                f"Search failed (ripgrep exit {returncode})"
-                + (f": {detail}" if detail else "")
-            )
+            raise_for_returncode(returncode, stderr, "Search")
     except Exception:
         raise
     finally:

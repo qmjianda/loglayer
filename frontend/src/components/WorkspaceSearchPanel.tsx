@@ -1,31 +1,33 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AlertCircle, FolderSearch, Loader2, RotateCw, Search } from 'lucide-react';
-import { searchWorkspace, type WorkspaceSearchResult } from '../bridge_client';
+import { searchWorkspace } from '../bridge_client';
 import type { SearchConfig } from '../types';
+import { useWorkspaceSearchStore } from '../store/workspaceSearchStore';
 import { HighlightedText } from './common/HighlightedText';
 
 interface WorkspaceSearchPanelProps {
   workspaceRoot: { path: string; name: string } | null;
-  onOpenResult: (path: string, line: number) => void;
+  onOpenResult: (path: string, line: number, query: string, config: SearchConfig) => void;
 }
-
-const DEFAULT_CONFIG: SearchConfig = {
-  regex: false,
-  caseSensitive: false,
-  wholeWord: false,
-  mode: 'highlight',
-};
 
 export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
   workspaceRoot,
   onOpenResult,
 }) => {
-  const [query, setQuery] = useState('');
-  const [config, setConfig] = useState<SearchConfig>(DEFAULT_CONFIG);
-  const [result, setResult] = useState<WorkspaceSearchResult | null>(null);
-  const [lastQuery, setLastQuery] = useState('');
+  const rootPath = workspaceRoot?.path ?? null;
+  const query = useWorkspaceSearchStore((state) => state.query);
+  const config = useWorkspaceSearchStore((state) => state.config);
+  const result = useWorkspaceSearchStore((state) => state.result);
+  const lastQuery = useWorkspaceSearchStore((state) => state.lastQuery);
+  const lastConfig = useWorkspaceSearchStore((state) => state.lastConfig);
+  const error = useWorkspaceSearchStore((state) => state.error);
+  const ensureRoot = useWorkspaceSearchStore((state) => state.ensureRoot);
+  const setQuery = useWorkspaceSearchStore((state) => state.setQuery);
+  const setConfig = useWorkspaceSearchStore((state) => state.setConfig);
+  const beginSearch = useWorkspaceSearchStore((state) => state.beginSearch);
+  const applyResult = useWorkspaceSearchStore((state) => state.applyResult);
+  const applyError = useWorkspaceSearchStore((state) => state.applyError);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const seqRef = useRef(0);
   const loadingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -35,15 +37,15 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
     return () => abortRef.current?.abort();
   }, []);
 
-  useEffect(() => {
+  // 根目录变化才重置；组件卸载/视图切换保留当前工作区状态。
+  // 用 layout effect 在绘制前清掉旧工作区结果，避免切换瞬间闪出旧数据。
+  useLayoutEffect(() => {
+    ensureRoot(rootPath);
     abortRef.current?.abort();
     abortRef.current = null;
     loadingRef.current = false;
     setLoading(false);
-    setResult(null);
-    setLastQuery('');
-    setError(null);
-  }, [workspaceRoot?.path]);
+  }, [rootPath, ensureRoot]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -51,16 +53,15 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
 
   const runSearch = useCallback(async () => {
     const target = query.trim();
-    if (!workspaceRoot || !target || loadingRef.current) return;
+    if (!rootPath || !target || loadingRef.current) return;
     loadingRef.current = true;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     const seq = ++seqRef.current;
     setLoading(true);
-    setError(null);
-    setLastQuery(target);
-    const response = await searchWorkspace(workspaceRoot.path, target, {
+    beginSearch(rootPath, target, config);
+    const response = await searchWorkspace(rootPath, target, {
       regex: config.regex,
       caseSensitive: config.caseSensitive,
       wholeWord: config.wholeWord,
@@ -70,15 +71,14 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
     loadingRef.current = false;
     setLoading(false);
     if (response.error) {
-      setError(response.error);
-      setResult(null);
+      applyError(rootPath, response.error);
       return;
     }
-    setResult(response);
-  }, [query, workspaceRoot, config]);
+    applyResult(rootPath, response);
+  }, [query, rootPath, config, beginSearch, applyResult, applyError]);
 
   const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex') => {
-    setConfig((prev) => ({ ...prev, [key]: !prev[key] }));
+    setConfig({ [key]: !config[key] });
   };
 
   if (!workspaceRoot) {
@@ -217,7 +217,7 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
                   <button
                     key={`${match.line}-${index}`}
                     type="button"
-                    onClick={() => onOpenResult(file.path, match.line)}
+                    onClick={() => onOpenResult(file.path, match.line, lastQuery, lastConfig)}
                     className="w-full text-left px-3 py-1 hover:bg-theme-hover border-b border-theme-subtle/60 cursor-pointer"
                     style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 32px' }}
                     data-testid="workspace-result"
@@ -227,7 +227,11 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
                       {match.line}
                     </span>
                     <span className="text-[10px] text-theme-secondary font-mono break-all">
-                      <HighlightedText content={match.content} query={lastQuery} config={config} />
+                      <HighlightedText
+                        content={match.content}
+                        query={lastQuery}
+                        config={lastConfig}
+                      />
                     </span>
                   </button>
                 ))}

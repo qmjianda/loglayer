@@ -10,6 +10,10 @@ import { PluginWidgetSlot } from '../PluginWidgetSlot';
 import type { FileData } from '../../hooks/useFileManagement';
 import type { LogLayer, LayerType, LayerPreset, LogLevelStats } from '../../types';
 
+const INSPECTOR_MIN_WIDTH = 200;
+const INSPECTOR_MAX_WIDTH = 480;
+const RESIZE_KEY_STEP = 16;
+
 export interface InspectorDockProps {
   activeFile: FileData | undefined;
   layers: LogLayer[];
@@ -85,24 +89,31 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
 }) => {
   return (
     <div
-      className={`bg-secondary border-l border-subtle flex flex-col shrink-0 shadow-lg relative group/inspector
-        ${isMobile ? 'absolute inset-y-0 right-0 z-40' : ''}`}
+      className={`bg-secondary border-l border-subtle flex flex-col shrink-0 shadow-lg group/inspector
+        ${isMobile ? 'absolute inset-y-0 right-0 z-40' : 'relative'}`}
       style={{
         width: isMobile ? (inspectorWidth > 0 ? inspectorWidth : 280) : inspectorWidth,
         display: isMobile && inspectorWidth === 0 ? 'none' : 'flex',
       }}
     >
-      {/* 拖拽调整宽度的 Handle（左边缘，200-480 clamp） */}
+      {/* 拖拽/键盘调整宽度的 Handle（左边缘，200-480 clamp）：8px 命中区，聚焦时可见 */}
       <div
-        className="absolute top-0 left-0 w-1 h-full cursor-col-resize hover:bg-blue-500/50 z-50 transition-colors opacity-0 group-hover/inspector:opacity-100"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整检视台宽度"
+        aria-valuenow={Math.max(INSPECTOR_MIN_WIDTH, inspectorWidth)}
+        aria-valuemin={INSPECTOR_MIN_WIDTH}
+        aria-valuemax={INSPECTOR_MAX_WIDTH}
+        tabIndex={0}
+        className="absolute top-0 left-0 -ml-1 h-full w-2 cursor-col-resize z-50 opacity-0 group-hover/inspector:opacity-100 focus-visible:opacity-100 focus-visible:outline-none transition-opacity"
         onMouseDown={(e) => {
           e.preventDefault();
           const startX = e.clientX;
           const startWidth = inspectorWidth;
           const handleMouseMove = (moveEvent: MouseEvent) => {
             const newWidth = Math.max(
-              200,
-              Math.min(480, startWidth + (startX - moveEvent.clientX)),
+              INSPECTOR_MIN_WIDTH,
+              Math.min(INSPECTOR_MAX_WIDTH, startWidth + (startX - moveEvent.clientX)),
             );
             setInspectorWidth(newWidth);
           };
@@ -113,7 +124,21 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
           document.addEventListener('mousemove', handleMouseMove);
           document.addEventListener('mouseup', handleMouseUp);
         }}
-      />
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+          e.preventDefault();
+          // 手柄在左边缘：向左扩展（ArrowLeft）变宽，向右收窄
+          const delta = e.key === 'ArrowLeft' ? RESIZE_KEY_STEP : -RESIZE_KEY_STEP;
+          setInspectorWidth(
+            Math.max(
+              INSPECTOR_MIN_WIDTH,
+              Math.min(INSPECTOR_MAX_WIDTH, inspectorWidth + delta),
+            ),
+          );
+        }}
+      >
+        <div className="absolute inset-y-0 left-1 w-1 bg-blue-500/50" />
+      </div>
 
       <InspectorPanel
         activeFile={activeFile}
