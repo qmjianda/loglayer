@@ -144,10 +144,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
             e.preventDefault();
             const delta = e.key === 'ArrowRight' ? RESIZE_KEY_STEP : -RESIZE_KEY_STEP;
             setSidebarWidth(
-              Math.max(
-                SIDEBAR_MIN_WIDTH,
-                Math.min(SIDEBAR_MAX_WIDTH, sidebarWidth + delta),
-              ),
+              Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, sidebarWidth + delta)),
             );
           }}
         >

@@ -35,6 +35,21 @@ def test_build_command_separates_target_with_double_dash(tmp_path):
     assert cmd[-2:] == ["--", str(target)]
 
 
+def test_build_command_supports_exclude_globs(tmp_path):
+    """工作区搜索可排除依赖/构建等噪音目录。"""
+    target = tmp_path / "ws"
+    cmd = build_command(
+        "rg",
+        "ERROR",
+        target=str(target),
+        exclude_globs=("**/node_modules/**", "**/dist/**"),
+    )
+    assert cmd.count("--glob") == 2
+    assert "!**/node_modules/**" in cmd
+    assert "!**/dist/**" in cmd
+    assert cmd.index("--glob") < cmd.index("-e")
+
+
 def test_build_command_can_disable_vcs_ignore(tmp_path):
     """工作区搜索需要搜索被 .gitignore 排除的日志文件。"""
     target = tmp_path / "logs"

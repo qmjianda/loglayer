@@ -7,6 +7,8 @@
 - 退出码 0/1 视为正常（1 = 无匹配），其他退出码统一抛出可读错误。
 """
 
+from collections.abc import Sequence
+
 MAX_ERROR_DETAIL = 2000
 
 
@@ -66,11 +68,13 @@ def build_command(
     only_matching: bool = False,
     json_output: bool = False,
     no_ignore_vcs: bool = False,
+    exclude_globs: Sequence[str] | None = None,
 ) -> list[str]:
     """构造完整的 rg 命令（不经过 shell）。
 
     no_ignore_vcs：忽略 .gitignore（仍尊重 .ignore），用于工作区搜索日志——
     日志文件常被 .gitignore 排除，默认行为会导致搜索静默漏文件。
+    exclude_globs：额外排除的 glob（如 node_modules/dist），避免搜索噪音目录。
     """
     cmd = [rg_path]
     cmd.extend(
@@ -82,6 +86,8 @@ def build_command(
     )
     if no_ignore_vcs:
         cmd.append("--no-ignore-vcs")
+    for pattern in exclude_globs or ():
+        cmd.extend(["--glob", f"!{pattern}"])
     cmd.extend(
         pattern_args(
             query,

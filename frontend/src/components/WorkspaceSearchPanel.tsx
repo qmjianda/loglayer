@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, FolderSearch, Loader2, RotateCw, Search } from 'lucide-react';
 import { searchWorkspace } from '../bridge_client';
 import type { SearchConfig } from '../types';
@@ -32,6 +32,9 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
   const loadingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  // 当前键盘焦点所在结果（roving tabindex：仅一项可 Tab 进入，方向键移动）
+  const [activeResultIndex, setActiveResultIndex] = useState(0);
 
   useEffect(() => {
     return () => abortRef.current?.abort();
@@ -81,6 +84,47 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
     setConfig({ [key]: !config[key] });
   };
 
+  // 每个文件在扁平结果列表中的起始序号（用于键盘导航与 roving tabindex）
+  const resultIndexBase = useMemo(() => {
+    const base = new Map<string, number>();
+    let offset = 0;
+    for (const file of result?.files ?? []) {
+      base.set(file.path, offset);
+      offset += file.matches.length;
+    }
+    return base;
+  }, [result]);
+
+  useEffect(() => {
+    setActiveResultIndex(0);
+  }, [result]);
+
+  const focusResult = useCallback((index: number) => {
+    const container = resultsRef.current;
+    if (!container) return;
+    const buttons = container.querySelectorAll<HTMLButtonElement>(
+      '[data-testid="workspace-result"]',
+    );
+    if (buttons.length === 0) return;
+    const next = Math.max(0, Math.min(buttons.length - 1, index));
+    setActiveResultIndex(next);
+    const button = buttons[next];
+    button?.focus();
+    button?.scrollIntoView?.({ block: 'nearest' });
+  }, []);
+
+  const handleResultKeyDown = useCallback(
+    (event: React.KeyboardEvent, index: number) => {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      if (event.key === 'ArrowDown') focusResult(index + 1);
+      else if (event.key === 'ArrowUp') focusResult(index - 1);
+      else if (event.key === 'Home') focusResult(0);
+      else focusResult(Number.MAX_SAFE_INTEGER);
+    },
+    [focusResult],
+  );
+
   if (!workspaceRoot) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center text-center gap-3 px-6 text-theme-muted select-none">
@@ -118,6 +162,12 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
                 if (event.key === 'Enter') {
                   event.preventDefault();
                   void runSearch();
+                  return;
+                }
+                // 从输入框直接进入结果列表（标准搜索交互）
+                if (event.key === 'ArrowDown' && !loading && result && result.files.length > 0) {
+                  event.preventDefault();
+                  focusResult(activeResultIndex);
                 }
               }}
               placeholder="搜索工作区日志..."
@@ -167,7 +217,7 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
+      <div ref={resultsRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-[11px] text-theme-muted">
             <Loader2 size={14} className="animate-spin" /> 正在搜索工作区…
@@ -213,28 +263,35 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
                     {file.path}
                   </div>
                 </div>
-                {file.matches.map((match, index) => (
-                  <button
-                    key={`${match.line}-${index}`}
-                    type="button"
-                    onClick={() => onOpenResult(file.path, match.line, lastQuery, lastConfig)}
-                    className="w-full text-left px-3 py-1 hover:bg-theme-hover border-b border-theme-subtle/60 cursor-pointer"
-                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 32px' }}
-                    data-testid="workspace-result"
-                    title={`打开 ${file.name}:${match.line}`}
-                  >
-                    <span className="inline-block w-10 text-[9px] text-theme-muted font-mono shrink-0">
-                      {match.line}
-                    </span>
-                    <span className="text-[10px] text-theme-secondary font-mono break-all">
-                      <HighlightedText
-                        content={match.content}
-                        query={lastQuery}
-                        config={lastConfig}
-                      />
-                    </span>
-                  </button>
-                ))}
+                {file.matches.map((match, index) => {
+                  const globalIndex = (resultIndexBase.get(file.path) ?? 0) + index;
+                  return (
+                    <button
+                      key={`${match.line}-${index}`}
+                      type="button"
+                      onClick={() => onOpenResult(file.path, match.line, lastQuery, lastConfig)}
+                      className="w-full text-left px-3 py-1 hover:bg-theme-hover border-b border-theme-subtle/60 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset"
+                      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 32px' }}
+                      data-testid="workspace-result"
+                      tabIndex={globalIndex === activeResultIndex ? 0 : -1}
+                      onFocus={() => setActiveResultIndex(globalIndex)}
+                      onKeyDown={(event) => handleResultKeyDown(event, globalIndex)}
+                      aria-label={`打开 ${file.name} 第 ${match.line} 行`}
+                      title={`打开 ${file.name}:${match.line}`}
+                    >
+                      <span className="inline-block w-10 text-[9px] text-theme-muted font-mono shrink-0">
+                        {match.line}
+                      </span>
+                      <span className="text-[10px] text-theme-secondary font-mono break-all">
+                        <HighlightedText
+                          content={match.content}
+                          query={lastQuery}
+                          config={lastConfig}
+                        />
+                      </span>
+                    </button>
+                  );
+                })}
               </section>
             ))}
             {result.truncated && (

@@ -130,10 +130,7 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
           // 手柄在左边缘：向左扩展（ArrowLeft）变宽，向右收窄
           const delta = e.key === 'ArrowLeft' ? RESIZE_KEY_STEP : -RESIZE_KEY_STEP;
           setInspectorWidth(
-            Math.max(
-              INSPECTOR_MIN_WIDTH,
-              Math.min(INSPECTOR_MAX_WIDTH, inspectorWidth + delta),
-            ),
+            Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, inspectorWidth + delta)),
           );
         }}
       >

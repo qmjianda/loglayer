@@ -71,6 +71,54 @@ describe('WorkspaceSearchPanel', () => {
     expect(screen.getByTestId('workspace-result')).toBeTruthy();
   });
 
+  it('结果支持方向键导航且当前项可聚焦', async () => {
+    vi.mocked(searchWorkspace).mockResolvedValue({
+      files: [
+        {
+          path: '/tmp/ws/a.log',
+          name: 'a.log',
+          matches: [
+            { line: 1, content: 'ERROR a1' },
+            { line: 2, content: 'ERROR a2' },
+          ],
+        },
+        {
+          path: '/tmp/ws/b.log',
+          name: 'b.log',
+          matches: [
+            { line: 3, content: 'ERROR b1' },
+            { line: 4, content: 'ERROR b2' },
+          ],
+        },
+      ],
+      total: 4,
+      truncated: false,
+    });
+    render(<WorkspaceSearchPanel workspaceRoot={root} onOpenResult={vi.fn()} />);
+    const input = screen.getByLabelText('搜索工作区日志');
+    fireEvent.change(input, { target: { value: 'ERROR' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    const buttons = await screen.findAllByTestId('workspace-result');
+    expect(buttons).toHaveLength(4);
+    // 只允许一个 Tab 停靠点，避免 Tab 遍历 1000 条结果
+    expect(buttons[0].tabIndex).toBe(0);
+    expect(buttons[1].tabIndex).toBe(-1);
+
+    // 输入框 ArrowDown 进入结果列表
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    await waitFor(() => expect(document.activeElement).toBe(buttons[0]));
+
+    fireEvent.keyDown(buttons[0], { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(buttons[1]);
+    fireEvent.keyDown(buttons[1], { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(buttons[0]);
+    fireEvent.keyDown(buttons[0], { key: 'End' });
+    expect(document.activeElement).toBe(buttons[3]);
+    fireEvent.keyDown(buttons[3], { key: 'Home' });
+    expect(document.activeElement).toBe(buttons[0]);
+  });
+
   it('显示截断提示', async () => {
     vi.mocked(searchWorkspace).mockResolvedValue({
       files: [

@@ -34,6 +34,28 @@ def test_workspace_search_groups_files_and_options(bridge, workspace):
     assert whole["total"] == 2
 
 
+def test_workspace_search_excludes_default_noise_dirs(bridge, tmp_path):
+    """默认排除 node_modules/dist/build 等目录，避免搜索噪音与无谓遍历。"""
+    root = tmp_path / "ws"
+    (root / "node_modules").mkdir(parents=True)
+    (root / "sub" / "node_modules").mkdir(parents=True)
+    (root / "dist").mkdir()
+    (root / "sub" / "dist").mkdir()
+    (root / "app.log").write_text("ERROR keep\n", encoding="utf-8")
+    (root / "sub" / "app.log").write_text("ERROR keep nested\n", encoding="utf-8")
+    (root / "node_modules" / "a.log").write_text("ERROR noise\n", encoding="utf-8")
+    (root / "sub" / "node_modules" / "b.log").write_text("ERROR noise\n", encoding="utf-8")
+    (root / "dist" / "c.log").write_text("ERROR noise\n", encoding="utf-8")
+    (root / "sub" / "dist" / "d.log").write_text("ERROR noise\n", encoding="utf-8")
+
+    result = bridge.search_workspace(str(root), "ERROR", case_sensitive=True)
+    assert result["total"] == 2
+    assert {entry["path"] for entry in result["files"]} == {
+        str(root / "app.log"),
+        str(root / "sub" / "app.log"),
+    }
+
+
 def test_workspace_search_includes_gitignored_logs(bridge, tmp_path):
     """日志常被 .gitignore 排除；工作区搜索不应静默跳过这些文件。"""
     root = tmp_path / "repo"

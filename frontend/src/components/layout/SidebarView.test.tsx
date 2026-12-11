@@ -88,9 +88,7 @@ describe('SidebarView 布局组件（3.1）', () => {
 
   it('宽度拖拽手柄可键盘调整并具备 separator 语义', () => {
     const setSidebarWidth = vi.fn();
-    render(
-      <SidebarView {...baseProps} sidebarWidth={288} setSidebarWidth={setSidebarWidth} />,
-    );
+    render(<SidebarView {...baseProps} sidebarWidth={288} setSidebarWidth={setSidebarWidth} />);
     const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
     expect(handle.getAttribute('tabindex')).toBe('0');
     expect(handle.getAttribute('aria-valuenow')).toBe('288');

@@ -70,6 +70,17 @@ _LOG_LEVEL_PRIORITY = {
 }
 _STATS_CACHE_LIMIT_DEFAULT = 64
 
+# 工作区搜索默认排除的噪音目录（依赖/构建产物）。
+# 与 --no-ignore-vcs 配合：日志不应被 .gitignore 漏掉，但也无需遍历依赖目录。
+WORKSPACE_SEARCH_EXCLUDES = (
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/target/**",
+    "**/coverage/**",
+    "**/__pycache__/**",
+)
+
 
 class FileBridge(SearchPipeline, BookmarkPipeline):
     fileLoaded = Signal(str, str)
@@ -1308,6 +1319,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             target=root,
             # 日志常被 .gitignore 排除：工作区搜索必须包含这些文件，否则静默漏结果
             no_ignore_vcs=True,
+            exclude_globs=WORKSPACE_SEARCH_EXCLUDES,
         )
 
         files: dict[str, dict] = {}
