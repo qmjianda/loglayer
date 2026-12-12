@@ -6,7 +6,7 @@ LogLayer 以“本地 Python 服务 + 浏览器 UI”运行，推荐通过 PyPI 
 
 - Windows x64
 - Linux x86_64（manylinux_2_17，兼容 CentOS 7）
-- 暂不支持 macOS、Linux arm64；CentOS 7 建议使用离线 wheelhouse + Python 3.10 便携运行时。
+- 暂不支持 macOS、Linux arm64；CentOS 7 使用下方离线包（内置独立 Python 3.12，无需系统 Python）。
 
 ## 1. 安装方式
 
@@ -67,13 +67,17 @@ python tools/build_offline_bundle.py          # 下载 Python 3.12 + 依赖 whee
 目标机解压后：
 
 ```bash
+sha256sum -c LogLayer-*-centos7-x86_64-offline.tar.gz.sha256
 tar -xzf LogLayer-*-centos7-x86_64-offline.tar.gz
 cd LogLayer-*-centos7-x86_64
 ./start.sh --no-browser
 # 浏览器打开 http://127.0.0.1:12345
+
+# 允许内网其他机器访问（仅在可信网络使用）：
+./start.sh --no-browser --host 0.0.0.0
 ```
 
-包内包含独立 Python 3.12（glibc 2.17）、全部 Python 依赖、静态 musl rg；无需系统 Python、pip 或网络。
+包内包含独立 Python 3.12（glibc 2.17）、全部 Python 依赖、静态 musl rg；无需系统 Python、pip 或网络。请解压到运行用户可写的目录，或以该用户身份解压。
 
 ## 2. 构建与发布
 
