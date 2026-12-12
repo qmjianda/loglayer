@@ -4,6 +4,19 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.1.3] - 2026-12-12
+
+### Added
+
+- 新增 CentOS 7 / 内网离线包：独立 Python 3.12（glibc 2.17）+ 全部依赖 wheelhouse + 静态 musl rg，目标机无需系统 Python、pip 或网络。
+- 离线包附带 SHA256 校验文件；CI 增加 manylinux2014 容器启动验证，release workflow 自动构建并附到 GitHub Release。
+
+### Fixed
+
+- 添加/移除过滤图层时过滤汇总条保持固定高度，标签栏与日志视图不再纵向跳动。
+- 多标签场景下非激活标签的关闭按钮保持可见。
+- 大文件过滤后，晚到的旧行拉取响应不再覆盖最新过滤结果。
+
 ## [0.1.2] - 2026-12-12
 
 ### Changed
@@ -13,7 +26,6 @@ package.json / backend/loglayer/__init__.py 手工同步。
 - 构建脚本按当前平台准备资源；Linux wheel 自动重打 manylinux_2_17 标签。
 - CI 增加 Windows wheel 构建/冒烟，以及 manylinux2014 容器兼容性验证。
 - 暂不发布 sdist；源码安装使用 GitHub 仓库。
-- 新增 CentOS 7 / 内网离线包：独立 Python 3.12 + wheelhouse + 静态 rg，无需系统 Python 或网络。
 
 ## [0.1.1] - 2026-12-12
 
@@ -24,12 +36,6 @@ package.json / backend/loglayer/__init__.py 手工同步。
 - 增加生产 bundle 的真实浏览器冒烟测试；补充 favicon，消除 `/favicon.ico` 404。
 
 ## [Unreleased]
-
-### Fixed
-
-- 添加/移除过滤图层时过滤汇总条保持固定高度，标签栏与日志视图不再纵向跳动。
-- 多标签场景下非激活标签的关闭按钮保持可见。
-- 大文件过滤后，晚到的旧行拉取响应不再覆盖最新过滤结果。
 
 ### Changed
 
