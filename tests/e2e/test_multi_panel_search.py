@@ -46,8 +46,15 @@ def _switch_tab(page, file_name):
 
 def _search(page, query):
     page.keyboard.press("Control+f")
-    page.wait_for_selector('input[placeholder="查找"]:visible', timeout=10000)
-    inp = page.locator('input[placeholder="查找"]:visible')
+    # 切 tab 后非激活面板的 find widget 会在下一帧隐藏；等待只剩一个可见输入
+    page.wait_for_function(
+        """() => Array.from(document.querySelectorAll('input[placeholder="查找"]')).filter((el) => {
+            const widget = el.closest('[data-find-widget-panel]');
+            return widget && getComputedStyle(widget).visibility !== 'hidden';
+        }).length === 1""",
+        timeout=5000,
+    )
+    inp = page.locator('input[placeholder="查找"]:visible').first
     inp.fill(query)
     inp.press("Enter")
     # 等待搜索完成：find widget 显示匹配计数（如 "1 / 10"）

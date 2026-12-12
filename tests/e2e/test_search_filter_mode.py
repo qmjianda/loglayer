@@ -62,6 +62,17 @@ def test_filter_mode_hides_non_matching_rows(page, search_log, frontend_errors):
     page.wait_for_function(
         "() => document.querySelectorAll('.log-row').length === 2", timeout=15000
     )
+    # 行数先到 2、内容可能晚一帧更新；等待可见内容真正收敛到匹配行
+    page.wait_for_function(
+        """() => {
+            const text = Array.from(document.querySelectorAll('.log-row-content'))
+                .filter((el) => getComputedStyle(el).visibility !== 'hidden')
+                .map((el) => el.textContent || '')
+                .join(' ');
+            return text.includes('MATCH') && !text.includes('noise');
+        }""",
+        timeout=15000,
+    )
     visible_text = " ".join(page.locator(".log-row-content:visible").all_inner_texts())
     assert "MATCH" in visible_text, f"过滤后应保留匹配行: {visible_text!r}"
     assert "noise" not in visible_text, f"过滤后不应出现不匹配行: {visible_text!r}"

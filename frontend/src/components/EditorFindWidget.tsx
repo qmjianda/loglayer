@@ -148,7 +148,7 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
       style={{ width: `${width}px` }}
       className={`absolute top-2 right-8 z-30 bg-theme-surface border border-theme-default rounded-lg flex items-center shadow-2xl p-1 space-x-1 animate-in slide-in-from-top-2 duration-150 select-none ${
         isResizing ? 'ring-1 ring-blue-500/50' : ''
-      } ${isActive ? '' : 'pointer-events-none opacity-40'}`}
+      } ${isActive ? '' : 'pointer-events-none opacity-40 invisible'}`}
     >
       {/* Resizer Handle (双击最大化) */}
       <div

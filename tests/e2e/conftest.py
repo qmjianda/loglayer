@@ -18,6 +18,7 @@ import time
 import uuid
 
 import pytest
+import requests
 from playwright.sync_api import sync_playwright
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -332,6 +333,50 @@ def browser():
         browser.close()
 
 
+def _reset_backend_workspace() -> None:
+    """关闭所有后端会话并清空当前工作区布局/文件历史。
+
+    e2e 共用同一个 session 级 backend；工作区布局/打开文件如果跨测试残留，
+    后续测试会恢复出多余面板（find widget/日志行定位随之失配）。
+    """
+    base = f"http://{BACKEND_HOST}:{BACKEND_PORT}"
+    try:
+        diag = requests.get(f"{base}/api/diagnostics", timeout=2).json()
+    except Exception:
+        return
+    sessions = diag.get("sessions", {})
+    for file_id in list(sessions):
+        try:
+            requests.post(f"{base}/api/close_file", json={"file_id": file_id}, timeout=2)
+        except Exception:
+            pass
+    for info in sessions.values():
+        folder = os.path.dirname(info.get("path") or "")
+        if not folder:
+            continue
+        try:
+            requests.put(
+                f"{base}/api/workspace/state",
+                json={"folder_path": folder, "key": "layout", "value": ""},
+                timeout=2,
+            )
+            requests.put(
+                f"{base}/api/workspace/files",
+                json={"folder_path": folder, "files": []},
+                timeout=2,
+            )
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def clean_backend_workspace(servers):
+    """每个 e2e 用例前后清理后端工作区，避免布局/会话跨用例泄漏。"""
+    _reset_backend_workspace()
+    yield
+    _reset_backend_workspace()
+
+
 @pytest.fixture()
 def page(browser, app_url):
     """新页面并监听前端错误（pageerror / console error）。"""
@@ -351,6 +396,12 @@ def page(browser, app_url):
     pg.goto(app_url, wait_until="domcontentloaded", timeout=60000)
     # 等待应用外壳就绪（「浏览并打开」按钮始终渲染，见 UnifiedPanel.tsx）
     pg.wait_for_selector('button:has-text("浏览并打开")', timeout=30000)
+    # 等待首屏数据/工作区恢复请求落定，避免过早操作被初始化流程覆盖
+    try:
+        pg.wait_for_load_state("networkidle", timeout=10000)
+    except Exception:
+        pass
+    pg.wait_for_timeout(200)
 
     # 将错误收集器挂到 page 上，供断言读取
     pg._collected_errors = collected_errors  # type: ignore[attr-defined]

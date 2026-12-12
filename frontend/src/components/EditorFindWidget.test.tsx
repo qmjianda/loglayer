@@ -126,10 +126,12 @@ describe('EditorFindWidget 交互（1.4）', () => {
     expect(input.selectionEnd).toBe(input.value.length);
   });
 
-  it('非激活面板（isActive=false）时容器带非交互 class', () => {
+  it('非激活面板（isActive=false）时容器带非交互且隐藏 class', () => {
     const { container } = render(<EditorFindWidget {...baseProps} isActive={false} />);
     const widgetEl = container.firstElementChild as HTMLElement;
     expect(widgetEl.className).toContain('pointer-events-none');
+    // 多面板下若仅降透明度，非激活面板的 find widget 会与激活面板重叠
+    expect(widgetEl.className).toContain('invisible');
   });
 
   it('激活面板容器无 pointer-events-none', () => {
