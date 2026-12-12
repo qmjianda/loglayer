@@ -196,6 +196,9 @@ Usage:
 
 Requires: CentOS 7 x86_64 or any glibc >= 2.17 Linux.
 Python, ripgrep and all Python dependencies are bundled.
+
+Verify the archive before deployment:
+  sha256sum -c LogLayer-<version>-centos7-x86_64-offline.tar.gz.sha256
 """,
         encoding="utf-8",
     )
@@ -243,6 +246,8 @@ def make_archive(bundle: Path, version: str) -> Path:
         archive.unlink()
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(bundle, arcname=bundle.name, recursive=True)
+    checksum = OUT_DIR / f"{archive.name}.sha256"
+    checksum.write_text(f"{sha256(archive)}  {archive.name}\n", encoding="utf-8")
     return archive
 
 
