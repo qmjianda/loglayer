@@ -26,6 +26,7 @@ ASSETS = BACKEND / "loglayer" / "assets"
 FRONTEND_DIST = ROOT / "dist"
 RELEASE_DIR = ROOT / "dist_release"
 BIN_DIR = ROOT / "bin"
+NPM = "npm.cmd" if platform.system() == "Windows" else "npm"
 
 
 def run(cmd: list[str], *, cwd: Path = ROOT) -> None:
@@ -61,8 +62,8 @@ def platform_tag(platform_name: str) -> str:
 
 def prepare_frontend(clean_install: bool) -> None:
     if clean_install or not (ROOT / "node_modules").is_dir():
-        run(["npm", "ci"])
-    run(["npm", "run", "build"])
+        run([NPM, "ci"])
+    run([NPM, "run", "build"])
     if not (FRONTEND_DIST / "index.html").is_file():
         raise SystemExit("[build] frontend build missing dist/index.html")
 
