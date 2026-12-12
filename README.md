@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/qmjianda/loglayer/actions/workflows/ci.yml"><img src="https://github.com/qmjianda/loglayer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://img.shields.io/badge/version-0.1.1-blue"><img src="https://img.shields.io/badge/version-0.1.1-blue" alt="Version 0.1.1"></a>
+  <a href="https://img.shields.io/badge/version-0.1.2-blue"><img src="https://img.shields.io/badge/version-0.1.2-blue" alt="Version 0.1.2"></a>
   <a href="https://github.com/qmjianda/loglayer/blob/main/LICENSE"><img src="https://img.shields.io/github/license/qmjianda/loglayer" alt="License"></a>
   <a href="https://github.com/qmjianda/loglayer/releases"><img src="https://img.shields.io/github/v/release/qmjianda/loglayer?display_name=tag" alt="Latest release"></a>
 </p>
@@ -18,7 +18,7 @@
 
 ![LogLayer main view](docs/screenshots/main-view.png)
 
-LogLayer is a local log viewer and analysis tool for developers, SREs, and operations teams. It indexes local files, renders only the visible rows, searches with the bundled `ripgrep` engine, and applies composable layers without modifying the original log.
+LogLayer is a local log viewer and analysis tool for developers, SREs, and operations teams. Supported install targets: Windows x64 and Linux x86_64 (CentOS 7 compatible); macOS/arm64 is not supported yet. It indexes local files, renders only the visible rows, searches with the bundled `ripgrep` engine, and applies composable layers without modifying the original log.
 
 > **v0.1.0 is the first public release.** LogLayer runs as a local FastAPI service with a browser UI. The old embedded desktop shell is no longer part of the application.
 
@@ -116,7 +116,7 @@ python tools/build_release.py
 pip install dist_release/loglayer-*.whl
 ```
 
-`tools/build_release.py` builds the frontend, bundles the Windows/Linux `ripgrep` binaries and licenses, creates wheel/sdist, and runs a clean-environment smoke test. Publishing is handled by the tag-driven GitHub Actions release workflow (PyPI + GHCR).
+`tools/build_release.py` builds the frontend, bundles the current platform's `ripgrep` and licenses, creates a platform wheel (`win_amd64` or `manylinux_2_17_x86_64`), and runs a clean-environment + real-browser smoke test. Publishing is handled by the tag-driven GitHub Actions release workflow (PyPI + GHCR).
 
 ### Basic workflow
 
@@ -243,7 +243,7 @@ LogLayer is released under the [MIT License](LICENSE).
 <a name="chinese"></a>
 ## 中文
 
-LogLayer 是一款运行在本机的浏览器日志查看与分析工具，面向开发者、SRE 和运维人员。它为本地日志建立行偏移索引，使用虚拟化渲染显示可视行，通过随包提供的 `ripgrep` 搜索，并用可组合图层完成过滤、转换和视觉标记；原始日志不会被修改。
+LogLayer 是一款运行在本机的浏览器日志查看与分析工具，面向开发者、SRE 和运维人员。 当前支持 Windows x64 与 Linux x86_64（含 CentOS 7）；macOS/arm64 暂不支持。它为本地日志建立行偏移索引，使用虚拟化渲染显示可视行，通过随包提供的 `ripgrep` 搜索，并用可组合图层完成过滤、转换和视觉标记；原始日志不会被修改。
 
 > **v0.1.0 是首个公开版本。** 当前产品形态是“本地 FastAPI 服务 + 浏览器前端”，已移除内嵌桌面壳，不再提供独立的内嵌窗口模式。
 
@@ -338,7 +338,7 @@ python tools/build_release.py
 pip install dist_release/loglayer-*.whl
 ```
 
-`tools/build_release.py` 会构建前端、打包 Windows/Linux 的 `ripgrep` 与许可证、生成 wheel/sdist，并在干净环境做启动冒烟测试。正式发布由 tag 触发的 GitHub Actions 完成（PyPI + GHCR）。
+`tools/build_release.py` 会构建前端、打包当前平台的 `ripgrep` 与许可证、生成平台 wheel（`win_amd64` 或 `manylinux_2_17_x86_64`），并在干净环境做启动与真实浏览器冒烟测试。正式发布由 tag 触发的 GitHub Actions 完成（PyPI + GHCR）。
 
 ### 基本使用流程
 

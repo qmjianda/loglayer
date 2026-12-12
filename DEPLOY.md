@@ -2,6 +2,12 @@
 
 LogLayer 以“本地 Python 服务 + 浏览器 UI”运行，推荐通过 PyPI 或 Docker 安装；源码运行仅用于开发。
 
+## 0. 支持平台
+
+- Windows x64
+- Linux x86_64（manylinux_2_17，兼容 CentOS 7）
+- 暂不支持 macOS、Linux arm64；CentOS 7 建议使用离线 wheelhouse + Python 3.10 便携运行时。
+
 ## 1. 安装方式
 
 ### A. uv / pipx（推荐）
@@ -56,15 +62,15 @@ python tools/build_release.py
 脚本会：
 
 1. `npm run build` 构建前端；
-2. 把前端、Windows/Linux `ripgrep` 与许可证复制到 `backend/loglayer/assets/`；
-3. 生成 `dist_release/loglayer-<version>-py3-none-any.whl` 与 sdist；
-4. 在临时虚拟环境中安装 wheel，启动服务并检查 `/api/version` 与首页。
+2. 把前端、当前平台的 `ripgrep` 与许可证复制到 `backend/loglayer/assets/`；
+3. 生成平台 wheel：Linux 为 `loglayer-<version>-py3-none-manylinux_2_17_x86_64.whl`，Windows 为 `loglayer-<version>-py3-none-win_amd64.whl`；
+4. 在临时虚拟环境中安装 wheel，启动服务并检查 `/api/version`、首页和真实浏览器加载。
 
 发布流程由 tag 触发（`.github/workflows/release.yml`）：
 
-- 推送 `v*` tag → 构建 wheel/sdist → 发布 PyPI（Trusted Publishing）；
+- 推送 `v*` tag → 在 Ubuntu/Windows 矩阵构建平台 wheel → 发布 PyPI（Trusted Publishing）；
 - 同一提交构建并推送 `ghcr.io/<owner>/loglayer` 镜像；
-- 创建 GitHub Release 并附带 wheel/sdist。
+- 创建 GitHub Release 并附带 Windows/Linux wheel。
 
 PyPI 首次发布前需要在 PyPI 项目设置中配置 Trusted Publisher（GitHub Actions、environment `pypi`）。
 

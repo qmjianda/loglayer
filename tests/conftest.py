@@ -15,7 +15,8 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 backend_path = os.path.join(project_root, "backend")
 if backend_path not in sys.path:
-    sys.path.append(backend_path)
+    # 必须优先于 site-packages 里可能存在的旧 loglayer 安装，测试才能覆盖源码
+    sys.path.insert(0, backend_path)
 
 from loglayer.bridge import FileBridge, LogSession
 

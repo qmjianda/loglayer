@@ -4,6 +4,16 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.1.2] - 2026-12-12
+
+### Changed
+
+- 发布平台专用 wheel：`win_amd64` 与 `manylinux_2_17_x86_64`（CentOS 7 兼容）。
+- Linux wheel 内置静态 musl rg，Windows wheel 内置 rg.exe；不再发布 `py3-none-any` 通用 wheel。
+- 构建脚本按当前平台准备资源；Linux wheel 自动重打 manylinux_2_17 标签。
+- CI 增加 Windows wheel 构建/冒烟，以及 manylinux2014 容器兼容性验证。
+- 暂不发布 sdist；源码安装使用 GitHub 仓库。
+
 ## [0.1.1] - 2026-12-12
 
 ### Fixed

@@ -16,6 +16,8 @@ classifiers = [
   "Environment :: Web Environment",
   "Intended Audience :: Developers",
   "Intended Audience :: System Administrators",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
@@ -43,6 +45,7 @@ dev = [
   "requests>=2.31",
   "ruff>=0.5",
   "twine>=5",
+  "wheel>=0.43",
 ]
 
 [project.scripts]

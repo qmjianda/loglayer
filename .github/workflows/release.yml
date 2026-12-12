@@ -10,8 +10,12 @@ permissions:
 
 jobs:
   build:
-    name: Build wheel/sdist
-    runs-on: ubuntu-latest
+    name: Build wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -31,12 +35,12 @@ jobs:
           pip install -e ".[dev]"
           python -m playwright install chromium
 
-      - name: Build wheel/sdist and smoke test
+      - name: Build platform wheel and smoke test
         run: python tools/build_release.py
 
       - uses: actions/upload-artifact@v4
         with:
-          name: loglayer-dist
+          name: loglayer-dist-${{ matrix.os }}
           path: dist_release/
           if-no-files-found: error
 
@@ -53,8 +57,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: loglayer-dist
+          pattern: loglayer-dist-*
           path: dist_release
+          merge-multiple: true
 
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -104,8 +109,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: loglayer-dist
+          pattern: loglayer-dist-*
           path: dist_release
+          merge-multiple: true
 
       - uses: softprops/action-gh-release@v2
         with:
