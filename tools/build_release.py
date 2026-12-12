@@ -123,24 +123,23 @@ def build_wheel(platform_name: str) -> Path:
         raise SystemExit("[build] no wheel produced")
 
     target_tag = platform_tag(platform_name)
-    if platform_name == "linux":
-        run(
-            [
-                sys.executable,
-                "-m",
-                "wheel",
-                "tags",
-                "--platform-tag",
-                target_tag,
-                "--remove",
-                str(wheel),
-            ]
-        )
-        wheel = next(RELEASE_DIR.glob(f"loglayer-*-{target_tag}.whl"), None)
-        if wheel is None:
-            raise SystemExit("[build] failed to retag wheel as manylinux")
-    elif target_tag not in wheel.name:
-        raise SystemExit(f"[build] expected {target_tag} wheel, got {wheel.name}")
+    # 纯 Python 包默认生成 py3-none-any；显式改成目标平台标签，
+    # 这样 pip 在 macOS/arm64 等平台会拒绝安装而不是装完不可用。
+    run(
+        [
+            sys.executable,
+            "-m",
+            "wheel",
+            "tags",
+            "--platform-tag",
+            target_tag,
+            "--remove",
+            str(wheel),
+        ]
+    )
+    wheel = next(RELEASE_DIR.glob(f"loglayer-*-{target_tag}.whl"), None)
+    if wheel is None:
+        raise SystemExit(f"[build] failed to retag wheel as {target_tag}")
 
     run([sys.executable, "-m", "twine", "check", str(wheel)])
     return wheel
