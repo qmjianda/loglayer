@@ -7,6 +7,7 @@ import sys
 # Add backend to sys.path
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(__file__)), "backend"))
 
+from loglayer import __version__
 from loglayer.cli import app, bridge
 
 client = TestClient(app)
@@ -22,7 +23,7 @@ def test_api_version():
     response = client.get("/api/version")
     assert response.status_code == 200
     body = response.json()
-    assert body["version"] == "0.1.0"
+    assert body["version"] == __version__
     assert "os" in body
 
 
