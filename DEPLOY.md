@@ -53,6 +53,28 @@ npm run dev                      # 终端 2
 
 开发前端地址：<http://127.0.0.1:3000>。
 
+## 1.5 CentOS 7 / 内网离线包
+
+在联网的 Linux x86_64 机器构建：
+
+```bash
+python tools/build_release.py                 # 先生成 manylinux_2_17 wheel
+python tools/build_offline_bundle.py          # 下载 Python 3.12 + 依赖 wheel 并打包
+```
+
+产物：`dist_offline/LogLayer-<version>-centos7-x86_64-offline.tar.gz`。
+
+目标机解压后：
+
+```bash
+tar -xzf LogLayer-*-centos7-x86_64-offline.tar.gz
+cd LogLayer-*-centos7-x86_64
+./start.sh --no-browser
+# 浏览器打开 http://127.0.0.1:12345
+```
+
+包内包含独立 Python 3.12（glibc 2.17）、全部 Python 依赖、静态 musl rg；无需系统 Python、pip 或网络。
+
 ## 2. 构建与发布
 
 ```bash

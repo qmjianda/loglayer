@@ -13,6 +13,7 @@ package.json / backend/loglayer/__init__.py 手工同步。
 - 构建脚本按当前平台准备资源；Linux wheel 自动重打 manylinux_2_17 标签。
 - CI 增加 Windows wheel 构建/冒烟，以及 manylinux2014 容器兼容性验证。
 - 暂不发布 sdist；源码安装使用 GitHub 仓库。
+- 新增 CentOS 7 / 内网离线包：独立 Python 3.12 + wheelhouse + 静态 rg，无需系统 Python 或网络。
 
 ## [0.1.1] - 2026-12-12
 

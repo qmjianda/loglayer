@@ -118,6 +118,8 @@ pip install dist_release/loglayer-*.whl
 
 `tools/build_release.py` builds the frontend, bundles the current platform's `ripgrep` and licenses, creates a platform wheel (`win_amd64` or `manylinux_2_17_x86_64`), and runs a clean-environment + real-browser smoke test. Publishing is handled by the tag-driven GitHub Actions release workflow (PyPI + GHCR).
 
+For CentOS 7 / air-gapped Linux, `python tools/build_offline_bundle.py` produces `LogLayer-<version>-centos7-x86_64-offline.tar.gz`, containing a glibc 2.17-compatible standalone Python 3.12, all dependency wheels, and the static `rg`; runtime needs no network or system Python.
+
 ### Basic workflow
 
 1. Open the **Workspace** view and open a log file or folder.
@@ -339,6 +341,8 @@ pip install dist_release/loglayer-*.whl
 ```
 
 `tools/build_release.py` 会构建前端、打包当前平台的 `ripgrep` 与许可证、生成平台 wheel（`win_amd64` 或 `manylinux_2_17_x86_64`），并在干净环境做启动与真实浏览器冒烟测试。正式发布由 tag 触发的 GitHub Actions 完成（PyPI + GHCR）。
+
+CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 `LogLayer-<version>-centos7-x86_64-offline.tar.gz`：内含 glibc 2.17 兼容的独立 Python 3.12、全部依赖 wheel 和静态 `rg`，目标机无需网络或系统 Python。
 
 ### 基本使用流程
 

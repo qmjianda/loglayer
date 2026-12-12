@@ -72,7 +72,7 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 - **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行后端 pytest + ruff、前端 tsc + eslint + prettier + vitest + build、Windows/Linux 平台 wheel 构建与冒烟，以及 manylinux2014（CentOS 7 glibc）兼容性验证。本地全绿后再推送。
 - **版本同步**：`package.json` version 与 `backend/loglayer/__init__.py` 的 `__version__` 手工同步（当前 0.1.2）；`pyproject.toml` 动态读取后者。
 - **CHANGELOG**：`npm run changelog`（git-cliff 全量）/ `npm run changelog:unreleased`（仅未发布改动）；发布打 tag 后重新生成。
-- 打包/发布：`python tools/build_release.py` 按当前平台生成 wheel（Linux manylinux_2_17 / Windows win_amd64）并做安装+浏览器冒烟；tag `v*` 触发 PyPI + GHCR 发布。
+- 打包/发布：`python tools/build_release.py` 按当前平台生成 wheel（Linux manylinux_2_17 / Windows win_amd64）并做安装+浏览器冒烟；`python tools/build_offline_bundle.py` 生成 CentOS 7 离线包；tag `v*` 触发 PyPI + GHCR 发布。
 
 ## 架构地图（粗略快照，细节以代码为准）
 
