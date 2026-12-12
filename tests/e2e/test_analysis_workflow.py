@@ -37,6 +37,9 @@ def test_click_level_stat_filters_and_removes_chip(page, level_log, frontend_err
     view = page.locator('[data-logviewer="true"]:visible')
     expect(view.get_by_text("INFO boot")).to_be_visible()
 
+    tabbar = page.locator(".dv-tabs-and-actions-container").first
+    before_top = tabbar.bounding_box()["y"]
+
     page.get_by_title("点击添加 ERROR 等级过滤").click()
     bar = page.get_by_test_id("filter-bar")
     expect(bar).to_be_visible()
@@ -44,9 +47,37 @@ def test_click_level_stat_filters_and_removes_chip(page, level_log, frontend_err
     expect(view.get_by_text("ERROR failure")).to_be_visible()
     expect(view.get_by_text("INFO boot")).to_have_count(0)
 
+    after_top = tabbar.bounding_box()["y"]
+    assert abs(after_top - before_top) < 1, (
+        f"添加过滤条件后标签栏纵向位移 {after_top - before_top}px"
+    )
+
     page.get_by_label("移除过滤图层 等级快速过滤").click()
     expect(view.get_by_text("INFO boot")).to_be_visible()
-    expect(page.get_by_test_id("filter-bar")).to_have_count(0)
+    bar = page.get_by_test_id("filter-bar")
+    expect(bar).to_be_visible()
+    expect(bar).to_have_attribute("data-empty", "true")
+    expect(bar.get_by_text("无过滤条件")).to_be_visible()
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_inactive_tab_close_button_visible(page, tmp_path, frontend_errors):
+    first = tmp_path / "first.log"
+    second = tmp_path / "second.log"
+    first.write_text("first line\n", encoding="utf-8")
+    second.write_text("second line\n", encoding="utf-8")
+
+    helpers.open_file_via_picker(page, str(first))
+    helpers.open_file_via_picker(page, str(second))
+
+    page.mouse.move(0, 0)
+    inactive_tab = page.locator('.dv-tab:has-text("first.log")').first
+    close_button = inactive_tab.locator(".dv-default-tab-action")
+    expect(close_button).to_be_visible()
+    close_button.click()
+    expect(page.locator('.dv-tab:has-text("first.log")')).to_have_count(0)
+    expect(page.locator('.dv-tab:has-text("second.log")')).to_be_visible()
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
 

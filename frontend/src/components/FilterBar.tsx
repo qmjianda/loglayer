@@ -45,18 +45,25 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 }) => {
   const activeLayers = layers.filter(isFilteringLayer);
   const searchFiltering = searchConfig.mode === 'filter' && Boolean(searchQuery.trim());
-  if (activeLayers.length === 0 && !searchFiltering) return null;
+  const isEmpty = activeLayers.length === 0 && !searchFiltering;
 
   return (
     <div
-      className="flex items-center gap-1.5 px-2 py-1 border-b border-theme-subtle bg-theme-surface text-[10px] text-theme-secondary overflow-x-auto custom-scrollbar shrink-0"
+      className="flex h-7 items-center gap-1.5 px-2 border-b border-theme-subtle bg-theme-surface text-[10px] text-theme-secondary overflow-x-auto overflow-y-hidden custom-scrollbar shrink-0"
       data-testid="filter-bar"
+      data-empty={isEmpty ? 'true' : 'false'}
       aria-label="当前过滤条件"
     >
       <span className="flex items-center gap-1 text-theme-muted shrink-0">
         <Filter size={11} />
         过滤
       </span>
+
+      {isEmpty && (
+        <span className="text-theme-muted" data-testid="filter-bar-empty">
+          无过滤条件
+        </span>
+      )}
 
       {searchFiltering && (
         <span className="flex items-center gap-1 rounded border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-300 px-1.5 py-0.5 shrink-0">

@@ -120,6 +120,7 @@ const LogViewerTab: React.FC<IDockviewPanelHeaderProps<LogViewerPanelParams>> = 
         role="button"
         tabIndex={-1}
         aria-label="关闭标签"
+        style={{ visibility: 'visible' }}
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => {
           event.stopPropagation();

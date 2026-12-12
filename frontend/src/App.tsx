@@ -992,14 +992,16 @@ const AppContent: React.FC = () => {
                 slot="editor_toolbar"
                 className="flex items-center gap-2 px-2 py-1 border-b border-subtle bg-theme-base shrink-0"
               />
-              <FilterBar
-                layers={layers}
-                searchQuery={searchQuery}
-                searchConfig={searchConfig}
-                onSelectLayer={handleSelectFilterLayer}
-                onRemoveLayer={handleRemoveFilterLayer}
-                onClearSearchFilter={handleClearSearchFilter}
-              />
+              {activeFile && (
+                <FilterBar
+                  layers={layers}
+                  searchQuery={searchQuery}
+                  searchConfig={searchConfig}
+                  onSelectLayer={handleSelectFilterLayer}
+                  onRemoveLayer={handleRemoveFilterLayer}
+                  onClearSearchFilter={handleClearSearchFilter}
+                />
+              )}
               {/* 中间编辑器区域（dockview 分屏承载） */}
               <EditorArea
                 files={files}

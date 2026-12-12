@@ -25,6 +25,12 @@ package.json / backend/loglayer/__init__.py 手工同步。
 
 ## [Unreleased]
 
+### Fixed
+
+- 添加/移除过滤图层时过滤汇总条保持固定高度，标签栏与日志视图不再纵向跳动。
+- 多标签场景下非激活标签的关闭按钮保持可见。
+- 大文件过滤后，晚到的旧行拉取响应不再覆盖最新过滤结果。
+
 ### Changed
 
 - 发布方式改为 PyPI（`uvx`/`pipx`）+ Docker（GHCR），移除 PyInstaller 与源码离线包。

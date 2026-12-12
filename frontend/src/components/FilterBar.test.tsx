@@ -24,8 +24,8 @@ const highlightLayer: LogLayer = {
 const config: SearchConfig = { regex: false, caseSensitive: false, mode: 'highlight' };
 
 describe('FilterBar', () => {
-  it('无过滤条件时不渲染', () => {
-    const { container } = render(
+  it('无过滤条件时渲染固定高度空态', () => {
+    render(
       <FilterBar
         layers={[highlightLayer]}
         searchQuery=""
@@ -35,7 +35,9 @@ describe('FilterBar', () => {
         onClearSearchFilter={vi.fn()}
       />,
     );
-    expect(container.firstChild).toBeNull();
+    const bar = screen.getByTestId('filter-bar');
+    expect(bar.getAttribute('data-empty')).toBe('true');
+    expect(screen.getByText('无过滤条件')).toBeTruthy();
   });
 
   it('展示搜索过滤和图层，并支持移除/选中', () => {

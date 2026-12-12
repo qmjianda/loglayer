@@ -216,6 +216,10 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
   const [bridgedLines, setBridgedLines] = useState<Map<number, LogLine | string>>(new Map());
   const lastFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
+  const pendingFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
+  const lastGapFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
+  // 数据版本：管线/文件数据每次变化递增，用于丢弃晚到的旧行拉取响应
+  const dataVersionRef = useRef(0);
   const mountedRef = useRef(true);
 
   const { LINE_HEIGHT, SCROLL_MARGIN } = LOG_VIEWER;
@@ -491,11 +495,15 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 数据变化（管线重跑/重索引）仅重置拉取标记触发重拉；不在此清空 bridgedLines，
-  // 否则切 tab（syncAll→pipelineFinished→updateTrigger）会造成占位闪烁
+  // 数据变化（管线重跑/重索引）递增版本并重置拉取标记，强制按新版本重拉；
+  // 不在此清空 bridgedLines，否则切 tab（syncAll→pipelineFinished→updateTrigger）
+  // 会造成占位闪烁。旧版本在途响应由 dataVersionRef 校验后丢弃。
   useEffect(() => {
+    dataVersionRef.current += 1;
     lastFetchRef.current = { start: -1, end: -1 };
-  }, [updateTrigger]);
+    pendingFetchRef.current = { start: -1, end: -1 };
+    lastGapFetchRef.current = { start: -1, end: -1 };
+  }, [updateTrigger, viewKey]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -517,9 +525,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       return false;
     }
   })();
-  const lastGapFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
-  const pendingFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
-
   // Viewport 探针（D 视口失步）：仅 DEBUG 开启时输出，避免热路径拼接
   useEffect(() => {
     if (!_isDebug) return;
@@ -557,6 +562,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const expected = end - start;
     const t0 = performance.now();
     const trigger = 'window';
+    const requestVersion = dataVersionRef.current;
 
     (async () => {
       try {
@@ -567,7 +573,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           viewSession,
           viewRevision,
         );
-        if (!mountedRef.current || fetchVersion.current !== viewKey) return;
+        if (
+          !mountedRef.current ||
+          fetchVersion.current !== viewKey ||
+          dataVersionRef.current !== requestVersion
+        )
+          return;
         const hasNull = lines.some((l) => l == null);
         const ok = lines.length === expected && !hasNull;
         if (ok) {
@@ -606,6 +617,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           return next;
         });
       } catch (e) {
+        if (dataVersionRef.current !== requestVersion) return;
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
           // eslint-disable-next-line no-console
@@ -660,6 +672,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       return;
     lastGapFetchRef.current = { start: gapStart, end: gapEnd };
     const t0 = performance.now();
+    const requestVersion = dataVersionRef.current;
     (async () => {
       try {
         const lines = await readProcessedLines(
@@ -669,7 +682,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           viewSession,
           viewRevision,
         );
-        if (!mountedRef.current || fetchVersion.current !== viewKey) return;
+        if (
+          !mountedRef.current ||
+          fetchVersion.current !== viewKey ||
+          dataVersionRef.current !== requestVersion
+        )
+          return;
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
           // eslint-disable-next-line no-console
@@ -693,6 +711,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           return next;
         });
       } catch (e) {
+        if (dataVersionRef.current !== requestVersion) return;
         // 允许下次对账重试
         lastGapFetchRef.current = { start: -1, end: -1 };
         console.error('Failed to reconcile gaps:', e);
