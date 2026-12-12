@@ -107,6 +107,41 @@ def wait_for_server(port: int, timeout: float = 20.0) -> bool:
     return False
 
 
+def browser_smoke(url: str) -> None:
+    """用真实浏览器加载生产包，捕获黑屏/运行时异常（如 chunk 循环依赖）。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("[smoke] playwright not installed; skip browser smoke")
+        return
+
+    errors: list[str] = []
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as exc:
+            print(f"[smoke] chromium unavailable; skip browser smoke: {exc}")
+            return
+        page = browser.new_page()
+        page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+        page.on(
+            "console",
+            lambda msg: errors.append(f"console[{msg.type}]: {msg.text}")
+            if msg.type == "error"
+            else None,
+        )
+        try:
+            page.goto(url, wait_until="networkidle", timeout=30000)
+            page.wait_for_selector('button:has-text("浏览并打开")', timeout=15000)
+        except Exception as exc:
+            errors.append(f"load failed: {exc}")
+        finally:
+            browser.close()
+    if errors:
+        raise SystemExit("[smoke] browser errors:\n" + "\n".join(errors[:10]))
+    print("[smoke] browser OK")
+
+
 def smoke_test() -> None:
     wheel = next(RELEASE_DIR.glob("loglayer-*.whl"), None)
     if wheel is None:
@@ -138,6 +173,7 @@ def smoke_test() -> None:
             html = response.read().decode("utf-8", errors="replace")
         if "LogLayer" not in html:
             raise SystemExit("[smoke] index.html does not look like LogLayer")
+        browser_smoke(f"http://127.0.0.1:{port}/")
         print(f"[smoke] wheel OK: {wheel.name}")
     finally:
         process.terminate()

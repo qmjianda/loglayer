@@ -33,13 +33,12 @@ export default defineConfig(() => ({
     emptyOutDir: true,
     rollupOptions: {
       output: {
+        // 所有第三方依赖放在同一个 vendor chunk。
+        // 之前拆 react-vendor/dockview 时，react-dom 依赖的 use-sync-external-store
+        // 落在 vendor，形成 react-vendor ↔ vendor 循环依赖，生产构建首屏报
+        // "Cannot read properties of undefined (reading 'forwardRef')"。
         manualChunks(id) {
-          if (!id.includes('node_modules')) return undefined;
-          if (/[\\/]react(?:-dom)?[\\/]/.test(id) || /[\\/]scheduler[\\/]/.test(id)) {
-            return 'react-vendor';
-          }
-          if (/[\\/]dockview(?:-react)?[\\/]/.test(id)) return 'dockview';
-          return 'vendor';
+          return id.includes('node_modules') ? 'vendor' : undefined;
         },
       },
     },

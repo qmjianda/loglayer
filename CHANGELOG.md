@@ -4,6 +4,14 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.1.1] - 2026-12-12
+
+### Fixed
+
+- 修复生产构建中 React/use-sync-external-store 的 vendor 循环依赖导致的首屏黑屏
+  （`Cannot read properties of undefined (reading 'forwardRef')`）。
+- 增加生产 bundle 的真实浏览器冒烟测试；补充 favicon，消除 `/favicon.ico` 404。
+
 ## [Unreleased]
 
 ### Changed
