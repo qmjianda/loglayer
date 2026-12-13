@@ -1371,10 +1371,41 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         matches = None
                 else:
                     bounded = BoundedInput(candidate.handle, candidate.snapshot.size)
-                    worker = PipelineWorker(
-                        self._rg_path, session.path, analysis_layers, search, bounded_input=bounded,
-                    )
-                    visible, matches = worker.run_sync()
+                    if candidate.change == "append":
+                        analysis_offsets = array.array("Q", session.line_offsets)
+                        analysis_offsets.extend(candidate.delta.offsets)
+                    elif candidate.change == "unchanged":
+                        analysis_offsets = session.line_offsets
+                    else:
+                        analysis_offsets = candidate.delta.offsets
+                    reader_mmap = None
+                    line_reader = None
+                    if analysis_offsets and candidate.snapshot.size > 0:
+                        # 独立 mmap 供时间预过滤读取同一快照；不干扰 BoundedInput 的句柄
+                        reader_mmap = mmap.mmap(
+                            candidate.handle.fileno(),
+                            candidate.snapshot.size,
+                            access=mmap.ACCESS_READ,
+                        )
+                        line_reader = LineReader(
+                            analysis_offsets,
+                            candidate.snapshot.size,
+                            mmap_obj=reader_mmap,
+                        )
+                    try:
+                        worker = PipelineWorker(
+                            self._rg_path,
+                            session.path,
+                            analysis_layers,
+                            search,
+                            bounded_input=bounded,
+                            line_reader=line_reader,
+                            time_index_cache=session.time_index_cache,
+                        )
+                        visible, matches = worker.run_sync()
+                    finally:
+                        if reader_mmap is not None:
+                            reader_mmap.close()
             with session.read_lock:
                 if session.closed or self._sessions.get(session.id) is not session:
                     return
@@ -1405,8 +1436,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         session.line_offsets.extend(candidate.delta.offsets)
                     elif change != "unchanged":
                         session.line_offsets = candidate.delta.offsets
-                    # 文件内容变化后旧的块级时间索引不再可信
-                    session.time_index_cache.clear()
+                    # 纯尾部追加/配置重算可复用旧块；重写/截断/补完旧最后一行则失效
+                    if change in ("replace", "rewrite", "truncate") or (
+                        change == "append" and candidate.delta.touched_last_line
+                    ):
+                        session.time_index_cache.clear()
                     old_handle = session.file_obj
                     session.file_obj = candidate.handle
                     session.watch_reader = WatchReader(candidate.handle)

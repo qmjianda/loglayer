@@ -43,6 +43,42 @@ def _compile_bytes_pattern(pattern: re.Pattern) -> re.Pattern | None:
         return None
 
 
+def _read_key(
+    reader,
+    index: int,
+    pattern: re.Pattern,
+    bytes_pattern: re.Pattern | None,
+    prefix_mode: bool,
+    key_of: Callable[[str], str | int],
+) -> str | int | None:
+    """读取一行并返回时间 key；无匹配或解析失败返回 None。"""
+    if prefix_mode:
+        assert bytes_pattern is not None
+        prefix, complete = reader.read_prefix(index, PREFIX_BYTES)
+        match = bytes_pattern.search(prefix)
+        if match is not None and not complete and match.end() == len(prefix):
+            # 匹配可能被前缀截断，回退整行
+            match = None
+        if match is None and not complete:
+            full = reader.read_line_bytes(index)
+            match = bytes_pattern.search(full)
+        if match is None:
+            return None
+        try:
+            return key_of(match.group(1).decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+
+    line = reader.read_line(index)
+    match = pattern.search(line)
+    if match is None:
+        return None
+    try:
+        return key_of(match.group(1))
+    except Exception:
+        return None
+
+
 class TimeRangeIndex:
     """块级时间范围索引；构建一次，可服务同一格式下的多个 start/end 查询。"""
 
@@ -52,11 +88,13 @@ class TimeRangeIndex:
         block_size: int,
         total_lines: int,
         sorted_timestamps: bool,
+        last_key: str | int | None = None,
     ):
         self.blocks = blocks
         self.block_size = block_size
         self.total_lines = total_lines
         self.sorted = sorted_timestamps
+        self.last_key = last_key
 
     @property
     def block_count(self) -> int:
@@ -110,35 +148,7 @@ class TimeRangeIndex:
             if index and index % 4096 == 0 and cancel is not None and cancel():
                 return None
 
-            match = None
-            if prefix_mode:
-                prefix, complete = reader.read_prefix(index, PREFIX_BYTES)
-                match = bytes_pattern.search(prefix)  # type: ignore[union-attr]
-                if (
-                    match is not None
-                    and not complete
-                    and match.end() == len(prefix)
-                ):
-                    # 匹配可能被前缀截断，回退整行
-                    match = None
-                if match is None and not complete:
-                    full = reader.read_line_bytes(index)
-                    match = bytes_pattern.search(full)  # type: ignore[union-attr]
-                key = None
-                if match is not None:
-                    try:
-                        key = key_of(match.group(1).decode("utf-8", errors="ignore"))
-                    except Exception:
-                        key = None
-            else:
-                line = reader.read_line(index)
-                match = pattern.search(line)
-                key = None
-                if match is not None:
-                    try:
-                        key = key_of(match.group(1))
-                    except Exception:
-                        key = None
+            key = _read_key(reader, index, pattern, bytes_pattern, prefix_mode, key_of)
 
             if key is None:
                 block_missing += 1
@@ -167,7 +177,79 @@ class TimeRangeIndex:
 
         if progress is not None:
             progress(100.0)
-        return cls(blocks, block_size, total, sorted_timestamps)
+        return cls(
+            blocks,
+            block_size,
+            total,
+            sorted_timestamps,
+            last_key=previous_key,
+        )
+
+    def extend(
+        self,
+        reader,
+        pattern: re.Pattern,
+        matcher: TimeRangeMatcher,
+        cancel: Callable[[], bool] | None = None,
+        progress: Callable[[float], None] | None = None,
+    ) -> bool:
+        """只扫描新增行扩展索引；取消/失败时不修改原索引。"""
+        total = int(getattr(reader, "line_count", 0))
+        old_total = self.total_lines
+        if total <= old_total or matcher.invalid:
+            return False
+
+        bytes_pattern = _compile_bytes_pattern(pattern)
+        prefix_mode = bytes_pattern is not None and hasattr(reader, "read_prefix")
+        key_of = matcher.key
+
+        # 浅拷贝块列表；仅复制可能被继续填充的最后一个部分块，取消时原索引不变
+        blocks = list(self.blocks)
+        if blocks and old_total % self.block_size:
+            last = blocks[-1]
+            blocks[-1] = _Block(last.min_key, last.max_key, last.parsed, last.missing)
+
+        previous_key = self.last_key
+        sorted_timestamps = self.sorted
+        next_progress = old_total + 100_000
+        added = max(1, total - old_total)
+
+        for index in range(old_total, total):
+            if index and index % 4096 == 0 and cancel is not None and cancel():
+                return False
+
+            block_index = index // self.block_size
+            if block_index >= len(blocks):
+                blocks.append(_Block())
+            block = blocks[block_index]
+
+            key = _read_key(reader, index, pattern, bytes_pattern, prefix_mode, key_of)
+            if key is None:
+                block.missing += 1
+            else:
+                if block.parsed == 0:
+                    block.min_key = block.max_key = key
+                else:
+                    if key < block.min_key:  # type: ignore[operator]
+                        block.min_key = key
+                    if key > block.max_key:  # type: ignore[operator]
+                        block.max_key = key
+                block.parsed += 1
+                if previous_key is not None and key < previous_key:  # type: ignore[operator]
+                    sorted_timestamps = False
+                previous_key = key
+
+            if progress is not None and index + 1 == next_progress:
+                progress(min(99.0, (index + 1 - old_total) * 100.0 / added))
+                next_progress += 100_000
+
+        self.blocks = blocks
+        self.total_lines = total
+        self.sorted = sorted_timestamps
+        self.last_key = previous_key
+        if progress is not None:
+            progress(100.0)
+        return True
 
     def query(
         self,

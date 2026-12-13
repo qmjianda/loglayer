@@ -62,7 +62,18 @@ class TimeLayer(FilterLayer):
 
         key = (self.pattern, self.format)
         index = cache.get(key) if cache is not None else None
-        if index is None:
+        reader_total = int(getattr(reader, "line_count", 0))
+        if index is not None and index.total_lines < reader_total:
+            # live-tail 追加：只索引新增行；失败/取消时回退全量重建
+            if not index.extend(
+                reader,
+                self.pattern_re,
+                self.matcher,
+                cancel=cancel,
+                progress=progress,
+            ):
+                index = None
+        if index is None or index.total_lines != reader_total:
             index = TimeRangeIndex.build(
                 reader,
                 self.pattern_re,

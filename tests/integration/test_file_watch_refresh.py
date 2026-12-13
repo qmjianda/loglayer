@@ -388,8 +388,12 @@ def test_time_filter_refresh_appends_only_in_range(bridge, tmp_path):
             )
         bridge.check_file_watch("watch_time")
         assert updated.wait(15)
+        if session.watch_task:
+            session.watch_task.result(10)
         assert list(session.base_visible_indices) == [0, 2]
-        assert session.time_index_cache == {}
+        assert session.time_index_cache, "纯尾部追加应保留时间索引"
+        cached = next(iter(session.time_index_cache.values()))
+        assert cached.total_lines == 4, "追加分析后索引应扩展到新行数而非清空重建"
     finally:
         bridge.pipelineFinished.disconnect(on_finished)
         bridge.close_file("watch_time")

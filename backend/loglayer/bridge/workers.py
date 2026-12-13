@@ -291,8 +291,12 @@ class PipelineWorker(CustomThread):
         prefiltered = {}
         enabled = (
             self.line_reader is not None
-            and self.bounded_input is None
             and self.line_base == 0
+            # bounded_input 从 0 开始时，预过滤行号与 rg 输出仍是同一全量视图
+            and (
+                self.bounded_input is None
+                or getattr(self.bounded_input, "begin", 0) == 0
+            )
             and os.environ.get("LOGLAYER_DISABLE_TIME_INDEX") != "1"
         )
         if not enabled:
