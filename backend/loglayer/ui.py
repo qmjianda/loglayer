@@ -80,3 +80,15 @@ class Component:
     def get_ui_schema(cls):
         """返回该组件的 UI 描述架构"""
         return [inp.to_dict() for inp in cls.inputs]
+
+    def stats_query(self) -> dict | None:
+        """返回图层统计条件；无查询或不需要统计时返回 None。"""
+        query = getattr(self, "query", "")
+        if not query:
+            return None
+        return {
+            "query": query,
+            "regex": bool(getattr(self, "regex", False)),
+            "caseSensitive": bool(getattr(self, "caseSensitive", False)),
+            "wholeWord": bool(getattr(self, "wholeWord", False)),
+        }

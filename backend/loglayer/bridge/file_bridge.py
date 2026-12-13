@@ -41,6 +41,7 @@ from .bounded_input import BoundedInput
 from .file_watch import WatchReader, build_watch_candidate, capture_index_baseline
 from .session import LogSession
 from .line_content import LineContentView
+from .level_stats import LevelStatsService, LOG_LEVELS, scan_log_level_stats
 from .rg_process import RgProcess
 from .line_reader import LineReader
 from .search_matching import compute_search_matches, intersect_sorted_indices
@@ -58,18 +59,6 @@ from .workers import (
     PROCESS_CLEANUP_TIMEOUT,
 )
 
-
-# 文件级级别统计的级别集合与优先级（log-level-stats D1/D2）
-_LOG_LEVELS = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL"]
-_LOG_LEVEL_PRIORITY = {
-    "FATAL": 0,
-    "ERROR": 1,
-    "WARN": 2,
-    "INFO": 3,
-    "DEBUG": 4,
-    "TRACE": 5,
-}
-_STATS_CACHE_LIMIT_DEFAULT = 64
 
 # 工作区搜索默认排除的噪音目录（依赖/构建产物）。
 # 与 --no-ignore-vcs 配合：日志不应被 .gitignore 漏掉，但也无需遍历依赖目录。
@@ -107,16 +96,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         self._cache = None
         self._cache_store = None  # 统一缓存层（内存 LRU + SQLite），随 _cache 惰性构建
         self._cache_size_mb = 2048
-        # 文件级级别统计缓存（log-level-stats）：key=(realpath, size, mtime_ns)
-        self._stats_cache = {}
-        self._stats_cache_limit = _STATS_CACHE_LIMIT_DEFAULT
-        self._stats_inflight = {}
-        self._stats_cache_lock = threading.Lock()
-        self._stats_cache_hits = 0
-        self._stats_cache_misses = 0
-        self._stats_generation = 0
-        # 最近一次已发布统计（按 realpath），供 watch append 增量合并
-        self._stats_latest = {}
+        # 文件级级别统计缓存（log-level-stats）：服务持有 cache/latest/inflight/lock
+        self._level_stats = LevelStatsService(
+            lambda path: self._scan_log_level_stats(path)
+        )
         # 工作区统一持久化存储（`.loglayer/workspace.db`，惰性初始化随工作区切换）
         self._workspace_store = None
         self._ensure_cache()
@@ -990,12 +973,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         """诊断接口（可观测，3.4）：缓存命中统计 + 各文件最近管线阶段耗时。"""
         cache_store = self._get_cache_store()
         stats = cache_store.get_stats() if cache_store is not None else {}
-        with self._stats_cache_lock:
-            stats_cache = {
-                "hit": self._stats_cache_hits,
-                "miss": self._stats_cache_misses,
-                "entries": len(self._stats_cache),
-            }
+        stats_cache = self._level_stats.snapshot()
         sessions_info = {}
         for fid, session in self._sessions.items():
             worker = session.workers.get("pipeline")
@@ -1014,162 +992,31 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             }
         )
 
-    @staticmethod
-    def _stats_cache_key(file_path: str):
-        """统计缓存键：真实路径 + 大小 + mtime（log-level-stats D3）。"""
-        try:
-            real_path = os.path.realpath(file_path)
-            file_stat = os.stat(real_path)
-            return (real_path, file_stat.st_size, file_stat.st_mtime_ns)
-        except OSError:
-            return None
+    @property
+    def _stats_cache(self) -> dict:
+        """兼容诊断/测试：统计缓存内容（只读视图）。"""
+        return self._level_stats.cache
+
+    @property
+    def _stats_cache_limit(self) -> int:
+        return self._level_stats.cache_limit
+
+    @_stats_cache_limit.setter
+    def _stats_cache_limit(self, value: int) -> None:
+        self._level_stats.cache_limit = value
 
     def _scan_log_level_stats(self, file_path: str) -> dict:
-        """单次 rg 扫描，按行归并级别（一行只计最高优先级）。
-
-        使用 Popen 流式读取：rg 对 1.3GB 文件可能输出上千万行匹配，
-        capture_output 会把全部输出留在内存，峰值可达 GB 级。
-        """
-        results = {level: 0 for level in _LOG_LEVELS}
-        try:
-            pattern = "\\b(" + "|".join(_LOG_LEVELS) + ")\\b"
-            cmd = build_command(
-                self._rg_path,
-                pattern,
-                regex=True,
-                case_sensitive=False,
-                only_matching=True,
-                line_number=True,
-                target=file_path,
-            )
-            with RgProcess(
-                cmd,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            ) as rg:
-                current_line = -1
-                best_rank = -1
-                best_level = None
-                assert rg.stdout is not None
-                for raw_line in rg.stdout:
-                    line_no_str, sep, token = raw_line.partition(":")
-                    if not sep:
-                        continue
-                    try:
-                        line_no = int(line_no_str)
-                    except ValueError:
-                        continue
-                    level = token.strip().upper()
-                    rank = _LOG_LEVEL_PRIORITY.get(level)
-                    if rank is None:
-                        continue
-                    if line_no != current_line:
-                        if best_level is not None:
-                            results[best_level] += 1
-                        current_line = line_no
-                        best_rank = rank
-                        best_level = level
-                    elif rank < best_rank:
-                        best_rank = rank
-                        best_level = level
-                if best_level is not None:
-                    results[best_level] += 1
-                returncode = rg.finish(
-                    check=False, timeout=30, context="LogLevelStats"
-                )
-                if returncode not in (0, 1):
-                    stderr = rg.last_stderr or ""
-                    if isinstance(stderr, bytes):
-                        stderr = stderr.decode("utf-8", errors="replace")
-                    print(
-                        "[LogLevelStats] rg failed "
-                        f"({returncode}): {stderr.strip()}"
-                    )
-        except Exception as error:
-            print(f"[LogLevelStats] Error: {error}")
-        for level in _LOG_LEVELS:
-            timing(f"stats.level.{level}", "", None, f"count={results[level]}")
-        return results
-
-    def _remember_latest_stats(
-        self, file_path: str, stats: dict, size: int | None = None
-    ) -> None:
-        """记录最近一次已发布统计及其对应文件大小，供追加增量合并。"""
-        try:
-            real_path = os.path.realpath(file_path)
-            if size is None:
-                size = os.stat(real_path).st_size
-        except OSError:
-            return
-        with self._stats_cache_lock:
-            self._stats_latest[real_path] = (size, dict(stats))
+        """单次 rg 扫描（委托 level_stats，保留 monkeypatch 接缝）。"""
+        return scan_log_level_stats(self._rg_path, file_path)
 
     def update_log_level_stats_append(
         self, file_path: str, old_size: int, new_size: int, handle
     ) -> bool:
-        """基于已发布统计合并 [old_size, new_size) 新增行的级别计数。
-
-        返回 False 表示没有可用的旧统计或范围无效，调用方保持旧缓存，
-        后续 get_log_level_stats 会回退全量计算。
-        """
-        if new_size <= old_size:
-            return False
-        try:
-            real_path = os.path.realpath(file_path)
-        except OSError:
-            return False
-        with self._stats_cache_lock:
-            entry = self._stats_latest.get(real_path)
-            if entry is None or entry[0] != old_size:
-                return False
-            base = entry[1]
-        try:
-            handle.seek(old_size)
-            chunk = handle.read(new_size - old_size)
-        except Exception:
-            return False
-        if len(chunk) != new_size - old_size:
-            return False
-        stats = dict(base)
-        for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-            best_rank = None
-            best_level = None
-            for match in re.finditer(
-                r"\b(" + "|".join(_LOG_LEVELS) + r")\b", raw_line, re.IGNORECASE
-            ):
-                level = match.group(1).upper()
-                rank = _LOG_LEVEL_PRIORITY.get(level)
-                if rank is None:
-                    continue
-                if best_rank is None or rank < best_rank:
-                    best_rank = rank
-                    best_level = level
-            if best_level is not None:
-                stats[best_level] += 1
-        # 只有当前文件仍是本次已提交大小时才写缓存，避免把旧统计写到新键。
-        try:
-            info = os.stat(real_path)
-        except OSError:
-            return False
-        if info.st_size != new_size:
-            return False
-        with self._stats_cache_lock:
-            self._stats_latest[real_path] = (new_size, dict(stats))
-            self._stats_cache[(real_path, new_size, info.st_mtime_ns)] = dict(stats)
-            self._trim_stats_cache_locked()
-        return True
+        """合并追加区间的级别计数；委托 LevelStatsService。"""
+        return self._level_stats.append(file_path, old_size, new_size, handle)
 
     def _calculate_log_level_stats(self, file_path: str) -> dict:
-        """计算文件级级别统计（按行计，带缓存与并发去重）。
-
-        - 缓存键含 size/mtime，文件变化自然失效；
-        - 同一键的并发请求只执行一次扫描；
-        - 不同键并行执行，互不阻塞。
-        """
-        zero_stats = {level: 0 for level in _LOG_LEVELS}
-
+        """计算文件级级别统计（按行计，带缓存与并发去重）。"""
         # rg 不可用（未找到二进制 / 路径失效）时返回全 0 并告警，
         # 不做慢速替代（大文件逐行统计违反性能红线）；错误结果不缓存。
         if not self._rg_path or not os.path.isfile(self._rg_path):
@@ -1177,90 +1024,16 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 "[LogLevelStats] rg unavailable, returning zero stats "
                 f"for {file_path}"
             )
-            return zero_stats
-
-        key = self._stats_cache_key(file_path)
-        if key is None:
-            return self._scan_log_level_stats(file_path)
-
-        event = None
-        with self._stats_cache_lock:
-            cached = self._stats_cache.pop(key, None)
-            if cached is not None:
-                self._stats_cache[key] = cached  # 命中后移到末尾（LRU）
-                self._stats_cache_hits += 1
-                self._stats_latest[key[0]] = (key[1], dict(cached))
-                return dict(cached)
-
-            inflight = self._stats_inflight.get(key)
-            if inflight is None:
-                event = threading.Event()
-                self._stats_inflight[key] = event
-                self._stats_cache_misses += 1
-                generation = self._stats_generation
-                is_leader = True
-            else:
-                is_leader = False
-
-        if not is_leader:
-            # 等待执行者完成；若期间被 invalidate/clear，事件会被提前 set
-            inflight.wait(timeout=35)
-            with self._stats_cache_lock:
-                cached = self._stats_cache.get(key)
-                if cached is not None:
-                    self._stats_cache_hits += 1
-                    self._stats_latest[key[0]] = (key[1], dict(cached))
-                    return dict(cached)
-            return zero_stats
-
-        try:
-            stats = self._scan_log_level_stats(file_path)
-            with self._stats_cache_lock:
-                # 扫描期间发生失效（文件变化/清空）则不写回，避免保存过期结果
-                if self._stats_generation == generation:
-                    self._stats_cache[key] = stats
-                    self._trim_stats_cache_locked()
-            self._remember_latest_stats(file_path, stats, size=key[1])
-            return dict(stats)
-        finally:
-            with self._stats_cache_lock:
-                if self._stats_inflight.get(key) is event:
-                    self._stats_inflight.pop(key, None)
-            if event is not None:
-                event.set()
-
-    def _trim_stats_cache_locked(self) -> None:
-        """按最近使用淘汰，缓存容量有界（调用方需持有锁）。"""
-        while len(self._stats_cache) > self._stats_cache_limit:
-            oldest_key = next(iter(self._stats_cache))
-            if oldest_key == next(reversed(self._stats_cache)):
-                # 至少保留当前条目
-                break
-            self._stats_cache.pop(oldest_key, None)
+            return {level: 0 for level in LOG_LEVELS}
+        return self._level_stats.get(file_path)
 
     def invalidate_stats(self, file_path: str) -> None:
         """失效指定文件的统计缓存（供 live-tail 追加/截断后调用）。"""
-        if not file_path:
-            return
-        real_path = os.path.realpath(file_path)
-        with self._stats_cache_lock:
-            self._stats_generation += 1
-            self._stats_latest.pop(real_path, None)
-            for key in [k for k in self._stats_cache if k[0] == real_path]:
-                self._stats_cache.pop(key, None)
-            for key, event in list(self._stats_inflight.items()):
-                if key[0] == real_path:
-                    self._stats_inflight.pop(key, None)
-                    event.set()
+        self._level_stats.invalidate(file_path)
 
     def _clear_stats_cache(self) -> None:
         """清空统计缓存与在途记录（供 /api/cache/clear 调用）。"""
-        with self._stats_cache_lock:
-            self._stats_generation += 1
-            self._stats_cache.clear()
-            for event in self._stats_inflight.values():
-                event.set()
-            self._stats_inflight.clear()
+        self._level_stats.clear()
 
     def get_log_level_stats(self, file_id: str) -> str:
         """Get log level statistics for a file"""

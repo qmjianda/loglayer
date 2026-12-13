@@ -20,6 +20,45 @@ from .search_matching import compute_search_matches, intersect_sorted_indices
 PROCESS_CLEANUP_TIMEOUT = 0.3  # Seconds to wait for process termination before killing
 
 
+def _query_stats_config(layer) -> dict | None:
+    query = getattr(layer, "query", "")
+    if not query:
+        return None
+    return {
+        "query": query,
+        "regex": bool(getattr(layer, "regex", False)),
+        "caseSensitive": bool(getattr(layer, "caseSensitive", False)),
+        "wholeWord": bool(getattr(layer, "wholeWord", False)),
+    }
+
+
+def _levels_stats_config(layer) -> dict | None:
+    levels = getattr(layer, "levels", None)
+    if not levels:
+        return None
+    return {
+        "query": f"\\b({'|'.join(map(re.escape, levels))})\\b",
+        "regex": True,
+        "caseSensitive": True,
+    }
+
+
+def _stats_query_for(layer) -> dict | None:
+    """优先走图层能力方法；旧式对象按 query/levels 属性兼容。"""
+    method = getattr(layer, "stats_query", None)
+    if callable(method):
+        return method()
+    return _levels_stats_config(layer) or _query_stats_config(layer)
+
+
+def _is_stats_filter(layer) -> bool:
+    """过滤类图层才作为后续统计的父条件（旧式对象按 type 兼容）。"""
+    category = getattr(layer, "category", None)
+    if category is not None:
+        return category == LayerCategory.FILTERING
+    return getattr(layer, "type", None) in ("FILTER", "LEVEL")
+
+
 class CustomThread:
     """A replacement for QThread using threading.Thread."""
 
@@ -454,68 +493,58 @@ class StatsWorker(CustomThread):
                 if self._is_running:
                     self.finished.emit(json.dumps({}))
                 return
-            results = {}
-            active_filters = []
-            tasks = []
-            for layer in self.layers:
-                if self.is_cancelled():
-                    break
-                l_id = getattr(layer, "id", None)
-                if not l_id:
-                    continue
-                q_conf = None
-                if hasattr(layer, "query") and layer.query:
-                    q_conf = {
-                        "query": layer.query,
-                        "regex": getattr(layer, "regex", False),
-                        "caseSensitive": getattr(layer, "caseSensitive", False),
-                        "wholeWord": getattr(layer, "wholeWord", False),
-                    }
-                if layer.__class__.__name__ == "LevelLayer":
-                    lvls = getattr(layer, "levels", [])
-                    if lvls:
-                        q_conf = {
-                            "query": f"\\b({'|'.join(map(re.escape, lvls))})\\b",
-                            "regex": True,
-                            "caseSensitive": True,
-                        }
-                current_filters = list(active_filters)
-                if (
-                    getattr(layer, "enabled", True)
-                    and layer.__class__.__name__ in ["FilterLayer", "LevelLayer"]
-                    and q_conf
-                ):
-                    active_filters.append(q_conf)
-                if not q_conf:
-                    continue
-                tasks.append((layer, l_id, q_conf, current_filters))
-
-            # Add searching stats as a virtual layer
-            if self.search_config and self.search_config.get("query"):
-                tasks.append((None, "search", self.search_config, []))
-
-            with ThreadPoolExecutor(
-                max_workers=min(8, os.cpu_count() or 4)
-            ) as executor:
-                future_to_lid = {}
-                for layer, l_id, q_conf, filters in tasks:
-                    future_to_lid[
-                        executor.submit(self._run_layer_stats, l_id, q_conf, filters)
-                    ] = l_id
-                for future in future_to_lid:
-                    if self.is_cancelled():
-                        break
-                    try:
-                        lid, res = future.result()
-                        if lid and res:
-                            results[lid] = res
-                    except Exception as e:
-                        print(f"Stats task error: {e}")
+            tasks = self._collect_tasks()
+            results = self._execute_tasks(tasks)
             if self._is_running:
                 self.finished.emit(json.dumps(results))
         except Exception as e:
             if self._is_running:
                 self.error.emit(str(e))
+
+    def _collect_tasks(self):
+        """按图层能力收集统计任务，过滤层同时作为后续图层的父条件。"""
+        tasks = []
+        active_filters = []
+        for layer in self.layers:
+            if self.is_cancelled():
+                break
+            l_id = getattr(layer, "id", None)
+            if not l_id:
+                continue
+            q_conf = _stats_query_for(layer)
+            current_filters = list(active_filters)
+            if (
+                getattr(layer, "enabled", True)
+                and _is_stats_filter(layer)
+                and q_conf
+            ):
+                active_filters.append(q_conf)
+            if not q_conf:
+                continue
+            tasks.append((l_id, q_conf, current_filters))
+
+        # Add searching stats as a virtual layer
+        if self.search_config and self.search_config.get("query"):
+            tasks.append(("search", self.search_config, []))
+        return tasks
+
+    def _execute_tasks(self, tasks):
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as executor:
+            future_to_lid = {
+                executor.submit(self._run_layer_stats, l_id, q_conf, filters): l_id
+                for l_id, q_conf, filters in tasks
+            }
+            for future in future_to_lid:
+                if self.is_cancelled():
+                    break
+                try:
+                    lid, res = future.result()
+                    if lid and res:
+                        results[lid] = res
+                except Exception as e:
+                    print(f"Stats task error: {e}")
+        return results
 
     def _run_layer_stats(self, l_id, q_conf, parent_filters):
         if self.is_cancelled():
