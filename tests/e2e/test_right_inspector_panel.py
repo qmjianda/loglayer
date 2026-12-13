@@ -206,7 +206,7 @@ def test_inspector_bookmarks(page, two_log_files, frontend_errors):
     page.wait_for_selector(':text-is("暂无书签。点击行号区域可添加。")', timeout=5000)
 
     # 在日志视图行号区点击第一行 → 添加书签
-    page.locator(".log-row-gutter").first.click(force=True)
+    page.locator('[data-logviewer="true"]:visible .log-row-gutter').first.click(force=True)
     # 书签区出现 #1 条目
     page.wait_for_selector(':text-is("#1")', timeout=10000)
 
@@ -227,9 +227,12 @@ def test_inspector_bookmark_cache(page, two_log_files, frontend_errors):
     _open(page, pa)
     _open(page, pb)
 
-    # 在 alpha 加书签
+    # 在 alpha 加书签。dockview 8 保留非激活面板 DOM，限定可见视图；
+    # 事件派发避免首行 gutter 被覆盖层拦截（本用例只验证缓存徽标）。
     page.locator(f'.dv-tab:has-text("alpha.log")').first.click(timeout=10000)
-    page.locator(".log-row-gutter").first.click(force=True)
+    page.wait_for_timeout(500)  # 等待 dockview 完成面板切换
+    # 第 0 行可能被滚动占位/覆盖层影响，选第 6 行 gutter 更稳定
+    page.locator('[data-logviewer="true"]:visible .log-row-gutter').nth(5).dispatch_event('click')
     page.wait_for_timeout(1500)
 
     # 切到 beta 再切回 alpha → 书签徽标应立即为 1（缓存命中）
