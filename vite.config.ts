@@ -1,8 +1,10 @@
 import path from 'path';
 import { readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { resolveMaxWorkers } from './frontend/src/test/workers';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
@@ -52,8 +54,8 @@ export default defineConfig(() => ({
     environment: 'jsdom',
     globals: true,
     include: ['src/**/*.test.{ts,tsx}'],
-    // 限制并发，避免高核机器一次启动过多 worker 导致 CI 随机超时。
+    // CI 固定 4，避免 2 核 runner 超卖；本地按可用 CPU 提升并发（上限 12、保底 4）。
     pool: 'threads',
-    maxWorkers: 4,
+    maxWorkers: resolveMaxWorkers(Boolean(process.env.CI), availableParallelism()),
   },
 }));
