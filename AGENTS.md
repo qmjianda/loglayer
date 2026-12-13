@@ -50,7 +50,7 @@ npm run e2e:env                  # 仅环境自检（依赖/内存/端口）
 
 - **e2e 默认被排除**：`tests/conftest.py` 用 `collect_ignore` 忽略，需显式指定目录。
 - **服务生命周期**：conftest 默认**强制杀掉**占用 12345/3000 的既有进程再启动（保证测最新代码）；设 `LOGLAYER_E2E_REUSE=1` 或 `--reuse` 才复用已在跑的实例（快，但需自行保证服务代码为最新）。**不会**自动复用已在跑的实例。
-- **WSL 下不要复用 Windows backend 跑 e2e**：测试用例的临时日志位于 WSL `/tmp`，Windows 进程无法访问，会表现为大量“打开文件/找元素”超时（非代码回归）。e2e 必须使用与 pytest/Playwright 同一环境的 backend。
+- **WSL 下不要复用 Windows backend 跑 e2e**：测试用例的临时日志位于 WSL `/tmp`，Windows 进程无法访问，会表现为大量“打开文件/找元素”超时（非代码回归）。e2e 必须使用与 pytest/Playwright 同一环境的 backend。`npm run e2e:env` 会请求 12345 的 `/api/platform` 校验平台，跨平台占用会直接 exit 2；请先停止 Windows backend。
 - e2e 前置：`pip install -e ".[dev]" && python -m playwright install chromium`；大日志 `tests/logs/large_test.log`（1.3GB，gitignored）不存在时 heavy 测试被 skip，用 `python tests/benchmarks/gen_big_file.py` 生成。
 - **大文件测试（heavy）内存要求高**：backend 索引 1.3GB 峰值 2.4GB+ 内存，WSL2 内存 <8GB 时可能被 OOM 杀死（表现为页面 crash / 连接被拒）。建议 `~/.wslconfig` 配 `memory=12GB`；`npm run e2e:env` 会检测并提示。
 - 测试直接 `from loglayer.bridge import ...`，通过 `sys.path` 注入 `backend/`（tests/conftest.py、部分单测自行 insert）。

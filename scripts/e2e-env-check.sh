@@ -38,6 +38,14 @@ fi
 # --- 5. 端口占用 ---
 for port in 12345 3000; do
     if ss -tlnp 2>/dev/null | grep -q ":$port "; then
+        if [ "$port" -eq 12345 ]; then
+            python3 "$ROOT/scripts/check_e2e_platform.py" --port "$port"
+            platform_rc=$?
+            if [ "$platform_rc" -eq 3 ]; then
+                crit "端口 $port 被其他系统的 backend 占用；WSL 下请先停止 Windows 上的 LogLayer，再用 WSL backend 运行 e2e"
+                continue
+            fi
+        fi
         say "端口 $port 已被占用（默认 e2e 会杀掉重启；--reuse 模式则复用）"
     fi
 done
