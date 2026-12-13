@@ -4,9 +4,9 @@ import array
 import subprocess
 from typing import Optional
 
-from loglayer.rg_command import build_command, raise_for_returncode
+from loglayer.rg_command import build_command
 
-from .utils import get_creationflags
+from .rg_process import RgProcess
 
 
 def intersect_sorted_indices(base, matches):
@@ -70,18 +70,14 @@ def compute_search_matches(
     )
 
     matching_physicals = array.array("I")
-    sp = None
-    try:
-        start = bounded_input.start if bounded_input is not None else subprocess.Popen
-        sp = start(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL if bounded_input is not None else subprocess.PIPE,
-            text=False,
-            creationflags=get_creationflags(),
-        )
-        if sp.stdout:
-            for match_line_bytes in sp.stdout:
+    with RgProcess(
+        cmd,
+        bounded_input=bounded_input,
+        stderr=subprocess.DEVNULL if bounded_input is not None else subprocess.PIPE,
+        text=False,
+    ) as rg:
+        if rg.stdout:
+            for match_line_bytes in rg.stdout:
                 if is_cancelled and is_cancelled():
                     break
                 match_line = match_line_bytes.decode("utf-8", errors="replace")
@@ -90,42 +86,7 @@ def compute_search_matches(
                     # rg --line-number 输出天然按行号升序且每行至多一次，
                     # 直接 append 到 array('I')（4B/元素），避免 set() 的高内存开销
                     matching_physicals.append(int(parts[0]) - 1 + line_base)
-        if is_cancelled and is_cancelled():
-            try:
-                sp.terminate()
-            except Exception:
-                pass
-        sp.wait(timeout=5)
-        if bounded_input is not None:
-            bounded_input.finish()
-        returncode = getattr(sp, "returncode", 0)
-        if is_cancelled and is_cancelled():
-            return matching_physicals
-        if returncode not in (0, 1):
-            stderr = b""
-            try:
-                if getattr(sp, "stderr", None) is not None:
-                    stderr = sp.stderr.read() or b""
-            except Exception:
-                pass
-            raise_for_returncode(returncode, stderr, "Search")
-    except Exception:
-        raise
-    finally:
-        # 取消/异常路径兜底：确保 rg 子进程被回收，不残留孤儿进程
-        if sp is not None and sp.poll() is None:
-            try:
-                sp.terminate()
-            except Exception:
-                pass
-            try:
-                sp.wait(timeout=2)
-            except Exception:
-                try:
-                    sp.kill()
-                except Exception:
-                    pass
-        if bounded_input is not None:
-            bounded_input.finish()
+        cancelled = bool(is_cancelled and is_cancelled())
+        rg.finish(cancelled=cancelled, check=not cancelled, context="Search")
 
     return matching_physicals

@@ -32,7 +32,7 @@ from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
 from loglayer.workspace_store import WorkspaceStore
 from loglayer.cache_keys import compute_layers_hash, compute_query_hash
 from loglayer.cache_store import CacheStore
-from loglayer.rg_command import build_command, raise_for_returncode
+from loglayer.rg_command import build_command
 from loglayer.search_mixin import SearchPipeline, BookmarkPipeline
 from loglayer.paths import bin_candidates, repo_root
 
@@ -41,6 +41,7 @@ from .bounded_input import BoundedInput
 from .file_watch import WatchReader, build_watch_candidate, capture_index_baseline
 from .session import LogSession
 from .line_content import LineContentView
+from .rg_process import RgProcess
 from .line_reader import LineReader
 from .search_matching import compute_search_matches, intersect_sorted_indices
 from .utils import (
@@ -48,7 +49,6 @@ from .utils import (
     timing,
     resolve_file_path,
     find_rg_binary,
-    get_creationflags,
     get_directory_contents,
 )
 from .workers import (
@@ -1031,7 +1031,6 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         capture_output 会把全部输出留在内存，峰值可达 GB 级。
         """
         results = {level: 0 for level in _LOG_LEVELS}
-        process = None
         try:
             pattern = "\\b(" + "|".join(_LOG_LEVELS) + ")\\b"
             cmd = build_command(
@@ -1043,67 +1042,53 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 line_number=True,
                 target=file_path,
             )
-            process = subprocess.Popen(
+            with RgProcess(
                 cmd,
-                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=get_creationflags(),
-            )
-            current_line = -1
-            best_rank = -1
-            best_level = None
-            assert process.stdout is not None
-            for raw_line in process.stdout:
-                line_no_str, sep, token = raw_line.partition(":")
-                if not sep:
-                    continue
-                try:
-                    line_no = int(line_no_str)
-                except ValueError:
-                    continue
-                level = token.strip().upper()
-                rank = _LOG_LEVEL_PRIORITY.get(level)
-                if rank is None:
-                    continue
-                if line_no != current_line:
-                    if best_level is not None:
-                        results[best_level] += 1
-                    current_line = line_no
-                    best_rank = rank
-                    best_level = level
-                elif rank < best_rank:
-                    best_rank = rank
-                    best_level = level
-            if best_level is not None:
-                results[best_level] += 1
-            process.wait(timeout=30)
-            if process.returncode not in (0, 1):
-                stderr = b""
-                try:
-                    if process.stderr is not None:
-                        stderr = process.stderr.read() or b""
-                except Exception:
-                    pass
-                print(
-                    "[LogLevelStats] rg failed "
-                    f"({process.returncode}): "
-                    f"{stderr.decode('utf-8', errors='replace').strip()}"
+            ) as rg:
+                current_line = -1
+                best_rank = -1
+                best_level = None
+                assert rg.stdout is not None
+                for raw_line in rg.stdout:
+                    line_no_str, sep, token = raw_line.partition(":")
+                    if not sep:
+                        continue
+                    try:
+                        line_no = int(line_no_str)
+                    except ValueError:
+                        continue
+                    level = token.strip().upper()
+                    rank = _LOG_LEVEL_PRIORITY.get(level)
+                    if rank is None:
+                        continue
+                    if line_no != current_line:
+                        if best_level is not None:
+                            results[best_level] += 1
+                        current_line = line_no
+                        best_rank = rank
+                        best_level = level
+                    elif rank < best_rank:
+                        best_rank = rank
+                        best_level = level
+                if best_level is not None:
+                    results[best_level] += 1
+                returncode = rg.finish(
+                    check=False, timeout=30, context="LogLevelStats"
                 )
+                if returncode not in (0, 1):
+                    stderr = rg.last_stderr or ""
+                    if isinstance(stderr, bytes):
+                        stderr = stderr.decode("utf-8", errors="replace")
+                    print(
+                        "[LogLevelStats] rg failed "
+                        f"({returncode}): {stderr.strip()}"
+                    )
         except Exception as error:
             print(f"[LogLevelStats] Error: {error}")
-        finally:
-            if process is not None and process.poll() is None:
-                try:
-                    process.terminate()
-                    process.wait(timeout=2)
-                except Exception:
-                    try:
-                        process.kill()
-                    except Exception:
-                        pass
         for level in _LOG_LEVELS:
             timing(f"stats.level.{level}", "", None, f"count={results[level]}")
         return results
@@ -1325,56 +1310,50 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         total = 0
         truncated = False
         started = time.monotonic()
-        process = None
         try:
-            process = subprocess.Popen(
+            with RgProcess(
                 cmd,
-                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=get_creationflags(),
-            )
-            assert process.stdout is not None
-            for raw in process.stdout:
-                try:
-                    event = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("type") != "match":
-                    continue
-                if total >= limit:
-                    truncated = True
-                    break
-                data = event.get("data") or {}
-                path_info = data.get("path") or {}
-                path = path_info.get("text")
-                line_number = data.get("line_number")
-                lines = data.get("lines") or {}
-                content = (lines.get("text") or "").rstrip("\r\n")
-                if not path or not isinstance(line_number, int):
-                    continue
-                absolute = os.path.abspath(path)
-                entry = files.setdefault(
-                    absolute,
-                    {"path": absolute, "name": os.path.basename(absolute), "matches": []},
-                )
-                entry["matches"].append({"line": line_number, "content": content})
-                total += 1
-            if truncated:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            else:
-                process.wait(timeout=5)
-                stderr = ""
-                if process.stderr is not None:
-                    stderr = process.stderr.read() or ""
-                raise_for_returncode(process.returncode, stderr, "Workspace search")
+            ) as rg:
+                assert rg.stdout is not None
+                for raw in rg.stdout:
+                    try:
+                        event = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("type") != "match":
+                        continue
+                    if total >= limit:
+                        truncated = True
+                        break
+                    data = event.get("data") or {}
+                    path_info = data.get("path") or {}
+                    path = path_info.get("text")
+                    line_number = data.get("line_number")
+                    lines = data.get("lines") or {}
+                    content = (lines.get("text") or "").rstrip("\r\n")
+                    if not path or not isinstance(line_number, int):
+                        continue
+                    absolute = os.path.abspath(path)
+                    entry = files.setdefault(
+                        absolute,
+                        {
+                            "path": absolute,
+                            "name": os.path.basename(absolute),
+                            "matches": [],
+                        },
+                    )
+                    entry["matches"].append(
+                        {"line": line_number, "content": content}
+                    )
+                    total += 1
+                if truncated:
+                    rg.finish(cancelled=True, check=False)
+                else:
+                    rg.finish(check=True, timeout=5, context="Workspace search")
         except Exception as error:
             detail = str(error)
             if "regex parse error" in detail.lower():
@@ -1388,9 +1367,6 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 "error": f"工作区搜索失败: {detail}",
                 "durationMs": round((time.monotonic() - started) * 1000),
             }
-        finally:
-            if process is not None and process.poll() is None:
-                process.kill()
         return {
             "root": root,
             "query": query,

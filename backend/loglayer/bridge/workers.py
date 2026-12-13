@@ -10,15 +10,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from loglayer.core import FilterLayer, LayerCategory, LayerStage, ProcessedLine
-from loglayer.rg_command import (
-    base_args,
-    build_command,
-    pattern_args,
-    raise_for_returncode,
-)
+from loglayer.rg_command import base_args, build_command, pattern_args
 
 from .signal import Signal
-from .utils import get_creationflags
+from .rg_process import RgProcessChain
 from .search_matching import compute_search_matches, intersect_sorted_indices
 
 # Constants
@@ -292,95 +287,73 @@ class PipelineWorker(CustomThread):
                 # Still need a process to feed the lines if we have logic layers but no native layers
                 cmd_chain.append(build_rg_cmd(pattern_args(""), True))
 
-            self._processes = []
-            last_stdout = None
-            for i, cmd in enumerate(cmd_chain):
-                options = dict(
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL if self.bounded_input is not None else subprocess.PIPE,
-                    bufsize=1024 * 1024,
-                    creationflags=get_creationflags(),
-                )
-                if i == 0 and self.bounded_input is not None:
-                    p = self.bounded_input.start(cmd, **options)
-                else:
-                    p = subprocess.Popen(cmd, stdin=last_stdout if i > 0 else None, **options)
-                self._processes.append(p)
-                if i > 0 and last_stdout:
-                    last_stdout.close()
-                last_stdout = p.stdout
+            with RgProcessChain(
+                cmd_chain,
+                bounded_input=self.bounded_input,
+                stderr=(
+                    subprocess.DEVNULL
+                    if self.bounded_input is not None
+                    else subprocess.PIPE
+                ),
+                bufsize=1024 * 1024,
+            ) as chain:
+                self._processes = chain.processes
 
-            for l in logic_layers:
-                l.reset()
-            visible_indices = array.array("I")
-            line_count = 0
+                for l in logic_layers:
+                    l.reset()
+                visible_indices = array.array("I")
+                line_count = 0
 
-            if last_stdout:
-                for line_bytes in last_stdout:
-                    if self.is_cancelled():
-                        break
-                    line_str = line_bytes.decode("utf-8", errors="ignore")
-                    parts = line_str.split(":", 1)
-                    if len(parts) < 2:
-                        continue
-                    try:
-                        physical_idx = int(parts[0]) - 1 + self.line_base
-                        content = parts[1]
-                    except ValueError:
-                        continue
+                if chain.stdout:
+                    for line_bytes in chain.stdout:
+                        if self.is_cancelled():
+                            break
+                        line_str = line_bytes.decode("utf-8", errors="ignore")
+                        parts = line_str.split(":", 1)
+                        if len(parts) < 2:
+                            continue
+                        try:
+                            physical_idx = int(parts[0]) - 1 + self.line_base
+                            content = parts[1]
+                        except ValueError:
+                            continue
 
-                    is_visible = True
-                    if logic_layers:
-                        for layer in logic_layers:
-                            prefilter = prefiltered.get(id(layer))
-                            if prefilter is not None:
-                                if not prefilter.contains(physical_idx):
+                        is_visible = True
+                        if logic_layers:
+                            for layer in logic_layers:
+                                prefilter = prefiltered.get(id(layer))
+                                if prefilter is not None:
+                                    if not prefilter.contains(physical_idx):
+                                        is_visible = False
+                                        break
+                                    continue
+                                res = layer.process_line(content)
+                                content = (
+                                    res.content
+                                    if isinstance(res, ProcessedLine)
+                                    else res
+                                )
+                                if not layer.filter_line(
+                                    content, index=physical_idx
+                                ):
                                     is_visible = False
                                     break
-                                continue
-                            res = layer.process_line(content)
-                            content = (
-                                res.content if isinstance(res, ProcessedLine) else res
-                            )
-                            if not layer.filter_line(content, index=physical_idx):
-                                is_visible = False
-                                break
 
-                    if is_visible:
-                        visible_indices.append(physical_idx)
+                        if is_visible:
+                            visible_indices.append(physical_idx)
 
-                    line_count += 1
-                    if line_count % 10000 == 0:
-                        self.progress.emit(0)
+                        line_count += 1
+                        if line_count % 10000 == 0:
+                            self.progress.emit(0)
 
-            # 读取结束后统一等待并检查退出码；下游优先，避免上游 SIGPIPE
-            # 掩盖真正的 rg 参数/正则错误。
-            failures = []
-            for process in reversed(self._processes):
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                    failures.append(
-                        (2, b"ripgrep process did not exit after stdout closed")
-                    )
-                    continue
-                returncode = process.returncode or 0
-                if returncode in (0, 1, -13, 141):
-                    continue
-                stderr = b""
-                if getattr(process, "stderr", None) is not None:
-                    try:
-                        stderr = process.stderr.read() or b""
-                    except Exception:
-                        pass
-                failures.append((returncode, stderr))
-            if failures:
-                returncode, stderr = failures[0]
-                raise_for_returncode(returncode, stderr, "Filter")
-            if self.bounded_input is not None:
-                self.bounded_input.finish()
+                # 读取结束后统一等待并检查退出码；下游优先，避免上游 SIGPIPE
+                # 掩盖真正的 rg 参数/正则错误。
+                chain.finish(
+                    allow_sigpipe=True,
+                    timeout=5,
+                    cancelled=self.is_cancelled(),
+                    context="Filter",
+                )
             self.timing["filter_ms"] = round(
                 max(0, (time.perf_counter() - t_start - self.timing["search_ms"] / 1000) * 1000), 1
             )
@@ -529,66 +502,43 @@ class StatsWorker(CustomThread):
         )
         count = 0
         distribution = [0] * 20
-        procs = []
+        commands = []
+        if not cmd_chain:
+            commands.append(final_cmd + ["--", self.file_path])
+        else:
+            commands.append(cmd_chain[0] + ["--", self.file_path])
+            for cmd in cmd_chain[1:]:
+                commands.append(cmd + ["--", "-"])
+            commands.append(final_cmd + ["--", "-"])
         try:
-            if not cmd_chain:
-                p_final = subprocess.Popen(
-                    final_cmd + ["--", self.file_path],
-                    stdout=subprocess.PIPE,
-                    text=True,
-                    errors="ignore",
-                    creationflags=get_creationflags(),
+            with RgProcessChain(
+                commands,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="ignore",
+            ) as chain:
+                if chain.stdout:
+                    for line in chain.stdout:
+                        if self.is_cancelled():
+                            break
+                        colon_pos = line.find(":")
+                        if colon_pos != -1:
+                            l_str = line[:colon_pos]
+                            if l_str.isdigit():
+                                l_num = int(l_str) - 1
+                                bucket = min(
+                                    19, int((l_num / self.total_lines) * 20)
+                                )
+                                distribution[bucket] += 1
+                                count += 1
+                failures = chain.finish(
+                    allow_sigpipe=True,
+                    timeout=1,
+                    check=False,
+                    cancelled=self.is_cancelled(),
                 )
-                procs.append(p_final)
-            else:
-                head_cmd = cmd_chain[0] + ["--", self.file_path]
-                p_head = subprocess.Popen(
-                    head_cmd, stdout=subprocess.PIPE, creationflags=get_creationflags()
-                )
-                procs.append(p_head)
-                curr_p = p_head
-                for i in range(1, len(cmd_chain)):
-                    p_next = subprocess.Popen(
-                        cmd_chain[i] + ["--", "-"],
-                        stdin=curr_p.stdout,
-                        stdout=subprocess.PIPE,
-                        creationflags=get_creationflags(),
-                    )
-                    procs.append(p_next)
-                    curr_p.stdout.close()
-                    curr_p = p_next
-                p_final = subprocess.Popen(
-                    final_cmd + ["--", "-"],
-                    stdin=curr_p.stdout,
-                    stdout=subprocess.PIPE,
-                    text=True,
-                    errors="ignore",
-                    creationflags=get_creationflags(),
-                )
-                procs.append(p_final)
-                curr_p.stdout.close()
-            for line in p_final.stdout:
-                if self.is_cancelled():
-                    break
-                colon_pos = line.find(":")
-                if colon_pos != -1:
-                    l_str = line[:colon_pos]
-                    if l_str.isdigit():
-                        l_num = int(l_str) - 1
-                        bucket = min(19, int((l_num / self.total_lines) * 20))
-                        distribution[bucket] += 1
-                        count += 1
-            for p in procs:
-                try:
-                    p.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    p.terminate()
-                    try:
-                        p.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
-                if p.returncode not in (0, 1, -13, 141):
-                    print(f"[Stats] rg failed (exit {p.returncode})")
+                if failures:
+                    print(f"[Stats] rg failed (exit {failures[0][0]})")
         except Exception as error:
             print(f"[Stats] rg error: {error}")
         max_val = max(distribution) if any(v > 0 for v in distribution) else 0
