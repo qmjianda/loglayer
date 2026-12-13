@@ -1,124 +1,55 @@
-"""
-Indexing Worker Optimization Options
+# 索引实现与性能基线
 
-Current: re.finditer on mmap (Python-based)
-Target: Reduce 23s for 1GB+ files
-"""
+本文记录 LogLayer 当前的行索引实现、实测基线与已否决方案。性能数字以
+`docs/BENCHMARKS.md` 为准；修改索引路径前先复现基线，不要引用未落地的估算。
 
-# ============================================================
-# OPTION 1: multiprocessing (Recommended)
-# ============================================================
-# Split file into chunks, process in parallel using multiple CPU cores
+## 当前实现
 
-import mmap
-import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor
+`backend/loglayer/bridge/workers.py` 的 `IndexingWorker.run`：
 
-def find_line_offsets_chunk(args):
-    """Find newlines in a chunk (runs in separate process)"""
-    chunk_data, start_offset = args
-    offsets = []
-    for i, byte in enumerate(chunk_data):
-        if byte == ord('\n'):
-            offsets.append(start_offset + i + 1)
-    return offsets
+- 单线程扫描 `mmap`，`re.finditer(b"\n", mmap)` 找换行；
+- 行偏移写入 `array('Q')`，首项固定为 0；
+- 每扫描 100 万行通过 `progress` 信号上报一次百分比；
+- 扫描完成后一次性 `finished.emit(offsets)`，无 preview/partial 两阶段；
+- 文件未变化时由元数据缓存直接复用索引，二次打开不再扫描。
 
-def parallel_indexing(mmap_obj, size, num_workers=None):
-    """Parallel line indexing using multiple processes"""
-    if num_workers is None:
-        num_workers = mp.cpu_count()
-    
-    chunk_size = size // num_workers
-    chunks = []
-    
-    for i in range(num_workers):
-        start = i * chunk_size
-        end = size if i == num_workers - 1 else (i + 1) * chunk_size
-        chunk = mmap_obj[start:end]
-        chunks.append((chunk, start))
-    
-    # Process in parallel
-    with ProcessPoolExecutor(max_workers=num_workers) as executor:
-        results = list(executor.map(find_line_offsets_chunk, chunks))
-    
-    # Merge results
-    offsets = [0]
-    for chunk_offsets in results:
-        offsets.extend(chunk_offsets)
-    
-    return offsets
+实现刻意保持单线程、零额外依赖：1.3GB 文件的一次完整索引已低于 3 秒，
+并行化收益不足以抵消进程/IPC/内存成本。
 
-# ============================================================
-# OPTION 2: C Extension (pyfastx approach)
-# ============================================================
-# Use C-level file reading via ctypes or numpy for ~10x speedup
+## 实测基线
 
-import numpy as np
+参考环境与 fixture 详见 `docs/BENCHMARKS.md`：Linux/WSL2，`large_test.log`
+1,311,409,579 bytes，22,919,353 行。
 
-def numpy_indexing(mmap_obj, size):
-    """Use numpy for fast byte scanning"""
-    data = np.frombuffer(mmap_obj[:size], dtype=np.uint8)
-    newline_positions = np.where(data == ord('\n'))[0]
-    offsets = np.concatenate([[0], newline_positions + 1])
-    return offsets
+| 方法 | 耗时 |
+| --- | ---: |
+| `fast_indexing`（`re.finditer`，当前实现） | 2.746 s |
+| `current_indexing`（threaded 对照） | 4.265 s |
+| `regex_all_offsets`（`findall` 对照） | 7.466 s |
 
-# ============================================================
-# OPTION 3: Incremental/Lazy Indexing
-# ============================================================
-# Only index visible range initially, index rest in background
+复现：
 
-def lazy_indexing(mmap_obj, size, initial_lines=10000):
-    """Only index enough for initial display"""
-    target_offset = 0
-    line_count = 0
-    offsets = [0]
-    
-    # Find first N line positions quickly
-    for pos in range(size):
-        if mmap_obj[pos] == ord('\n'):
-            offsets.append(pos + 1)
-            line_count += 1
-            if line_count >= initial_lines:
-                target_offset = pos + 1
-                break
-    
-    # Return partial offsets + total count (defer rest to background)
-    return {
-        'partial': offsets,
-        'total_estimate': estimate_total_lines(size, target_offset, line_count),
-        'remaining_start': target_offset
-    }
+```bash
+# 首次生成 1.3GB fixture（gitignored）
+python tests/benchmarks/gen_big_file.py
 
-def estimate_total_lines(size, scanned_offset, scanned_lines):
-    """Estimate total lines based on scanned portion"""
-    if scanned_offset == 0:
-        return 0
-    return int(scanned_lines * (size / scanned_offset))
+# 索引方法对比
+python tests/benchmarks/benchmark_indexing.py
+```
 
-# ============================================================
-# OPTION 4: mmappable byte scan (ctypes)
-# ============================================================
-import ctypes
+轻量 CI 护栏见 `tests/benchmarks/perf_guard.py` 与 `npm run e2e` 前置检查；
+大文件基准仍需手动运行，不与 CI 的 50,000 行确定性 fixture 混用口径。
 
-def c_scan(mmap_obj, size):
-    """Use ctypes for direct memory scanning - fastest pure Python approach"""
-    data = ctypes.cast(ctypes.c_void_p.from_buffer(mmap_obj).value, 
-                       ctypes.POINTER(ctypes.c_char))
-    offsets = [0]
-    for i in range(size):
-        if data[i] == b'\n':
-            offsets.append(i + 1)
-    return offsets
+## 已否决方案
 
-# ============================================================
-# BENCHMARK RESULTS (estimated for 1GB file)
-# ============================================================
-"""
-| Method                | Time   | Speedup |
-|----------------------|--------|---------|
-| Current (re.finditer)| 23s    | 1x      |
-| numpy                | 3-5s   | 5-7x    |
-| multiprocessing      | 4-6s   | 4-5x    |
-| ctypes               | 2-4s   | 6-10x   |
-| lazy (initial)       | 0.5s   | 50x+    |
-"""
+| 方案 | 否决原因 |
+| --- | --- |
+| multiprocessing 分块扫描 | 进程启动/IPC/结果合并成本高；单线程单遍扫描已 ~2.7s，收益不足以抵消复杂度与内存翻倍风险 |
+| numpy `frombuffer` | 新增运行时依赖；对 mmap 全量拷贝会额外占用约 1.3GB，且当前纯 Python 扫描已满足基线 |
+| 惰性/增量索引 | 随机访问、搜索、跳转与总行数展示都需要完整偏移；会把简单的一次性索引变成多状态机 |
+| ctypes 逐字节扫描 | 纯 Python 循环更慢；直接内存扫描的边界/平台风险高于收益 |
+
+## 相关文档
+
+- `docs/BENCHMARKS.md`：索引、搜索、时间过滤的完整实测数据与复现方式。
+- `docs/TECHNICAL_DECISIONS.md`：历史架构决策（冻结只读）。

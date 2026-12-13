@@ -107,7 +107,7 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 - **书签**：数据在后端（KV 持久化行号列表），视觉在前端（`bookmarks` 数据驱动 ★/● 标记与行背景）。
 - **可观测**：`/api/diagnostics` 返回缓存 hit/miss 统计 + 各文件管线阶段耗时；前端 Ctrl+Shift+D 打开 Debug overlay。
 - **会话持久化**：`.loglayer/`（gitignored）存工作区配置。
-- **端口**：后端默认 12345（占用时 CLI 自动选空闲端口）、vite 3000，e2e 会复用已在跑的实例。
+- **端口**：后端默认 12345（占用时 CLI 自动选空闲端口）、vite 3000；e2e 默认重启服务，仅 `--reuse`/`LOGLAYER_E2E_REUSE=1` 复用已在跑的实例。
 
 ## 关键接口
 

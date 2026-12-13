@@ -95,7 +95,7 @@ function mergeHighlights(
 /**
  * LogRow - 单个日志行的 DOM 渲染组件。
  *
- * 由 react-virtuoso 虚拟化外壳按需渲染可见行。
+ * 由 LogViewer 固定渲染窗口按需挂载可见行。
  * - 原生 DOM 文本：浏览器处理选择/复制/中文/字体
  * - 高亮（搜索/图层）经 CSS 实现，与文字精确对齐
  * - 行号 gutter 为 sticky 列，水平滚动时固定
