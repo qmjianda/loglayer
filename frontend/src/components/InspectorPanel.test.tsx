@@ -66,6 +66,7 @@ const makeLayer = (overrides: Partial<LogLayer> = {}): LogLayer => ({
 interface PanelHarness {
   onLayerUpdate: ReturnType<typeof vi.fn>;
   onPresetApply: ReturnType<typeof vi.fn>;
+  onSavePresetWithName: ReturnType<typeof vi.fn>;
 }
 
 const renderPanel = (opts: {
@@ -75,6 +76,7 @@ const renderPanel = (opts: {
 }): PanelHarness => {
   const onLayerUpdate = vi.fn();
   const onPresetApply = vi.fn();
+  const onSavePresetWithName = vi.fn();
   render(
     <InspectorPanel
       activeFile={activeFile}
@@ -95,7 +97,7 @@ const renderPanel = (opts: {
       presets={opts.presets ?? []}
       onPresetApply={onPresetApply}
       onPresetDelete={vi.fn()}
-      onSavePresetWithName={vi.fn()}
+      onSavePresetWithName={onSavePresetWithName}
       saveStatus="idle"
       bookmarks={{}}
       bookmarkPreviews={{}}
@@ -106,7 +108,7 @@ const renderPanel = (opts: {
       statsLoading={false}
     />,
   );
-  return { onLayerUpdate, onPresetApply };
+  return { onLayerUpdate, onPresetApply, onSavePresetWithName };
 };
 
 describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整交互）', () => {
@@ -259,5 +261,45 @@ describe('InspectorPanel 预设与统计区（图层预设管理 / 移除独立�
 
     fireEvent.mouseDown(screen.getByText('我的预设'));
     expect(onPresetApply).toHaveBeenCalledWith(expect.objectContaining({ name: '我的预设' }));
+  });
+});
+
+describe('InspectorPanel 菜单与折叠区状态', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('默认图层区展开，点击标题折叠/恢复', () => {
+    renderPanel({});
+
+    expect(screen.getByTitle('添加图层')).toBeTruthy();
+    fireEvent.click(screen.getAllByText('图层')[0]);
+    expect(screen.queryByTitle('添加图层')).toBeNull();
+
+    fireEvent.click(screen.getAllByText('图层')[0]);
+    expect(screen.getByTitle('添加图层')).toBeTruthy();
+  });
+
+  it('添加图层菜单点击外部关闭', async () => {
+    renderPanel({});
+
+    fireEvent.mouseDown(screen.getByTitle('添加图层'));
+    expect(screen.getByText('核心图层')).toBeTruthy();
+
+    fireEvent.mouseDown(document.body);
+    await waitFor(() => expect(screen.queryByText('核心图层')).toBeNull());
+  });
+
+  it('保存预设浮层确认后回调并关闭', () => {
+    const { onSavePresetWithName } = renderPanel({});
+
+    fireEvent.click(screen.getByTitle('保存为预设'));
+    fireEvent.change(screen.getByPlaceholderText('输入预设名称...'), {
+      target: { value: '排错预设' },
+    });
+    fireEvent.click(screen.getByText('确认'));
+
+    expect(onSavePresetWithName).toHaveBeenCalledWith('排错预设');
+    expect(screen.queryByPlaceholderText('输入预设名称...')).toBeNull();
   });
 });

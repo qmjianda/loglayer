@@ -1,11 +1,12 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { createPortal } from 'react-dom';
-import { LogLayer, LayerType, LayerPreset, LayerRegistryEntry, LogLevelStats } from '../types';
+import React, { useState, useRef } from 'react';
+import { LogLayer, LayerType, LayerPreset, LogLevelStats } from '../types';
 import { LayersPanel } from './LayersPanel';
 import { InspectorSummary } from './InspectorSummary';
 import { InspectorBookmarks } from './InspectorBookmarks';
 import { DynamicForm } from './DynamicUI/DynamicForm';
 import { useLayerRegistry } from '../hooks/useLayerRegistry';
+import { AddLayerMenu } from './inspector/AddLayerMenu';
+import { SavePresetPopover } from './inspector/SavePresetPopover';
 import { FileData } from '../hooks/useFileManagement';
 
 interface InspectorPanelProps {
@@ -89,21 +90,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleLevel,
   statsLoading,
 }) => {
-  // 各折叠区状态（默认：图层展开，其余折叠）
-  const [sections, setSections] = useState<Record<InspectorSection, boolean>>({
-    layers: false,
-    bookmarks: true,
+  // 各折叠区状态（正向布尔：true=展开；默认图层展开、书签折叠）
+  const [expandedSections, setExpandedSections] = useState<Record<InspectorSection, boolean>>({
+    layers: true,
+    bookmarks: false,
   });
 
-  // 添加图层下拉菜单状态
-  const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  // 添加图层下拉菜单状态（rect 在打开时读取，菜单组件自行处理外部关闭）
+  const [addMenuRect, setAddMenuRect] = useState<{
+    top: number;
+    bottom: number;
+    right: number;
+  } | null>(null);
   const addButtonRef = useRef<HTMLDivElement>(null);
 
   // 保存为预设命名浮层状态
   const [isSaveOpen, setIsSaveOpen] = useState(false);
-  const [presetName, setPresetName] = useState('');
-  const saveInputRef = useRef<HTMLInputElement>(null);
 
   const { registry } = useLayerRegistry();
 
@@ -111,261 +113,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const visibleLayers = layers.filter((l) => !l.isSystemManaged);
   const selectedLayer = selectedLayerId ? layers.find((l) => l.id === selectedLayerId) : null;
 
-  // 点击外部关闭添加图层菜单
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setIsAddMenuOpen(false);
-      }
-    };
-    if (isAddMenuOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isAddMenuOpen]);
-
-  // 打开命名浮层时聚焦输入框
-  useEffect(() => {
-    if (isSaveOpen) {
-      setTimeout(() => saveInputRef.current?.focus(), 0);
-    }
-  }, [isSaveOpen]);
-
   const toggleSection = (section: InspectorSection) => {
-    setSections((prev) => ({ ...prev, [section]: !prev[section] }));
+    setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }));
   };
 
-  const confirmSavePreset = () => {
-    if (!presetName.trim()) return;
-    onSavePresetWithName(presetName);
-    setIsSaveOpen(false);
-    setPresetName('');
-  };
-
-  const renderAddMenu = () => {
-    const anchor = addButtonRef.current;
-    if (!anchor) return null;
-    const rect = anchor.getBoundingClientRect();
-    const menuHeight = Math.min(320, rect.top - 8);
-    const menu = (
-      <div
-        ref={menuRef}
-        className="fixed bg-theme-surface border border-theme-default shadow-2xl rounded py-1 z-[2000] animate-in fade-in zoom-in-95 duration-100 overflow-y-auto custom-scrollbar"
-        style={{
-          top: rect.bottom + 4,
-          left: Math.max(8, rect.right - 176),
-          width: 176,
-          maxHeight: menuHeight,
-        }}
-      >
-        {/* Built-in Layers */}
-        <div className="px-3 py-1.5 text-[9px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-b border-theme-subtle">
-          核心图层
-        </div>
-        {Object.values(registry as Record<string, LayerRegistryEntry>)
-          .filter((entry) => entry.is_builtin)
-          .map((entry) => (
-            <button
-              key={entry.type}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                onAddLayer(entry.type as LayerType);
-                setIsAddMenuOpen(false);
-              }}
-              className="w-full flex items-center px-3 py-1.5 text-[11px] text-theme-primary hover:bg-blue-600 hover:text-white transition-colors"
-            >
-              <span className="mr-3 w-4 flex justify-center shrink-0">
-                {(() => {
-                  const ICON_LIBRARY: Record<string, React.ReactNode> = {
-                    filter: (
-                      <svg
-                        className="w-3.5 h-3.5 text-blue-400"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.5"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M3 4h18l-7 9v6l-4 2V13L3 4z" />
-                      </svg>
-                    ),
-                    highlight: (
-                      <svg
-                        className="w-3.5 h-3.5 text-yellow-400"
-                        fill="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M12 21a9 9 0 110-18 9 9 0 010 18z" />
-                      </svg>
-                    ),
-                    range: (
-                      <svg
-                        className="w-3.5 h-3.5 text-teal-400"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.5"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M7 8l-4 4 4 4M17 8l4 4-4 4M13 4l-2 16" />
-                      </svg>
-                    ),
-                    time: (
-                      <svg
-                        className="w-3.5 h-3.5 text-purple-400"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.5"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      </svg>
-                    ),
-                    transform: (
-                      <svg
-                        className="w-3.5 h-3.5 text-orange-400"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.5"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M4 4h16v16H4V4zm4 4h8v8H8V8z" />
-                      </svg>
-                    ),
-                    level: (
-                      <svg
-                        className="w-3.5 h-3.5 text-red-400"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.5"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                      </svg>
-                    ),
-                    default: (
-                      <svg
-                        className="w-3.5 h-3.5 text-theme-muted"
-                        fill="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path d="M4 6h16M4 12h16M4 18h16" />
-                      </svg>
-                    ),
-                  };
-                  return (
-                    ICON_LIBRARY[entry.icon] || (entry.is_builtin ? ICON_LIBRARY.default : null)
-                  );
-                })()}
-              </span>
-              <span className="truncate text-left">{entry.display_name}</span>
-            </button>
-          ))}
-
-        {/* Plugin Layers */}
-        {Object.values(registry as Record<string, LayerRegistryEntry>).some(
-          (entry) => !entry.is_builtin,
-        ) && (
-          <>
-            <div className="px-3 py-1.5 text-[9px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-y border-theme-subtle mt-1">
-              扩展插件
-            </div>
-            {Object.values(registry as Record<string, LayerRegistryEntry>)
-              .filter((entry) => !entry.is_builtin)
-              .map((entry) => (
-                <button
-                  key={entry.type}
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    onAddLayer(entry.type as LayerType);
-                    setIsAddMenuOpen(false);
-                  }}
-                  className="w-full flex items-center px-3 py-1.5 text-[11px] text-theme-primary hover:bg-blue-600 hover:text-white transition-colors"
-                >
-                  <span className="mr-3 w-4 flex justify-center shrink-0">
-                    <svg
-                      className="w-3.5 h-3.5 text-green-400"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeWidth="2"
-                        d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"
-                      />
-                    </svg>
-                  </span>
-                  <span className="truncate text-left">{entry.display_name}</span>
-                </button>
-              ))}
-          </>
-        )}
-
-        {/* 预设分组 */}
-        {presets.length > 0 && (
-          <>
-            <div className="px-3 py-1.5 text-[9px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-y border-theme-subtle mt-1">
-              预设
-            </div>
-            {presets.slice(0, 8).map((preset) => (
-              <div key={preset.id} className="relative group/preset">
-                <button
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    onPresetApply(preset);
-                    setIsAddMenuOpen(false);
-                  }}
-                  className="w-full flex items-center px-3 py-1.5 text-[11px] text-theme-primary hover:bg-blue-600 hover:text-white transition-colors"
-                  title="应用预设（合并语义：同类型图层启用，缺失图层新增）"
-                >
-                  <span className="mr-3 w-4 flex justify-center shrink-0">
-                    <svg
-                      className="w-3.5 h-3.5 text-teal-400"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"
-                      />
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                      />
-                    </svg>
-                  </span>
-                  <span className="truncate text-left">{preset.name}</span>
-                </button>
-                <button
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    onPresetDelete(preset.id);
-                  }}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-theme-muted opacity-0 group-hover/preset:opacity-100 hover:text-red-400 transition-opacity"
-                  title="删除预设"
-                >
-                  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeWidth="2"
-                      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-                    />
-                  </svg>
-                </button>
-              </div>
-            ))}
-            {presets.length > 8 && (
-              <div className="px-3 py-1.5 text-[9px] text-theme-muted italic">
-                共 {presets.length} 个预设（完整管理待扩展）
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    );
-    return createPortal(menu, document.body);
+  const toggleAddMenu = () => {
+    if (addMenuRect) {
+      setAddMenuRect(null);
+      return;
+    }
+    const rect = addButtonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setAddMenuRect({ top: rect.top, bottom: rect.bottom, right: rect.right });
   };
 
   const SectionHeader: React.FC<{
@@ -379,7 +138,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       onClick={onToggle}
     >
       <svg
-        className={`w-3 h-3 mr-2 transition-transform ${sections[section] ? '' : 'rotate-90'}`}
+        className={`w-3 h-3 mr-2 transition-transform ${expandedSections[section] ? '' : 'rotate-90'}`}
         fill="currentColor"
         viewBox="0 0 20 20"
       >
@@ -477,7 +236,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             section="layers"
             onToggle={() => toggleSection('layers')}
           />
-          {!sections.layers && (
+          {expandedSections.layers && (
             <div className="relative">
               {/* 工具栏：撤销/重做 + 添加图层 + 保存为预设 */}
               <div className="shrink-0 p-2 bg-theme-elevated border-b border-theme-subtle flex flex-wrap gap-1 items-center">
@@ -528,9 +287,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     onMouseDown={(e) => {
                       e.stopPropagation();
-                      setIsAddMenuOpen((prev) => !prev);
+                      toggleAddMenu();
                     }}
-                    className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${isAddMenuOpen ? 'bg-blue-600 text-white' : 'text-theme-primary hover:bg-theme-elevated'}`}
+                    className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${addMenuRect ? 'bg-blue-600 text-white' : 'text-theme-primary hover:bg-theme-elevated'}`}
                     title="添加图层"
                   >
                     <svg
@@ -542,7 +301,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <path strokeWidth="3" d="M12 4v16m8-8H4" />
                     </svg>
                   </button>
-                  {isAddMenuOpen && renderAddMenu()}
+                  {addMenuRect && (
+                    <AddLayerMenu
+                      anchorRect={addMenuRect}
+                      registry={registry}
+                      presets={presets}
+                      onAddLayer={onAddLayer}
+                      onApplyPreset={onPresetApply}
+                      onDeletePreset={onPresetDelete}
+                      onClose={() => setAddMenuRect(null)}
+                    />
+                  )}
                 </div>
 
                 {/* 新建分组 */}
@@ -585,43 +354,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                   {/* 保存命名浮层 */}
                   {isSaveOpen && (
-                    <div
-                      className="absolute right-0 top-full mt-1 w-56 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[100]"
-                      onMouseDown={(e) => e.stopPropagation()}
-                    >
-                      <input
-                        ref={saveInputRef}
-                        value={presetName}
-                        onChange={(e) => setPresetName(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') confirmSavePreset();
-                          if (e.key === 'Escape') {
-                            setIsSaveOpen(false);
-                            setPresetName('');
-                          }
-                        }}
-                        placeholder="输入预设名称..."
-                        className="w-full bg-theme-base border border-blue-500 text-[11px] px-2 py-1.5 rounded text-theme-primary outline-none mb-2"
-                      />
-                      <div className="flex gap-1.5">
-                        <button
-                          onClick={confirmSavePreset}
-                          disabled={!presetName.trim()}
-                          className="flex-1 py-1 rounded text-[10px] font-bold bg-blue-600 hover:bg-blue-500 text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          确认
-                        </button>
-                        <button
-                          onClick={() => {
-                            setIsSaveOpen(false);
-                            setPresetName('');
-                          }}
-                          className="flex-1 py-1 rounded text-[10px] bg-theme-header border border-theme-default text-theme-muted hover:text-theme-primary transition-colors"
-                        >
-                          取消
-                        </button>
-                      </div>
-                    </div>
+                    <SavePresetPopover
+                      onConfirm={onSavePresetWithName}
+                      onClose={() => setIsSaveOpen(false)}
+                    />
                   )}
                 </div>
               </div>
@@ -651,7 +387,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onClick={() => toggleSection('bookmarks')}
           >
             <svg
-              className={`w-3 h-3 mr-2 transition-transform ${sections.bookmarks ? '' : 'rotate-90'}`}
+              className={`w-3 h-3 mr-2 transition-transform ${expandedSections.bookmarks ? '' : 'rotate-90'}`}
               fill="currentColor"
               viewBox="0 0 20 20"
             >
@@ -677,7 +413,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </button>
             )}
           </div>
-          {!sections.bookmarks && (
+          {expandedSections.bookmarks && (
             <InspectorBookmarks
               bookmarks={bookmarks}
               previews={bookmarkPreviews}
