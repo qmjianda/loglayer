@@ -1,27 +1,24 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import type { FileWatchStatus } from '../hooks/useFileWatch';
-import { createPortal } from 'react-dom';
 import { LogLine, LogLayer, LayerType } from '../types';
 import { readProcessedLines } from '../bridge_client';
-import { BookmarkPopover } from './BookmarkPopover';
 import { ErrorBoundary } from './ErrorBoundary';
-import { JsonTreeView } from './JsonTreeView';
 import { LOG_VIEWER, computeGutterWidth } from '../constants';
 import { getLogViewerColors } from '../theme';
 import { AppSettings } from '../hooks/useSettings';
-import { detectJson } from '../utils/jsonTree';
 import { LogRow } from './logViewer/LogRow';
-import { HighlightColorMenu } from './logViewer/HighlightColorMenu';
+import { LogViewerOverlays } from './logViewer/LogViewerOverlays';
+import type { CommentPopoverState, ContextMenuState } from './logViewer/LogViewerOverlays';
 import { computeRevealScrollTop } from '../utils/revealScroll';
 import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRange';
 import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
 import { buildLayerPlan } from '../rendering/layerPlan';
-import { wheelDeltaToLogicalPx } from '../utils/wheelDelta';
 import { computeViewportTranslateY } from '../utils/viewportTranslate';
 import { useVirtualScroll } from '../hooks/useVirtualScroll';
+import { useViewerGeometry } from '../hooks/useViewerGeometry';
+import { readScrollPosition, rememberScrollPosition } from '../utils/scrollMemory';
 import { PerformanceIndicator } from './PerformanceIndicator';
 import { FILE_LOADING_MESSAGE, SEARCHING_MESSAGE } from '../constants/statusMessages';
-import { copyTextWithFeedback } from '../utils/clipboard';
 
 interface LogViewerProps {
   totalLines: number;
@@ -58,28 +55,8 @@ interface LogViewerProps {
   isActive?: boolean;
 }
 
-// 浏览器滚动容器安全高度上限（Chrome ~33.5M px），留余量
-const MAX_SCROLL_HEIGHT = 30_000_000;
-
 // 右键菜单与视口边缘的最小间距（与 BookmarkPopover 一致）
 const CONTEXT_MENU_VIEWPORT_MARGIN = 8;
-
-// 滚动位置持久化：key 为稳定文件标识（uri）。LogViewer 因 fileId 变化/面板重建
-// 而重挂载时，恢复此前进度，避免"每次切 tab / 加书签就跳回首行"。
-const LOGVIEWER_SCROLL_STORE = new Map<string, { scrollTop: number }>();
-const LOGVIEWER_SCROLL_STORE_LIMIT = 256;
-
-function rememberScrollPosition(key: string | undefined, scrollTop: number) {
-  if (!key) return;
-  // 长期打开大量文件时保持有界；Map 的插入顺序即 LRU 顺序。
-  LOGVIEWER_SCROLL_STORE.delete(key);
-  LOGVIEWER_SCROLL_STORE.set(key, { scrollTop });
-  while (LOGVIEWER_SCROLL_STORE.size > LOGVIEWER_SCROLL_STORE_LIMIT) {
-    const oldest = LOGVIEWER_SCROLL_STORE.keys().next().value;
-    if (oldest === undefined) break;
-    LOGVIEWER_SCROLL_STORE.delete(oldest);
-  }
-}
 
 // 渲染依赖引用稳定（React.memo 生效前提）：默认空配置用 module 级冻结常量，
 // 重渲染间引用恒定，避免「未配置图层/书签」时每次新建对象导致 LogRow 浅比较失效。
@@ -91,8 +68,8 @@ Object.freeze(EMPTY_BOOKMARKS);
 /**
  * LogViewer - DOM 虚拟化重构版
  *
- * 外层真实滚动容器（spacer 撑高，超大文件压缩高度）+ 内层 react-virtuoso
- * 渲染窗口行。原生 DOM 文本提供选择/复制/中文/字体缩放能力。
+ * 外层真实滚动容器（spacer 撑高，超大文件压缩高度）+ 内层固定窗口
+ * 渲染行。原生 DOM 文本提供选择/复制/中文/字体缩放能力。
  */
 export const LogViewer: React.FC<LogViewerProps> = ({
   totalLines,
@@ -123,12 +100,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   showVirtualLineNumbers = true,
   isActive = true,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const viewportHeightRef = useRef(0);
-
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(0);
-  const [viewportWidth, setViewportWidth] = useState(0);
   const [follow, setFollow] = useState(false);
   const [pendingLines, setPendingLines] = useState(0);
   const [tailChanged, setTailChanged] = useState(false);
@@ -140,24 +111,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const fetchVersion = useRef('');
   const viewKey = `${fileId}:${viewSession ?? ''}:${viewRevision ?? ''}`;
 
-  // 同步 viewportHeight 到 ref，供原生 scroll 监听读取
-  useEffect(() => {
-    viewportHeightRef.current = viewportHeight;
-  }, [viewportHeight]);
-
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    text: string;
-    lineContent?: string;
-    lineIndex?: number;
-  } | null>(null);
-  const [commentPopover, setCommentPopover] = useState<{
-    x: number;
-    y: number;
-    lineIndex: number;
-    comment: string;
-  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [commentPopover, setCommentPopover] = useState<CommentPopoverState | null>(null);
   const [expandedJsonLine, setExpandedJsonLine] = useState<number | null>(null);
 
   // 右键菜单按实际尺寸夹取到视口内，避免靠近右下角时被裁切（与 BookmarkPopover 一致）
@@ -213,9 +168,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     };
   }, [contextMenu]);
 
-  // 当前渲染窗口（逻辑行区间）
-  const [windowStart, setWindowStart] = useState(0);
-
   const [bridgedLines, setBridgedLines] = useState<Map<number, LogLine | string>>(new Map());
   const lastFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
   const pendingFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
@@ -224,7 +176,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const dataVersionRef = useRef(0);
   const mountedRef = useRef(true);
 
-  const { LINE_HEIGHT, SCROLL_MARGIN } = LOG_VIEWER;
+  const { LINE_HEIGHT } = LOG_VIEWER;
 
   // 原始行数（缺省退化为可见行数）：物理行号位数 / 虚拟列折叠判定 / ruler 基准
   const rawCount = rawLineCount ?? totalLines;
@@ -255,21 +207,30 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const fontFamily =
     '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
 
-  // === 滚动缩放（亿行支持，仅非 wordWrap 固定行高模式生效） ===
-  const realTotalHeight = totalLines * lineHeight;
-  const useScaling = realTotalHeight > MAX_SCROLL_HEIGHT;
-  // spacer 高度：缩放时用上限，非缩放时至少覆盖视口（避免短文件出现假滚动条）
-  const scaledHeight = useScaling ? MAX_SCROLL_HEIGHT : realTotalHeight;
-  const virtualTotalHeight =
-    Math.max(viewportHeight, scaledHeight) + (scaledHeight > viewportHeight ? SCROLL_MARGIN : 0);
-
-  // 物理 scrollTop → 逻辑 scrollTop
-  const maxPhysicalScroll = Math.max(0, virtualTotalHeight - viewportHeight);
-  const maxLogicalScroll = Math.max(0, realTotalHeight - viewportHeight);
-  const logicalScrollTop =
-    useScaling && maxPhysicalScroll > 0
-      ? (scrollTop / maxPhysicalScroll) * maxLogicalScroll
-      : scrollTop;
+  // === 滚动几何/缩放/渲染窗口（useViewerGeometry） ===
+  const {
+    containerRef,
+    scrollTop,
+    setScrollTop,
+    viewportHeight,
+    measureViewport,
+    windowStart,
+    setWindowStart,
+    windowEnd,
+    itemCount,
+    realTotalHeight,
+    virtualTotalHeight,
+    useScaling,
+    maxPhysicalScroll,
+    maxLogicalScroll,
+    logicalScrollTop,
+    topVisibleLine,
+    visibleRows,
+    windowBuffer,
+    windowSize,
+    maxWindowStart,
+    desiredWindowStart,
+  } = useViewerGeometry({ totalLines, lineHeight, scrollKey });
 
   const jumpToTail = () => {
     const element = containerRef.current;
@@ -328,119 +289,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     }
   });
 
-  const topVisibleLine = Math.max(0, Math.floor(logicalScrollTop / lineHeight));
-  const visibleRows = Math.max(1, Math.ceil(viewportHeight / lineHeight));
-
-  // === 渲染窗口（固定大小）：窗口随 topVisibleLine 平移 ===
-  // 缓冲取可见行与固定下限的较大者；首屏挂载时可见行为 1，固定下限避免
-  // 小文件被一次全量渲染（几 KB 文件几百行会导致首屏长任务阻塞）。
-  const windowBuffer = Math.max(50, visibleRows);
-  const windowSize = Math.min(totalLines, visibleRows + 2 * windowBuffer);
-  const maxWindowStart = Math.max(0, totalLines - windowSize);
-
-  const desiredWindowStart = Math.max(0, Math.min(topVisibleLine - windowBuffer, maxWindowStart));
-
-  useEffect(() => {
-    setWindowStart((prev) => {
-      if (
-        prev > maxWindowStart ||
-        topVisibleLine < prev ||
-        Math.min(totalLines, topVisibleLine + visibleRows + 1) > prev + windowSize ||
-        Math.abs(desiredWindowStart - prev) >= windowBuffer * 0.5
-      ) {
-        return desiredWindowStart;
-      }
-      return prev;
-    });
-  }, [
-    desiredWindowStart,
-    maxWindowStart,
-    topVisibleLine,
-    totalLines,
-    visibleRows,
-    windowBuffer,
-    windowSize,
-  ]);
-
-  const windowEnd = Math.min(totalLines, windowStart + windowSize);
-  // 窗口内渲染的行数
-  const itemCount = windowEnd - windowStart;
-
-  // === 尺寸监听：useLayoutEffect 同步测量确保 viewportHeight 立即可用 ===
-  useLayoutEffect(() => {
-    const measure = () => {
-      if (containerRef.current) {
-        const el = containerRef.current;
-        const h = el.clientHeight;
-        const w = el.clientWidth;
-        if (h > 0) setViewportHeight(h);
-        if (w > 0) setViewportWidth(w);
-      }
-    };
-    measure();
-    const handleResize = () => {
-      measure();
-    };
-    window.addEventListener('resize', handleResize);
-    // ResizeObserver 跟踪后续尺寸变化
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
-      observer = new ResizeObserver(measure);
-      observer.observe(containerRef.current);
-    }
-    // 兜底：dockview 面板异步创建时，用 rAF+setTimeout 确保测量到
-    const rafId = requestAnimationFrame(measure);
-    const timerId = setTimeout(measure, 150);
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      observer?.disconnect();
-      cancelAnimationFrame(rafId);
-      clearTimeout(timerId);
-    };
-  }, []);
-
-  // === 原生 scroll 监听：dockview 中 React onScroll 合成事件不可靠，
-  // 改用原生 addEventListener 绑定容器，滚动事件经 rAF 同步到 state ===
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    let rafId = 0;
-    const onScroll = () => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
-        const top = el.scrollTop;
-        rememberScrollPosition(scrollKey, top);
-        if (viewportHeightRef.current === 0) {
-          const h = el.clientHeight;
-          if (h > 0) setViewportHeight(h);
-        }
-        setScrollTop(top);
-      });
-    };
-    el.addEventListener('scroll', onScroll, { passive: true });
-    return () => {
-      el.removeEventListener('scroll', onScroll);
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [scrollKey]);
-
-  // 滚动缩放（超大文件）下滚轮按逻辑行滚动，避免物理像素被缩放比放大；横向 shift+wheel 交原生
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || !useScaling) return;
-    const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-      e.preventDefault();
-      const logicalPx = wheelDeltaToLogicalPx(e.deltaY, e.deltaMode, lineHeight, viewportHeight);
-      const physicalPx =
-        maxLogicalScroll > 0 ? (logicalPx * maxPhysicalScroll) / maxLogicalScroll : logicalPx;
-      el.scrollTop = Math.max(0, Math.min(el.scrollTop + physicalPx, maxPhysicalScroll));
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [useScaling, maxPhysicalScroll, maxLogicalScroll, lineHeight, viewportHeight]);
-
   const prevFileIdRef = useRef<string | null | undefined>(undefined);
 
   // fileId/scrollKey 变化时重建行缓存并维持滚动位置。
@@ -451,16 +299,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const isFirst = prevFileIdRef.current === undefined;
     prevFileIdRef.current = fileId;
     if (isFirst) {
-      const stored = scrollKey ? LOGVIEWER_SCROLL_STORE.get(scrollKey) : undefined;
-      const restoreTop = stored ? stored.scrollTop : 0;
+      const restoreTop = readScrollPosition(scrollKey) ?? 0;
       setBridgedLines(new Map());
       lastFetchRef.current = { start: -1, end: -1 };
       setWindowStart(0);
       setScrollTop(restoreTop);
       if (containerRef.current) containerRef.current.scrollTop = restoreTop;
     } else {
-      const stored = scrollKey ? LOGVIEWER_SCROLL_STORE.get(scrollKey) : undefined;
-      const keepTop = stored ? stored.scrollTop : (containerRef.current?.scrollTop ?? 0);
+      const keepTop = readScrollPosition(scrollKey) ?? containerRef.current?.scrollTop ?? 0;
       setBridgedLines(new Map());
       lastFetchRef.current = { start: -1, end: -1 };
       setWindowStart(0);
@@ -477,16 +323,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       }
     }
     // dockview 面板切换/新文件时强制重新测量 viewport，避免空白
-    requestAnimationFrame(() => {
-      if (containerRef.current) {
-        const h = containerRef.current.clientHeight;
-        if (h > 0) setViewportHeight(h);
-        const w = containerRef.current.clientWidth;
-        if (w > 0) setViewportWidth(w);
-      }
-    });
-    // fileId 变化/新文件：重新测量 viewport 由上方 rAF 兜底
-  }, [fileId, scrollKey]);
+    requestAnimationFrame(measureViewport);
+  }, [fileId, scrollKey, measureViewport, setScrollTop, setWindowStart]);
 
   // 卸载时保存滚动位置，供重挂载恢复
   useEffect(() => {
@@ -996,169 +834,22 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           </div>
         )}
 
-        {contextMenu &&
-          createPortal(
-            <div
-              ref={contextMenuRef}
-              role="menu"
-              aria-label="日志行操作"
-              className="context-menu-popup fixed bg-theme-surface border border-theme-default shadow-2xl rounded py-1 min-w-[160px] z-[1000] text-[12px] select-none"
-              style={{
-                top: contextMenuPosition?.top ?? contextMenu.y,
-                left: contextMenuPosition?.left ?? contextMenu.x,
-              }}
-              onMouseDown={(e) => e.stopPropagation()}
-              onKeyDown={handleContextMenuKeyDown}
-            >
-              {contextMenu.text && (
-                <>
-                  <button
-                    role="menuitem"
-                    className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
-                    onClick={() => {
-                      void copyTextWithFeedback(contextMenu.text, '已复制选中内容');
-                      setContextMenu(null);
-                    }}
-                  >
-                    复制选中内容
-                  </button>
-                  <HighlightColorMenu
-                    asMenuItem
-                    onPick={(color) => {
-                      onAddLayer?.(LayerType.HIGHLIGHT, {
-                        query: contextMenu.text,
-                        color,
-                      });
-                      setContextMenu(null);
-                    }}
-                  />
-                  <button
-                    role="menuitem"
-                    className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
-                    onClick={() => {
-                      onAddLayer?.(LayerType.FILTER, { query: contextMenu.text });
-                      setContextMenu(null);
-                    }}
-                  >
-                    以此过滤
-                  </button>
-                  <div role="separator" className="h-[1px] bg-theme-subtle my-1" />
-                </>
-              )}
-              {detectJson(contextMenu.text || contextMenu.lineContent || '').valid && (
-                <button
-                  role="menuitem"
-                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
-                  onClick={() => {
-                    setExpandedJsonLine(contextMenu.lineIndex ?? null);
-                    setContextMenu(null);
-                  }}
-                >
-                  展开 JSON
-                </button>
-              )}
-              <button
-                role="menuitem"
-                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
-                onClick={() => {
-                  const line = bridgedLines.get(contextMenu.lineIndex!);
-                  const phys =
-                    line && typeof line !== 'string'
-                      ? (line as LogLine).index
-                      : contextMenu.lineIndex!;
-                  onToggleBookmark?.(phys);
-                  setContextMenu(null);
-                }}
-              >
-                切换书签
-              </button>
-              <button
-                role="menuitem"
-                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
-                onClick={() => {
-                  const line = bridgedLines.get(contextMenu.lineIndex!);
-                  const text = typeof line === 'string' ? line : (line as LogLine)?.content || '';
-                  void copyTextWithFeedback(text, '已复制整行');
-                  setContextMenu(null);
-                }}
-              >
-                复制整行
-              </button>
-              <button
-                role="menuitem"
-                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
-                onClick={() => {
-                  const line = bridgedLines.get(contextMenu.lineIndex!);
-                  const content =
-                    typeof line === 'string' ? line : (line as LogLine)?.content || '';
-                  const physical =
-                    line && typeof line !== 'string'
-                      ? (line as LogLine).index
-                      : (contextMenu.lineIndex ?? 0);
-                  void copyTextWithFeedback(`${physical + 1}: ${content}`, '已复制整行（含行号）');
-                  setContextMenu(null);
-                }}
-              >
-                复制整行（含行号）
-              </button>
-            </div>,
-            document.body,
-          )}
-
-        {commentPopover &&
-          createPortal(
-            <BookmarkPopover
-              x={commentPopover.x}
-              y={commentPopover.y}
-              lineIndex={commentPopover.lineIndex}
-              initialComment={commentPopover.comment}
-              onSave={async (c) => {
-                await onUpdateBookmarkComment?.(commentPopover.lineIndex, c);
-                setCommentPopover(null);
-              }}
-              onRemove={() => {
-                onToggleBookmark?.(commentPopover.lineIndex);
-                setCommentPopover(null);
-              }}
-              onClose={() => setCommentPopover(null)}
-            />,
-            document.body,
-          )}
-
-        {expandedJsonLine !== null &&
-          createPortal(
-            <div className="fixed bottom-4 right-4 w-96 max-h-64 overflow-auto bg-theme-surface border border-theme-default shadow-2xl rounded z-[1000]">
-              <div className="flex justify-between items-center px-3 py-2 border-b border-theme-subtle">
-                <span className="text-sm font-medium text-theme-primary">
-                  JSON 展开 (行 {expandedJsonLine + 1})
-                </span>
-                <button
-                  onClick={() => setExpandedJsonLine(null)}
-                  className="text-theme-muted hover:text-theme-primary"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M6 18L18 6M6 6l12 12"
-                    />
-                  </svg>
-                </button>
-              </div>
-              <div className="p-2">
-                {(() => {
-                  const line = bridgedLines.get(expandedJsonLine);
-                  const content =
-                    typeof line === 'string' ? line : (line as LogLine)?.content || '';
-                  const { valid, data } = detectJson(content);
-                  if (!valid) return <div className="text-red-400">无效的 JSON</div>;
-                  return <JsonTreeView jsonString={JSON.stringify(data, null, 2)} />;
-                })()}
-              </div>
-            </div>,
-            document.body,
-          )}
+        <LogViewerOverlays
+          contextMenu={contextMenu}
+          contextMenuPosition={contextMenuPosition}
+          contextMenuRef={contextMenuRef}
+          onContextMenuKeyDown={handleContextMenuKeyDown}
+          onCloseContextMenu={() => setContextMenu(null)}
+          onExpandJson={setExpandedJsonLine}
+          onAddLayer={onAddLayer}
+          onToggleBookmark={onToggleBookmark}
+          onUpdateBookmarkComment={onUpdateBookmarkComment}
+          bridgedLines={bridgedLines}
+          commentPopover={commentPopover}
+          onCloseComment={() => setCommentPopover(null)}
+          expandedJsonLine={expandedJsonLine}
+          onCloseJson={() => setExpandedJsonLine(null)}
+        />
 
         <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
           {totalLines > 0 &&

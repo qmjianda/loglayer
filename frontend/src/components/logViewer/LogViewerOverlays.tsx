@@ -1,0 +1,226 @@
+import React from 'react';
+import { createPortal } from 'react-dom';
+import { BookmarkPopover } from '../BookmarkPopover';
+import { JsonTreeView } from '../JsonTreeView';
+import { HighlightColorMenu } from './HighlightColorMenu';
+import { detectJson } from '../../utils/jsonTree';
+import { copyTextWithFeedback } from '../../utils/clipboard';
+import { LayerType } from '../../types';
+import type { LogLine } from '../../types';
+
+export interface ContextMenuState {
+  x: number;
+  y: number;
+  text: string;
+  lineContent?: string;
+  lineIndex?: number;
+}
+
+export interface CommentPopoverState {
+  x: number;
+  y: number;
+  lineIndex: number;
+  comment: string;
+}
+
+interface LogViewerOverlaysProps {
+  contextMenu: ContextMenuState | null;
+  contextMenuPosition: { left: number; top: number } | null;
+  contextMenuRef: React.RefObject<HTMLDivElement | null>;
+  onContextMenuKeyDown: (e: React.KeyboardEvent) => void;
+  onCloseContextMenu: () => void;
+  onExpandJson: (lineIndex: number | null) => void;
+  onAddLayer?: (type: LayerType, config?: any) => void;
+  onToggleBookmark?: (lineIndex: number) => void;
+  onUpdateBookmarkComment?: (lineIndex: number, comment: string) => void | Promise<void>;
+  bridgedLines: Map<number, LogLine | string>;
+  commentPopover: CommentPopoverState | null;
+  onCloseComment: () => void;
+  expandedJsonLine: number | null;
+  onCloseJson: () => void;
+}
+
+/** LogViewer 的三个 portal 浮层：右键菜单、书签注释、JSON 展开。 */
+export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
+  contextMenu,
+  contextMenuPosition,
+  contextMenuRef,
+  onContextMenuKeyDown,
+  onCloseContextMenu,
+  onExpandJson,
+  onAddLayer,
+  onToggleBookmark,
+  onUpdateBookmarkComment,
+  bridgedLines,
+  commentPopover,
+  onCloseComment,
+  expandedJsonLine,
+  onCloseJson,
+}) => {
+  return (
+    <>
+      {contextMenu &&
+        createPortal(
+          <div
+            ref={contextMenuRef}
+            role="menu"
+            aria-label="日志行操作"
+            className="context-menu-popup fixed bg-theme-surface border border-theme-default shadow-2xl rounded py-1 min-w-[160px] z-[1000] text-[12px] select-none"
+            style={{
+              top: contextMenuPosition?.top ?? contextMenu.y,
+              left: contextMenuPosition?.left ?? contextMenu.x,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={onContextMenuKeyDown}
+          >
+            {contextMenu.text && (
+              <>
+                <button
+                  role="menuitem"
+                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                  onClick={() => {
+                    void copyTextWithFeedback(contextMenu.text, '已复制选中内容');
+                    onCloseContextMenu();
+                  }}
+                >
+                  复制选中内容
+                </button>
+                <HighlightColorMenu
+                  asMenuItem
+                  onPick={(color) => {
+                    onAddLayer?.(LayerType.HIGHLIGHT, {
+                      query: contextMenu.text,
+                      color,
+                    });
+                    onCloseContextMenu();
+                  }}
+                />
+                <button
+                  role="menuitem"
+                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                  onClick={() => {
+                    onAddLayer?.(LayerType.FILTER, { query: contextMenu.text });
+                    onCloseContextMenu();
+                  }}
+                >
+                  以此过滤
+                </button>
+                <div role="separator" className="h-[1px] bg-theme-subtle my-1" />
+              </>
+            )}
+            {detectJson(contextMenu.text || contextMenu.lineContent || '').valid && (
+              <button
+                role="menuitem"
+                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                onClick={() => {
+                  onExpandJson(contextMenu.lineIndex ?? null);
+                  onCloseContextMenu();
+                }}
+              >
+                展开 JSON
+              </button>
+            )}
+            <button
+              role="menuitem"
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+              onClick={() => {
+                const line = bridgedLines.get(contextMenu.lineIndex!);
+                const phys =
+                  line && typeof line !== 'string'
+                    ? (line as LogLine).index
+                    : contextMenu.lineIndex!;
+                onToggleBookmark?.(phys);
+                onCloseContextMenu();
+              }}
+            >
+              切换书签
+            </button>
+            <button
+              role="menuitem"
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+              onClick={() => {
+                const line = bridgedLines.get(contextMenu.lineIndex!);
+                const text = typeof line === 'string' ? line : (line as LogLine)?.content || '';
+                void copyTextWithFeedback(text, '已复制整行');
+                onCloseContextMenu();
+              }}
+            >
+              复制整行
+            </button>
+            <button
+              role="menuitem"
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+              onClick={() => {
+                const line = bridgedLines.get(contextMenu.lineIndex!);
+                const content = typeof line === 'string' ? line : (line as LogLine)?.content || '';
+                const physical =
+                  line && typeof line !== 'string'
+                    ? (line as LogLine).index
+                    : (contextMenu.lineIndex ?? 0);
+                void copyTextWithFeedback(`${physical + 1}: ${content}`, '已复制整行（含行号）');
+                onCloseContextMenu();
+              }}
+            >
+              复制整行（含行号）
+            </button>
+          </div>,
+          document.body,
+        )}
+
+      {commentPopover &&
+        createPortal(
+          <BookmarkPopover
+            x={commentPopover.x}
+            y={commentPopover.y}
+            lineIndex={commentPopover.lineIndex}
+            initialComment={commentPopover.comment}
+            onSave={async (c) => {
+              await onUpdateBookmarkComment?.(commentPopover.lineIndex, c);
+              onCloseComment();
+            }}
+            onRemove={() => {
+              onToggleBookmark?.(commentPopover.lineIndex);
+              onCloseComment();
+            }}
+            onClose={onCloseComment}
+          />,
+          document.body,
+        )}
+
+      {expandedJsonLine !== null &&
+        createPortal(
+          <div className="fixed bottom-4 right-4 w-96 max-h-64 overflow-auto bg-theme-surface border border-theme-default shadow-2xl rounded z-[1000]">
+            <div className="flex justify-between items-center px-3 py-2 border-b border-theme-subtle">
+              <span className="text-sm font-medium text-theme-primary">
+                JSON 展开 (行 {expandedJsonLine + 1})
+              </span>
+              <button
+                aria-label="关闭 JSON 展开"
+                onClick={onCloseJson}
+                className="text-theme-muted hover:text-theme-primary"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M6 18L18 6M6 6l12 12"
+                  />
+                </svg>
+              </button>
+            </div>
+            <div className="p-2">
+              {(() => {
+                const line = bridgedLines.get(expandedJsonLine);
+                const content = typeof line === 'string' ? line : (line as LogLine)?.content || '';
+                const { valid, data } = detectJson(content);
+                if (!valid) return <div className="text-red-400">无效的 JSON</div>;
+                return <JsonTreeView jsonString={JSON.stringify(data, null, 2)} />;
+              })()}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+};
