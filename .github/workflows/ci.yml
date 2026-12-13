@@ -26,6 +26,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Run deterministic performance guards
+        run: python -m pytest tests/unit/test_perf_guardrails.py -q
+
       - name: Run backend tests (unit + integration)
         run: python -m pytest tests/unit tests/integration -v
 
