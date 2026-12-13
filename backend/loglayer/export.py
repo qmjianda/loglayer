@@ -8,7 +8,7 @@ import json
 import csv
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 
 
 class LogExporter:
@@ -132,27 +132,7 @@ class LogExporter:
             return False
 
     def _collect_visible_lines(self, bridge, max_lines: int = 100000):
-        if self.file_id not in bridge._sessions:
-            return [], False
-        session = bridge._sessions[self.file_id]
-        visible_indices = session.visible_indices
-        lines_data = []
-        if visible_indices is None:
-            total_lines = len(session.line_offsets)
-            truncated = total_lines > max_lines
-            for i in range(min(total_lines, max_lines)):
-                line_data = self._read_line_data(session, i)
-                if line_data:
-                    lines_data.append(line_data)
-        else:
-            truncated = len(visible_indices) > max_lines
-            for visual_idx in range(min(len(visible_indices), max_lines)):
-                physical_idx = visible_indices[visual_idx]
-                line_data = self._read_line_data(session, physical_idx)
-                if line_data:
-                    line_data["visual_index"] = visual_idx
-                    lines_data.append(line_data)
-        return lines_data, truncated
+        return bridge.collect_visible_line_data(self.file_id, max_lines)
 
     def export_visible_lines(
         self,
@@ -162,7 +142,10 @@ class LogExporter:
         include_line_numbers: bool = True,
     ) -> bool:
         """导出当前可见的日志行（应用过滤后的结果）。"""
-        lines_data, _ = self._collect_visible_lines(bridge)
+        lines_data, _, error = self._collect_visible_lines(bridge)
+        if error:
+            print(f"[LogExporter] Export unavailable: {error}")
+            return False
         return self.export(lines_data, output_path, format, include_line_numbers)
 
     def render_visible_content(
@@ -175,7 +158,9 @@ class LogExporter:
         format = format.lower()
         if format not in self.SUPPORTED_FORMATS:
             return {"error": f"Unsupported format: {format}"}
-        lines_data, truncated = self._collect_visible_lines(bridge)
+        lines_data, truncated, error = self._collect_visible_lines(bridge)
+        if error:
+            return {"error": error}
         if not lines_data:
             return {"error": "没有可导出的可见行"}
         if format == "csv":
@@ -193,26 +178,3 @@ class LogExporter:
             "format": format,
         }
 
-    def _read_line_data(self, session, physical_idx: int) -> Optional[Dict]:
-        """读取单行数据"""
-        try:
-            if physical_idx >= len(session.line_offsets):
-                return None
-            
-            start_off = session.line_offsets[physical_idx]
-            end_off = (
-                session.line_offsets[physical_idx + 1] 
-                if physical_idx + 1 < len(session.line_offsets) 
-                else session.size
-            )
-            
-            content = session.read_bytes(start_off, end_off, end_off - start_off).decode(
-                'utf-8', errors='replace'
-            ).strip()
-            
-            return {
-                'index': physical_idx,
-                'content': content
-            }
-        except Exception:
-            return None

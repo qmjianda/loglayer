@@ -27,7 +27,6 @@ except ImportError:
     filedialog = None
 
 from loglayer.registry import LayerRegistry
-from loglayer.core import LayerStage, LayerCategory, ProcessedLine
 from loglayer.vfs import LocalFileProvider
 from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
 from loglayer.workspace_store import WorkspaceStore
@@ -41,6 +40,7 @@ from .signal import Signal
 from .bounded_input import BoundedInput
 from .file_watch import WatchReader, build_watch_candidate, capture_index_baseline
 from .session import LogSession
+from .line_content import LineContentView
 from .line_reader import LineReader
 from .search_matching import compute_search_matches, intersect_sorted_indices
 from .utils import (
@@ -1412,6 +1412,45 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         exporter = LogExporter(file_id, session.path)
         return exporter.render_visible_content(self, format, include_line_numbers)
 
+    def collect_visible_line_data(
+        self, file_id: str, max_lines: int = 100000
+    ) -> tuple[list[dict], bool, Optional[str]]:
+        """导出一致快照：锁内读取，并在前后校验 watch baseline。
+
+        返回 (lines, truncated, error)。error 为 ``file_view_unavailable`` 时，
+        调用方不得输出任何行，避免把新旧文件内容混在一起。
+        """
+        session = self._sessions.get(file_id)
+        if session is None:
+            return [], False, "file_not_found"
+
+        with session.read_lock:
+            if session.closed:
+                return [], False, "file_not_found"
+
+            reader = session.watch_reader
+            try:
+                if reader is not None:
+                    reader.validate(session.watch_baseline)
+
+                view = LineContentView(session)
+                lines = []
+                for physical_idx, visual_idx, content in view.iter_visible(max_lines):
+                    item = {"index": physical_idx, "content": content}
+                    if visual_idx is not None:
+                        item["visual_index"] = visual_idx
+                    lines.append(item)
+
+                visible = session.visible_indices
+                total = len(visible) if visible is not None else len(session.line_offsets)
+                truncated = total > max_lines
+
+                if reader is not None:
+                    reader.validate(session.watch_baseline)
+                return lines, truncated, None
+            except OSError:
+                return [], False, "file_view_unavailable"
+
     def reload_plugins(self) -> bool:
         return self._registry.reload_plugins()
 
@@ -1765,62 +1804,21 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             results: list = [None] * expected  # type: ignore
             skipped = 0
             cache_hit = 0
+            view = LineContentView(session)
             for idx, i in enumerate(range(start_line, end_idx)):
                 if i in session.rendering_cache:
                     results[idx] = session.rendering_cache[i]
                     cache_hit += 1
                     continue
                 try:
-                    real_idx = v_indices[i] if v_indices is not None else i
-                    if real_idx >= len(offsets):
-                        skipped += 1
-                        results[idx] = None
-                        continue
-                    start_off = offsets[real_idx]
-                    end_off = (
-                        offsets[real_idx + 1]
-                        if real_idx + 1 < len(offsets)
-                        else session.size
-                    )
-                    chunk = session.read_bytes(start_off, end_off, 10001)
-                    if len(chunk) > 10000:
-                        chunk = chunk[:10000] + b"... [truncated]"
-                    content = (
-                        chunk.decode("utf-8", errors="replace")
-                        .replace("\r", "")
-                        .replace("\n", " ")
-                    )
-
-                    # 应用处理层的内容变换（仅 Transform 类型的图层允许修改内容）
-                    logic_layers = [
-                        l
-                        for l in session.layer_instances
-                        if l.stage == LayerStage.LOGIC
-                    ]
-                    current_offset_map = None
-
-                    for layer in logic_layers:
-                        res = layer.process_line(content)
-                        if isinstance(res, ProcessedLine):
-                            content = res.content
-                            # 这里可以累加 offset_map，如果多个转换层叠加
-                            if res.offset_map:
-                                current_offset_map = res.offset_map
-                        else:
-                            content = res
-
-                    # 图层高亮/行样式与搜索高亮由前端渲染器按可见行即时计算（2.6），后端不再下发
-                    line_data = {
-                        "index": real_idx,
-                        "content": content,
-                    }
-                    # LRU Cache 会自动处理容量限制
-                    session.rendering_cache[i] = line_data
-                    results[idx] = line_data
+                    line_data = view.read_visible(i)
                 except (IndexError, ValueError):
+                    line_data = None
+                if line_data is None:
                     skipped += 1
                     results[idx] = None
                     continue
+                results[idx] = line_data
             if _debug:
                 print(f"[Read] fileId={file_id} range=[{start_line},{end_idx}) total={total} mmap=ok v_indices={len(v_indices) if v_indices is not None else None} cacheHit={cache_hit} skipped={skipped} rows={len(results)}")
             timing("read_lines", file_id, t0, f"rows={len(results)} skipped={skipped}")
@@ -1907,6 +1905,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 return "[]"
             end = min(len(matches), start + limit)
             visible = session.visible_indices
+            view = LineContentView(session)
             rows = []
             for rank in range(start, end):
                 physical = int(matches[rank])
@@ -1924,28 +1923,13 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 content = ""
                 try:
                     if not hidden:
-                        raw = self._read_processed_lines(session, visual, 1)
-                        parsed = json.loads(raw)
-                        if parsed and isinstance(parsed[0], dict):
-                            content = str(parsed[0].get("content", ""))
+                        line_data = view.read_visible(visual)
+                        if line_data:
+                            content = str(line_data.get("content", ""))
                     else:
-                        offsets = session.line_offsets
-                        if 0 <= physical < len(offsets):
-                            start_off = offsets[physical]
-                            end_off = (
-                                offsets[physical + 1]
-                                if physical + 1 < len(offsets)
-                                else session.size
-                            )
-                            chunk = session.read_bytes(start_off, end_off, 10001)
-                            if len(chunk) > 10000:
-                                chunk = chunk[:10000] + b"... [truncated]"
-                            content = (
-                                chunk.decode("utf-8", errors="replace")
-                                .replace("\r", "")
-                                .replace("\n", " ")
-                                .strip()
-                            )
+                        raw = view.read_physical(physical, strip=True)
+                        if raw is not None:
+                            content = raw
                 except Exception:
                     content = ""
                 rows.append(
@@ -1966,27 +1950,16 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         try:
             if session.mmap is None and session.watch_reader is None:
                 return "[]"
+            view = LineContentView(session)
             results = []
-            offsets = session.line_offsets
 
             for idx in indices[:100]:  # 限制最多100行
-                try:
-                    if idx < 0 or idx >= len(offsets):
-                        continue
-                    start_off = offsets[idx]
-                    end_off = (
-                        offsets[idx + 1] if idx + 1 < len(offsets) else session.size
-                    )
-                    chunk = session.read_bytes(start_off, end_off, 200)
-                    content = (
-                        chunk.decode("utf-8", errors="replace")
-                        .replace("\r", "")
-                        .replace("\n", "")
-                        .strip()
-                    )
-                    results.append({"index": idx, "text": content})
-                except (IndexError, ValueError):
+                content = view.read_physical(
+                    idx, max_bytes=200, strip_newlines=True, mark_truncated=False
+                )
+                if content is None:
                     continue
+                results.append({"index": idx, "text": content})
             return json.dumps(results)
         except (ValueError, RuntimeError) as e:
             print(f"get_lines_by_indices error for {session.id}: {e}")
