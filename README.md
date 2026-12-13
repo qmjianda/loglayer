@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/qmjianda/loglayer/actions/workflows/ci.yml"><img src="https://github.com/qmjianda/loglayer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://img.shields.io/badge/version-0.1.2-blue"><img src="https://img.shields.io/badge/version-0.1.2-blue" alt="Version 0.1.2"></a>
+  <a href="https://img.shields.io/badge/version-0.1.3-blue"><img src="https://img.shields.io/badge/version-0.1.3-blue" alt="Version 0.1.3"></a>
   <a href="https://github.com/qmjianda/loglayer/blob/main/LICENSE"><img src="https://img.shields.io/github/license/qmjianda/loglayer" alt="License"></a>
   <a href="https://github.com/qmjianda/loglayer/releases"><img src="https://img.shields.io/github/v/release/qmjianda/loglayer?display_name=tag" alt="Latest release"></a>
 </p>

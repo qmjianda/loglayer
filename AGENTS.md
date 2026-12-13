@@ -41,7 +41,7 @@ python -m loglayer.cli --no-browser   # 未安装 console script 时的等价命
 ```bash
 python3 -m pytest                # 单测 + 集成（默认排除 e2e）
 python3 -m pytest tests/unit/    # 单元测试
-npm run e2e                      # 推荐：e2e 一键编排（默认 light：21 个，不含 1.3GB 大文件）
+npm run e2e                      # 推荐：e2e 一键编排（默认 light：19 个文件 / 58 个用例，不含 1.3GB 大文件）
 npm run e2e -- --heavy           # 大文件专项（4 个，需 large_test.log，峰值内存高）
 npm run e2e -- --setup           # 首次初始化：装 playwright/浏览器/npm 依赖、生成大日志
 npm run e2e -- --reuse           # 复用已在跑的 backend(12345)+vite(3000)，跳过杀进程/重启
@@ -71,7 +71,7 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 - 前端别名 `@/*` → `frontend/src/*`（tsconfig 与 vite 同时配置）。
 - **lint 门槛策略**：error 级必须为 0；存量 warning/ignore 规则按模块渐进收敛，新改动不得引入 error。
 - **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行后端 pytest + ruff、前端 tsc + eslint + prettier + vitest + build、Windows/Linux 平台 wheel 构建与冒烟，以及 manylinux2014（CentOS 7 glibc）兼容性验证。本地全绿后再推送。
-- **版本同步**：`package.json` version 与 `backend/loglayer/__init__.py` 的 `__version__` 手工同步（当前 0.1.2）；`pyproject.toml` 动态读取后者。
+- **版本同步**：`package.json` version 与 `backend/loglayer/__init__.py` 的 `__version__` 手工同步（当前 0.1.3）；`pyproject.toml` 动态读取后者。
 - **CHANGELOG**：`npm run changelog`（git-cliff 全量）/ `npm run changelog:unreleased`（仅未发布改动）；发布打 tag 后重新生成。
 - 打包/发布：`python tools/build_release.py` 按当前平台生成 wheel（Linux manylinux_2_17 / Windows win_amd64）并做安装+浏览器冒烟；`python tools/build_offline_bundle.py` 生成 CentOS 7 离线包；tag `v*` 触发 PyPI + GHCR 发布。
 
@@ -100,7 +100,7 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 ```
 
 - **后端核心**：`backend/loglayer/` 包：`bridge/`（`file_bridge.py` FileBridge 主类、`workers.py` Worker、`session.py` LogSession、`utils.py` 路径工具、`search_matching.py` 搜索匹配）、`cli.py`（FastAPI REST/WS 端点与命令行入口）、`core.py`/`registry.py`/`builtin/`（图层引擎）、`cache_store.py`/`cache_keys.py`（缓存）；`assets/` 为构建生成的前端与 rg 资源。
-- **前端核心**：`frontend/src/App.tsx`（编排层，~900 行：hooks 调用/状态/信号绑定）、`components/layout/`（布局子组件：`SidebarView` 侧栏+视图切换、`InspectorDock` 右侧检视、`AppOverlays` 浮层）、`hooks/useFileActions.ts`（文件打开编排）、`hooks/useCommands.ts`（命令面板）、`bridge_client.ts`、`components/LogViewer.tsx`（DOM 虚拟滚动，性能关键）、`rendering/`（渲染器注册表 `registry.ts` + 规则引擎 `ruleEngine.ts`，前端计算图层高亮/行样式）、`store/searchStore.ts`（zustand per-tab 搜索状态：词/配置/rank 按 panelId 独立）、`hooks/`。
+- **前端核心**：`frontend/src/App.tsx`（编排层，~1160 行：hooks 调用/状态/信号绑定）、`components/layout/`（布局子组件：`SidebarView` 侧栏+视图切换、`InspectorDock` 右侧检视、`AppOverlays` 浮层）、`hooks/useFileActions.ts`（文件打开编排）、`hooks/useCommands.ts`（命令面板）、`bridge_client.ts`、`components/LogViewer.tsx`（DOM 虚拟滚动，性能关键）、`rendering/`（渲染器注册表 `registry.ts` + 规则引擎 `ruleEngine.ts`，前端计算图层高亮/行样式）、`store/searchStore.ts`（zustand per-tab 搜索状态：词/配置/rank 按 panelId 独立）、`hooks/`。
 - **图层系统（重构后）**：数据层（FILTER/TRANSFORM）仍在后端 `sync_layers()` 管线；**渲染层（HIGHLIGHT/ROWTINT/LEVEL）执行移到前端**——后端只下发图层配置，前端渲染器按配置计算 segments/rowStyle（`renderWithIsolation` 错误隔离，坏渲染器仅失效该层不白屏）。新增渲染层照 `LAYER_DEV_GUIDE.md` 实现渲染器并注册 `frontend/src/rendering/registry.ts`；后端 registry 保留元数据（type/ui_schema/engine）供配置表单。
 - **per-tab 搜索**：搜索词/配置/rank 存 `searchStore`（key=panelId），切 tab 自动恢复；后端 `LogSession` 保持 per-file 权威，搜索缓存命中跳过 rg 扫描（`cache_store.py`）。
 - **搜索高亮**：前端对可见行按 per-tab 词即时计算（memoize by content+query），后端不再逐行下发高亮。
