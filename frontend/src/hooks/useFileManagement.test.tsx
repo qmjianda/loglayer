@@ -1,7 +1,8 @@
 import { StrictMode, type ReactNode } from 'react';
 import { act, renderHook } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileLoadedInfo } from './useBridge';
+import { openFile } from '../bridge_client';
 import {
   clearBridgedCount,
   getBridgedCount,
@@ -9,6 +10,14 @@ import {
   useFileManagement,
   type FileData,
 } from './useFileManagement';
+
+vi.mock('../bridge_client', () => ({
+  openFile: vi.fn().mockResolvedValue(true),
+  closeFile: vi.fn().mockResolvedValue(undefined),
+  selectFiles: vi.fn().mockResolvedValue([]),
+  selectFolder: vi.fn().mockResolvedValue(''),
+  listLogsInFolder: vi.fn().mockResolvedValue([]),
+}));
 
 const makeFile = (overrides: Partial<FileData> = {}): FileData => ({
   id: 'f1',
@@ -39,6 +48,7 @@ beforeEach(() => {
   for (const id of ['f1', 'f-closed', 'cli-1', 'missing']) {
     clearBridgedCount(id);
   }
+  vi.mocked(openFile).mockClear();
 });
 
 describe('mergeFileLoaded', () => {
@@ -94,6 +104,16 @@ describe('mergeFileLoaded', () => {
       isBridged: true,
       wasOpen: true,
     });
+  });
+
+  it('allowAppend 允许正在打开的非 CLI 未知文件追加', () => {
+    const prev: FileData[] = [];
+
+    expect(mergeFileLoaded(prev, 'new-id', info)).toBe(prev);
+
+    const next = mergeFileLoaded(prev, 'new-id', info, true);
+    expect(next).toHaveLength(1);
+    expect(next[0]).toMatchObject({ id: 'new-id', lineCount: 10 });
   });
 });
 
@@ -177,5 +197,27 @@ describe('useFileManagement.applyFileLoaded', () => {
 
     expect(result.current.files).toHaveLength(1);
     expect(getBridgedCount('cli-1')).toBe(10);
+  });
+
+  it('重新打开关闭文件时，wasOpen 提交前的 fileLoaded 仍被接受', async () => {
+    const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+
+    act(() => {
+      result.current.setFiles([makeFile({ id: 'f1', wasOpen: false })]);
+    });
+
+    let accepted = false;
+    await act(async () => {
+      result.current.handleFileActivate('f1');
+      accepted = result.current.applyFileLoaded('f1', { ...info, lineCount: 42 });
+      await Promise.resolve();
+    });
+
+    expect(accepted).toBe(true);
+    expect(result.current.files).toHaveLength(1);
+    expect(result.current.files[0]).toMatchObject({ wasOpen: true, lineCount: 42 });
+    expect(result.current.activeFileId).toBe('f1');
+    expect(getBridgedCount('f1')).toBe(42);
+    expect(openFile).toHaveBeenCalledWith('f1', '/tmp/a.log');
   });
 });

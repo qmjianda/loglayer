@@ -108,12 +108,13 @@ export function mergeFileLoaded(
   prev: FileData[],
   fileId: string,
   info: FileLoadedInfo,
+  allowAppend = false,
 ): FileData[] {
   const index = prev.findIndex((file) => file.id === fileId);
   const isCli = fileId.startsWith('cli-');
 
   if (index === -1) {
-    if (!isCli) return prev;
+    if (!isCli && !allowAppend) return prev;
     return [
       ...prev,
       {
@@ -132,7 +133,7 @@ export function mergeFileLoaded(
   }
 
   const oldFile = prev[index];
-  if (oldFile.wasOpen === false && !isCli) return prev;
+  if (oldFile.wasOpen === false && !isCli && !allowAppend) return prev;
 
   const next = [...prev];
   next[index] = {
@@ -170,6 +171,9 @@ export function useFileManagement(): UseFileManagementReturn {
   const filesRef = useRef(files);
   filesRef.current = files;
 
+  // 已调用 openFile、等待 fileLoaded 的文件。用于跨过 wasOpen=true 尚未提交的窗口。
+  const openingFileIdsRef = useRef<Set<string>>(new Set());
+
   // Derive active file
   const activeFile = useMemo(() => files.find((f) => f.id === activeFileId), [files, activeFileId]);
 
@@ -202,17 +206,21 @@ export function useFileManagement(): UseFileManagementReturn {
 
       // Still trigger openFile if backend is not synchronized
       if (!isLoaded && !loadingFileIds.has(fileId)) {
+        openingFileIdsRef.current.add(fileId);
         setLoadingFileIds((prev) => new Set(prev).add(fileId));
         timingLog('loading.start', fileId, 'activate');
-        openFile(fileId, file.path).then((ok) => {
-          // 打开失败（如文件不存在/路径已变更）：清除 loading 态，避免卡死
-          if (!ok) {
-            console.error(
-              `[useFileManagement] Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
-            );
-            setLoadingFileIds((prev) => removeFromSet(prev, fileId));
-          }
-        });
+        openFile(fileId, file.path)
+          .then((ok) => {
+            // 打开失败（如文件不存在/路径已变更）：清除 loading 态，避免卡死
+            if (!ok) {
+              console.error(
+                `[useFileManagement] Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
+              );
+              openingFileIdsRef.current.delete(fileId);
+              setLoadingFileIds((prev) => removeFromSet(prev, fileId));
+            }
+          })
+          .catch(() => openingFileIdsRef.current.delete(fileId));
       }
     },
     [activeFileId, files, setActiveFileId, loadingFileIds],
@@ -221,6 +229,8 @@ export function useFileManagement(): UseFileManagementReturn {
   // Remove file（关闭）：不删除条目，仅置 wasOpen=false
   const handleFileRemove = useCallback(
     (fileId: string) => {
+      openingFileIdsRef.current.delete(fileId);
+
       // 1. Notify backend to close file and release resources
       closeFile(fileId).catch((err) =>
         console.error(`[useFileManagement] Error closing file ${fileId}:`, err),
@@ -251,6 +261,7 @@ export function useFileManagement(): UseFileManagementReturn {
 
   // File closed externally (e.g. dockview panel close). 保留条目仅置 wasOpen=false。幂等。
   const handleFileClosed = useCallback((fileId: string) => {
+    openingFileIdsRef.current.delete(fileId);
     const current = filesRef.current.find((f) => f.id === fileId);
     if (!current) return;
     if (current.wasOpen === false) return; // 已关闭，避免重复处理
@@ -292,10 +303,11 @@ export function useFileManagement(): UseFileManagementReturn {
 
       if (autoActivateFirst) {
         const first = newFiles[0];
+        openingFileIdsRef.current.add(first.id);
         setActiveFileId(first.id);
         setLoadingFileIds((prev) => new Set(prev).add(first.id));
         timingLog('loading.start', first.id, 'add-new');
-        openFile(first.id, first.path!);
+        openFile(first.id, first.path!).catch(() => openingFileIdsRef.current.delete(first.id));
       }
     },
     [setActiveFileId],
@@ -411,6 +423,7 @@ export function useFileManagement(): UseFileManagementReturn {
 
   // Mark file as loaded (called from bridge callbacks)
   const markFileLoaded = useCallback((fileId: string) => {
+    openingFileIdsRef.current.delete(fileId);
     setLoadingFileIds((prev) => removeFromSet(prev, fileId));
   }, []);
 
@@ -424,14 +437,17 @@ export function useFileManagement(): UseFileManagementReturn {
     (fileId: string, info: FileLoadedInfo): boolean => {
       const existing = filesRef.current.find((file) => file.id === fileId);
       const isCli = fileId.startsWith('cli-');
+      const opening = openingFileIdsRef.current.has(fileId);
+      const allowAppend = isCli || opening;
 
-      if (existing && existing.wasOpen === false && !isCli) return false;
-      if (!existing && !isCli) return false;
+      if (existing && existing.wasOpen === false && !allowAppend) return false;
+      if (!existing && !allowAppend) return false;
 
-      setFiles((prev) => mergeFileLoaded(prev, fileId, info));
+      setFiles((prev) => mergeFileLoaded(prev, fileId, info, allowAppend));
       setBridgedCount(fileId, info.lineCount);
+      openingFileIdsRef.current.delete(fileId);
 
-      if (!existing || (isCli && existing.wasOpen === false)) {
+      if (!existing || (existing.wasOpen === false && allowAppend)) {
         setActiveFileId(fileId);
       }
       return true;
