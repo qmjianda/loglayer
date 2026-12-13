@@ -41,6 +41,7 @@ from .signal import Signal
 from .bounded_input import BoundedInput
 from .file_watch import WatchReader, build_watch_candidate, capture_index_baseline
 from .session import LogSession
+from .line_reader import LineReader
 from .search_matching import compute_search_matches, intersect_sorted_indices
 from .utils import (
     timing_start,
@@ -609,6 +610,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         # Update offsets - for partial, we still need to set what we have
         if offsets:
             session.line_offsets = offsets
+            session.time_index_cache.clear()
         session.visible_indices = None
         session.base_visible_indices = None
         session.processing_cache.clear()
@@ -935,12 +937,20 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             # 搜索命中：匹配来自缓存（precomputed_matches 透传），写回时跳过避免重复计数
             session._search_from_cache = search_hit
             self.operationStarted.emit(file_id, "pipeline")
+            line_reader = LineReader(
+                session.line_offsets,
+                session.size,
+                read_bytes=session.read_bytes,
+                mmap_obj=session.mmap,
+            )
             worker = PipelineWorker(
                 self._rg_path,
                 session.path,
                 layer_instances,
                 session.search_config,
                 precomputed_matches=cached_matches if search_hit else None,
+                line_reader=line_reader,
+                time_index_cache=session.time_index_cache,
             )
             session.workers["pipeline"] = worker
             worker.finished.connect(
@@ -1621,6 +1631,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         session.line_offsets.extend(candidate.delta.offsets)
                     elif change != "unchanged":
                         session.line_offsets = candidate.delta.offsets
+                    # 文件内容变化后旧的块级时间索引不再可信
+                    session.time_index_cache.clear()
                     old_handle = session.file_obj
                     session.file_obj = candidate.handle
                     session.watch_reader = WatchReader(candidate.handle)

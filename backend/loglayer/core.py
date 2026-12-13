@@ -1,7 +1,28 @@
 
-from typing import Dict, Optional
-from dataclasses import dataclass
+from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
 from .ui import Component
+
+
+@dataclass
+class PrefilterResult:
+    """图层预过滤结果：精确可见的物理行号（升序）。
+
+    ``contains`` 依赖调用方按行号升序访问（PipelineWorker 的 rg 输出天然升序），
+    用推进游标实现 O(1) 均摊判断，避免为百万行集合建 set。
+    """
+
+    indices: Any
+    _cursor: int = field(default=0, init=False, repr=False)
+
+    def contains(self, index: int) -> bool:
+        indices = self.indices
+        length = len(indices)
+        cursor = self._cursor
+        while cursor < length and indices[cursor] < index:
+            cursor += 1
+        self._cursor = cursor
+        return cursor < length and indices[cursor] == index
 
 @dataclass
 class ProcessedLine:
@@ -54,6 +75,13 @@ class FilterLayer(Component):
 
     def reset(self):
         pass
+
+    def build_prefilter(self, reader, *, cancel=None, progress=None, cache=None):
+        """可选预过滤：返回精确可见行集，或 None 表示不支持。
+
+        P0 仅内置时间图层实现；插件图层继承默认 None，行为不变。
+        """
+        return None
 
 class NativeFilterLayer(FilterLayer):
     """高性能原生过滤层 (ripgrep)"""

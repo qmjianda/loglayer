@@ -1,15 +1,22 @@
+"""时间范围图层：按时间戳筛选日志。"""
 
+import array
+import os
 import re
-from datetime import datetime
+
+from loglayer.core import FilterLayer, PrefilterResult
+from loglayer.time_index import TimeRangeIndex
+from loglayer.time_parse import TimeRangeMatcher
 from loglayer.ui import StrInput
-from loglayer.core import FilterLayer
+
 
 class TimeLayer(FilterLayer):
     """时间范围图层：按时间戳筛选日志"""
+
     display_name = "时间范围"
     description = "按时间戳筛选日志"
     icon = "time"
-    
+
     inputs = [
         StrInput("pattern", "时间正则", value=r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", info="需包含一个捕获组"),
         StrInput("format", "时间格式", value="%Y-%m-%d %H:%M:%S", info="Python strptime 格式"),
@@ -20,35 +27,63 @@ class TimeLayer(FilterLayer):
     def __init__(self, config=None):
         super().__init__(config)
         self.pattern_re = None
+        self.matcher: TimeRangeMatcher | None = None
         self.start_dt = None
         self.end_dt = None
-        
+
         try:
             if self.pattern:
                 self.pattern_re = re.compile(self.pattern)
-            
-            if self.start:
-                self.start_dt = datetime.strptime(self.start, self.format)
-            if self.end:
-                self.end_dt = datetime.strptime(self.end, self.format)
-        except Exception as e:
-            pass
+            self.matcher = TimeRangeMatcher(self.format, self.start, self.end)
+            if self.matcher.has_bounds:
+                self.start_dt = self.matcher.start_dt
+                self.end_dt = self.matcher.end_dt
+        except Exception:
+            self.matcher = None
 
     def filter_line(self, content: str, index: int = -1) -> bool:
-        if not self.pattern_re: return True
-        if not self.start_dt and not self.end_dt: return True
-        
-        match = self.pattern_re.search(content)
-        if not match: 
-            return False 
-        
-        try:
-            ts_str = match.group(1)
-            ts = datetime.strptime(ts_str, self.format)
-            
-            if self.start_dt and ts < self.start_dt: return False
-            if self.end_dt and ts > self.end_dt: return False
-            
+        if not self.pattern_re or self.matcher is None or not self.matcher.has_bounds:
             return True
-        except:
+
+        match = self.pattern_re.search(content)
+        if not match:
             return False
+        return self.matcher.strict_contains(match.group(1))
+
+    def build_prefilter(self, reader, *, cancel=None, progress=None, cache=None):
+        if os.environ.get("LOGLAYER_DISABLE_TIME_INDEX") == "1":
+            return None
+        if reader is None or not self.pattern_re or self.matcher is None:
+            return None
+        if not self.matcher.has_bounds:
+            return None
+        if self.matcher.invalid:
+            return PrefilterResult(array.array("I"))
+
+        key = (self.pattern, self.format)
+        index = cache.get(key) if cache is not None else None
+        if index is None:
+            index = TimeRangeIndex.build(
+                reader,
+                self.pattern_re,
+                self.matcher,
+                cancel=cancel,
+                progress=progress,
+            )
+            if index is None:
+                return None
+            if cache is not None:
+                if len(cache) >= 4 and key not in cache:
+                    cache.clear()
+                cache[key] = index
+
+        indices = index.query(
+            reader,
+            self.pattern_re,
+            self.matcher,
+            cancel=cancel,
+            progress=progress,
+        )
+        if indices is None:
+            return None
+        return PrefilterResult(indices)

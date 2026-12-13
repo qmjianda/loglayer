@@ -30,6 +30,52 @@ The bundled Linux ripgrep binary searched the same fixture with line numbers and
 | `ERROR` | 1.015 s |
 | `FATAL` | 0.844 s |
 
+### Time Range Filter (P0)
+
+`tests/logs/large_test.log` only has timestamps on a fraction of its lines, so it is not a
+reliable fixture for time filtering. The time-filter benchmark generates a dense fixture
+(every line timestamped, one second apart):
+
+- Fixture: `tests/logs/time_dense_test.log`, 1,272,372,658 bytes, 22,919,353 lines
+- Date: 2026-12-12, same WSL2 reference environment
+- Ranges: first `2024-03-07 07:37:18` – `2024-03-20 13:56:45` (~5%), then a 10% range,
+  then a 1% narrow range
+
+| Path | First filter | 10% range | 1% range |
+| --- | ---: | ---: | ---: |
+| Legacy per-line `strptime` (simulated) | 117.338 s | — | — |
+| Block time index + prefilter | 28.374 s | 5.315 s | 0.533 s |
+
+The P0 acceptance target is **≥4x** for the first query (10x is deferred to the
+native/Wasm phase): 117.3 s → 28.4 s is about **4.1x**. An exact index has to scan
+every line once, and pure-Python per-line regex/read overhead puts that floor around
+25–30 s for 22.9M lines. Subsequent ranges reuse the index and only scan candidate
+blocks: a 10% range is 5.3 s, and a 1% range is 0.53 s. Reaching the 10x first-query
+target requires a native/Wasm scan or an explicit sorted-log fast path (P1).
+
+Reproduce:
+
+```bash
+# Generate the dense 1.3GB fixture (once)
+python3 tests/benchmarks/benchmark_time_filter.py \
+  --file tests/logs/time_dense_test.log --generate 22919353
+
+# Time index path
+python3 tests/benchmarks/benchmark_time_filter.py \
+  --file tests/logs/time_dense_test.log
+
+# Legacy per-line strptime baseline
+python3 tests/benchmarks/benchmark_time_filter.py \
+  --file tests/logs/time_dense_test.log --legacy-strptime
+```
+
+The lightweight CI guard checks index reuse, block pruning and result parity without
+the large fixture:
+
+```bash
+python3 -m pytest tests/unit/test_time_filter_performance.py -q
+```
+
 ## Reproduce
 
 The large fixture is intentionally ignored by Git. Generate one locally when needed:

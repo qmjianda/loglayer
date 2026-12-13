@@ -332,6 +332,69 @@ def test_append_uses_incremental_range_and_line_base(bridge, watched_file, monke
     assert list(session.visible_indices) == [1]
 
 
+def test_time_filter_refresh_appends_only_in_range(bridge, tmp_path):
+    """时间过滤 + 增量追加：只追加范围内新行，且清空陈旧时间索引。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    bridge.set_workspace_dir(str(workspace))
+    path = tmp_path / "watch_time.log"
+    path.write_text(
+        "2024-01-15 10:00:00 inside\n2024-01-15 10:30:00 outside\n",
+        encoding="utf-8",
+    )
+    loaded = threading.Event()
+    bridge.fileLoaded.connect(lambda *_: loaded.set())
+    assert bridge.open_file("watch_time", str(path))
+    assert loaded.wait(5)
+    session = bridge._sessions["watch_time"]
+    indexer = session.workers.get("indexing")
+    if indexer:
+        indexer.wait(5)
+
+    finished = threading.Event()
+
+    def on_finished(file_id, *_args):
+        if file_id == "watch_time":
+            finished.set()
+
+    bridge.pipelineFinished.connect(on_finished)
+    layers = json.dumps(
+        [
+            {
+                "id": "time",
+                "type": "TIME_RANGE",
+                "enabled": True,
+                "config": {
+                    "pattern": r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})",
+                    "format": "%Y-%m-%d %H:%M:%S",
+                    "start": "2024-01-15 10:00:00",
+                    "end": "2024-01-15 10:10:00",
+                },
+            }
+        ]
+    )
+    try:
+        assert bridge.sync_layers("watch_time", layers, "")
+        assert finished.wait(10)
+        assert list(session.base_visible_indices) == [0]
+        assert session.time_index_cache, "初始同步应建立时间索引"
+
+        updated = threading.Event()
+        bridge.fileWatchUpdated.connect(lambda *_: updated.set())
+        with path.open("ab") as writer:
+            writer.write(
+                b"2024-01-15 10:05:00 appended inside\n"
+                b"2024-01-15 10:20:00 appended outside\n"
+            )
+        bridge.check_file_watch("watch_time")
+        assert updated.wait(15)
+        assert list(session.base_visible_indices) == [0, 2]
+        assert session.time_index_cache == {}
+    finally:
+        bridge.pipelineFinished.disconnect(on_finished)
+        bridge.close_file("watch_time")
+
+
 def test_duplicate_sync_does_not_trigger_full_analysis(bridge, watched_file):
     client, _ = watched_file
     session = bridge._sessions["watch"]

@@ -41,6 +41,8 @@ class LogSession:
         self.search_config = None
         self.layers_hash = None  # 当前图层配置的缓存 key（sync_layers 时计算）
         self.query_hash = None  # 当前搜索配置的缓存 key（搜索请求时计算）
+        # 会话级时间范围索引缓存（key = pattern/format）；文件内容变化时清空
+        self.time_index_cache = {}
         self._pipeline_from_cache = False  # 本次管线结果来自过滤缓存（写回时跳过）
         self._search_from_cache = False  # 本次搜索匹配来自搜索缓存（写回时跳过）
         # 分层缓存: processing_cache (过滤/转换结果) + rendering_cache (视觉效果)

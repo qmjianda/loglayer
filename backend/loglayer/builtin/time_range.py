@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Optional, Tuple, List
 from loglayer.ui import StrInput, DropdownInput, BoolInput
 from loglayer.core import FilterLayer, LayerStage
+from loglayer.time_parse import parse_datetime
 
 
 # 常见时间戳格式
@@ -50,36 +51,38 @@ class TimeRangeFilterLayer(FilterLayer):
     
     def __init__(self, config=None):
         super().__init__(config)
-        self.start_time: Optional[datetime] = None
-        self.end_time: Optional[datetime] = None
+        # 注意：start_time/end_time 是 Component 从配置绑定的原始值，
+        # 不能用 None 覆盖，否则配置会被吞掉。解析结果放内部边界字段。
+        self._start_bound: Optional[datetime] = None
+        self._end_bound: Optional[datetime] = None
         self._compiled_patterns: List[Tuple[re.Pattern, str]] = []
-        
+
         self._parse_time_config()
         self._compile_patterns()
-    
+
     def _parse_time_config(self):
         """解析时间配置"""
-        if self.start_time:
-            try:
-                if isinstance(self.start_time, str):
-                    self.start_time = self._parse_datetime(self.start_time)
-            except Exception as e:
-                print(f"[TimeRangeFilter] Invalid start_time: {e}")
-                self.start_time = None
-        
-        if self.end_time:
-            try:
-                if isinstance(self.end_time, str):
-                    self.end_time = self._parse_datetime(self.end_time)
-            except Exception as e:
-                print(f"[TimeRangeFilter] Invalid end_time: {e}")
-                self.end_time = None
+        try:
+            self._start_bound = self._parse_datetime(
+                getattr(self, "start_time", None)
+            )
+        except Exception as e:
+            print(f"[TimeRangeFilter] Invalid start_time: {e}")
+            self._start_bound = None
+
+        try:
+            self._end_bound = self._parse_datetime(getattr(self, "end_time", None))
+        except Exception as e:
+            print(f"[TimeRangeFilter] Invalid end_time: {e}")
+            self._end_bound = None
     
-    def _parse_datetime(self, dt_str: str) -> Optional[datetime]:
+    def _parse_datetime(self, dt_str) -> Optional[datetime]:
         """解析日期时间字符串"""
         if not dt_str:
             return None
-        
+        if isinstance(dt_str, datetime):
+            return dt_str
+
         # 尝试常见格式
         formats = [
             '%Y-%m-%dT%H:%M:%S',
@@ -90,22 +93,19 @@ class TimeRangeFilterLayer(FilterLayer):
             '%m/%d/%Y %H:%M:%S',
             '%m/%d/%Y',
         ]
-        
+
         for fmt in formats:
             try:
-                return datetime.strptime(dt_str, fmt)
-            except ValueError:
+                return parse_datetime(dt_str, fmt)
+            except (ValueError, TypeError):
                 continue
-        
+
         # 尝试 Unix 时间戳
         try:
-            timestamp = float(dt_str)
-            if timestamp > 1e12:  # 毫秒
-                timestamp /= 1000
-            return datetime.fromtimestamp(timestamp)
-        except (ValueError, OSError):
+            return parse_datetime(dt_str, "unix")
+        except (ValueError, TypeError, OSError):
             pass
-        
+
         return None
     
     def _compile_patterns(self):
@@ -121,82 +121,73 @@ class TimeRangeFilterLayer(FilterLayer):
         """从日志行中提取时间戳"""
         for pattern, fmt in self._compiled_patterns:
             match = pattern.search(line)
-            if match:
-                ts_str = match.group(1)
-                
-                if fmt == 'unix':
-                    try:
-                        timestamp = int(ts_str)
-                        if timestamp > 1e12:
-                            timestamp /= 1000
-                        return datetime.fromtimestamp(timestamp)
-                    except (ValueError, OSError):
-                        continue
-                
-                # 尝试解析时间
-                # 处理毫秒部分
+            if not match:
+                continue
+            ts_str = match.group(1)
+
+            try:
+                return parse_datetime(ts_str, fmt)
+            except (ValueError, TypeError, OSError):
+                # 自动检测模式兼容：格式未声明毫秒但捕获串包含毫秒
                 if '.' in ts_str and '%f' not in fmt:
                     fmt_with_ms = fmt.replace('%S', '%S.%f')
                     try:
-                        return datetime.strptime(ts_str, fmt_with_ms)
-                    except ValueError:
+                        return parse_datetime(ts_str, fmt_with_ms)
+                    except (ValueError, TypeError, OSError):
                         pass
-                
-                try:
-                    return datetime.strptime(ts_str, fmt)
-                except ValueError:
-                    # 尝试不带毫秒的格式
-                    if '.' in ts_str:
-                        ts_no_ms = ts_str.split('.')[0]
-                        fmt_no_ms = fmt.replace('.%f', '').replace(',%f', '')
-                        try:
-                            return datetime.strptime(ts_no_ms, fmt_no_ms)
-                        except ValueError:
-                            pass
-        
+                if '.' in ts_str:
+                    ts_no_ms = ts_str.split('.')[0]
+                    fmt_no_ms = fmt.replace('.%f', '').replace(',%f', '')
+                    try:
+                        return parse_datetime(ts_no_ms, fmt_no_ms)
+                    except (ValueError, TypeError, OSError):
+                        pass
+
         return None
-    
+
     def filter_line(self, content: str, index: int = -1) -> bool:
         """
         过滤日志行
-        
+
         Returns:
             True: 保留该行
             False: 过滤掉该行
         """
         # 如果没有设置时间范围，保留所有行
-        if not self.start_time and not self.end_time:
+        if not self._start_bound and not self._end_bound:
             return True
-        
+
         # 提取时间戳
         timestamp = self._extract_timestamp(content)
-        
+
         # 如果没有找到时间戳
         if timestamp is None:
             # 如果设置为排除范围外的日志，则过滤掉
             return not getattr(self, 'exclude_outside_range', True)
-        
+
         # 检查时间范围
-        if self.start_time and timestamp < self.start_time:
+        if self._start_bound and timestamp < self._start_bound:
             return False
-        
-        if self.end_time and timestamp > self.end_time:
+
+        if self._end_bound and timestamp > self._end_bound:
             return False
-        
+
         return True
-    
+
     def reset(self):
         """重置图层状态"""
         pass
-    
+
     def get_time_range(self) -> Tuple[Optional[datetime], Optional[datetime]]:
         """获取当前时间范围"""
-        return self.start_time, self.end_time
-    
+        return self._start_bound, self._end_bound
+
     def set_time_range(self, start: Optional[str], end: Optional[str]):
         """设置时间范围"""
-        self.start_time = self._parse_datetime(start) if start else None
-        self.end_time = self._parse_datetime(end) if end else None
+        self.start_time = start
+        self.end_time = end
+        self._start_bound = self._parse_datetime(start) if start else None
+        self._end_bound = self._parse_datetime(end) if end else None
 
 
 class RelativeTimeFilterLayer(FilterLayer):
@@ -222,7 +213,17 @@ class RelativeTimeFilterLayer(FilterLayer):
     def __init__(self, config=None):
         super().__init__(config)
         self.cutoff_time: Optional[datetime] = None
+        self._compiled_patterns: List[Tuple[re.Pattern, str]] = []
+        self._compile_patterns()
         self._calculate_cutoff()
+
+    def _compile_patterns(self):
+        self._compiled_patterns = []
+        for pattern, fmt in TIMESTAMP_PATTERNS:
+            try:
+                self._compiled_patterns.append((re.compile(pattern), fmt))
+            except re.error:
+                pass
     
     def _calculate_cutoff(self):
         """计算截止时间"""
@@ -246,31 +247,22 @@ class RelativeTimeFilterLayer(FilterLayer):
     
     def _extract_timestamp(self, line: str) -> Optional[datetime]:
         """从日志行中提取时间戳（复用 TimeRangeFilterLayer 的逻辑）"""
-        for pattern, fmt in TIMESTAMP_PATTERNS:
-            match = re.search(pattern, line)
-            if match:
-                ts_str = match.group(1)
-                
-                if fmt == 'unix':
+        for pattern, fmt in self._compiled_patterns:
+            match = pattern.search(line)
+            if not match:
+                continue
+            ts_str = match.group(1)
+            try:
+                return parse_datetime(ts_str, fmt)
+            except (ValueError, TypeError, OSError):
+                if '.' in ts_str:
+                    ts_no_ms = ts_str.split('.')[0]
+                    fmt_no_ms = fmt.replace('.%f', '').replace(',%f', '')
                     try:
-                        timestamp = int(ts_str)
-                        if timestamp > 1e12:
-                            timestamp /= 1000
-                        return datetime.fromtimestamp(timestamp)
-                    except (ValueError, OSError):
-                        continue
-                
-                try:
-                    return datetime.strptime(ts_str, fmt)
-                except ValueError:
-                    if '.' in ts_str:
-                        ts_no_ms = ts_str.split('.')[0]
-                        fmt_no_ms = fmt.replace('.%f', '').replace(',%f', '')
-                        try:
-                            return datetime.strptime(ts_no_ms, fmt_no_ms)
-                        except ValueError:
-                            pass
-        
+                        return parse_datetime(ts_no_ms, fmt_no_ms)
+                    except (ValueError, TypeError, OSError):
+                        pass
+
         return None
     
     def filter_line(self, content: str, index: int = -1) -> bool:

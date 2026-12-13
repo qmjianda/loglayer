@@ -57,6 +57,29 @@ backend/loglayer/
 - **基类**: `NativeFilterLayer`
 - **方法**: `get_rg_args() -> list`
 
+### 5. 可选预过滤 (build_prefilter)
+
+内置过滤层可以实现可选的 `build_prefilter`，把“逐行回调”升级为“一次扫描得到精确可见行集”：
+
+```python
+from loglayer.core import FilterLayer, PrefilterResult
+
+class MyIndexedFilter(FilterLayer):
+    def build_prefilter(self, reader, *, cancel=None, progress=None, cache=None):
+        # reader.line_count / reader.read_line(i) / reader.read_prefix(i, n)
+        indices = ...  # array('I')，升序物理行号，必须与 filter_line 完全等价
+        return PrefilterResult(indices)
+```
+
+约定：
+
+- 默认实现返回 `None`，插件不实现时行为完全不变；P0 仅内置时间图层使用。
+- 返回的可见行集必须与逐行 `filter_line` 的结果完全一致（有序、乱序、缺失行都要一致）。
+- 预过滤在图层原位置生效：它之前的图层仍照常执行；它之后的图层只对通过预过滤的行执行。
+- 只有当该图层及其之前图层的 `process_line` 不改变文本时才可启用；`PipelineWorker` 会自动检测并回退。
+- 增量 watch（`bounded_input`）不启用预过滤，回退逐行快速解析。
+- 索引类结果可放在 `cache`（会话级字典）中，按 `(pattern, format)` 等不可变配置做 key。
+
 ---
 
 ## 创建新图层

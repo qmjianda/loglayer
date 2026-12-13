@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from loglayer.core import LayerStage, ProcessedLine
+from loglayer.core import FilterLayer, LayerCategory, LayerStage, ProcessedLine
 from loglayer.rg_command import (
     base_args,
     build_command,
@@ -19,7 +19,7 @@ from loglayer.rg_command import (
 
 from .signal import Signal
 from .utils import get_creationflags
-from .search_matching import compute_search_matches
+from .search_matching import compute_search_matches, intersect_sorted_indices
 
 # Constants
 PROCESS_CLEANUP_TIMEOUT = 0.3  # Seconds to wait for process termination before killing
@@ -129,6 +129,8 @@ class PipelineWorker(CustomThread):
         precomputed_matches=None,
         bounded_input=None,
         line_base: int = 0,
+        line_reader=None,
+        time_index_cache=None,
     ):
         super().__init__()
         self.finished = Signal(object, object)
@@ -145,8 +147,15 @@ class PipelineWorker(CustomThread):
         self._processes = []
         self.bounded_input = bounded_input
         self.line_base = line_base
+        self.line_reader = line_reader
+        self.time_index_cache = time_index_cache
         # 管线阶段计时（可观测，3.4）：filter_ms/search_ms 由 run() 填充
-        self.timing = {"filter_ms": 0.0, "search_ms": 0.0, "total_ms": 0.0}
+        self.timing = {
+            "filter_ms": 0.0,
+            "search_ms": 0.0,
+            "prefilter_ms": 0.0,
+            "total_ms": 0.0,
+        }
 
     def run(self):
         t_start = time.perf_counter()
@@ -190,6 +199,70 @@ class PipelineWorker(CustomThread):
                 self.timing["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
                 if self._is_running:
                     self.finished.emit(visible_indices, search_matches)
+                return
+
+            # 2.5 图层预过滤（时间索引等）：仅完整管线启用；增量 watch 回退。
+            prefiltered = {}
+            prefilter_enabled = (
+                self.line_reader is not None
+                and self.bounded_input is None
+                and self.line_base == 0
+                and os.environ.get("LOGLAYER_DISABLE_TIME_INDEX") != "1"
+            )
+            if prefilter_enabled:
+                t_prefilter0 = time.perf_counter()
+                content_mutated = False
+                for layer in logic_layers:
+                    if content_mutated:
+                        break
+                    # 转换层或自定义 process_line 会改变后续图层的输入文本，
+                    # 之后的时间预过滤不再等价于逐行管线，直接回退。
+                    if getattr(layer, "category", None) == LayerCategory.TRANSFORM:
+                        content_mutated = True
+                        continue
+                    if layer.__class__.process_line is not FilterLayer.process_line:
+                        content_mutated = True
+                        continue
+                    builder = getattr(layer, "build_prefilter", None)
+                    if builder is None:
+                        continue
+                    try:
+                        result = builder(
+                            self.line_reader,
+                            cancel=self.is_cancelled,
+                            progress=self.progress.emit,
+                            cache=self.time_index_cache,
+                        )
+                    except Exception as e:
+                        print(f"[Pipeline] Prefilter error: {e}")
+                        result = None
+                    if result is not None:
+                        prefiltered[id(layer)] = result
+                self.timing["prefilter_ms"] = round(
+                    (time.perf_counter() - t_prefilter0) * 1000, 1
+                )
+                if self.is_cancelled():
+                    return
+
+            remaining_logic = [
+                layer for layer in logic_layers if id(layer) not in prefiltered
+            ]
+
+            # 全部过滤层都已由预过滤精确给出：跳过 rg match-all 与逐行回调。
+            if not native_layers and not remaining_logic and prefiltered:
+                combined = None
+                for layer in logic_layers:
+                    indices = prefiltered[id(layer)].indices
+                    combined = (
+                        indices
+                        if combined is None
+                        else intersect_sorted_indices(combined, indices)
+                    )
+                self.timing["total_ms"] = round(
+                    (time.perf_counter() - t_start) * 1000, 1
+                )
+                if self._is_running:
+                    self.finished.emit(combined, search_matches)
                 return
 
             # 3. Build Visibility Pipeline (NOT including global search)
@@ -259,6 +332,12 @@ class PipelineWorker(CustomThread):
                     is_visible = True
                     if logic_layers:
                         for layer in logic_layers:
+                            prefilter = prefiltered.get(id(layer))
+                            if prefilter is not None:
+                                if not prefilter.contains(physical_idx):
+                                    is_visible = False
+                                    break
+                                continue
                             res = layer.process_line(content)
                             content = (
                                 res.content if isinstance(res, ProcessedLine) else res
