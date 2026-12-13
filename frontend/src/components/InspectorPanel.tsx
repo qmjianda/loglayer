@@ -448,7 +448,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
             <DynamicForm
               registryEntry={registry[selectedLayer.type]}
-              config={selectedLayer.config}
+              config={selectedLayer.config ?? {}}
               fileId={activeFile.id}
               autoFocusQuery={true}
               onUpdate={(cfg: any) =>

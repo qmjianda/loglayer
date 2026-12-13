@@ -149,7 +149,7 @@ const AppContent: React.FC = () => {
     canUndo,
     canRedo,
     presets,
-    setPresets,
+    deletePreset,
     handleSavePresetWithName,
     applyPreset,
     saveStatus,
@@ -314,10 +314,16 @@ const AppContent: React.FC = () => {
           file.id === fileId ? { ...file, lineCount, rawCount: rawLineCount, size } : file,
         ),
       );
-      setProcessedCache((prev) => ({
-        ...prev,
-        [fileId]: { layerStats: {}, ...prev[fileId], searchMatchCount: matchCount },
-      }));
+      setProcessedCache((prev) => {
+        const existing = prev[fileId];
+        return {
+          ...prev,
+          [fileId]: {
+            ...(existing ?? { layerStats: {}, searchMatchCount: 0 }),
+            searchMatchCount: matchCount,
+          },
+        };
+      });
       if (activeFileId === fileId) {
         setIsSearching(false);
         setIsProcessing(false);
@@ -1076,11 +1082,7 @@ const AppContent: React.FC = () => {
           onUndo={undo}
           onRedo={redo}
           onPresetApply={applyPreset}
-          onPresetDelete={(id) => {
-            const next = presets.filter((p) => p.id !== id);
-            setPresets(next);
-            localStorage.setItem('loglayer_presets', JSON.stringify(next));
-          }}
+          onPresetDelete={deletePreset}
           onSavePresetWithName={handleSavePresetWithName}
           onToggleBookmark={handleToggleBookmark}
           onClearBookmarks={handleClearBookmarks}

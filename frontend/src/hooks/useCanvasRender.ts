@@ -35,8 +35,8 @@ export interface UseCanvasRenderOptions {
 }
 
 export interface UseCanvasRenderReturn {
-  canvasRef: React.RefObject<HTMLCanvasElement>;
-  containerRef: React.RefObject<HTMLDivElement>;
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
+  containerRef: React.RefObject<HTMLDivElement | null>;
   ctx: CanvasRenderingContext2D | null;
   width: number;
   height: number;

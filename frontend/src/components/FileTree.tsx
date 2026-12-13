@@ -17,7 +17,7 @@ interface FileTreeProps {
   rootName: string;
   onFileClick: (path: string, name: string) => void;
   activeFilePath?: string | null;
-  openedFiles: any[]; // Used for indicator
+  openedFiles: Array<{ id: string; path?: string | null; wasOpen?: boolean }>; // Used for indicator
   onFileRemove?: (fileId: string) => void;
   onFileRemoveFromHistory?: (fileId: string) => void;
 }
@@ -61,7 +61,18 @@ export const FileTree: React.FC<FileTreeProps> = ({
   );
 };
 
-const TreeNode: React.FC<any> = ({
+interface TreeNodeProps {
+  item: FileTreeItem;
+  level: number;
+  onFileClick: (path: string, name: string) => void;
+  activeFilePath?: string | null;
+  openedFiles: FileTreeProps['openedFiles'];
+  isRoot?: boolean;
+  onFileRemove?: (fileId: string) => void;
+  onFileRemoveFromHistory?: (fileId: string) => void;
+}
+
+const TreeNode: React.FC<TreeNodeProps> = ({
   item,
   level,
   onFileClick,
@@ -79,7 +90,7 @@ const TreeNode: React.FC<any> = ({
 
   const targetItemPath = normalizePath(item.path);
   const isActive = activeFilePath ? normalizePath(activeFilePath) === targetItemPath : false;
-  const openedFile = openedFiles.find((f) => normalizePath(f.path) === targetItemPath);
+  const openedFile = openedFiles.find((f) => !!f.path && normalizePath(f.path) === targetItemPath);
 
   const isExpandable = item.isDir;
 

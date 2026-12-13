@@ -31,7 +31,7 @@ export interface SidebarViewProps {
   activeFileId: string | null;
   activeFile: FileData | undefined;
   searchConfig: SearchConfig;
-  setSearchConfig: (c: SearchConfig) => void;
+  setSearchConfig: React.Dispatch<React.SetStateAction<SearchConfig>>;
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   searchMatchCount: number;

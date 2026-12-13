@@ -799,7 +799,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       }
 
       // Ctrl+Enter 跳转选中行（高亮行）
-      if (e.key === 'Enter' && modifier && highlightedIndex !== null) {
+      if (e.key === 'Enter' && modifier && highlightedIndex != null) {
         e.preventDefault();
         onLineClick?.(highlightedIndex);
         return;

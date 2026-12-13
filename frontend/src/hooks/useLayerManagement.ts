@@ -13,9 +13,51 @@ import { LogLayer, LayerType, LayerPreset, LayerRegistryEntry } from '../types';
 import { syncAll, getLayerRegistry } from '../bridge_client';
 import { FileData } from './useFileManagement';
 import { useLayerRegistry } from './useLayerRegistry';
+import { STORAGE_KEYS, readJson, writeJson } from '../utils/storage';
 
 const MAX_HISTORY = 100;
 const DEFAULT_PRESET_ID = 'system-default-preset';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 单个预设图层：校验最小结构并补齐默认字段；非法条目返回 null。 */
+function normalizePresetLayer(raw: unknown): LogLayer | null {
+  if (!isRecord(raw)) return null;
+  const { id, name, type } = raw;
+  if (typeof id !== 'string' || !id) return null;
+  if (typeof name !== 'string' || !name.trim()) return null;
+  if (typeof type !== 'string' || !type) return null;
+  return {
+    ...(raw as unknown as LogLayer),
+    id,
+    name: name.trim(),
+    type: type as LayerType,
+    enabled: raw.enabled !== false,
+    config: isRecord(raw.config) ? raw.config : {},
+  };
+}
+
+/** localStorage 是外部输入：非数组/坏条目一律丢弃，避免进入 UI 后崩溃。 */
+function normalizePresets(raw: unknown): LayerPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const presets: LayerPreset[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const { id, name } = entry;
+    if (typeof id !== 'string' || !id || seen.has(id)) continue;
+    if (typeof name !== 'string' || !name.trim()) continue;
+    if (!Array.isArray(entry.layers)) continue;
+    const layers = entry.layers
+      .map(normalizePresetLayer)
+      .filter((layer): layer is LogLayer => layer !== null);
+    presets.push({ ...(entry as unknown as LayerPreset), id, name: name.trim(), layers });
+    seen.add(id);
+  }
+  return presets;
+}
 
 /** 图层类型显示名简称（图层交互重设计：名称去啰嗦化） */
 const LAYER_SHORT_NAMES: Record<string, string> = {
@@ -73,9 +115,9 @@ export interface UseLayerManagementReturn {
 
   // 预设方案
   presets: LayerPreset[];
-  setPresets: React.Dispatch<React.SetStateAction<LayerPreset[]>>;
   handleSavePreset: () => void;
   handleSavePresetWithName: (name: string) => void;
+  deletePreset: (id: string) => void;
   saveStatus: 'idle' | 'saved';
   /** 应用预设（合并语义）：同 kind 同 name 的图层启用，缺失的追加；返回 { added, enabled } */
   applyPreset: (preset: LayerPreset) => { added: number; enabled: number };
@@ -115,16 +157,7 @@ export function useLayerManagement({
 
   // 从 LocalStorage 加载预设方案
   useEffect(() => {
-    const saved = localStorage.getItem('loglayer_presets');
-    let initialPresets: LayerPreset[] = [];
-
-    if (saved) {
-      try {
-        initialPresets = JSON.parse(saved);
-      } catch (e) {
-        console.error('[useLayerManagement] Failed to load presets:', e);
-      }
-    }
+    const initialPresets = readJson(STORAGE_KEYS.presets, normalizePresets, []);
 
     // 确保有一个系统默认预设
     let defaultPreset = initialPresets.find(
@@ -160,7 +193,7 @@ export function useLayerManagement({
     }
 
     setPresets(initialPresets);
-    localStorage.setItem('loglayer_presets', JSON.stringify(initialPresets));
+    writeJson(STORAGE_KEYS.presets, initialPresets);
   }, []);
 
   /**
@@ -402,7 +435,7 @@ export function useLayerManagement({
         if (existingIdx >= 0) next[existingIdx] = newPreset;
         else next = [newPreset, ...next];
 
-        localStorage.setItem('loglayer_presets', JSON.stringify(next));
+        writeJson(STORAGE_KEYS.presets, next);
         return next;
       });
 
@@ -421,6 +454,15 @@ export function useLayerManagement({
     handleSavePresetWithName(presetName);
   }, [handleSavePresetWithName]);
 
+  /** 删除预设：状态与持久化由本 hook 独占，避免其他模块直接写 localStorage。 */
+  const deletePreset = useCallback((id: string) => {
+    setPresets((prev) => {
+      const next = prev.filter((preset) => preset.id !== id);
+      writeJson(STORAGE_KEYS.presets, next);
+      return next;
+    });
+  }, []);
+
   /**
    * 应用预设（合并语义）：同 kind 同 name 的图层启用，缺失的图层追加。
    * 返回 { added, enabled } 计数，供 UI 反馈。
@@ -432,8 +474,9 @@ export function useLayerManagement({
       const newLayers: LogLayer[] = [];
       // 预设中 FOLDER id → 应用后实际 FOLDER id 的映射，保证子图层挂在真实父节点下
       const folderIdMap = new Map<string, string>();
+      const presetLayers = Array.isArray(preset.layers) ? preset.layers : [];
 
-      preset.layers.forEach((l) => {
+      presetLayers.forEach((l) => {
         if (l.type === LayerType.FOLDER) {
           const existingFolder = layers.find(
             (el) => el.type === LayerType.FOLDER && el.name === l.name,
@@ -508,9 +551,9 @@ export function useLayerManagement({
     canUndo: past.length > 0,
     canRedo: future.length > 0,
     presets,
-    setPresets,
     handleSavePreset,
     handleSavePresetWithName,
+    deletePreset,
     applyPreset,
     saveStatus,
   };

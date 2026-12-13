@@ -59,7 +59,7 @@ export class ErrorBoundary extends Component<Props, State> {
               </div>
               <div>
                 <h2 className="text-lg font-semibold text-red-300">渲染错误</h2>
-                <p className="text-xs text-theme-muted">LogViewer 组件发生错误</p>
+                <p className="text-xs text-theme-muted">页面组件渲染出错</p>
               </div>
             </div>
 

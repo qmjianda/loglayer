@@ -12,10 +12,10 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Command } from 'cmdk';
 import { usePlatformInfo } from '../hooks/usePlatformInfo';
+import { STORAGE_KEYS, readString, writeString } from '../utils/storage';
 import './RemotePathPicker.css';
 
 // 图标组件
-const RPP_LAST_PATH_KEY = 'loglayer_rpp_last_path';
 
 const FolderIcon = () => (
   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -231,7 +231,7 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
         });
 
         // 保存到上一次路径记忆
-        localStorage.setItem(RPP_LAST_PATH_KEY, normalizedPath);
+        writeString(STORAGE_KEYS.remotePickerLastPath, normalizedPath);
       } catch (err) {
         setError(err instanceof Error ? err.message : '无法加载目录');
         setItems([]);
@@ -253,7 +253,7 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
   useEffect(() => {
     if (open) {
       // 优先级：initialPath > localStorage > quickAccess[0] > empty
-      const savedPath = localStorage.getItem(RPP_LAST_PATH_KEY);
+      const savedPath = readString(STORAGE_KEYS.remotePickerLastPath);
       const startPath = initialPath || savedPath || quickAccessItems[0]?.path || '';
 
       setInputValue(startPath);

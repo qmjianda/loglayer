@@ -10,7 +10,7 @@
  * - 应用不含 FOLDER 的预设后，子图层为顶层（groupId=undefined，可见）
  * - 合并语义保持：同 kind 同 name 图层启用而非重复添加
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useLayerManagement } from './useLayerManagement';
 import { LayerType } from '../types';
@@ -140,6 +140,84 @@ describe('applyPreset 预设应用（图层预设管理）', () => {
 
     const child = applied.find((l) => l.name === '仅限错误');
     expect(child?.groupId).toBe('existing-folder');
+  });
+});
+
+const validPresetLayer = (id = 'p-layer-1'): LogLayer => ({
+  id,
+  name: '高亮层',
+  type: LayerType.HIGHLIGHT,
+  enabled: true,
+  isCollapsed: false,
+  config: { query: 'ERROR' },
+});
+
+describe('preset 持久化边界容错（localStorage 外部输入）', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('非数组预设数据不崩溃，回退到系统默认预设', () => {
+    localStorage.setItem('loglayer_presets', JSON.stringify({ foo: 'bar' }));
+    const file = makeFile([]);
+
+    const { result } = renderHook(() => useLayerManagement(baseProps(file)));
+
+    expect(result.current.presets.some((p) => p.id === 'system-default-preset')).toBe(true);
+  });
+
+  it('丢弃缺少 layers 的预设，保留合法预设', () => {
+    localStorage.setItem(
+      'loglayer_presets',
+      JSON.stringify([
+        { id: 'bad', name: '坏预设' },
+        { id: 'good', name: '好预设', layers: [validPresetLayer()] },
+      ]),
+    );
+    const file = makeFile([]);
+
+    const { result } = renderHook(() => useLayerManagement(baseProps(file)));
+
+    expect(result.current.presets.find((p) => p.id === 'bad')).toBeUndefined();
+    expect(result.current.presets.find((p) => p.id === 'good')).toBeTruthy();
+  });
+
+  it('过滤预设中的 null / 缺 type 图层，保留合法图层', () => {
+    localStorage.setItem(
+      'loglayer_presets',
+      JSON.stringify([
+        {
+          id: 'mixed',
+          name: '混合预设',
+          layers: [null, { name: '无类型图层' }, validPresetLayer('ok-layer')],
+        },
+      ]),
+    );
+    const file = makeFile([]);
+
+    const { result } = renderHook(() => useLayerManagement(baseProps(file)));
+
+    const mixed = result.current.presets.find((p) => p.id === 'mixed');
+    expect(mixed?.layers).toHaveLength(1);
+    expect(mixed?.layers[0].id).toBe('ok-layer');
+    expect(mixed?.layers[0].config).toEqual({ query: 'ERROR' });
+  });
+
+  it('localStorage 不可用时使用默认预设且不抛出 effect 异常', () => {
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage denied');
+    });
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage denied');
+    });
+    try {
+      const file = makeFile([]);
+      const { result } = renderHook(() => useLayerManagement(baseProps(file)));
+      expect(result.current.presets.some((p) => p.id === 'system-default-preset')).toBe(true);
+    } finally {
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
   });
 });
 

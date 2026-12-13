@@ -6,6 +6,8 @@
  * - 最近使用色：localStorage 持久化（loglayer.recentColors），跨会话保留
  */
 
+import { STORAGE_KEYS, readJson, writeJson, removeKey } from '../utils/storage';
+
 export const RECOMMENDED_COLORS: string[] = [
   // 第一行：8 色相（日志语义主色，深色梯度）
   '#ef4444', // 红 ERROR
@@ -29,24 +31,19 @@ export const RECOMMENDED_COLORS: string[] = [
 
 export const RECENT_COLORS_LIMIT = 8;
 
-const STORAGE_KEY = 'loglayer.recentColors';
-
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
 function normalizeColor(color: string): string | null {
   return HEX_RE.test(color) ? color.toLowerCase() : null;
 }
 
+function normalizeRecentColors(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((c): c is string => typeof c === 'string' && normalizeColor(c) !== null);
+}
+
 export function getRecentColors(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((c): c is string => normalizeColor(c) !== null);
-  } catch {
-    return [];
-  }
+  return readJson(STORAGE_KEYS.recentColors, normalizeRecentColors, []);
 }
 
 export function addRecentColor(color: string): void {
@@ -54,17 +51,9 @@ export function addRecentColor(color: string): void {
   if (!normalized) return;
   const rest = getRecentColors().filter((c) => c !== normalized);
   const next = [normalized, ...rest].slice(0, RECENT_COLORS_LIMIT);
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // localStorage 不可用（隐私模式等）时静默忽略
-  }
+  writeJson(STORAGE_KEYS.recentColors, next);
 }
 
 export function clearRecentColors(): void {
-  try {
-    localStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // 同上
-  }
+  removeKey(STORAGE_KEYS.recentColors);
 }

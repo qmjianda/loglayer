@@ -172,4 +172,68 @@ describe('useWorkspaceConfig 工作区恢复生命周期（fix-workspace-restore
     expect(result.current.files).toHaveLength(0);
     expect(result.current.restoreState).toBe('empty');
   });
+
+  it('恢复图层中的非法条目被过滤，缺 config 的图层补空对象', async () => {
+    const config = savedConfig('/workspace/app.log');
+    config.files![0].layers = [
+      null,
+      { name: '无类型图层' },
+      { id: 'l1', name: '高亮层', type: 'HIGHLIGHT', enabled: true },
+    ];
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(config);
+    vi.mocked(openFile).mockResolvedValue(true);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.files).toHaveLength(1));
+    const layers = result.current.files[0].layers;
+    expect(layers).toHaveLength(1);
+    expect(layers[0]).toMatchObject({
+      id: 'l1',
+      name: '高亮层',
+      type: 'HIGHLIGHT',
+      enabled: true,
+      isCollapsed: true,
+      config: {},
+    });
+  });
+
+  it('图层列表非数组时按空图层恢复，不丢弃整个会话', async () => {
+    const config = savedConfig('/workspace/app.log');
+    config.files![0].layers = 'broken' as unknown as unknown[];
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(config);
+    vi.mocked(openFile).mockResolvedValue(true);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.files).toHaveLength(1));
+    expect(result.current.files[0].layers).toEqual([]);
+  });
+
+  it('跳过非法的文件条目，保留其余文件', async () => {
+    const config = savedConfig('/workspace/app.log');
+    (config.files as unknown[]).unshift(null);
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(config);
+    vi.mocked(openFile).mockResolvedValue(true);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.files).toHaveLength(1));
+    expect(result.current.files[0].path).toBe('/workspace/app.log');
+  });
+
+  it('files 非数组时按空会话处理，不抛出未捕获异常', async () => {
+    const config = savedConfig('/workspace/app.log');
+    (config as { files: unknown }).files = { broken: true };
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(config);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.restoreState).toBe('empty'));
+    expect(result.current.files).toHaveLength(0);
+  });
 });

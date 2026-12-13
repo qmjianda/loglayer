@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
+import { STORAGE_KEYS, readJson, writeJson } from '../utils/storage';
 
 export interface AppSettings {
   theme: 'dark' | 'light' | 'system';
@@ -32,7 +33,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   debugMode: false,
 };
 
-const STORAGE_KEY = 'loglayer_settings';
+function normalizeSettings(raw: unknown): Partial<AppSettings> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Partial<AppSettings>) : {};
+}
 
 function getSystemTheme(): 'dark' | 'light' {
   if (typeof window !== 'undefined' && window.matchMedia) {
@@ -61,15 +64,8 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
   const [resolvedTheme, setResolvedTheme] = useState<'dark' | 'light'>('dark');
 
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        setSettings({ ...DEFAULT_SETTINGS, ...parsed });
-      }
-    } catch (e) {
-      console.error('Failed to load settings:', e);
-    }
+    const saved = readJson(STORAGE_KEYS.settings, normalizeSettings, {});
+    setSettings({ ...DEFAULT_SETTINGS, ...saved });
     setIsLoaded(true);
   }, []);
 
@@ -98,11 +94,7 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
   const saveSettings = useCallback((newSettings: Partial<AppSettings>) => {
     setSettings((prev) => {
       const updated = { ...prev, ...newSettings };
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-      } catch (e) {
-        console.error('Failed to save settings:', e);
-      }
+      writeJson(STORAGE_KEYS.settings, updated);
       return updated;
     });
   }, []);

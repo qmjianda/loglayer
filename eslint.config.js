@@ -25,4 +25,26 @@ export default tseslint.config(
       '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_' }],
     },
   },
+  {
+    // 持久化边界：禁止绕过 utils/storage.ts 直接访问 localStorage。
+    // 背景：search history 曾被两个模块用同一 key 写不同格式，导致渲染期崩溃。
+    files: ['frontend/src/**/*.{ts,tsx}'],
+    ignores: ['frontend/src/utils/storage.ts', 'frontend/src/**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        {
+          name: 'localStorage',
+          message: '请通过 frontend/src/utils/storage.ts 的 STORAGE_KEYS/readJson/writeJson 访问持久化数据。',
+        },
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "MemberExpression[object.name='window'][property.name='localStorage']",
+          message: '请通过 frontend/src/utils/storage.ts 访问持久化数据，禁止 window.localStorage。',
+        },
+      ],
+    },
+  },
 );

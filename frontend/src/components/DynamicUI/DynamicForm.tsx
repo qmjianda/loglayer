@@ -12,12 +12,12 @@ interface DynamicFormProps {
 
 export const DynamicForm: React.FC<DynamicFormProps> = ({
   registryEntry,
-  config,
+  config = {},
   onUpdate,
   fileId: _fileId,
   autoFocusQuery = false,
 }) => {
-  const fields = registryEntry.ui_schema;
+  const fields = Array.isArray(registryEntry.ui_schema) ? registryEntry.ui_schema : [];
 
   if (registryEntry.type === 'TIME_RANGE') {
     return (

@@ -228,7 +228,7 @@ export function useUIState({
         // 两段式：作用于激活面板的 find widget
         const activePanelId = useSearchStore.getState().activePanelId;
         const activeTab = activePanelId ? useSearchStore.getState().tabs[activePanelId] : undefined;
-        if (activeTab?.isFindVisible) {
+        if (activePanelId && activeTab?.isFindVisible) {
           // 第一段：收起查找条，保留搜索词与高亮
           useSearchStore.getState().setFindVisible(activePanelId, false);
         } else if (searchQuery && onClearSearch) {

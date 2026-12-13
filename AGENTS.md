@@ -50,6 +50,7 @@ npm run e2e:env                  # 仅环境自检（依赖/内存/端口）
 
 - **e2e 默认被排除**：`tests/conftest.py` 用 `collect_ignore` 忽略，需显式指定目录。
 - **服务生命周期**：conftest 默认**强制杀掉**占用 12345/3000 的既有进程再启动（保证测最新代码）；设 `LOGLAYER_E2E_REUSE=1` 或 `--reuse` 才复用已在跑的实例（快，但需自行保证服务代码为最新）。**不会**自动复用已在跑的实例。
+- **WSL 下不要复用 Windows backend 跑 e2e**：测试用例的临时日志位于 WSL `/tmp`，Windows 进程无法访问，会表现为大量“打开文件/找元素”超时（非代码回归）。e2e 必须使用与 pytest/Playwright 同一环境的 backend。
 - e2e 前置：`pip install -e ".[dev]" && python -m playwright install chromium`；大日志 `tests/logs/large_test.log`（1.3GB，gitignored）不存在时 heavy 测试被 skip，用 `python tests/benchmarks/gen_big_file.py` 生成。
 - **大文件测试（heavy）内存要求高**：backend 索引 1.3GB 峰值 2.4GB+ 内存，WSL2 内存 <8GB 时可能被 OOM 杀死（表现为页面 crash / 连接被拒）。建议 `~/.wslconfig` 配 `memory=12GB`；`npm run e2e:env` 会检测并提示。
 - 测试直接 `from loglayer.bridge import ...`，通过 `sys.path` 注入 `backend/`（tests/conftest.py、部分单测自行 insert）。
@@ -171,10 +172,21 @@ spec 的 AC 验收条件(WHEN-THEN Scenarios) → 编写验收测试 → 运行(
 - **验收测试归属**：纯后端/算法逻辑放 `tests/unit/`（如 `test_<capability>.py`）；跨前后端/UI 交互放 `tests/e2e/`（需起前后端，见上"测试"）；Bug 修复的最小复现放 `tests/repro/`。多 Agent 实现时（Oh-My-OpenCode）每个子 Agent 以各自的验收测试为完成标准。
 - 未过验收测试的实现不算完成；`/opsx-verify` 前先确认全部验收测试为绿。
 
+## 持久化边界规范（防止脏数据导致整页崩溃）
+
+搜索历史曾因两个模块用同一 localStorage key 写入不同格式（`string[]` 与对象数组），读取方未校验形状而在渲染期崩溃，最终整页黑屏。所有持久化读写必须遵守：
+
+- **单一所有者**：每个 storage key 只允许一个领域模块写入。key 统一登记在 `frontend/src/utils/storage.ts` 的 `STORAGE_KEYS`，新增 key 必须同时写清所有者模块。
+- **禁止直接访问 localStorage**：业务代码只能经 `utils/storage.ts` 的 `readJson` / `writeJson` / `removeKey` / `readString` / `writeString`；ESLint 已限制直接使用 `localStorage`（测试与 storage 模块本身除外）。
+- **读取结果视为 unknown**：`JSON.parse` 后必须经过显式 normalize/type guard 才能进入 React state；兼容旧格式时在读取边界迁移并写回，不要在组件渲染处散落 `?.` 兜底。
+- **坏数据只丢弃自身**：数组/对象中的非法条目应逐条过滤，不能因一条坏数据让整个会话或整页失效；存储不可用（隐私模式/配额）必须回退默认值，不得在 effect 中抛出。
+- **必须有脏数据测试**：每个持久化读取点至少覆盖非法 JSON、非数组/非对象、缺字段、旧版格式四类输入；不要只测正常数据。
+- **e2e 不能只跑干净 profile**：浏览器 e2e 默认空 localStorage，无法发现跨会话格式问题；涉及持久化的改动应手工或脚本预置旧版/损坏数据后刷新验证。
+
 ## 代码规范
 
 - **Python**：4 空格缩进、snake_case、函数签名带类型标注；REST 用 Pydantic `BaseModel`；异常打 `print(f"[Module] Error: {e}")`。
-- **TypeScript**：2 空格、单引号、camelCase；函数式组件 + hooks；避免 `any`（用 `unknown`）；全局状态用 React Context。
+- **TypeScript**：2 空格、单引号、camelCase；函数式组件 + hooks；避免 `any`（用 `unknown`）；全局状态用 React Context。`tsconfig.json` 已开启 `strict`，不得用非空断言/`any` 绕过 null 检查来掩盖真实边界问题。
 - **性能红线**：所有日志渲染必须虚拟化（O(1)）；修改 mmap 索引/渲染路径时注意 CPU/内存影响。
 - **UI/UX**：不用 emoji 图标（用 SVG/Lucide）；可点击元素加 `cursor-pointer`；明暗主题均需有对比度。
 

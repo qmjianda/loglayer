@@ -82,8 +82,8 @@ export interface UseFileManagementReturn {
   handleOpenFileByPath: (path: string, name: string) => void;
 
   // Refs for file inputs
-  fileInputRef: React.RefObject<HTMLInputElement>;
-  folderInputRef: React.RefObject<HTMLInputElement>;
+  fileInputRef: React.RefObject<HTMLInputElement | null>;
+  folderInputRef: React.RefObject<HTMLInputElement | null>;
 
   // File upload handlers
   handleFileUpload: (event: React.ChangeEvent<HTMLInputElement>) => void;

@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react';
+import { STORAGE_KEYS, readJson, writeJson, removeKey } from '../utils/storage';
 
 export interface RecentFile {
   path: string;
@@ -6,36 +7,29 @@ export interface RecentFile {
   lastOpened: number;
 }
 
-const STORAGE_KEY = 'loglayer_recent_files';
 const MAX_RECENT_FILES = 12;
 
-function loadRecentFiles(): RecentFile[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is RecentFile =>
-          item && typeof item.path === 'string' && typeof item.name === 'string',
-      )
-      .slice(0, MAX_RECENT_FILES);
-  } catch {
-    return [];
-  }
+function normalizeRecentFiles(raw: unknown): RecentFile[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is RecentFile =>
+        !!item &&
+        typeof item === 'object' &&
+        typeof (item as RecentFile).path === 'string' &&
+        typeof (item as RecentFile).name === 'string',
+    )
+    .slice(0, MAX_RECENT_FILES);
 }
 
 function persist(files: RecentFile[]) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(files));
-  } catch (error) {
-    console.error('[RecentFiles] Failed to persist:', error);
-  }
+  writeJson(STORAGE_KEYS.recentFiles, files);
 }
 
 export function useRecentFiles() {
-  const [recentFiles, setRecentFiles] = useState<RecentFile[]>(loadRecentFiles);
+  const [recentFiles, setRecentFiles] = useState<RecentFile[]>(() =>
+    readJson(STORAGE_KEYS.recentFiles, normalizeRecentFiles, []),
+  );
 
   const addRecentFile = useCallback((path: string, name: string) => {
     if (!path) return;
@@ -59,11 +53,7 @@ export function useRecentFiles() {
 
   const clearRecentFiles = useCallback(() => {
     setRecentFiles([]);
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      /* ignore */
-    }
+    removeKey(STORAGE_KEYS.recentFiles);
   }, []);
 
   return { recentFiles, addRecentFile, removeRecentFile, clearRecentFiles };

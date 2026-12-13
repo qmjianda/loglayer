@@ -60,7 +60,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
               wholeWord: (field as any).wholeWord,
             }
           }
-          onConfigChange={onSearchConfigChange}
+          onConfigChange={onSearchConfigChange ?? (() => {})}
           placeholder={field.display_name}
         />
       );

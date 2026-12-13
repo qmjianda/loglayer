@@ -129,6 +129,16 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     expect(screen.queryByText('/logs/app.log')).toBeNull();
   });
 
+  it('恢复的图层缺少 config 时配置表单回退为空对象，不崩溃', async () => {
+    const layerWithoutConfig = makeLayer({
+      config: undefined as unknown as LogLayer['config'],
+    });
+    renderPanel({ layers: [layerWithoutConfig], selectedLayerId: 'l1' });
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy();
+    });
+  });
+
   it('未选中图层时属性区不显示配置表单', async () => {
     renderPanel({ layers: [makeLayer()], selectedLayerId: null });
     await waitFor(() => {

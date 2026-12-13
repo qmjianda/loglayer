@@ -16,9 +16,41 @@ import {
   WorkspaceConfigFile,
 } from '../bridge_client';
 import { FileData } from './useFileManagement';
+import type { LogLayer } from '../types';
 
 const SAVE_DEBOUNCE_MS = 1000;
 const CONFIG_VERSION = 2; // Bumped version for new schema
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 恢复图层边界校验：丢弃非法条目，补齐 config/enabled/isCollapsed。 */
+function normalizeRestoredLayers(raw: unknown): LogLayer[] {
+  if (!Array.isArray(raw)) return [];
+  const layers: LogLayer[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const { id, name, type } = entry;
+    if (typeof id !== 'string' || !id) continue;
+    if (typeof name !== 'string' || !name.trim()) continue;
+    if (typeof type !== 'string' || !type) continue;
+    layers.push({
+      ...(entry as unknown as LogLayer),
+      id,
+      name: name.trim(),
+      type: type as LogLayer['type'],
+      enabled: entry.enabled !== false,
+      isCollapsed: true, // 恢复时默认折叠
+      config: isRecord(entry.config) ? entry.config : {},
+    });
+  }
+  return layers;
+}
+
+function isConfigFile(value: unknown): value is WorkspaceConfigFile {
+  return isRecord(value) && typeof value.path === 'string' && value.path.length > 0;
+}
 
 export interface UseWorkspaceConfigProps {
   workspaceRoot: { path: string; name: string } | null;
@@ -140,8 +172,9 @@ export function useWorkspaceConfig({
       if (!config) return false;
 
       // Handle new schema (files list)
-      if (config.files && config.files.length > 0) {
-        console.log(`[WorkspaceConfig] Restoring session: ${config.files.length} files`);
+      const configFiles = Array.isArray(config.files) ? config.files : [];
+      if (configFiles.length > 0) {
+        console.log(`[WorkspaceConfig] Restoring session: ${configFiles.length} files`);
 
         // 相对路径基于 workspace 根目录解析为绝对路径
         const workspaceRoot = configPath.replace(/[/\\]\.loglayer$/, '');
@@ -154,26 +187,32 @@ export function useWorkspaceConfig({
 
         // 按解析后的绝对路径去重（旧配置可能同时存相对+绝对路径）
         const seen = new Set<string>();
-        const deduped = (config.files as WorkspaceConfigFile[]).filter((cf) => {
-          const abs = resolvePath(cf.path || '');
+        const deduped = configFiles.filter((cf): cf is WorkspaceConfigFile => {
+          if (!isConfigFile(cf)) return false;
+          const abs = resolvePath(cf.path);
           if (!abs || seen.has(abs)) return false;
           seen.add(abs);
           return true;
         });
 
-        const newFiles: FileData[] = deduped.map((cf, i) => ({
-          id: `bridged-restored-${Date.now()}-${i}`,
-          name: cf.name,
-          size: cf.size,
-          lineCount: 0, // Will update when loaded
-          rawCount: 0,
-          // Force collapse all layers when loading from config
-          layers: (cf.layers || []).map((l) => ({ ...l, isCollapsed: true })),
-          isBridged: true,
-          path: resolvePath(cf.path || ''),
-          wasOpen: cf.wasOpen !== false, // 默认 true（旧配置无该字段视为打开）
-          history: { past: [], future: [] },
-        }));
+        const newFiles: FileData[] = deduped.map((cf, i) => {
+          const absPath = resolvePath(cf.path);
+          return {
+            id: `bridged-restored-${Date.now()}-${i}`,
+            name:
+              typeof cf.name === 'string' && cf.name
+                ? cf.name
+                : (absPath.split(/[/\\]/).pop() ?? absPath),
+            size: typeof cf.size === 'number' && Number.isFinite(cf.size) ? cf.size : 0,
+            lineCount: 0, // Will update when loaded
+            rawCount: 0,
+            layers: normalizeRestoredLayers(cf.layers),
+            isBridged: true,
+            path: absPath,
+            wasOpen: cf.wasOpen !== false, // 默认 true（旧配置无该字段视为打开）
+            history: { past: [], future: [] },
+          };
+        });
 
         setFiles(newFiles);
         setRestoreState('ready');
@@ -193,7 +232,10 @@ export function useWorkspaceConfig({
         });
 
         // Restore active file（仅限仍打开的文件）
-        const activeAbs = config.activeFilePath ? resolvePath(config.activeFilePath) : null;
+        const activeAbs =
+          typeof config.activeFilePath === 'string' && config.activeFilePath
+            ? resolvePath(config.activeFilePath)
+            : null;
         if (activeAbs) {
           const found = newFiles.find((f) => f.path === activeAbs && f.wasOpen);
           if (found) {
@@ -207,11 +249,14 @@ export function useWorkspaceConfig({
           if (firstOpen) setActiveFileId(firstOpen.id);
         }
 
-        lastSavedHashRef.current = getSessionHash(newFiles, config.activeFilePath);
+        lastSavedHashRef.current = getSessionHash(
+          newFiles,
+          typeof config.activeFilePath === 'string' ? config.activeFilePath : null,
+        );
         return true;
       }
       // Handle legacy/fallback (global layers) - user for upgrading from v1
-      else if (config.layers && config.layers.length > 0) {
+      else if (Array.isArray(config.layers) && config.layers.length > 0) {
         // We don't restore files here, just layers for currently open ones?
         // Actually this case assumes files are already open, which contradicts the
         // requirement to "restore opened files".
