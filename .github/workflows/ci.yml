@@ -7,14 +7,18 @@ on:
 
 jobs:
   backend:
-    name: Backend (pytest)
+    name: Backend (pytest, py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: ${{ matrix.python-version }}
           cache: 'pip'
 
       - name: Install package + dev deps
@@ -37,14 +41,18 @@ jobs:
           ls -la /tmp/ci_sample.log
 
   frontend:
-    name: Frontend (tsc + vitest + build)
+    name: Frontend (tsc + vitest + build, node${{ matrix.node-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['20', '22']
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node-version }}
           cache: 'npm'
 
       - name: Install dependencies
