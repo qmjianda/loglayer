@@ -26,6 +26,40 @@ const WS_URL = BACKEND_URL.replace('http', 'ws') + '/ws';
 
 console.log(`[Bridge] Connecting to backend: ${BACKEND_URL}`);
 
+export class BridgeHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly endpoint: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'BridgeHttpError';
+  }
+}
+
+export async function requestJson<T = unknown>(endpoint: string, init: RequestInit): Promise<T> {
+  const res = await fetch(`${BACKEND_URL}/api/${endpoint}`, init);
+  if (!res.ok) {
+    throw new BridgeHttpError(
+      res.status,
+      endpoint,
+      `Bridge request failed: ${endpoint} (HTTP ${res.status})`,
+    );
+  }
+  try {
+    return (await res.json()) as T;
+  } catch (error) {
+    // 请求被 AbortController 取消时，保留 AbortError 语义，避免被调用方误报为传输失败。
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw error;
+    }
+    if (init.signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+    throw new BridgeHttpError(res.status, endpoint, `Bridge response is not JSON: ${endpoint}`);
+  }
+}
+
 /**
  * 客户端信号模拟器 (Client-side Signal Emulator)
  */
@@ -137,28 +171,25 @@ class WebBridge implements FileBridgeAPI {
   }
 
   private async post(endpoint: string, body: any = {}, signal?: AbortSignal): Promise<any> {
-    const res = await fetch(`${BACKEND_URL}/api/${endpoint}`, {
+    return requestJson(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal,
     });
-    return res.json();
   }
 
   private async get(endpoint: string, params: Record<string, any> = {}): Promise<any> {
     const query = new URLSearchParams(params).toString();
-    const res = await fetch(`${BACKEND_URL}/api/${endpoint}?${query}`);
-    return res.json();
+    return requestJson(`${endpoint}?${query}`, { method: 'GET' });
   }
 
   private async put(endpoint: string, body: any = {}): Promise<any> {
-    const res = await fetch(`${BACKEND_URL}/api/${endpoint}`, {
+    return requestJson(endpoint, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    return res.json();
   }
 
   // API Methods

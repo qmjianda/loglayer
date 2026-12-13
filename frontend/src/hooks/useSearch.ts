@@ -6,7 +6,7 @@
  */
 
 import React, { useCallback, useMemo, useEffect, useRef } from 'react';
-import { syncAll } from '../bridge_client';
+import { syncAll, getSearchMatchIndex, getNearestSearchRank } from '../bridge_client';
 import { LogLayer } from '../types';
 import type { SearchConfig, SearchMode } from '../types';
 import { useSearchStore } from '../store/searchStore';
@@ -180,8 +180,6 @@ export function useSearch({
       // searchMatchCount might be 0 in current render but we still want to try backend jump if fromIndex is provided.
       if (!searchQuery || !activeFileId || !activePanelId) return -1;
 
-      const { getSearchMatchIndex, getNearestSearchRank } = await import('../bridge_client');
-
       let nextRank = -1;
 
       // Logic: If fromIndex is provided (e.g., current highlighted/cursor line),
@@ -235,7 +233,6 @@ export function useSearch({
   const jumpToRank = useCallback(
     async (rank: number): Promise<number> => {
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
-      const { getSearchMatchIndex } = await import('../bridge_client');
       const index = await getSearchMatchIndex(activeFileId, rank);
       if (index === -1) return -1;
       setCurrentMatch(activePanelId, rank, index);
