@@ -14,6 +14,7 @@ import { LogRow } from './logViewer/LogRow';
 import { HighlightColorMenu } from './logViewer/HighlightColorMenu';
 import { computeRevealScrollTop } from '../utils/revealScroll';
 import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRange';
+import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
 import { wheelDeltaToLogicalPx } from '../utils/wheelDelta';
 import { computeViewportTranslateY } from '../utils/viewportTranslate';
 import { useVirtualScroll } from '../hooks/useVirtualScroll';
@@ -579,8 +580,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           dataVersionRef.current !== requestVersion
         )
           return;
-        const hasNull = lines.some((l) => l == null);
-        const ok = lines.length === expected && !hasNull;
+        const ok = isCompleteLineWindow(lines, expected);
         if (ok) {
           lastFetchRef.current = { start, end };
         } else {
@@ -595,27 +595,23 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             `[Fetch] range=[${start},${end}) rows=${lines.length} expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} ok=${ok}`,
           );
         }
-        setBridgedLines((prev) => {
-          const next = new Map(prev);
-          let added = 0;
-          lines.forEach((line: unknown, idx: number) => {
-            if (line == null) return;
-            next.set(start + idx, line as LogLine | string);
-            added++;
-          });
-          if (_isDebug && added !== lines.length) {
+        if (_isDebug) {
+          const added = lines.filter((line) => line != null).length;
+          if (added !== lines.length) {
             // eslint-disable-next-line no-console
             console.log(`[Fetch] nullSkipped=${lines.length - added} range=[${start},${end})`);
           }
-          if (next.size > LOG_VIEWER.MAX_CACHED_LINES) {
-            const center = Math.floor((start + end) / 2);
-            for (const key of next.keys()) {
-              if (Math.abs(Number(key) - center) > LOG_VIEWER.CACHE_CLEAR_DISTANCE)
-                next.delete(key);
-            }
-          }
-          return next;
-        });
+        }
+        setBridgedLines((prev) =>
+          applyLineWindow(
+            prev,
+            lines,
+            start,
+            Math.floor((start + end) / 2),
+            LOG_VIEWER.MAX_CACHED_LINES,
+            LOG_VIEWER.CACHE_CLEAR_DISTANCE,
+          ),
+        );
       } catch (e) {
         if (dataVersionRef.current !== requestVersion) return;
         if (_isDebug) {
@@ -695,21 +691,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             `[Fetch] range=[${gapStart},${gapEnd}) rows=${lines.length} expected=${gapEnd - gapStart} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=reconcile ok=${lines.length === gapEnd - gapStart && !lines.some((l) => l == null)}`,
           );
         }
-        setBridgedLines((prev) => {
-          const next = new Map(prev);
-          lines.forEach((line: unknown, idx: number) => {
-            if (line == null) return;
-            next.set(gapStart + idx, line as LogLine | string);
-          });
-          if (next.size > LOG_VIEWER.MAX_CACHED_LINES) {
-            const center = Math.floor((gapStart + gapEnd) / 2);
-            for (const key of next.keys()) {
-              if (Math.abs(Number(key) - center) > LOG_VIEWER.CACHE_CLEAR_DISTANCE)
-                next.delete(key);
-            }
-          }
-          return next;
-        });
+        setBridgedLines((prev) =>
+          applyLineWindow(
+            prev,
+            lines,
+            gapStart,
+            Math.floor((gapStart + gapEnd) / 2),
+            LOG_VIEWER.MAX_CACHED_LINES,
+            LOG_VIEWER.CACHE_CLEAR_DISTANCE,
+          ),
+        );
       } catch (e) {
         if (dataVersionRef.current !== requestVersion) return;
         // 允许下次对账重试
