@@ -1,0 +1,97 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { useSearchHistory } from './useSearchHistory';
+
+const STORAGE_KEY = 'loglayer_search_history';
+
+beforeEach(() => {
+  localStorage.clear();
+});
+
+function readStored(): unknown {
+  return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
+}
+
+describe('useSearchHistory 持久化兼容', () => {
+  it('旧版字符串数组迁移为带默认配置的对象', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(['ERROR', 'WARN']));
+
+    const { result } = renderHook(() => useSearchHistory());
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(2));
+    expect(result.current.searchHistory[0]).toMatchObject({
+      query: 'ERROR',
+      config: { regex: false, caseSensitive: false, wholeWord: false },
+    });
+    expect(result.current.searchHistory[1]).toMatchObject({
+      query: 'WARN',
+      config: { regex: false, caseSensitive: false, wholeWord: false },
+    });
+
+    // 迁移结果写回，后续加载不再出现字符串条目
+    const stored = readStored() as Array<{ query: string; config: unknown }>;
+    expect(Array.isArray(stored)).toBe(true);
+    expect(stored[0].query).toBe('ERROR');
+    expect(stored[0].config).toEqual({
+      regex: false,
+      caseSensitive: false,
+      wholeWord: false,
+    });
+  });
+
+  it('缺失 config 的条目补齐默认配置', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify([{ query: 'timeout', timestamp: 1 }]));
+
+    const { result } = renderHook(() => useSearchHistory());
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
+    expect(result.current.searchHistory[0]).toMatchObject({
+      query: 'timeout',
+      config: { regex: false, caseSensitive: false, wholeWord: false },
+    });
+  });
+
+  it('非数组或畸形 JSON 回退为空历史且不抛错', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ query: 'ERROR' }));
+
+    const { result } = renderHook(() => useSearchHistory());
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(0));
+
+    localStorage.setItem(STORAGE_KEY, '{not-json');
+    const second = renderHook(() => useSearchHistory());
+    await waitFor(() => expect(second.result.current.searchHistory).toHaveLength(0));
+  });
+
+  it('合法对象历史保持 query 与配置', async () => {
+    const stored = [
+      {
+        query: 'ERROR.*',
+        timestamp: 1700000000000,
+        config: { regex: true, caseSensitive: true, wholeWord: true },
+      },
+    ];
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+
+    const { result } = renderHook(() => useSearchHistory());
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
+    expect(result.current.searchHistory[0]).toEqual(stored[0]);
+  });
+
+  it('历史条数设置非法时回退默认上限，新增历史不被截断为空', async () => {
+    localStorage.setItem('loglayer_settings', JSON.stringify({ searchHistoryLimit: 'abc' }));
+
+    const { result } = renderHook(() => useSearchHistory());
+
+    act(() => {
+      result.current.addToHistory('ERROR', {
+        regex: false,
+        caseSensitive: false,
+        wholeWord: false,
+      });
+    });
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
+    expect(result.current.searchHistory[0].query).toBe('ERROR');
+  });
+});

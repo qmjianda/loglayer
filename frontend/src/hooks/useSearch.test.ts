@@ -39,6 +39,7 @@ const baseProps = () => ({
 describe('useSearch 数据层配置防抖（配置生效策略）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    localStorage.clear();
     mockSyncAll.mockClear();
     useSearchStore.getState().ensureTab('p1');
   });
@@ -150,5 +151,23 @@ describe('useSearch 数据层配置防抖（配置生效策略）', () => {
     expect(mockGetSearchMatchIndex).toHaveBeenCalledWith('f1', 0);
     expect(index).toBe(7);
     expect(result.current.currentMatchRank).toBe(0);
+  });
+  it('搜索提交不改写搜索历史存储（历史格式由 useSearchHistory 独占）', () => {
+    const stored = [
+      {
+        query: 'KEEP',
+        timestamp: 1700000000000,
+        config: { regex: true, caseSensitive: false, wholeWord: false },
+      },
+    ];
+    localStorage.setItem('loglayer_search_history', JSON.stringify(stored));
+
+    const { result } = renderHook((p) => useSearch(p), { initialProps: baseProps() });
+    act(() => {
+      result.current.setSearchQuery('ERROR');
+    });
+
+    const saved = JSON.parse(localStorage.getItem('loglayer_search_history') ?? 'null');
+    expect(saved).toEqual(stored);
   });
 });

@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { SearchPanel } from './SearchPanel';
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 afterEach(cleanup);
 
@@ -102,6 +106,17 @@ describe('SearchPanel 查询语义', () => {
     expect(first).not.toHaveBeenCalled();
     expect(second).not.toHaveBeenCalled();
   });
+  it('旧版字符串搜索历史聚焦时正常展示，不崩溃', () => {
+    // 旧版 useSearch 会把搜索历史写成字符串数组
+    localStorage.setItem('loglayer_search_history', JSON.stringify(['ERROR', 'WARN']));
+    render(<SearchPanel onSearch={vi.fn()} config={config} setConfig={noopSetConfig} />);
+
+    fireEvent.focus(screen.getByPlaceholderText('搜索日志...'));
+
+    expect(screen.getByText('ERROR')).toBeTruthy();
+    expect(screen.getByText('WARN')).toBeTruthy();
+  });
+
   it('有匹配时隐藏搜索技巧，清空后恢复', () => {
     const { rerender } = render(
       <SearchPanel

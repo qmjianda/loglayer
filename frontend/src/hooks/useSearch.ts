@@ -5,7 +5,7 @@
  * Includes local state management and F3 keyboard shortcuts.
  */
 
-import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import React, { useCallback, useMemo, useEffect, useRef } from 'react';
 import { syncAll } from '../bridge_client';
 import { LogLayer } from '../types';
 import type { SearchConfig, SearchMode } from '../types';
@@ -47,52 +47,11 @@ export interface UseSearchReturn {
   searchMatchCount: number;
   currentMatchNumber: number;
 
-  // Search history
-  searchHistory: string[];
-  clearSearchHistory: () => void;
-  removeFromSearchHistory: (query: string) => void;
-
   // Operations
   findNextSearchMatch: (direction: 'next' | 'prev', fromIndex?: number | null) => Promise<number>;
   /** 跳到指定 rank 的匹配（返回物理行号，-1 失败） */
   jumpToRank: (rank: number) => Promise<number>;
   clearSearch: () => void;
-}
-
-// Search history management
-const SEARCH_HISTORY_KEY = 'loglayer_search_history';
-const MAX_SEARCH_HISTORY = 20;
-
-function loadSearchHistory(): string[] {
-  try {
-    const stored = localStorage.getItem(SEARCH_HISTORY_KEY);
-    if (stored) {
-      const history = JSON.parse(stored);
-      return Array.isArray(history) ? history.slice(0, MAX_SEARCH_HISTORY) : [];
-    }
-  } catch (e) {
-    console.error('[useSearch] Failed to load search history:', e);
-  }
-  return [];
-}
-
-function saveSearchHistory(history: string[]) {
-  try {
-    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(history.slice(0, MAX_SEARCH_HISTORY)));
-  } catch (e) {
-    console.error('[useSearch] Failed to save search history:', e);
-  }
-}
-
-function addToSearchHistory(query: string) {
-  if (!query.trim()) return;
-
-  const history = loadSearchHistory();
-  // Remove if already exists (to move to top)
-  const filtered = history.filter((q) => q !== query);
-  // Add to front
-  filtered.unshift(query);
-  saveSearchHistory(filtered);
 }
 
 export function useSearch({
@@ -135,9 +94,6 @@ export function useSearch({
   const currentMatchIndex = tab?.currentMatchIndex ?? -1;
   const isSearching = tab?.isSearching ?? false;
 
-  // Search history (localStorage，全局共享)
-  const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory());
-
   // Sync with backend when layers or search changes
   // 统一单层防抖（D5）：searchQuery 经 250ms 防抖后驱动同步，所有搜索入口延迟一致。
   // 仅当该面板自身 query 相对其上次值变化（新搜索）才重置 rank；
@@ -162,8 +118,10 @@ export function useSearch({
       : null;
 
     if (debouncedQuery && isNewSearch) {
-      setIsSearchingStore(activePanelId, true);
-      setCurrentMatch(activePanelId, -1, -1);
+      if (activePanelId) {
+        setIsSearchingStore(activePanelId, true);
+        setCurrentMatch(activePanelId, -1, -1);
+      }
 
       // Clear current matches to indicate loading
       setProcessedCache((prev) => ({
@@ -187,7 +145,7 @@ export function useSearch({
       syncAll(activeFileId, layers, searchConf, controller.signal);
       timingLog('sync_all.request', activeFileId, searchConf ? 'search' : 'no-search');
 
-      if (!debouncedQuery) {
+      if (!debouncedQuery && activePanelId) {
         setIsSearchingStore(activePanelId, false);
         setCurrentMatch(activePanelId, -1, -1);
       }
@@ -218,9 +176,9 @@ export function useSearch({
   // Find next/prev match
   const findNextSearchMatch = useCallback(
     async (direction: 'next' | 'prev', fromIndex?: number | null): Promise<number> => {
-      // [MODIFIED] Robust check - searchQuery and activeFileId are mandatory.
+      // [MODIFIED] Robust check - searchQuery, activeFileId, activePanelId are mandatory.
       // searchMatchCount might be 0 in current render but we still want to try backend jump if fromIndex is provided.
-      if (!searchQuery || !activeFileId) return -1;
+      if (!searchQuery || !activeFileId || !activePanelId) return -1;
 
       const { getSearchMatchIndex, getNearestSearchRank } = await import('../bridge_client');
 
@@ -264,24 +222,19 @@ export function useSearch({
     [searchQuery, searchMatchCount, currentMatchRank, activeFileId, activePanelId, setCurrentMatch],
   );
 
-  // Wrapper for setSearchQuery that saves to history when query changes
-  const setSearchQueryWrapped = useCallback(
+  // 提交搜索词：per-tab 状态由 searchStore 管理，搜索历史由 useSearchHistory 独占
+  const setSearchQuery = useCallback(
     (query: string) => {
       if (!activePanelId) return;
       setQuery(activePanelId, query);
-      // Save to history when starting a new search (non-empty query after being empty)
-      if (query.trim() && query !== searchQuery) {
-        addToSearchHistory(query);
-        setSearchHistory(loadSearchHistory());
-      }
     },
-    [activePanelId, setQuery, searchQuery],
+    [activePanelId, setQuery],
   );
 
   // Jump to specific rank (returns physical line index, -1 on failure)
   const jumpToRank = useCallback(
     async (rank: number): Promise<number> => {
-      if (!searchQuery || !activeFileId || rank < 0) return -1;
+      if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
       const { getSearchMatchIndex } = await import('../bridge_client');
       const index = await getSearchMatchIndex(activeFileId, rank);
       if (index === -1) return -1;
@@ -293,21 +246,9 @@ export function useSearch({
 
   // Clear search
   const clearSearch = useCallback(() => {
+    if (!activePanelId) return;
     clearSearchStore(activePanelId);
   }, [activePanelId, clearSearchStore]);
-
-  // Clear search history
-  const clearSearchHistory = useCallback(() => {
-    saveSearchHistory([]);
-    setSearchHistory([]);
-  }, []);
-
-  // Remove item from search history
-  const removeFromSearchHistory = useCallback((queryToRemove: string) => {
-    const history = loadSearchHistory().filter((q) => q !== queryToRemove);
-    saveSearchHistory(history);
-    setSearchHistory(history);
-  }, []);
 
   // F3/Shift+F3 keyboard shortcuts for search result navigation
   useEffect(() => {
@@ -325,22 +266,26 @@ export function useSearch({
 
   return {
     searchQuery,
-    setSearchQuery: setSearchQueryWrapped,
+    setSearchQuery,
     searchConfig,
     setSearchConfig: (patch: React.SetStateAction<SearchConfig>) => {
+      if (!activePanelId) return;
       const next = typeof patch === 'function' ? patch(searchConfig) : patch;
       setConfig(activePanelId, next);
     },
     currentMatchRank,
-    setCurrentMatchRank: (rank: number) => setCurrentMatch(activePanelId, rank, currentMatchIndex),
+    setCurrentMatchRank: (rank: number) => {
+      if (!activePanelId) return;
+      setCurrentMatch(activePanelId, rank, currentMatchIndex);
+    },
     currentMatchIndex,
     isSearching,
-    setIsSearching: (searching: boolean) => setIsSearchingStore(activePanelId, searching),
+    setIsSearching: (searching: boolean) => {
+      if (!activePanelId) return;
+      setIsSearchingStore(activePanelId, searching);
+    },
     searchMatchCount,
     currentMatchNumber,
-    searchHistory,
-    clearSearchHistory,
-    removeFromSearchHistory,
     findNextSearchMatch,
     jumpToRank,
     clearSearch,

@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
+import { STORAGE_KEYS, readJson, writeJson, removeKey } from '../utils/storage';
 
 export interface SearchHistoryItem {
   query: string;
@@ -10,20 +11,75 @@ export interface SearchHistoryItem {
   };
 }
 
-const STORAGE_KEY = 'loglayer_search_history';
-const STORAGE_KEY_SETTINGS = 'loglayer_settings';
+const DEFAULT_HISTORY_LIMIT = 50;
+const MAX_HISTORY_LIMIT = 200;
 
 function getHistoryLimit(): number {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY_SETTINGS);
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      return parsed.searchHistoryLimit || 50;
-    }
-  } catch {
-    /* JSON 解析失败则使用默认值 */
+  const parsed = readJson<Record<string, unknown> | null>(
+    STORAGE_KEYS.settings,
+    (raw) => (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null),
+    null,
+  );
+  const raw = parsed?.searchHistoryLimit;
+  const value =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw)
+        : Number.NaN;
+  if (Number.isFinite(value) && value > 0) {
+    return Math.min(MAX_HISTORY_LIMIT, Math.max(1, Math.floor(value)));
   }
-  return 50;
+  return DEFAULT_HISTORY_LIMIT;
+}
+
+function persistHistory(items: SearchHistoryItem[]): void {
+  writeJson(STORAGE_KEYS.searchHistory, items);
+}
+
+function normalizeConfig(raw: unknown): SearchHistoryItem['config'] {
+  const config = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    regex: config.regex === true,
+    caseSensitive: config.caseSensitive === true,
+    wholeWord: config.wholeWord === true,
+  };
+}
+
+/**
+ * 单条历史规范化：兼容旧版字符串条目，补齐缺失/非法的 config。
+ * 无法识别的条目返回 null，由调用方过滤。
+ */
+function normalizeHistoryItem(raw: unknown): SearchHistoryItem | null {
+  if (typeof raw === 'string') {
+    const query = raw.trim();
+    return query ? { query, timestamp: Date.now(), config: normalizeConfig(undefined) } : null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  const item = raw as Record<string, unknown>;
+  const query = typeof item.query === 'string' ? item.query.trim() : '';
+  if (!query) return null;
+
+  const timestamp =
+    typeof item.timestamp === 'number' && Number.isFinite(item.timestamp) && item.timestamp > 0
+      ? item.timestamp
+      : Date.now();
+  return { query, timestamp, config: normalizeConfig(item.config) };
+}
+
+/** localStorage 是外部输入：非数组/损坏条目一律丢弃，保证状态里只有合法对象。 */
+function normalizeSearchHistory(raw: unknown): SearchHistoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const items: SearchHistoryItem[] = [];
+  for (const entry of raw) {
+    const item = normalizeHistoryItem(entry);
+    if (!item || seen.has(item.query)) continue;
+    seen.add(item.query);
+    items.push(item);
+  }
+  return items;
 }
 
 export function useSearchHistory() {
@@ -31,14 +87,13 @@ export function useSearchHistory() {
   const limitRef = useRef(getHistoryLimit());
 
   useEffect(() => {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        setSearchHistory(parsed);
-      } catch {
-        /* JSON 解析失败则忽略 */
-      }
+    const items = readJson(STORAGE_KEYS.searchHistory, normalizeSearchHistory, []);
+    setSearchHistory(items);
+    // 迁移/修正后的结果写回，后续读取保持单一对象格式
+    if (items.length > 0) {
+      persistHistory(items);
+    } else {
+      removeKey(STORAGE_KEYS.searchHistory);
     }
   }, []);
 
@@ -54,10 +109,10 @@ export function useSearchHistory() {
       const newItem: SearchHistoryItem = {
         query,
         timestamp: Date.now(),
-        config,
+        config: normalizeConfig(config),
       };
       const limited = [newItem, ...filtered].slice(0, limitRef.current);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(limited));
+      persistHistory(limited);
       return limited;
     });
   }, []);
@@ -65,14 +120,14 @@ export function useSearchHistory() {
   const removeFromHistory = useCallback((index: number) => {
     setSearchHistory((prev) => {
       const filtered = prev.filter((_, i) => i !== index);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(filtered));
+      persistHistory(filtered);
       return filtered;
     });
   }, []);
 
   const clearHistory = useCallback(() => {
     setSearchHistory([]);
-    localStorage.removeItem(STORAGE_KEY);
+    removeKey(STORAGE_KEYS.searchHistory);
   }, []);
 
   return {
