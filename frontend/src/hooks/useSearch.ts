@@ -180,7 +180,7 @@ export function useSearch({
       // searchMatchCount might be 0 in current render but we still want to try backend jump if fromIndex is provided.
       if (!searchQuery || !activeFileId || !activePanelId) return -1;
 
-      let nextRank = -1;
+      let nextRank: number;
 
       // Logic: If fromIndex is provided (e.g., current highlighted/cursor line),
       // we find the nearest match from there. Otherwise we use currentMatchRank.

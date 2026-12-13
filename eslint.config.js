@@ -18,6 +18,13 @@ export default tseslint.config(
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      // react-hooks 7 引入 React Compiler 规则；存量代码未按编译器约束重写，
+      // 先降为 warning（lint --quiet 不计），后续按模块收敛。
+      'react-hooks/immutability': 'warn',
+      'react-hooks/purity': 'warn',
+      'react-hooks/refs': 'warn',
+      'react-hooks/set-state-in-effect': 'warn',
+      'react-hooks/static-components': 'warn',
       'react-refresh/only-export-components': 'warn',
       // 存量代码存在大量显式 any（64 处），error=0 门槛下先以 warning 提示，
       // 后续改动逐步收敛（见 engineering-foundation design.md D2）。

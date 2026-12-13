@@ -47,7 +47,7 @@ describe('空响应后对账补齐 (1.1)', () => {
   });
 
   it('lastFetchRef 语义：空响应不应标记为已拉取', () => {
-    let lastFetch = { start: -1, end: -1 };
+    let lastFetch: { start: number; end: number };
     const start = 0,
       end = 5;
     const expected = end - start;

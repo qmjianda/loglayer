@@ -4,7 +4,7 @@ import { availableParallelism } from 'node:os';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
-import { resolveMaxWorkers } from './frontend/src/test/workers';
+import { resolveMaxWorkers } from './frontend/src/test/workers.ts';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
@@ -14,7 +14,7 @@ export default defineConfig(() => ({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   // .env 位于仓库根目录（与原 loadEnv(mode, '.', '') 行为一致）
-  envDir: __dirname,
+  envDir: import.meta.dirname,
   server: {
     port: 3000,
     host: '0.0.0.0',
@@ -47,7 +47,7 @@ export default defineConfig(() => ({
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './frontend/src'),
+      '@': path.resolve(import.meta.dirname, './frontend/src'),
     },
   },
   test: {
