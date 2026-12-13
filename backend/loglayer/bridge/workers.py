@@ -165,94 +165,33 @@ class PipelineWorker(CustomThread):
             native_layers = [l for l in self.layers if l.stage == LayerStage.NATIVE]
             logic_layers = [l for l in self.layers if l.stage == LayerStage.LOGIC]
 
-            # 1. 独立搜索匹配计算（物理行号，与过滤管线解耦）
-            #    搜索缓存命中时直接复用，跳过 rg 扫描
-            t_search0 = time.perf_counter()
-            if self.precomputed_matches is not None:
-                search_matches = self.precomputed_matches
-            else:
-                search_matches = compute_search_matches(
-                    self.rg_path,
-                    self.file_path,
-                    self.search,
-                    is_cancelled=self.is_cancelled,
-                    bounded_input=self.bounded_input,
-                    line_base=self.line_base,
-                )
-            self.timing["search_ms"] = round((time.perf_counter() - t_search0) * 1000, 1)
+            search_matches = self._compute_search_matches()
 
-            # 1.5 过滤结果缓存命中：跳过过滤管线，直接输出缓存可见行集
             if self.skip_filter:
-                self.timing["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+                self.timing["total_ms"] = round(
+                    (time.perf_counter() - t_start) * 1000, 1
+                )
                 if self._is_running:
                     self.finished.emit(self.precomputed_visible, search_matches)
                 return
 
-            # 2. Quick Exit: If no filters at all, everything is visible
             if not native_layers and not logic_layers:
-                visible_indices = None
-                self.timing["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+                self.timing["total_ms"] = round(
+                    (time.perf_counter() - t_start) * 1000, 1
+                )
                 if self._is_running:
-                    self.finished.emit(visible_indices, search_matches)
+                    self.finished.emit(None, search_matches)
                 return
 
-            # 2.5 图层预过滤（时间索引等）：仅完整管线启用；增量 watch 回退。
-            prefiltered = {}
-            prefilter_enabled = (
-                self.line_reader is not None
-                and self.bounded_input is None
-                and self.line_base == 0
-                and os.environ.get("LOGLAYER_DISABLE_TIME_INDEX") != "1"
-            )
-            if prefilter_enabled:
-                t_prefilter0 = time.perf_counter()
-                content_mutated = False
-                for layer in logic_layers:
-                    if content_mutated:
-                        break
-                    # 转换层或自定义 process_line 会改变后续图层的输入文本，
-                    # 之后的时间预过滤不再等价于逐行管线，直接回退。
-                    if getattr(layer, "category", None) == LayerCategory.TRANSFORM:
-                        content_mutated = True
-                        continue
-                    if layer.__class__.process_line is not FilterLayer.process_line:
-                        content_mutated = True
-                        continue
-                    builder = getattr(layer, "build_prefilter", None)
-                    if builder is None:
-                        continue
-                    try:
-                        result = builder(
-                            self.line_reader,
-                            cancel=self.is_cancelled,
-                            progress=self.progress.emit,
-                            cache=self.time_index_cache,
-                        )
-                    except Exception as e:
-                        print(f"[Pipeline] Prefilter error: {e}")
-                        result = None
-                    if result is not None:
-                        prefiltered[id(layer)] = result
-                self.timing["prefilter_ms"] = round(
-                    (time.perf_counter() - t_prefilter0) * 1000, 1
-                )
-                if self.is_cancelled():
-                    return
+            prefiltered = self._build_prefilters(logic_layers)
+            if self.is_cancelled():
+                return
 
             remaining_logic = [
                 layer for layer in logic_layers if id(layer) not in prefiltered
             ]
-
-            # 全部过滤层都已由预过滤精确给出：跳过 rg match-all 与逐行回调。
             if not native_layers and not remaining_logic and prefiltered:
-                combined = None
-                for layer in logic_layers:
-                    indices = prefiltered[id(layer)].indices
-                    combined = (
-                        indices
-                        if combined is None
-                        else intersect_sorted_indices(combined, indices)
-                    )
+                combined = self._combine_prefiltered(logic_layers, prefiltered)
                 self.timing["total_ms"] = round(
                     (time.perf_counter() - t_start) * 1000, 1
                 )
@@ -260,104 +199,24 @@ class PipelineWorker(CustomThread):
                     self.finished.emit(combined, search_matches)
                 return
 
-            # 3. Build Visibility Pipeline (NOT including global search)
-            cmd_chain = []
-
-            def build_rg_cmd(args, is_first):
-                cmd = [self.rg_path]
-                cmd.extend(base_args(line_number=is_first))
-                cmd.extend(args)
-                target = (
-                    "-"
-                    if not is_first or self.bounded_input is not None
-                    else self.file_path
-                )
-                # 统一用 -- 分隔目标，路径以 - 开头也不会被当作选项
-                cmd.extend(["--", target])
-                return cmd
-
-            for i, layer in enumerate(native_layers):
-                rg_args = layer.get_rg_args()
-                if not rg_args:
-                    continue
-                is_first = len(cmd_chain) == 0
-                cmd_chain.append(build_rg_cmd(rg_args, is_first))
-
-            if not cmd_chain:
-                # Still need a process to feed the lines if we have logic layers but no native layers
-                cmd_chain.append(build_rg_cmd(pattern_args(""), True))
-
-            with RgProcessChain(
-                cmd_chain,
-                bounded_input=self.bounded_input,
-                stderr=(
-                    subprocess.DEVNULL
-                    if self.bounded_input is not None
-                    else subprocess.PIPE
-                ),
-                bufsize=1024 * 1024,
-            ) as chain:
-                self._processes = chain.processes
-
-                for l in logic_layers:
-                    l.reset()
-                visible_indices = array.array("I")
-                line_count = 0
-
-                if chain.stdout:
-                    for line_bytes in chain.stdout:
-                        if self.is_cancelled():
-                            break
-                        line_str = line_bytes.decode("utf-8", errors="ignore")
-                        parts = line_str.split(":", 1)
-                        if len(parts) < 2:
-                            continue
-                        try:
-                            physical_idx = int(parts[0]) - 1 + self.line_base
-                            content = parts[1]
-                        except ValueError:
-                            continue
-
-                        is_visible = True
-                        if logic_layers:
-                            for layer in logic_layers:
-                                prefilter = prefiltered.get(id(layer))
-                                if prefilter is not None:
-                                    if not prefilter.contains(physical_idx):
-                                        is_visible = False
-                                        break
-                                    continue
-                                res = layer.process_line(content)
-                                content = (
-                                    res.content
-                                    if isinstance(res, ProcessedLine)
-                                    else res
-                                )
-                                if not layer.filter_line(
-                                    content, index=physical_idx
-                                ):
-                                    is_visible = False
-                                    break
-
-                        if is_visible:
-                            visible_indices.append(physical_idx)
-
-                        line_count += 1
-                        if line_count % 10000 == 0:
-                            self.progress.emit(0)
-
-                # 读取结束后统一等待并检查退出码；下游优先，避免上游 SIGPIPE
-                # 掩盖真正的 rg 参数/正则错误。
-                chain.finish(
-                    allow_sigpipe=True,
-                    timeout=5,
-                    cancelled=self.is_cancelled(),
-                    context="Filter",
-                )
-            self.timing["filter_ms"] = round(
-                max(0, (time.perf_counter() - t_start - self.timing["search_ms"] / 1000) * 1000), 1
+            visible_indices = self._run_visibility_pipeline(
+                native_layers, logic_layers, prefiltered
             )
-            self.timing["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+            self.timing["filter_ms"] = round(
+                max(
+                    0,
+                    (
+                        time.perf_counter()
+                        - t_start
+                        - self.timing["search_ms"] / 1000
+                    )
+                    * 1000,
+                ),
+                1,
+            )
+            self.timing["total_ms"] = round(
+                (time.perf_counter() - t_start) * 1000, 1
+            )
             if self._is_running:
                 self.finished.emit(visible_indices, search_matches)
 
@@ -372,6 +231,186 @@ class PipelineWorker(CustomThread):
                 except OSError:
                     # The primary pipeline error was already emitted.
                     pass
+
+    def _compute_search_matches(self):
+        t0 = time.perf_counter()
+        if self.precomputed_matches is not None:
+            matches = self.precomputed_matches
+        else:
+            matches = compute_search_matches(
+                self.rg_path,
+                self.file_path,
+                self.search,
+                is_cancelled=self.is_cancelled,
+                bounded_input=self.bounded_input,
+                line_base=self.line_base,
+            )
+        self.timing["search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        return matches
+
+    def _build_prefilters(self, logic_layers):
+        prefiltered = {}
+        enabled = (
+            self.line_reader is not None
+            and self.bounded_input is None
+            and self.line_base == 0
+            and os.environ.get("LOGLAYER_DISABLE_TIME_INDEX") != "1"
+        )
+        if not enabled:
+            return prefiltered
+
+        t0 = time.perf_counter()
+        content_mutated = False
+        for layer in logic_layers:
+            if content_mutated:
+                break
+            # 转换层或自定义 process_line 会改变后续图层的输入文本，
+            # 之后的时间预过滤不再等价于逐行管线，直接回退。
+            if getattr(layer, "category", None) == LayerCategory.TRANSFORM:
+                content_mutated = True
+                continue
+            if layer.__class__.process_line is not FilterLayer.process_line:
+                content_mutated = True
+                continue
+            builder = getattr(layer, "build_prefilter", None)
+            if builder is None:
+                continue
+            try:
+                result = builder(
+                    self.line_reader,
+                    cancel=self.is_cancelled,
+                    progress=self.progress.emit,
+                    cache=self.time_index_cache,
+                )
+            except Exception as e:
+                print(f"[Pipeline] Prefilter error: {e}")
+                result = None
+            if result is not None:
+                prefiltered[id(layer)] = result
+        self.timing["prefilter_ms"] = round(
+            (time.perf_counter() - t0) * 1000, 1
+        )
+        return prefiltered
+
+    def _combine_prefiltered(self, logic_layers, prefiltered):
+        combined = None
+        for layer in logic_layers:
+            indices = prefiltered[id(layer)].indices
+            combined = (
+                indices
+                if combined is None
+                else intersect_sorted_indices(combined, indices)
+            )
+        return combined
+
+    def _build_cmd_chain(self, native_layers):
+        cmd_chain = []
+
+        def build_rg_cmd(args, is_first):
+            cmd = [self.rg_path]
+            cmd.extend(base_args(line_number=is_first))
+            cmd.extend(args)
+            target = (
+                "-"
+                if not is_first or self.bounded_input is not None
+                else self.file_path
+            )
+            # 统一用 -- 分隔目标，路径以 - 开头也不会被当作选项
+            cmd.extend(["--", target])
+            return cmd
+
+        for layer in native_layers:
+            rg_args = layer.get_rg_args()
+            if not rg_args:
+                continue
+            cmd_chain.append(build_rg_cmd(rg_args, len(cmd_chain) == 0))
+
+        if not cmd_chain:
+            # Still need a process to feed the lines if we have logic layers but no native layers
+            cmd_chain.append(build_rg_cmd(pattern_args(""), True))
+        return cmd_chain
+
+    def _consume_visible(self, chain, logic_layers, prefiltered):
+        for layer in logic_layers:
+            layer.reset()
+        visible_indices = array.array("I")
+        line_count = 0
+
+        if not chain.stdout:
+            return visible_indices
+
+        for line_bytes in chain.stdout:
+            if self.is_cancelled():
+                break
+            line_str = line_bytes.decode("utf-8", errors="ignore")
+            parts = line_str.split(":", 1)
+            if len(parts) < 2:
+                continue
+            try:
+                physical_idx = int(parts[0]) - 1 + self.line_base
+                content = parts[1]
+            except ValueError:
+                continue
+
+            is_visible = True
+            for layer in logic_layers:
+                prefilter = prefiltered.get(id(layer))
+                if prefilter is not None:
+                    if not prefilter.contains(physical_idx):
+                        is_visible = False
+                        break
+                    continue
+                res = layer.process_line(content)
+                content = (
+                    res.content if isinstance(res, ProcessedLine) else res
+                )
+                if not layer.filter_line(content, index=physical_idx):
+                    is_visible = False
+                    break
+
+            if is_visible:
+                visible_indices.append(physical_idx)
+
+            line_count += 1
+            if line_count % 10000 == 0:
+                self.progress.emit(0)
+        return visible_indices
+
+    def _run_visibility_pipeline(self, native_layers, logic_layers, prefiltered):
+        cmd_chain = self._build_cmd_chain(native_layers)
+        with RgProcessChain(
+            cmd_chain,
+            bounded_input=self.bounded_input,
+            stderr=(
+                subprocess.DEVNULL
+                if self.bounded_input is not None
+                else subprocess.PIPE
+            ),
+            bufsize=1024 * 1024,
+        ) as chain:
+            self._processes = chain.processes
+            visible_indices = self._consume_visible(
+                chain, logic_layers, prefiltered
+            )
+            # 下游优先 wait，避免上游 SIGPIPE 掩盖真正的 rg 参数/正则错误。
+            chain.finish(
+                allow_sigpipe=True,
+                timeout=5,
+                cancelled=self.is_cancelled(),
+                context="Filter",
+            )
+        return visible_indices
+
+    def run_sync(self):
+        """同步执行并返回 (visible_indices, search_matches)；失败抛 OSError。"""
+        results = []
+        errors = []
+        self.finished.connect(lambda *result: results.append(result))
+        self.error.connect(errors.append)
+        self.run()
+        if not results:
+            raise OSError(errors[0] if errors else "No pipeline result")
+        return results[0]
 
     def _cleanup_processes(self, timeout=PROCESS_CLEANUP_TIMEOUT):
         """安全清理所有子进程"""

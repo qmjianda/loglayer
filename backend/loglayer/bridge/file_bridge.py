@@ -1573,14 +1573,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             bounded_input=bounded,
                             line_base=old_line_count,
                         )
-                        results = []
-                        errors = []
-                        worker.finished.connect(lambda *result: results.append(result))
-                        worker.error.connect(errors.append)
-                        worker.run()
-                        if not results:
-                            raise OSError(errors[0] if errors else "No incremental analysis result")
-                        new_visible, new_matches = results[0]
+                        new_visible, new_matches = worker.run_sync()
                     elif has_search:
                         new_matches = compute_search_matches(
                             self._rg_path,
@@ -1608,14 +1601,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     worker = PipelineWorker(
                         self._rg_path, session.path, analysis_layers, search, bounded_input=bounded,
                     )
-                    results = []
-                    errors = []
-                    worker.finished.connect(lambda *result: results.append(result))
-                    worker.error.connect(errors.append)
-                    worker.run()
-                    if not results:
-                        raise OSError(errors[0] if errors else "No analysis result")
-                    visible, matches = results[0]
+                    visible, matches = worker.run_sync()
             with session.read_lock:
                 if session.closed or self._sessions.get(session.id) is not session:
                     return

@@ -111,3 +111,17 @@ def test_pipeline_reports_invalid_regex_error(bridge_instance, tmp_path):
     results = _run_pipeline(bridge_instance._get_rg_path(), path, [layer])
     assert "error" in results
     assert "ripgrep" in results["error"] or "regex" in results["error"]
+
+
+def test_run_sync_returns_visible_and_matches(bridge_instance, tmp_path):
+    path = tmp_path / "sync.log"
+    path.write_text("ERROR hit\nINFO miss\n", encoding="utf-8")
+    layer = FilterLayer(
+        {"query": "ERROR", "regex": False, "caseSensitive": True, "invert": False}
+    )
+    worker = PipelineWorker(bridge_instance._get_rg_path(), str(path), [layer])
+
+    visible, matches = worker.run_sync()
+
+    assert list(visible) == [0]
+    assert matches is not None
