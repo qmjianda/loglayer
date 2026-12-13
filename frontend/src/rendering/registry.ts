@@ -97,8 +97,14 @@ const renderCache = createRenderCache();
  * 单个图层失败不影响其余图层。
  * 顶层入口统一走 LRU 缓存：相同内容+相同配置直接复用缓存引用（视为不可变，调用方不得修改）。
  */
-export function renderLayers(types: string[], content: string, configs: unknown[]): RenderResult {
-  const key = buildRenderKey(content, configs);
+export function renderLayers(
+  types: string[],
+  content: string,
+  configs: unknown[],
+  configSignature?: string,
+): RenderResult {
+  // 计划已预计算签名时直接复用，避免每行 JSON.stringify(configs)
+  const key = content + '\u0000' + (configSignature ?? JSON.stringify(configs));
   const cached = renderCache.get(key);
   if (cached) return cached;
   const segments: HighlightSegment[] = [];
@@ -133,14 +139,41 @@ function matchSource(config: TextMatchConfig): string {
   return (config.query ?? config.pattern ?? '') as string;
 }
 
+/** 匹配正则缓存上限：跨行复用同一 query/配置的编译结果 */
+const MATCHER_CACHE_LIMIT = 256;
+const matcherCache = new Map<string, RegExp>();
+
 /** 构造匹配用正则：字面量转义或透传 regex，默认大小写不敏感；matchAll 需要 g 标志（global=true 时追加） */
-function buildMatcher(source: string, config: TextMatchConfig, global = false): RegExp {
+export function buildMatcher(source: string, config: TextMatchConfig, global = false): RegExp {
+  const key = [
+    global ? 'g' : '-',
+    config.regex ? 'r' : 'l',
+    config.caseSensitive ? 's' : 'i',
+    config.wholeWord ? 'w' : '-',
+    source,
+  ].join('\u0000');
+  const cached = matcherCache.get(key);
+  if (cached) {
+    // 命中后移到末尾，保持 LRU 序
+    matcherCache.delete(key);
+    matcherCache.set(key, cached);
+    return cached;
+  }
+
   const baseFlags = config.caseSensitive ? '' : 'i';
   const flags = global && !baseFlags.includes('g') ? baseFlags + 'g' : baseFlags;
   const raw = config.regex ? source : source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const base = new RegExp(raw, flags);
-  if (!config.wholeWord) return base;
-  return new RegExp(`(?:^|[^\\w])(${base.source})(?=$|[^\\w])`, flags);
+  const matcher = config.wholeWord
+    ? new RegExp(`(?:^|[^\\w])(${base.source})(?=$|[^\\w])`, flags)
+    : base;
+
+  matcherCache.set(key, matcher);
+  if (matcherCache.size > MATCHER_CACHE_LIMIT) {
+    const oldest = matcherCache.keys().next().value;
+    if (oldest !== undefined) matcherCache.delete(oldest);
+  }
+  return matcher;
 }
 
 /** 提取整词正则的捕获组偏移（wholeWord 包裹时正文在 group 1） */

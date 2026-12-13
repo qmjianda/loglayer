@@ -15,6 +15,7 @@ import { HighlightColorMenu } from './logViewer/HighlightColorMenu';
 import { computeRevealScrollTop } from '../utils/revealScroll';
 import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRange';
 import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
+import { buildLayerPlan } from '../rendering/layerPlan';
 import { wheelDeltaToLogicalPx } from '../utils/wheelDelta';
 import { computeViewportTranslateY } from '../utils/viewportTranslate';
 import { useVirtualScroll } from '../hooks/useVirtualScroll';
@@ -242,6 +243,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const theme = resolvedTheme ?? 'dark';
   // 渲染依赖引用稳定：主题未变时 colors 引用不变，React.memo(LogRow) 浅比较可命中
   const colors = useMemo(() => getLogViewerColors(theme as 'dark' | 'light'), [theme]);
+  // 图层计划按 layers 引用构建一次，所有可见行共享（避免逐行建 Map/过滤/序列化）
+  const layerPlan = useMemo(() => buildLayerPlan(layers), [layers]);
 
   // === FPS 采集（debugMode 专用）：默认关闭零开销，开启时仅只读测量（rAF 计数） ===
   // 采集结果仅在本组件内以 PerformanceIndicator 呈现（App 层不传 performanceMetrics 给
@@ -963,7 +966,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                     key={windowStart + i}
                     index={windowStart + i}
                     line={bridgedLines.get(windowStart + i)}
-                    layers={layers}
+                    layerPlan={layerPlan}
                     bookmarks={bookmarks}
                     colors={colors}
                     lineHeight={lineHeight}

@@ -1,8 +1,9 @@
 import React, { memo, useMemo } from 'react';
-import { LogLayer, LogLine, SearchConfig } from '../../types';
+import { LogLine, SearchConfig } from '../../types';
 import { LOG_VIEWER_COLORS } from '../../theme';
 import { renderLayers, renderWithIsolation } from '../../rendering/registry';
-import { isLayerEffectivelyEnabled } from '../../utils/layerEnabled';
+import { EMPTY_LAYER_PLAN, LayerPlan } from '../../rendering/layerPlan';
+import type { RenderResult } from '../../rendering/types';
 import {
   computeGutterWidth,
   gutterDigits,
@@ -19,11 +20,13 @@ interface HighlightSegment {
   isSearch: boolean;
 }
 
+const EMPTY_LAYER_RESULT: RenderResult = { segments: [], rowStyle: undefined };
+
 interface LogRowProps {
   index: number;
   line: LogLine | string | undefined;
-  /** 当前文件的图层配置（仅渲染类，前端渲染器计算图层高亮/行样式，2.6 前端接管） */
-  layers?: LogLayer[];
+  /** 当前文件的图层计划（由 LogViewer 按 layers 构建一次，所有行共享） */
+  layerPlan?: LayerPlan;
   /** 书签数据（物理行号 → 注释），isMarked 判定与书签样式数据源（fix-bookmark-filter-index：锚定物理行号） */
   bookmarks?: Record<number, string>;
   colors: typeof LOG_VIEWER_COLORS.DARK;
@@ -110,7 +113,7 @@ export const LogRow: React.FC<LogRowProps> = memo(
     isHighlighted,
     wordWrap,
     fontFamily,
-    layers = [],
+    layerPlan = EMPTY_LAYER_PLAN,
     bookmarks = {},
     searchQuery = '',
     searchConfig,
@@ -152,17 +155,11 @@ export const LogRow: React.FC<LogRowProps> = memo(
       return result.segments;
     }, [content, searchQuery, searchConfig, isHighlighted, colors]);
 
-    // 前端按图层配置即时计算图层高亮/行样式（memoize by content+layers，替代后端逐行计算）
+    // 前端按图层计划即时计算图层高亮/行样式（计划由 LogViewer 构建，memoize by content+plan）
     const layerResult = useMemo(() => {
-      const byId = new Map(layers.map((l) => [l.id, l]));
-      const active = layers.filter((l) => isLayerEffectivelyEnabled(l, byId));
-      if (active.length === 0) return { segments: [] as HighlightSegment[], rowStyle: undefined };
-      return renderLayers(
-        active.map((l) => l.type as string),
-        content,
-        active.map((l) => l.config),
-      );
-    }, [layers, content]);
+      if (layerPlan.types.length === 0) return EMPTY_LAYER_RESULT;
+      return renderLayers(layerPlan.types, content, layerPlan.configs, layerPlan.signature);
+    }, [layerPlan, content]);
 
     const segments = useMemo(() => {
       const layerHighlights = (layerResult.segments || []).filter((h) => !h.isSearch);
