@@ -106,6 +106,7 @@ const AppContent: React.FC = () => {
     handleFileUpload,
     handleFolderUpload,
     markFileLoaded,
+    applyFileLoaded,
   } = fileManagement;
 
   // dockview API ref（由 EditorArea onReady 注入）
@@ -400,51 +401,16 @@ const AppContent: React.FC = () => {
     // 当后端成功解析并建立文件索引后触发
     onFileLoaded: (fileId: string, info: FileLoadedInfo) => {
       timingLog('signal.fileLoaded', fileId, `lines=${info.lineCount}`);
+
+      // 状态更新器只做列表合并；副作用在 applyFileLoaded 内部、更新器之外执行。
+      // 关闭文件/未知非 CLI 文件的迟到信号直接忽略，避免激活已关闭文件。
+      if (!applyFileLoaded(fileId, info)) {
+        console.log(`[App] Ignoring onFileLoaded for closed file: ${fileId}`);
+        return;
+      }
+
       // 重新索引完成，书签缓存失效（下次切换该文件时重新拉取）
       invalidateBookmarkCache(fileId);
-
-      // [BUG FIX] Sanitization: Check if the file is still supposed to be open
-      setFiles((prev) => {
-        const existingIndex = prev.findIndex((f) => f.id === fileId);
-
-        // If the file was removed from the list before this signal arrived, ignore it.
-        // Special case: CLI files might not be in the list yet.
-        if (existingIndex === -1 && !fileId.startsWith('cli-')) {
-          console.log(`[App] Ignoring onFileLoaded for closed file: ${fileId}`);
-          return prev;
-        }
-
-        setBridgedCount(fileId, info.lineCount);
-
-        if (existingIndex >= 0) {
-          const newFiles = [...prev];
-          const oldFile = prev[existingIndex];
-          newFiles[existingIndex] = {
-            ...oldFile,
-            lineCount: info.lineCount,
-            rawCount: info.lineCount,
-            size: info.size,
-            path: info.path || oldFile.path,
-          };
-          return newFiles;
-        } else {
-          // This handles CLI files or auto-restored files that aren't in the list yet
-          const newFile = {
-            id: fileId,
-            name: info.name,
-            size: info.size,
-            lineCount: info.lineCount,
-            rawCount: info.lineCount,
-            layers: [],
-            isBridged: true as const,
-            path: info.path || info.name,
-            wasOpen: true as const,
-            history: { past: [], future: [] },
-          };
-          setTimeout(() => setActiveFileId(fileId), 0);
-          return [...prev, newFile];
-        }
-      });
 
       // 单阶段完整索引：fileLoaded 只在完整索引完成后发出一次
       triggerUpdate();

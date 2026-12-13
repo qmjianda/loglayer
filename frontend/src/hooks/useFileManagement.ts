@@ -10,6 +10,7 @@ import { LogLayer, LayerType } from '../types';
 import { openFile, closeFile, selectFiles, selectFolder, listLogsInFolder } from '../bridge_client';
 import { basename, removeFromSet, addToSet } from '../utils';
 import { timingLog } from '../utils/timing';
+import type { FileLoadedInfo } from './useBridge';
 
 // File data interface - exported for use in other modules
 export interface FileData {
@@ -91,6 +92,58 @@ export interface UseFileManagementReturn {
 
   // Mark file as loading finished
   markFileLoaded: (fileId: string) => void;
+
+  // Apply backend fileLoaded signal (pure list update + side effects outside updater)
+  applyFileLoaded: (fileId: string, info: FileLoadedInfo) => boolean;
+}
+
+/**
+ * 计算 fileLoaded 信号对文件列表的纯状态变更。
+ *
+ * - 未知的非 CLI 文件、已关闭的非 CLI 文件：返回原数组；
+ * - CLI 文件可加入列表，或在关闭后重新激活；
+ * - 已有打开文件只更新元数据，保持列表顺序。
+ */
+export function mergeFileLoaded(
+  prev: FileData[],
+  fileId: string,
+  info: FileLoadedInfo,
+): FileData[] {
+  const index = prev.findIndex((file) => file.id === fileId);
+  const isCli = fileId.startsWith('cli-');
+
+  if (index === -1) {
+    if (!isCli) return prev;
+    return [
+      ...prev,
+      {
+        id: fileId,
+        name: info.name,
+        size: info.size,
+        lineCount: info.lineCount,
+        rawCount: info.lineCount,
+        layers: [],
+        isBridged: true,
+        path: info.path || info.name,
+        wasOpen: true,
+        history: { past: [], future: [] },
+      },
+    ];
+  }
+
+  const oldFile = prev[index];
+  if (oldFile.wasOpen === false && !isCli) return prev;
+
+  const next = [...prev];
+  next[index] = {
+    ...oldFile,
+    lineCount: info.lineCount,
+    rawCount: info.lineCount,
+    size: info.size,
+    path: info.path || oldFile.path,
+    wasOpen: true,
+  };
+  return next;
 }
 
 export function useFileManagement(): UseFileManagementReturn {
@@ -361,6 +414,31 @@ export function useFileManagement(): UseFileManagementReturn {
     setLoadingFileIds((prev) => removeFromSet(prev, fileId));
   }, []);
 
+  /**
+   * 应用 fileLoaded 信号。
+   *
+   * 状态更新器只做列表合并；bridged count 与激活文件在更新器之外执行，
+   * 避免 StrictMode/并发渲染重放更新器时重复产生副作用。
+   */
+  const applyFileLoaded = useCallback(
+    (fileId: string, info: FileLoadedInfo): boolean => {
+      const existing = filesRef.current.find((file) => file.id === fileId);
+      const isCli = fileId.startsWith('cli-');
+
+      if (existing && existing.wasOpen === false && !isCli) return false;
+      if (!existing && !isCli) return false;
+
+      setFiles((prev) => mergeFileLoaded(prev, fileId, info));
+      setBridgedCount(fileId, info.lineCount);
+
+      if (!existing || (isCli && existing.wasOpen === false)) {
+        setActiveFileId(fileId);
+      }
+      return true;
+    },
+    [setActiveFileId],
+  );
+
   return {
     files,
     setFiles,
@@ -388,5 +466,6 @@ export function useFileManagement(): UseFileManagementReturn {
     handleFileUpload,
     handleFolderUpload,
     markFileLoaded,
+    applyFileLoaded,
   };
 }
