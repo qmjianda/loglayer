@@ -24,7 +24,7 @@ jobs:
       - name: Install package + dev deps
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" -c constraints.txt
 
       - name: Run deterministic performance guards
         run: python -m pytest tests/unit/test_perf_guardrails.py -q
@@ -124,7 +124,7 @@ jobs:
       - name: Install package + build deps
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" -c constraints.txt
           python -m playwright install chromium
 
       - name: Build platform wheel and smoke test
