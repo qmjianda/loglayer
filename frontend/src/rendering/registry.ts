@@ -179,12 +179,13 @@ export function buildMatcher(source: string, config: TextMatchConfig, global = f
   return matcher;
 }
 
-/** 提取整词正则的捕获组偏移（wholeWord 包裹时正文在 group 1） */
-function matchedSpan(m: RegExpExecArray): [number, number] {
-  const start =
-    m[0].startsWith(m[1] ?? '') && m[1] !== undefined ? m.index + m[0].indexOf(m[1]) : m.index;
-  const end = m[1] !== undefined ? start + m[1].length : m.index + m[0].length;
-  return [start, end];
+/** 提取匹配区间：wholeWord 包裹时正文在 group 1，需排除前导非单词字符 */
+function matchedSpan(m: RegExpExecArray, wholeWord = false): [number, number] {
+  if (wholeWord && m[1] !== undefined) {
+    const start = m.index + (m[0].length - m[1].length);
+    return [start, start + m[1].length];
+  }
+  return [m.index, m.index + m[0].length];
 }
 
 function defaultSegments(): { color: string; opacity: number; isSearch: boolean } {
@@ -200,7 +201,7 @@ registerRenderer('HIGHLIGHT', ((content: string, rawConfig: unknown): RenderResu
   const { color, opacity, isSearch } = { ...defaultSegments(), ...pickStyle(config) };
   const segments: HighlightSegment[] = [];
   for (const m of content.matchAll(re)) {
-    const [start, end] = matchedSpan(m as unknown as RegExpExecArray);
+    const [start, end] = matchedSpan(m as unknown as RegExpExecArray, Boolean(config.wholeWord));
     if (end > start) segments.push({ start, end, color, opacity, isSearch });
   }
   return { segments };
@@ -241,21 +242,45 @@ registerRenderer('ROWTINT', ((content: string, rawConfig: unknown): RenderResult
   FATAL: '#dc2626',
 };
 
+const LEVEL_MATCHER_CACHE_LIMIT = 64;
+const levelMatcherCache = new Map<string, RegExp>();
+
+/** 取级别整词匹配正则：有界缓存跨可见行复用，避免每行每级别重新编译 */
+export function getLevelMatcher(level: string): RegExp {
+  const cached = levelMatcherCache.get(level);
+  if (cached) return cached;
+  const escaped = level.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const matcher = new RegExp(`\\b${escaped}\\b`, 'gi');
+  levelMatcherCache.set(level, matcher);
+  if (levelMatcherCache.size > LEVEL_MATCHER_CACHE_LIMIT) {
+    const oldest = levelMatcherCache.keys().next().value;
+    if (oldest !== undefined) levelMatcherCache.delete(oldest);
+  }
+  return matcher;
+}
+
 registerRenderer('LEVEL', ((content: string, rawConfig: unknown): RenderResult => {
   const config = (rawConfig ?? {}) as TextMatchConfig & { levels?: string[] };
-  const levels = config.levels ?? Object.keys(LEVEL_DEFAULTS);
+  const levels = Array.isArray(config.levels) ? config.levels : Object.keys(LEVEL_DEFAULTS);
   const segments: HighlightSegment[] = [];
   for (const level of levels) {
+    if (typeof level !== 'string' || !level) continue;
     const color = LEVEL_DEFAULTS[level] ?? (config.color as string) ?? '#3b82f6';
-    const re = new RegExp(`\\b${level}\\b`, 'gi');
-    for (const m of content.matchAll(re)) {
-      segments.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        color,
-        opacity: 100,
-        isSearch: false,
-      });
+    const matcher = getLevelMatcher(level);
+    matcher.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = matcher.exec(content)) !== null) {
+      if (match[0].length > 0) {
+        segments.push({
+          start: match.index,
+          end: match.index + match[0].length,
+          color,
+          opacity: 100,
+          isSearch: false,
+        });
+      } else {
+        matcher.lastIndex += 1;
+      }
     }
   }
   return { segments };

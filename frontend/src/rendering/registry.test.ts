@@ -7,6 +7,7 @@ import {
   renderWithIsolation,
   renderLayers,
   getRenderer,
+  getLevelMatcher,
   registerWidgetRenderer,
   renderWidgetWithIsolation,
   getWidgetRenderer,
@@ -89,6 +90,10 @@ describe('HIGHLIGHT 渲染器', () => {
     });
     // 首尾 cat 匹配，scatter 中的 cat 不匹配
     expect(r.segments).toHaveLength(2);
+    expect(r.segments.map((seg) => [seg.start, seg.end])).toEqual([
+      [0, 3],
+      [12, 15],
+    ]);
   });
 });
 
@@ -165,6 +170,40 @@ describe('LEVEL 渲染器', () => {
   it('整词匹配，不误伤子串', () => {
     const r = renderWithIsolation('LEVEL', 'ERRORS are many', {});
     expect(r.segments).toEqual([]); // ERROR 后跟 S，非整词
+  });
+
+  it('复用编译后的级别正则并跨渲染重置 lastIndex', () => {
+    const same = getLevelMatcher('ERROR');
+    expect(getLevelMatcher('ERROR')).toBe(same);
+    expect(getLevelMatcher('WARN')).not.toBe(same);
+
+    const content = 'error [ERROR] WARN';
+    const first = renderWithIsolation('LEVEL', content, {});
+    const second = renderWithIsolation('LEVEL', content, {});
+    expect(second.segments).toEqual(first.segments);
+    expect(first.segments.filter((seg) => seg.color === '#ef4444')).toHaveLength(2);
+    expect(first.segments.find((seg) => seg.color === '#f59e0b')).toMatchObject({
+      start: 14,
+      end: 18,
+    });
+  });
+
+  it('自定义 levels 仅高亮配置级别，非法 levels 回退默认', () => {
+    const onlyWarn = renderWithIsolation('LEVEL', 'ERROR WARN', { levels: ['WARN'] });
+    expect(onlyWarn.segments).toHaveLength(1);
+    expect(onlyWarn.segments[0]).toMatchObject({ color: '#f59e0b', start: 6, end: 10 });
+
+    const fallback = renderWithIsolation('LEVEL', 'ERROR', {
+      levels: 'bad' as unknown as string[],
+    });
+    expect(fallback.segments).toHaveLength(1);
+    expect(fallback.segments[0].color).toBe('#ef4444');
+  });
+
+  it('级别字符串包含正则元字符时按字面量匹配', () => {
+    const r = renderWithIsolation('LEVEL', 'E+R EEE', { levels: ['E+R'] });
+    expect(r.segments).toHaveLength(1);
+    expect(r.segments[0]).toMatchObject({ start: 0, end: 3 });
   });
 });
 
