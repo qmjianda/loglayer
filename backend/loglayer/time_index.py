@@ -120,7 +120,11 @@ class TimeRangeIndex:
         sorted_timestamps = True
 
         bytes_pattern = _compile_bytes_pattern(pattern)
-        prefix_mode = bytes_pattern is not None and hasattr(reader, "read_prefix")
+        prefix_mode = (
+            bytes_pattern is not None
+            and getattr(reader, "byte_searchable", True)
+            and hasattr(reader, "read_prefix")
+        )
         key_of = matcher.key
 
         block_index = 0
@@ -200,7 +204,11 @@ class TimeRangeIndex:
             return False
 
         bytes_pattern = _compile_bytes_pattern(pattern)
-        prefix_mode = bytes_pattern is not None and hasattr(reader, "read_prefix")
+        prefix_mode = (
+            bytes_pattern is not None
+            and getattr(reader, "byte_searchable", True)
+            and hasattr(reader, "read_prefix")
+        )
         key_of = matcher.key
 
         # 浅拷贝块列表；仅复制可能被继续填充的最后一个部分块，取消时原索引不变

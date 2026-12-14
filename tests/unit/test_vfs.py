@@ -88,3 +88,23 @@ def test_memory_provider():
     meta = provider.open("mem://test")
     assert meta.line_count == 3
     assert provider.read_lines("mem://test", 0, 2) == ["a", "b"]
+
+
+def test_local_provider_decodes_gbk_and_utf16(tmp_path):
+    gbk_path = tmp_path / "gbk.log"
+    gbk_path.write_bytes("第一行\n第二行\n".encode("gbk"))
+    utf16_path = tmp_path / "utf16.log"
+    utf16_path.write_bytes(b"\xff\xfe" + "第一行\n第二行\n".encode("utf-16-le"))
+
+    provider = LocalFileProvider()
+    gbk_meta = provider.open(str(gbk_path))
+    assert gbk_meta.encoding == "gbk"
+    assert gbk_meta.line_count == 2
+    assert provider.read_lines(str(gbk_path), 0, 2) == ["第一行", "第二行"]
+
+    utf16_meta = provider.open(str(utf16_path))
+    assert utf16_meta.encoding == "utf-16-le"
+    assert utf16_meta.line_count == 2
+    assert provider.read_lines(str(utf16_path), 0, 2) == ["第一行", "第二行"]
+    provider.close(str(gbk_path))
+    provider.close(str(utf16_path))

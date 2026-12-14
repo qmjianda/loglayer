@@ -199,7 +199,7 @@ The service has no user authentication. Keep the default loopback host for local
 
 - The UI renders visible rows virtually, but the complete line-offset index still consumes memory proportional to the number of lines.
 - The bundled `ripgrep` binary is required for search, filtering, and the backend pipeline. In a source checkout, keep `bin/` or provide `rg` on `PATH`.
-- The current read/search pipeline decodes text as UTF-8. Non-UTF-8 logs may contain replacement characters or incomplete matches.
+- Common encodings (UTF-8, UTF-16 LE/BE, GBK, GB18030, Big5, Shift_JIS, EUC-JP/KR, Windows-1252/1251) are detected automatically and can be switched manually from the status bar encoding selector; decoding, search, filtering, statistics, time indexing, export, and file watching all use the selected encoding.
 - File watching polls metadata every 1.2 seconds. Appends are indexed incrementally; truncation, replacement, or rotation triggers a rebuild.
 - Large-file performance depends on disk speed, CPU, available memory, file encoding, and the complexity of regex/layer rules.
 
@@ -423,7 +423,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 
 - 日志视图使用虚拟化渲染，但完整行偏移索引仍会按行数占用内存。
 - 搜索、过滤和后端管线依赖 `ripgrep`。源码运行请保留 `bin/`，或确保系统 `PATH` 中存在 `rg`。
-- 当前读取/搜索链路按 UTF-8 解码，非 UTF-8 日志可能出现替换字符或匹配不完整。
+- 自动检测常见编码（UTF-8、UTF-16 LE/BE、GBK、GB18030、Big5、Shift_JIS、EUC-JP/KR、Windows-1252/1251）；可在状态栏编码控件中手动切换或恢复自动检测，读取、搜索、过滤、统计、时间索引、导出与文件监视均使用所选编码。
 - 文件监视每 1.2 秒轮询一次；追加内容会增量索引，轮转、截断或替换时重建行索引；文件暂不可读时保留可用的上次结果并重试。轮转后无法验证的旧书签不再标记或导航到新内容。
 - 大文件性能受磁盘、CPU、可用内存、编码以及正则/图层复杂度影响。
 

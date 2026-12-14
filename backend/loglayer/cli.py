@@ -185,7 +185,23 @@ def has_native_dialogs():
 
 @app.post("/api/open_file")
 def open_file(data: dict = Body(...)):
-    return bridge.open_file(data["file_id"], data["file_path"])
+    return bridge.open_file(
+        data["file_id"], data["file_path"], data.get("encoding")
+    )
+
+
+@app.get("/api/encodings")
+def get_encodings():
+    from loglayer.encoding import list_encoding_options
+
+    return list_encoding_options()
+
+
+@app.post("/api/set_file_encoding")
+def set_file_encoding(data: dict = Body(...)):
+    return bridge.set_file_encoding(
+        data["file_id"], data.get("encoding", "auto")
+    )
 
 
 @app.post("/api/sync_all")
@@ -492,6 +508,7 @@ def get_file_info(file_id: str):
             "size": stat.st_size,
             "mtime": stat.st_mtime,
             "lineCount": len(session.line_offsets),
+            **bridge._encoding_fields(session),
         }
     except Exception as e:
         return {"error": str(e)}

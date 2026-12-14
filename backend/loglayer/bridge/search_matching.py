@@ -4,6 +4,7 @@ import array
 import subprocess
 from typing import Optional
 
+from loglayer.encoding import rg_encoding_for
 from loglayer.rg_command import build_command
 
 from .rg_process import RgProcess
@@ -44,6 +45,7 @@ def compute_search_matches(
     is_cancelled=None,
     bounded_input=None,
     line_base: int = 0,
+    encoding: str = "utf-8",
 ) -> "array.array":
     """独立计算搜索匹配的物理行号，与过滤管线完全解耦。
 
@@ -67,6 +69,7 @@ def compute_search_matches(
         whole_word=bool(search_config.get("wholeWord")),
         line_number=True,
         target="-" if bounded_input is not None else file_path,
+        encoding=rg_encoding_for(encoding),
     )
 
     matching_physicals = array.array("I")

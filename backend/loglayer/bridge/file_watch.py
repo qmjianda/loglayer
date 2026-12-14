@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal
 
+from loglayer.encoding import (
+    DETECTION_SAMPLE_BYTES,
+    bom_length,
+    detect_encoding,
+    get_encoding_info,
+)
 from loglayer.local_file import open_log_reader
 
 _SAMPLE_BYTES = 4096
@@ -145,9 +151,18 @@ class AppendDelta:
 
 
 def scan_append(
-    handle: BinaryIO, old_size: int, end: int, ended_with_newline: bool
+    handle: BinaryIO,
+    old_size: int,
+    end: int,
+    ended_with_newline: bool,
+    line_break: bytes = b"\n",
+    bom_skip: int = 0,
 ) -> AppendDelta:
-    """扫描 [old_size, end)，只返回可追加到历史索引的偏移。"""
+    """扫描 [old_size, end)，只返回可追加到历史索引的偏移。
+
+    line_break 为编码的换行字节序列（UTF-16 为两字节）；bom_skip 用于
+    全量扫描时跳过文件头 BOM（old_size=0）。
+    """
     if not 0 <= old_size <= end:
         raise ValueError("Invalid append range")
     offsets = array("Q")
@@ -155,18 +170,26 @@ def scan_append(
         return AppendDelta(offsets, False)
     touched_last_line = old_size > 0 and not ended_with_newline
     if not touched_last_line:
-        offsets.append(old_size)
+        offsets.append(bom_skip if old_size == 0 else old_size)
     handle.seek(old_size)
     position = old_size
+    carry = b""
+    pattern = re.compile(re.escape(line_break))
     while position < end:
         size = min(end - position, _SCAN_CHUNK_BYTES)
         chunk = handle.read(size)
         if len(chunk) != size:
             raise OSError("File shortened while indexing appended bytes")
-        for match in re.finditer(b"\n", chunk):
-            next_line = position + match.end()
+        window = carry + chunk
+        window_start = position - len(carry)
+        for match in pattern.finditer(window):
+            next_line = window_start + match.end()
+            # 跳过上一块已处理过的完整匹配；当前块内只保留 < end 的行首偏移
+            if next_line <= position:
+                continue
             if next_line < end:
                 offsets.append(next_line)
+        carry = window[-(len(line_break) - 1) :] if len(line_break) > 1 else b""
         position += size
     return AppendDelta(offsets, touched_last_line)
 
@@ -177,6 +200,8 @@ class WatchCandidate:
     snapshot: FileSnapshot
     change: Change
     delta: AppendDelta
+    encoding: str = "utf-8"
+    encoding_source: str = "fallback"
 
     def validate(self, path: str) -> None:
         WatchReader(self.handle).validate(self.snapshot)
@@ -185,7 +210,14 @@ class WatchCandidate:
             raise OSError("File replaced or shortened while refreshing")
 
 
-def build_watch_candidate(path: str, baseline: FileSnapshot | None) -> WatchCandidate:
+def build_watch_candidate(
+    path: str,
+    baseline: FileSnapshot | None,
+    *,
+    encoding: str = "utf-8",
+    encoding_source: str = "fallback",
+    allow_redetect: bool = False,
+) -> WatchCandidate:
     if not stat.S_ISREG(os.stat(path).st_mode):
         raise OSError("File is temporarily unavailable")
     handle = open_log_reader(path)
@@ -195,13 +227,41 @@ def build_watch_candidate(path: str, baseline: FileSnapshot | None) -> WatchCand
         snapshot = capture_snapshot(handle)
         if not snapshot.matches(info):
             raise OSError("File changed while checking for updates")
+        effective_encoding = encoding
+        effective_source = encoding_source
+        if allow_redetect and change in ("replace", "rewrite", "truncate"):
+            head_len = min(snapshot.size, DETECTION_SAMPLE_BYTES)
+            handle.seek(0)
+            head = handle.read(head_len)
+            if len(head) != head_len:
+                raise OSError("File changed while detecting encoding")
+            detection = detect_encoding(head)
+            effective_encoding = detection.encoding
+            effective_source = detection.source
+        spec = get_encoding_info(effective_encoding)
         old_size = baseline.size if change == "append" and baseline is not None else 0
-        delta = (
-            AppendDelta(array("Q"), False) if change == "unchanged"
-            else scan_append(handle, old_size, snapshot.size,
-                             old_size == 0 or baseline.samples[1].endswith(b"\n"))
+        if change == "unchanged":
+            delta = AppendDelta(array("Q"), False)
+        else:
+            ended_with_newline = old_size == 0 or (
+                baseline is not None and baseline.samples[1].endswith(spec.line_break)
+            )
+            delta = scan_append(
+                handle,
+                old_size,
+                snapshot.size,
+                ended_with_newline,
+                line_break=spec.line_break,
+                bom_skip=bom_length(snapshot.samples[0], effective_encoding),
+            )
+        candidate = WatchCandidate(
+            handle,
+            snapshot,
+            change,
+            delta,
+            encoding=effective_encoding,
+            encoding_source=effective_source,
         )
-        candidate = WatchCandidate(handle, snapshot, change, delta)
         return candidate
     except BaseException:
         handle.close()

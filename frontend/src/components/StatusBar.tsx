@@ -11,6 +11,12 @@ import {
   formatOperationStatus,
   getOperationStatusMessage,
 } from '../constants/statusMessages';
+import {
+  AUTO_ENCODING_VALUE,
+  ENCODING_OPTIONS,
+  encodingSourceLabel,
+  type EncodingOption,
+} from '../constants/encodings';
 
 export interface SelectionStats {
   lines: number;
@@ -34,6 +40,11 @@ interface StatusBarProps {
   isWatching?: boolean;
   hasNewContent?: boolean;
   watchState?: 'ready' | 'updating' | 'unavailable';
+  encoding?: string;
+  encodingLabel?: string;
+  encodingSource?: string;
+  encodingOptions?: EncodingOption[];
+  onEncodingChange?: (encoding: string) => void | Promise<boolean>;
   onGoToLine?: () => void;
   onOpenSettings?: () => void;
   onOpenShortcuts?: () => void;
@@ -56,6 +67,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   isWatching,
   hasNewContent,
   watchState,
+  encoding,
+  encodingLabel,
+  encodingSource,
+  encodingOptions = ENCODING_OPTIONS,
+  onEncodingChange,
   onGoToLine,
   onOpenSettings,
   onOpenShortcuts,
@@ -63,6 +79,22 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const { widgets, widgetData } = usePluginWidgets('statusbar');
   const { settings } = useSettings();
   const showPerformance = settings.debugMode && performanceMetrics;
+
+  const isManualEncoding = encodingSource === 'user' && Boolean(encoding);
+  const encodingSelectValue = isManualEncoding && encoding ? encoding : AUTO_ENCODING_VALUE;
+  const autoOptionLabel =
+    isManualEncoding || !encodingLabel ? '自动检测' : `自动检测 (${encodingLabel})`;
+  const encodingTitle = `编码：${encodingLabel ?? 'UTF-8'}（${encodingSourceLabel(encodingSource)}）`;
+
+  const handleEncodingChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const next = event.target.value;
+    const previous = encodingSelectValue;
+    const result = onEncodingChange?.(next);
+    if (result && typeof (result as Promise<boolean>).then === 'function') {
+      const ok = await (result as Promise<boolean>);
+      if (!ok) event.target.value = previous;
+    }
+  };
 
   const formatSize = (bytes: number) => {
     if (bytes === 0) return '0 B';
@@ -171,11 +203,21 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         </div>
 
         {hasActiveFile && (
-          <div
-            className="px-1 opacity-80 shrink-0 hidden sm:block"
-            title="当前仅支持 UTF-8 编码，编码切换暂不可用"
-          >
-            UTF-8
+          <div className="px-1 opacity-80 shrink-0 hidden sm:block">
+            <select
+              aria-label="文件编码"
+              title={encodingTitle}
+              value={encodingSelectValue}
+              onChange={handleEncodingChange}
+              className="bg-transparent text-theme-primary text-[11px] leading-none cursor-pointer outline-none hover:bg-theme-hover rounded px-1 py-0.5"
+            >
+              <option value={AUTO_ENCODING_VALUE}>{autoOptionLabel}</option>
+              {encodingOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
           </div>
         )}
       </div>

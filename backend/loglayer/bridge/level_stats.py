@@ -1,11 +1,13 @@
 """文件级日志级别统计：rg 扫描、缓存、并发去重、追加合并与失效。"""
 
+import inspect
 import os
 import re
 import subprocess
 import threading
 from typing import Callable
 
+from loglayer.encoding import decode_bytes, rg_encoding_for
 from loglayer.rg_command import build_command
 
 from .rg_process import RgProcess
@@ -24,7 +26,9 @@ LOG_LEVEL_PRIORITY = {
 STATS_CACHE_LIMIT_DEFAULT = 64
 
 
-def scan_log_level_stats(rg_path: str, file_path: str) -> dict:
+def scan_log_level_stats(
+    rg_path: str, file_path: str, encoding: str = "utf-8"
+) -> dict:
     """单次 rg 扫描，按行归并级别（一行只计最高优先级）。
 
     使用 Popen 流式读取：rg 对 1.3GB 文件可能输出上千万行匹配，
@@ -41,6 +45,7 @@ def scan_log_level_stats(rg_path: str, file_path: str) -> dict:
             only_matching=True,
             line_number=True,
             target=file_path,
+            encoding=rg_encoding_for(encoding),
         )
         with RgProcess(
             cmd,
@@ -119,12 +124,20 @@ class LevelStatsService:
     def cache_limit(self, value: int) -> None:
         self._cache_limit = value
 
-    def get(self, file_path: str) -> dict:
+    def _scan_with_encoding(self, file_path: str, encoding: str) -> dict:
+        scan = self._scan
+        try:
+            inspect.signature(scan).bind(file_path, encoding)
+        except (TypeError, ValueError):
+            return scan(file_path)
+        return scan(file_path, encoding)
+
+    def get(self, file_path: str, encoding: str = "utf-8") -> dict:
         """计算文件统计；同一键并发请求只执行一次扫描。"""
         zero_stats = {level: 0 for level in LOG_LEVELS}
-        key = self._cache_key(file_path)
+        key = self._cache_key(file_path, encoding)
         if key is None:
-            return self._scan(file_path)
+            return self._scan_with_encoding(file_path, encoding)
 
         event = None
         with self._lock:
@@ -132,7 +145,7 @@ class LevelStatsService:
             if cached is not None:
                 self._cache[key] = cached  # 命中后移到末尾（LRU）
                 self._hits += 1
-                self._latest[key[0]] = (key[1], dict(cached))
+                self._latest[(key[0], key[3])] = (key[1], dict(cached))
                 return dict(cached)
 
             inflight = self._inflight.get(key)
@@ -152,18 +165,18 @@ class LevelStatsService:
                 cached = self._cache.get(key)
                 if cached is not None:
                     self._hits += 1
-                    self._latest[key[0]] = (key[1], dict(cached))
+                    self._latest[(key[0], key[3])] = (key[1], dict(cached))
                     return dict(cached)
             return zero_stats
 
         try:
-            stats = self._scan(file_path)
+            stats = self._scan_with_encoding(file_path, encoding)
             with self._lock:
                 # 扫描期间发生失效（文件变化/清空）则不写回，避免保存过期结果
                 if self._generation == generation:
                     self._cache[key] = stats
                     self._trim_cache_locked()
-            self._remember_latest(file_path, stats, size=key[1])
+            self._remember_latest(file_path, stats, size=key[1], encoding=encoding)
             return dict(stats)
         finally:
             with self._lock:
@@ -173,7 +186,12 @@ class LevelStatsService:
                 event.set()
 
     def append(
-        self, file_path: str, old_size: int, new_size: int, handle
+        self,
+        file_path: str,
+        old_size: int,
+        new_size: int,
+        handle,
+        encoding: str = "utf-8",
     ) -> bool:
         """基于已发布统计合并 [old_size, new_size) 新增行的级别计数。
 
@@ -186,8 +204,9 @@ class LevelStatsService:
             real_path = os.path.realpath(file_path)
         except OSError:
             return False
+        latest_key = (real_path, encoding)
         with self._lock:
-            entry = self._latest.get(real_path)
+            entry = self._latest.get(latest_key)
             if entry is None or entry[0] != old_size:
                 return False
             base = entry[1]
@@ -199,7 +218,7 @@ class LevelStatsService:
         if len(chunk) != new_size - old_size:
             return False
         stats = dict(base)
-        for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+        for raw_line in decode_bytes(chunk, encoding, "replace").splitlines():
             best_rank = None
             best_level = None
             for match in re.finditer(
@@ -222,8 +241,8 @@ class LevelStatsService:
         if info.st_size != new_size:
             return False
         with self._lock:
-            self._latest[real_path] = (new_size, dict(stats))
-            self._cache[(real_path, new_size, info.st_mtime_ns)] = dict(stats)
+            self._latest[latest_key] = (new_size, dict(stats))
+            self._cache[(real_path, new_size, info.st_mtime_ns, encoding)] = dict(stats)
             self._trim_cache_locked()
         return True
 
@@ -234,7 +253,8 @@ class LevelStatsService:
         real_path = os.path.realpath(file_path)
         with self._lock:
             self._generation += 1
-            self._latest.pop(real_path, None)
+            for key in [k for k in self._latest if k[0] == real_path]:
+                self._latest.pop(key, None)
             for key in [k for k in self._cache if k[0] == real_path]:
                 self._cache.pop(key, None)
             for key, event in list(self._inflight.items()):
@@ -261,17 +281,21 @@ class LevelStatsService:
             }
 
     @staticmethod
-    def _cache_key(file_path: str):
-        """统计缓存键：真实路径 + 大小 + mtime（log-level-stats D3）。"""
+    def _cache_key(file_path: str, encoding: str = "utf-8"):
+        """统计缓存键：真实路径 + 大小 + mtime + 编码（log-level-stats D3）。"""
         try:
             real_path = os.path.realpath(file_path)
             file_stat = os.stat(real_path)
-            return (real_path, file_stat.st_size, file_stat.st_mtime_ns)
+            return (real_path, file_stat.st_size, file_stat.st_mtime_ns, encoding)
         except OSError:
             return None
 
     def _remember_latest(
-        self, file_path: str, stats: dict, size: int | None = None
+        self,
+        file_path: str,
+        stats: dict,
+        size: int | None = None,
+        encoding: str = "utf-8",
     ) -> None:
         """记录最近一次已发布统计及其对应文件大小，供追加增量合并。"""
         try:
@@ -281,7 +305,7 @@ class LevelStatsService:
         except OSError:
             return
         with self._lock:
-            self._latest[real_path] = (size, dict(stats))
+            self._latest[(real_path, encoding)] = (size, dict(stats))
 
     def _trim_cache_locked(self) -> None:
         """按最近使用淘汰，缓存容量有界（调用方需持有锁）。"""

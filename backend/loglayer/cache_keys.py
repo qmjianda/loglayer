@@ -16,7 +16,7 @@ def _stable_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compute_layers_hash(layers_config: list) -> str:
+def compute_layers_hash(layers_config: list, encoding: str = "utf-8") -> str:
     """图层配置列表 → sha1。
 
     输入为前端下发的图层列表，每项含 type/enabled/config 及 id/name/
@@ -24,6 +24,7 @@ def compute_layers_hash(layers_config: list) -> str:
     - type 决定处理逻辑；
     - enabled 决定是否参与管线（sync_layers 跳过 disabled）；
     - config 为图层参数（含 rg args 与逻辑层参数）。
+    非 UTF-8 编码额外纳入 encoding，避免过滤结果跨编码串缓存；UTF-8 保持旧 hash。
     """
     normalized = []
     for l_conf in layers_config:
@@ -37,11 +38,13 @@ def compute_layers_hash(layers_config: list) -> str:
             }
         )
     payload = _stable_json(normalized)
+    if encoding and encoding != "utf-8":
+        payload = f"{payload}\0encoding={encoding}"
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
-def compute_query_hash(query_config: dict) -> str:
-    """搜索配置 → sha1：仅取影响匹配结果的字段。"""
+def compute_query_hash(query_config: dict, encoding: str = "utf-8") -> str:
+    """搜索配置 → sha1：仅取影响匹配结果的字段（非 UTF-8 纳入编码）。"""
     normalized = {
         "query": query_config.get("query", ""),
         "regex": bool(query_config.get("regex", False)),
@@ -49,4 +52,6 @@ def compute_query_hash(query_config: dict) -> str:
         "wholeWord": bool(query_config.get("wholeWord", False)),
     }
     payload = _stable_json(normalized)
+    if encoding and encoding != "utf-8":
+        payload = f"{payload}\0encoding={encoding}"
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()

@@ -104,6 +104,7 @@ export interface ProcessedCache {
 export interface FileBridgeAPI {
   // File operations
   open_file(fileId: string, path: string): Promise<boolean>;
+  set_file_encoding(fileId: string, encoding: string): Promise<boolean>;
   close_file(fileId: string): Promise<void>;
   select_files(): Promise<string>;
   select_folder(): Promise<string>;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { StatusBar } from './StatusBar';
 import { SettingsProvider } from '../hooks/useSettings';
@@ -16,6 +16,9 @@ const renderBar = (props: Partial<ComponentProps<typeof StatusBar>> = {}) =>
         searchMatchCount={3}
         currentLine={42}
         hasActiveFile
+        encoding="utf-8"
+        encodingLabel="UTF-8"
+        encodingSource="bom"
         onGoToLine={vi.fn()}
         onOpenSettings={vi.fn()}
         onOpenShortcuts={vi.fn()}
@@ -44,12 +47,52 @@ describe('StatusBar', () => {
     expect(screen.queryByText(/Col 1/)).toBeNull();
   });
 
-  it('编码为只读说明，不渲染成伪下拉', () => {
-    renderBar();
+  it('编码控件为真实选择器并展示自动检测结果', () => {
+    const onEncodingChange = vi.fn();
+    renderBar({
+      encoding: 'gbk',
+      encodingLabel: 'GBK',
+      encodingSource: 'detected',
+      onEncodingChange,
+    });
 
-    const encoding = screen.getByText('UTF-8');
-    expect(encoding.getAttribute('title')).toContain('UTF-8');
-    expect(encoding.className).not.toContain('cursor-pointer');
+    const select = screen.getByLabelText('文件编码') as HTMLSelectElement;
+    expect(select.tagName).toBe('SELECT');
+    expect(select.value).toBe('auto');
+    expect(select.options[select.selectedIndex].textContent).toContain('自动检测 (GBK)');
+    expect(select.className).toContain('cursor-pointer');
+    expect(screen.getByRole('option', { name: 'GB18030' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'UTF-16 LE' })).toBeTruthy();
+
+    fireEvent.change(select, { target: { value: 'utf-16-le' } });
+    expect(onEncodingChange).toHaveBeenCalledWith('utf-16-le');
+  });
+
+  it('手动覆盖时显示所选编码', () => {
+    renderBar({
+      encoding: 'gbk',
+      encodingLabel: 'GBK',
+      encodingSource: 'user',
+      onEncodingChange: vi.fn(),
+    });
+
+    const select = screen.getByLabelText('文件编码') as HTMLSelectElement;
+    expect(select.value).toBe('gbk');
+  });
+
+  it('后端拒绝编码切换时恢复原选择', async () => {
+    const onEncodingChange = vi.fn().mockResolvedValue(false);
+    renderBar({
+      encoding: 'gbk',
+      encodingLabel: 'GBK',
+      encodingSource: 'detected',
+      onEncodingChange,
+    });
+
+    const select = screen.getByLabelText('文件编码') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'utf-8' } });
+    await waitFor(() => expect(onEncodingChange).toHaveBeenCalledWith('utf-8'));
+    expect(select.value).toBe('auto');
   });
 
   it('无选中文本时不显示选中统计', () => {
