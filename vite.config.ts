@@ -57,5 +57,14 @@ export default defineConfig(() => ({
     // CI 固定 4，避免 2 核 runner 超卖；本地按可用 CPU 提升并发（上限 12、保底 4）。
     pool: 'threads',
     maxWorkers: resolveMaxWorkers(Boolean(process.env.CI), availableParallelism()),
+    coverage: {
+      provider: 'v8',
+      reporter: ['text-summary', 'lcov'],
+      reportsDirectory: '../coverage',
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: ['src/**/*.test.{ts,tsx}', 'src/test/**'],
+      // 未导入的文件也要进入报告，否则改动文件无测试时 diff-cover 会视为“无覆盖信息”而跳过
+      all: true,
+    },
   },
 }));

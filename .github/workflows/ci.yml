@@ -76,6 +76,36 @@ jobs:
       - name: Build
         run: npm run build
 
+  coverage:
+    name: Changed-line coverage (>=70%)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install diff-cover
+        run: pip install diff-cover==10.6.0 -c constraints.txt
+
+      - name: Coverage (changed lines >= 70%)
+        env:
+          COVERAGE_BASE: origin/${{ github.base_ref }}
+        run: npm run coverage:changed
+
   docker:
     name: Docker image (build + smoke)
     runs-on: ubuntu-latest

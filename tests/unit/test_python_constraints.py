@@ -17,6 +17,7 @@ DIRECT = {
     "pluggy",
     "packaging",
     "build",
+    "diff-cover",
     "httpx",
     "playwright",
     "pytest",

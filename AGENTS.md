@@ -41,6 +41,8 @@ python -m loglayer.cli --no-browser   # 未安装 console script 时的等价命
 ```bash
 python3 -m pytest                # 单测 + 集成（默认排除 e2e）
 python3 -m pytest tests/unit/    # 单元测试
+npm run coverage                 # 全量覆盖率报告（coverage/lcov.info，2 workers）
+npm run coverage:changed         # 改动行覆盖率 >=70%（PR CI 同款，diff-cover）
 npm run e2e                      # 推荐：e2e 一键编排（默认 light：19 个文件 / 58 个用例，不含 1.3GB 大文件）
 npm run e2e -- --heavy           # 大文件专项（4 个，需 large_test.log，峰值内存高）
 npm run e2e -- --setup           # 首次初始化：装 playwright/浏览器/npm 依赖、生成大日志
