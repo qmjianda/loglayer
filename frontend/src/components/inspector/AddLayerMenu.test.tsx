@@ -7,9 +7,18 @@ const registry: Record<string, LayerRegistryEntry> = {
   HIGHLIGHT: {
     type: 'HIGHLIGHT',
     display_name: '高亮',
-    description: '',
+    description: '对匹配文本进行着色',
     icon: 'highlight',
     is_builtin: true,
+    ui_schema: [],
+  },
+  BOOKMARK: {
+    type: 'BOOKMARK',
+    display_name: '书签图层',
+    description: '为特定行添加书签标记',
+    icon: 'bookmark',
+    is_builtin: true,
+    is_system_managed: true,
     ui_schema: [],
   },
   'acme:filter': {
@@ -51,6 +60,14 @@ describe('AddLayerMenu', () => {
     expect(screen.getByText('插件过滤')).toBeTruthy();
     expect(screen.getByText('预设')).toBeTruthy();
     expect(screen.getByText('我的预设')).toBeTruthy();
+  });
+
+  it('隐藏系统托管图层并用 title 展示图层描述', () => {
+    render(<AddLayerMenu {...props()} />);
+
+    expect(screen.queryByText('书签图层')).toBeNull();
+    const button = screen.getByText('高亮').closest('button');
+    expect(button?.getAttribute('title')).toBe('对匹配文本进行着色');
   });
 
   it('选择内置图层后回调并关闭', () => {

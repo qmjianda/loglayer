@@ -74,6 +74,7 @@ const LAYER_SHORT_NAMES: Record<string, string> = {
   EXTRACT: '提取',
   MARK: '标记',
   PYTHON: '脚本',
+  BOOKMARK: '书签',
 };
 
 export interface UseLayerManagementProps {
@@ -325,6 +326,10 @@ export function useLayerManagement({
       const entry = registry[type];
       if (!entry) {
         console.warn(`[useLayerManagement] Unknown layer type: ${type}`);
+        return;
+      }
+      if (entry.is_system_managed) {
+        console.warn(`[useLayerManagement] System-managed layer cannot be added: ${type}`);
         return;
       }
 

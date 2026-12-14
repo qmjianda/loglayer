@@ -271,6 +271,7 @@ class RegistryFacade:
                 "engine": record.derived_engine,
                 "ui_schema": record.ui_schema,
                 "is_builtin": record.plugin_id == BUILTIN_PLUGIN_ID,
+                "is_system_managed": bool(getattr(record.factory, "is_system_managed", False)),
             }
             if record.renderer_id:
                 item["renderer_id"] = record.renderer_id

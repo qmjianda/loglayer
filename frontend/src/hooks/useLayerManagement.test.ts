@@ -14,10 +14,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useLayerManagement } from './useLayerManagement';
 import { LayerType } from '../types';
-import type { LogLayer, LayerPreset, FileData } from '../types';
+import type { LayerRegistryEntry, LogLayer, LayerPreset, FileData } from '../types';
+
+const { mockRegistry } = vi.hoisted(() => ({
+  mockRegistry: {} as Record<string, LayerRegistryEntry>,
+}));
 
 vi.mock('./useLayerRegistry', () => ({
-  useLayerRegistry: () => ({ registry: {}, loading: false, refresh: vi.fn() }),
+  useLayerRegistry: () => ({ registry: mockRegistry, loading: false, refresh: vi.fn() }),
 }));
 
 const makeFile = (layers: LogLayer[]): FileData => ({
@@ -150,6 +154,33 @@ const validPresetLayer = (id = 'p-layer-1'): LogLayer => ({
   enabled: true,
   isCollapsed: false,
   config: { query: 'ERROR' },
+});
+
+describe('系统托管图层防护', () => {
+  it('addLayer 拒绝添加系统托管图层且不修改文件图层', () => {
+    mockRegistry.BOOKMARK = {
+      type: 'BOOKMARK',
+      display_name: '书签图层',
+      description: '',
+      icon: 'bookmark',
+      is_builtin: true,
+      is_system_managed: true,
+      ui_schema: [],
+    };
+    try {
+      const file = makeFile([]);
+      const props = baseProps(file);
+      const { result } = renderHook(() => useLayerManagement(props));
+
+      act(() => {
+        result.current.addLayer(LayerType.BOOKMARK);
+      });
+
+      expect(props.setFiles).not.toHaveBeenCalled();
+    } finally {
+      delete mockRegistry.BOOKMARK;
+    }
+  });
 });
 
 describe('preset 持久化边界容错（localStorage 外部输入）', () => {

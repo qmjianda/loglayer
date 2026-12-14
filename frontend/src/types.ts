@@ -34,6 +34,8 @@ export interface LayerRegistryEntry {
   icon: string;
   ui_schema: LayerUIField[];
   is_builtin: boolean;
+  /** 系统托管图层（如 BOOKMARK）不在添加菜单展示，也不能手动添加 */
+  is_system_managed?: boolean;
 }
 
 export interface LayerConfig {
