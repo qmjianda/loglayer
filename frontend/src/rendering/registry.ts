@@ -213,15 +213,45 @@ function pickStyle(config: TextMatchConfig): { color: string; opacity: number; i
   };
 }
 
-/** ROWTINT：匹配则整行着色 */
+/** 行背景默认不透明度（与后端 RowTintLayer schema 默认 20 一致） */
+const ROWTINT_DEFAULT_OPACITY = 20;
+
+function normalizeRowTintOpacity(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return ROWTINT_DEFAULT_OPACITY;
+  const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isFinite(num)) return ROWTINT_DEFAULT_OPACITY;
+  return Math.min(100, Math.max(0, num));
+}
+
+/** hex 颜色按 opacity（百分比）转为 rgba；非 hex 保持原色避免丢失行样式 */
+function rowTintBackground(color: string, rawOpacity: unknown): string {
+  const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(color.trim());
+  if (!match) return color;
+  const digits =
+    match[1].length === 3
+      ? match[1]
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : match[1];
+  const r = parseInt(digits.slice(0, 2), 16);
+  const g = parseInt(digits.slice(2, 4), 16);
+  const b = parseInt(digits.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${normalizeRowTintOpacity(rawOpacity) / 100})`;
+}
+
+/** ROWTINT：匹配则整行着色，按 opacity 生成半透明背景 */
 registerRenderer('ROWTINT', ((content: string, rawConfig: unknown): RenderResult => {
   const config = (rawConfig ?? {}) as TextMatchConfig;
   const source = matchSource(config);
   if (!source) return { segments: [], rowStyle: undefined };
   const re = buildMatcher(source, config);
   if (!re.test(content)) return { segments: [], rowStyle: undefined };
-  const color = (config.color as string) ?? '#3b82f6';
-  return { segments: [], rowStyle: { backgroundColor: color } };
+  const color = typeof config.color === 'string' ? config.color : '#3b82f6';
+  return {
+    segments: [],
+    rowStyle: { backgroundColor: rowTintBackground(color, config.opacity) },
+  };
 }) as Renderer);
 
 /** LEVEL：按日志级别着色（默认配色，可按 config.levels 覆盖） */ const LEVEL_DEFAULTS: Record<
