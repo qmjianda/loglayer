@@ -4,6 +4,56 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.1.4] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- 统一搜索历史持久化格式并迁移旧数据
+- 加固持久化读取边界与根级错误隔离
+- 移除已删除 company 流程的残留验收测试
+- E2e 预检阻止跨平台 backend 假失败
+- FileLoaded 信号副作用移出状态更新器
+- 重新打开文件的 fileLoaded 不再被关闭守卫丢弃
+- 适配 dockview 8 面板切换时序
+
+### 💼 Other
+
+- 移除未使用技能与旧公司流程文档
+- 引入季度清理技能并修正文档漂移
+- 扩展 CI 运行时矩阵至 Python 3.12 / Node 22
+- 增加确定性性能护栏并接入 CI
+- 锁定 Python 依赖约束
+- 升级核心前端依赖大版本
+- 增加改动行覆盖率门槛
+
+### 🚜 Refactor
+
+- 统一行内容读取并加固导出一致性
+- 统一 ripgrep 子进程生命周期
+- 统一行窗口合并与裁剪
+- 拆分 PipelineWorker 编排
+- 加固 bridge_client 传输错误契约
+- 抽出 LevelStatsService 并改用图层统计能力
+- 拆分 LogViewer 几何/滚动/浮层
+- 拆分 InspectorPanel 菜单与折叠区
+
+### 📚 Documentation
+
+- 修正索引与 e2e 生命周期描述
+
+### ⚡ Performance
+
+- 时间范围过滤引入时间索引与预过滤
+- 前端测试按 CPU 提升并发
+- 缓存 LogRow 图层计划与匹配正则
+- 时间索引追加时复用前缀块
+### Release checks
+
+- Backend: 326 pytest tests passed.
+- Frontend: 78 test files / 406 tests passed.
+- e2e: 58 passed; TypeScript, ESLint, Prettier, Ruff and production build passed.
+- Changed-line coverage: 79% (70% gate).
+
 ## [0.1.3] - 2026-12-12
 
 ### Added
@@ -34,15 +84,6 @@ package.json / backend/loglayer/__init__.py 手工同步。
 - 修复生产构建中 React/use-sync-external-store 的 vendor 循环依赖导致的首屏黑屏
   （`Cannot read properties of undefined (reading 'forwardRef')`）。
 - 增加生产 bundle 的真实浏览器冒烟测试；补充 favicon，消除 `/favicon.ico` 404。
-
-## [Unreleased]
-
-### Changed
-
-- 发布方式改为 PyPI（`uvx`/`pipx`）+ Docker（GHCR），移除 PyInstaller 与源码离线包。
-- 后端重构为 `loglayer` 包；CLI 支持自动打开浏览器、端口占用回退、`--version`、`--no-browser`。
-- 新增 `/api/version`；前端版本由构建期注入，不再硬编码。
-- 工作区搜索默认排除依赖/构建目录，并支持结果键盘导航。
 
 ## [0.1.0] - 2026-11-07
 
