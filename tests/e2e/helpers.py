@@ -33,6 +33,18 @@ def wait_for_tab(page, tab_name: str, timeout: int = 60000):
     page.wait_for_selector(f'.dv-tab:has-text("{tab_name}")', timeout=timeout)
 
 
+def wait_for_total_lines(page, expected: int, timeout: int = 15000):
+    """等待任一日志视图的 aria 状态报告指定总行数，避免读到上一帧/隐藏面板。"""
+    page.wait_for_function(
+        """(expected) => Array.from(document.querySelectorAll('[data-logviewer]')).some((el) => {
+            const status = el.querySelector('[role="status"]');
+            return status && status.textContent.includes(`共 ${expected} 行`);
+        })""",
+        arg=expected,
+        timeout=timeout,
+    )
+
+
 # ---------- 远程路径选择器（--no-browser 模式下打开文件） ----------
 
 def open_file_via_picker(page, file_path: str, timeout: int = 60000):
@@ -73,7 +85,11 @@ def collect_canvas_state(page) -> Dict:
     """
     return page.evaluate(
         """() => {
-      const scroller = document.querySelector('[data-logviewer]');
+      const viewers = Array.from(document.querySelectorAll('[data-logviewer]'));
+      const scroller = viewers.find((el) => {
+        const status = el.querySelector('[role="status"]');
+        return status && getComputedStyle(el).visibility !== 'hidden';
+      }) || viewers.find((el) => el.querySelector('[role="status"]')) || viewers[0];
       const rows = Array.from(document.querySelectorAll('.log-row'));
       const gutter = document.querySelector('.log-row-gutter');
       const status = scroller ? scroller.querySelector('[role="status"]') : null;

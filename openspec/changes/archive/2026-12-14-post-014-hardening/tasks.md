@@ -35,6 +35,7 @@
 - [x] 5.2 `RemotePathPicker` 增加请求序号，只允许最新目录请求写回 items/currentPath/error/loading。
 - [x] 5.3 单测转绿。
 - [x] 5.4 移除 e2e 对 gitignored `tests/logs/large_dummy.log` 的依赖，改为在 `tmp_path` 生成 5000 行日志。
+- [x] 5.5 等待日志视图 aria 状态报告目标行数，避免读到上一帧或隐藏面板（CI flake）。
 
 ## 6. 验证
 

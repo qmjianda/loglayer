@@ -70,6 +70,7 @@ def test_close_and_reopen_shows_lines(page, small_log_path, frontend_errors):
 
     # 应显示 100 Lines（而非 0 / Loading）
     _wait_text(page, "100 Lines", timeout=15000)
+    helpers.wait_for_total_lines(page, 100, timeout=15000)
     state = helpers.collect_canvas_state(page)
     total, _ = helpers.parse_aria_label(state["ariaLabel"])
     assert total == 100, f"二次打开后行数异常: {total}"
