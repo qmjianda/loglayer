@@ -1,0 +1,43 @@
+name: E2E
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # 每日 UTC 18:00（约北京时间 02:00）运行 light e2e
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  light:
+    name: Light e2e (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" -c constraints.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run light e2e
+        run: npm run e2e
