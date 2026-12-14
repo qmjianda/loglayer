@@ -30,10 +30,10 @@ import {
   getNearestBookmarkIndex,
   getLinesByIndices,
   setCacheConfig,
-  setFileEncoding,
   removeWorkspaceFile,
   physicalToVisualIndex,
 } from './bridge_client';
+import { makeEncodingChangeHandler } from './utils/encoding';
 import { basename, panelIdForFile, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
 import { splitActivePanel, closeActivePanel } from './utils/editorPanels';
@@ -695,20 +695,6 @@ const AppContent: React.FC = () => {
     setSearchConfig((prev) => ({ ...prev, mode: 'highlight' }));
   }, [setSearchConfig]);
 
-  const handleEncodingChange = useCallback(
-    async (encoding: string): Promise<boolean> => {
-      if (!activeFileId) return false;
-      const ok = await setFileEncoding(activeFileId, encoding);
-      if (!ok) {
-        showToast('编码切换失败', 'error', {
-          description: '不支持该编码，或文件已关闭',
-        });
-      }
-      return ok;
-    },
-    [activeFileId],
-  );
-
   const handleExportVisible = useCallback(
     async (format: 'txt' | 'json' | 'csv') => {
       if (!activeFileId) return;
@@ -1093,7 +1079,7 @@ const AppContent: React.FC = () => {
         encoding={activeFile?.encoding}
         encodingLabel={activeFile?.encodingLabel}
         encodingSource={activeFile?.encodingSource}
-        onEncodingChange={handleEncodingChange}
+        onEncodingChange={makeEncodingChangeHandler(activeFileId)}
         onGoToLine={() => setIsGoToLineVisible(true)}
         onOpenSettings={() => setIsSettingsVisible(true)}
         onOpenShortcuts={() => setIsShortcutsVisible(true)}
