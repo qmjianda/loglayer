@@ -97,7 +97,14 @@
 - 每个失败文件对应一次 promise 失败回调，天然只提示一次；不需要额外 Set。
 - 测试中 mock `showToast`，断言失败时调用、成功时不调用。
 
-### 6. dev-only 依赖告警用 `npm audit fix`
+### 6. 目录请求只应用最新结果
+
+- E2E 在 CI 暴露：打开 RemotePathPicker 时会先加载根目录，测试随后输入目标目录；若根目录请求晚返回，会把列表覆盖回根目录，目标文件消失。
+- 在 `RemotePathPicker` 增加请求序号 ref：每次 `loadDirectory` 递增序号，异步返回后只有最新序号可以写 `items/currentPath/error/loading`。
+- 不选“让 e2e helper 等根目录加载完再输入”：真实用户同样可能快速切换目录，修组件才能消除根因。
+- 新增 `RemotePathPicker.test.tsx`，用两个可控 Promise 复现“旧请求晚返回”，先红后绿。
+
+### 7. dev-only 依赖告警用 `npm audit fix`
 
 - 仅更新 lockfile 中的 cross-spawn、browserslist、undici 等传递依赖。
 - 不升级直接依赖主版本；修复后跑 `npm audit`、`npm test`、`npm run build`。
@@ -109,6 +116,7 @@
 - **e2e 在 CI 可能 flaky 或超时** → 仅 light 套件、30 分钟超时、并发取消、保留 pytest 服务日志；若出现环境问题，先修稳定性再设为 required。
 - **每日定时任务消耗 runner 分钟** → 每日一次 light e2e 约 5–8 分钟，可接受；后续可按需改为每周。
 - **文档契约测试可能因合理改版误报** → 只锁定容易再次漂移的关键短语，不逐字比对全文。
+- **目录请求竞态修复改变加载顺序语义** → 只允许最新请求写回；用户主动进入新目录后，旧目录的成功或失败响应都被忽略，符合“最后一次操作生效”的预期。
 
 ## Migration Plan
 

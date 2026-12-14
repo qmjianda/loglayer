@@ -29,17 +29,23 @@
 - [x] 4.2 保持历史条目降级与其余文件恢复逻辑不变。
 - [x] 4.3 运行恢复测试转绿。
 
-## 5. 验证
+## 5. E2E 暴露的目录竞态修复
 
-- [x] 5.1 `python3 -m pytest tests/unit/test_ci_runtime_matrix.py tests/unit/test_documentation_accuracy.py -q`
-- [x] 5.2 `python3 -m pytest -q` 全绿。
-- [x] 5.3 `npm test`、`npx tsc --noEmit`、`npm run lint`、`npm run format:check`、`npm run build` 全绿。
-- [x] 5.4 `ruff check backend tests` 通过。
-- [x] 5.5 `npm run e2e` light 套件通过（本地 Node 22）。
-- [x] 5.6 `openspec-cn validate post-014-hardening --strict` 通过。
-- [ ] 5.7 推送后观察 CI/E2E workflow 全绿（GitHub Actions 环境）。
+- [x] 5.1 新增 `RemotePathPicker.test.tsx`：用可控 Promise 复现旧目录请求晚返回覆盖新目录（红）。
+- [x] 5.2 `RemotePathPicker` 增加请求序号，只允许最新目录请求写回 items/currentPath/error/loading。
+- [x] 5.3 单测转绿。
 
-## 6. 收尾
+## 6. 验证
 
-- [ ] 6.1 更新 task checkbox 并归档变更。
-- [ ] 6.2 提交代码（按仓库提交风格）。
+- [x] 6.1 `python3 -m pytest tests/unit/test_ci_runtime_matrix.py tests/unit/test_documentation_accuracy.py -q`
+- [x] 6.2 `python3 -m pytest -q` 全绿。
+- [x] 6.3 `npm test`、`npx tsc --noEmit`、`npm run lint`、`npm run format:check`、`npm run build` 全绿。
+- [x] 6.4 `ruff check backend tests` 通过。
+- [x] 6.5 `npm run e2e` light 套件通过（本地 Node 22）。
+- [x] 6.6 `openspec-cn validate post-014-hardening --strict` 通过。
+- [ ] 6.7 推送后观察 CI/E2E workflow 全绿（GitHub Actions 环境）。
+
+## 7. 收尾
+
+- [ ] 7.1 更新 task checkbox 并归档变更。
+- [ ] 7.2 提交代码（按仓库提交风格）。
