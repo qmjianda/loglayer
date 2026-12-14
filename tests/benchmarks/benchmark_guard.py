@@ -13,11 +13,11 @@
 
 """Run the small CI performance guard against a deterministic local fixture.
 
-The 1.0-second indexing and 0.5-second search budgets are conservative round
-numbers. On the local Linux baseline measured with this command on 2026-08-18,
-the same fixture measured 0.0058 and 0.0008 seconds respectively. The guard is
-designed to catch order-of-magnitude regressions while tolerating CI variance;
-it is not a source of README performance claims.
+The 1.0-second indexing, 0.5-second search and 0.5-second encoded-index budgets
+are conservative round numbers. On the local Linux baseline measured with this
+command on 2026-12-15, the 50k-line fixtures measured about 0.01 seconds each.
+The guard is designed to catch order-of-magnitude regressions while tolerating
+CI variance; it is not a source of README performance claims.
 """
 
 from __future__ import annotations
@@ -36,7 +36,12 @@ BENCHMARK_DIRECTORY: Final = Path(__file__).resolve().parent
 if str(BENCHMARK_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(BENCHMARK_DIRECTORY))
 
+BACKEND_DIRECTORY: Final = BENCHMARK_DIRECTORY.parents[1] / "backend"
+if str(BACKEND_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIRECTORY))
+
 from benchmark_indexing import fast_indexing
+from loglayer.encoding import scan_line_offsets
 
 
 FIXTURE_LINE_COUNT: Final = 50_000
@@ -47,6 +52,7 @@ JsonScalar = int | float | str | bool | None
 class BenchmarkThresholds:
     index_duration_seconds: float
     search_duration_seconds: float
+    encoded_index_duration_seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +61,7 @@ class BenchmarkResult:
     line_count: int
     index_duration_seconds: float
     search_duration_seconds: float
+    encoded_index_duration_seconds: float
 
 
 class BenchmarkResultError(ValueError):
@@ -64,6 +71,7 @@ class BenchmarkResultError(ValueError):
 DEFAULT_THRESHOLDS: Final = BenchmarkThresholds(
     index_duration_seconds=1.0,
     search_duration_seconds=0.5,
+    encoded_index_duration_seconds=0.5,
 )
 
 
@@ -101,6 +109,9 @@ def parse_result(raw_json: str) -> BenchmarkResult:
         line_count=lines,
         index_duration_seconds=_positive_number(payload_values, "index_duration_seconds"),
         search_duration_seconds=_positive_number(payload_values, "search_duration_seconds"),
+        encoded_index_duration_seconds=_positive_number(
+            payload_values, "encoded_index_duration_seconds"
+        ),
     )
 
 
@@ -122,6 +133,15 @@ def evaluate_thresholds(
             f"{result.search_duration_seconds:.6f}s exceeds "
             f"{thresholds.search_duration_seconds:.6f}s"
         )
+    if (
+        result.encoded_index_duration_seconds
+        > thresholds.encoded_index_duration_seconds
+    ):
+        failures.append(
+            "encoded_index_duration_seconds="
+            f"{result.encoded_index_duration_seconds:.6f}s exceeds "
+            f"{thresholds.encoded_index_duration_seconds:.6f}s"
+        )
     return tuple(failures)
 
 
@@ -131,6 +151,14 @@ def generate_fixture(path: Path, line_count: int = FIXTURE_LINE_COUNT) -> None:
         for index in range(line_count):
             level = b"ERROR" if index % 10 == 0 else b"INFO"
             fixture.write(f"{index:08d} ".encode() + level + b" deterministic log entry\n")
+
+
+def generate_encoded_fixture(path: Path, line_count: int = FIXTURE_LINE_COUNT) -> None:
+    """Write a GBK fixture with the same line count as the UTF-8 fixture."""
+    with path.open("wb") as fixture:
+        for index in range(line_count):
+            level = "错误" if index % 10 == 0 else "正常"
+            fixture.write(f"{index:08d} {level} 编码行扫描测试\n".encode("gbk"))
 
 
 def run_benchmark() -> BenchmarkResult:
@@ -150,11 +178,27 @@ def run_benchmark() -> BenchmarkResult:
         if indexed_lines != FIXTURE_LINE_COUNT or match_count != expected_matches:
             msg = f"fixture measurements invalid: lines={indexed_lines}, matches={match_count}"
             raise BenchmarkResultError(msg)
+
+        encoded_path = Path(directory) / "fixture-gbk.log"
+        generate_encoded_fixture(encoded_path)
+        encoded_size = encoded_path.stat().st_size
+        with encoded_path.open("rb") as encoded_fixture:
+            with mmap.mmap(
+                encoded_fixture.fileno(), 0, access=mmap.ACCESS_READ
+            ) as encoded_mapped:
+                encoded_start = time.perf_counter()
+                offsets = scan_line_offsets(encoded_mapped, encoded_size, "gbk")
+                encoded_index_duration = time.perf_counter() - encoded_start
+        if len(offsets) != FIXTURE_LINE_COUNT:
+            msg = f"encoded fixture measurements invalid: lines={len(offsets)}"
+            raise BenchmarkResultError(msg)
+
         return BenchmarkResult(
             fixture_size_bytes=fixture_size,
             line_count=indexed_lines,
             index_duration_seconds=index_duration,
             search_duration_seconds=search_duration,
+            encoded_index_duration_seconds=encoded_index_duration,
         )
 
 
@@ -172,6 +216,7 @@ def main() -> int:
             "line_count": result.line_count,
             "index_duration_seconds": result.index_duration_seconds,
             "search_duration_seconds": result.search_duration_seconds,
+            "encoded_index_duration_seconds": result.encoded_index_duration_seconds,
         },
         sort_keys=True,
     )
