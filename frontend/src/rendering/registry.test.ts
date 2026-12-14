@@ -99,7 +99,7 @@ describe('ROWTINT 渲染器', () => {
       color: '#00ff00',
     });
     expect(r.segments).toEqual([]);
-    expect(r.rowStyle).toEqual({ backgroundColor: '#00ff00' });
+    expect(r.rowStyle).toEqual({ backgroundColor: 'rgba(0, 255, 0, 0.2)' });
   });
 
   it('不匹配返回空 rowStyle', () => {
@@ -109,6 +109,47 @@ describe('ROWTINT 渲染器', () => {
     });
     expect(r.segments).toEqual([]);
     expect(r.rowStyle).toBeUndefined();
+  });
+
+  it('显式 opacity 转为 rgba 并随配置变化', () => {
+    const r = renderWithIsolation('ROWTINT', 'slow request', {
+      query: 'slow',
+      color: '#ff0000',
+      opacity: 45,
+    });
+    expect(r.rowStyle).toEqual({ backgroundColor: 'rgba(255, 0, 0, 0.45)' });
+
+    const r2 = renderWithIsolation('ROWTINT', 'slow request', {
+      query: 'slow',
+      color: '#ff0000',
+      opacity: 10,
+    });
+    expect(r2.rowStyle).toEqual({ backgroundColor: 'rgba(255, 0, 0, 0.1)' });
+  });
+
+  it('opacity 支持数字字符串、边界夹取与非法值回退', () => {
+    const base = { query: 'hit', color: '#0f0' };
+    expect(renderWithIsolation('ROWTINT', 'hit', { ...base, opacity: '30' }).rowStyle).toEqual({
+      backgroundColor: 'rgba(0, 255, 0, 0.3)',
+    });
+    expect(renderWithIsolation('ROWTINT', 'hit', { ...base, opacity: 150 }).rowStyle).toEqual({
+      backgroundColor: 'rgba(0, 255, 0, 1)',
+    });
+    expect(renderWithIsolation('ROWTINT', 'hit', { ...base, opacity: -10 }).rowStyle).toEqual({
+      backgroundColor: 'rgba(0, 255, 0, 0)',
+    });
+    expect(renderWithIsolation('ROWTINT', 'hit', { ...base, opacity: 'abc' }).rowStyle).toEqual({
+      backgroundColor: 'rgba(0, 255, 0, 0.2)',
+    });
+  });
+
+  it('非 hex 颜色保留原色而不丢失行样式', () => {
+    const r = renderWithIsolation('ROWTINT', 'hit', {
+      query: 'hit',
+      color: 'rgb(1, 2, 3)',
+      opacity: 20,
+    });
+    expect(r.rowStyle).toEqual({ backgroundColor: 'rgb(1, 2, 3)' });
   });
 });
 
@@ -158,7 +199,7 @@ describe('renderLayers 组合', () => {
     ]);
     expect(r.segments).toHaveLength(1);
     expect(r.segments[0]).toMatchObject({ start: 0, end: 5, color: '#ff0000' });
-    expect(r.rowStyle).toEqual({ backgroundColor: '#00ff00' });
+    expect(r.rowStyle).toEqual({ backgroundColor: 'rgba(0, 255, 0, 0.2)' });
   });
 
   it('单个图层失败不影响其他图层', () => {
@@ -169,7 +210,7 @@ describe('renderLayers 组合', () => {
       { query: 'here', color: '#00ff00' },
     ]);
     expect(r.segments).toHaveLength(1);
-    expect(r.rowStyle).toEqual({ backgroundColor: '#00ff00' });
+    expect(r.rowStyle).toEqual({ backgroundColor: 'rgba(0, 255, 0, 0.2)' });
   });
 
   it('返回类型为 RenderResult（segments + rowStyle）', () => {
