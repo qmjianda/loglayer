@@ -36,6 +36,9 @@ def test_api_layer_registry():
     types = [l["type"] for l in registry]
     assert "FILTER" in types
     assert "BOOKMARK" in types
+    by_type = {item["type"]: item for item in registry}
+    assert by_type["BOOKMARK"]["is_system_managed"] is True
+    assert by_type["FILTER"]["is_system_managed"] is False
 
 
 def test_api_open_file_not_found():

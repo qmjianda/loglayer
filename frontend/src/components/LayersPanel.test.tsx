@@ -15,11 +15,15 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { LayersPanel } from './LayersPanel';
 import { LayerType } from '../types';
-import type { LogLayer } from '../types';
+import type { LayerRegistryEntry, LogLayer } from '../types';
 
-// 使 useLayerRegistry 返回空注册表（避免依赖后端）
+const { mockRegistry } = vi.hoisted(() => ({
+  mockRegistry: {} as Record<string, LayerRegistryEntry>,
+}));
+
+// 使 useLayerRegistry 返回可控注册表（默认空，避免依赖后端）
 vi.mock('../hooks/useLayerRegistry', () => ({
-  useLayerRegistry: () => ({ registry: {}, loading: false, refresh: vi.fn() }),
+  useLayerRegistry: () => ({ registry: mockRegistry, loading: false, refresh: vi.fn() }),
 }));
 
 const makeLayer = (overrides: Partial<LogLayer> = {}): LogLayer => ({
@@ -167,6 +171,49 @@ describe('LayersPanel 图层选中与重命名语义（图层选中与重命名�
     const layer = makeLayer({ isCollapsed: false });
     renderPanel([layer], 'l1');
     expect(screen.queryByTitle('折叠')).toBeNull();
+  });
+});
+
+describe('LayersPanel 图层图标映射', () => {
+  it('JSON 字段过滤与时间范围过滤使用对应图标而非默认图标', () => {
+    mockRegistry.JSON_FIELD = {
+      type: 'JSON_FIELD',
+      display_name: 'JSON 字段过滤',
+      description: '',
+      icon: 'json',
+      is_builtin: true,
+      ui_schema: [],
+    };
+    mockRegistry.TIME_RANGE_FILTER = {
+      type: 'TIME_RANGE_FILTER',
+      display_name: '时间范围过滤',
+      description: '',
+      icon: 'clock',
+      is_builtin: true,
+      ui_schema: [],
+    };
+    try {
+      renderPanel(
+        [
+          makeLayer({ id: 'j1', name: 'JSON 过滤', type: LayerType.JSON_FIELD }),
+          makeLayer({ id: 't1', name: '时间过滤', type: LayerType.TIME_RANGE_FILTER }),
+        ],
+        null,
+      );
+      const jsonPath = screen
+        .getByTestId('layer-color-j1')
+        .querySelector('path')
+        ?.getAttribute('d');
+      const clockPath = screen
+        .getByTestId('layer-color-t1')
+        .querySelector('path')
+        ?.getAttribute('d');
+      expect(jsonPath).toContain('M8 3a2');
+      expect(clockPath).toContain('M12 8v4l3 3');
+    } finally {
+      delete mockRegistry.JSON_FIELD;
+      delete mockRegistry.TIME_RANGE_FILTER;
+    }
   });
 });
 

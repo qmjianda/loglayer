@@ -74,6 +74,38 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
       <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
     </svg>
   ),
+  clock: (
+    <svg
+      className="w-3.5 h-3.5 text-purple-400"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.5"
+      viewBox="0 0 24 24"
+    >
+      <path d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+    </svg>
+  ),
+  history: (
+    <svg
+      className="w-3.5 h-3.5 text-purple-400"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.5"
+      viewBox="0 0 24 24"
+    >
+      <path d="M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8M3 3v5h5M12 7v5l4 2" />
+    </svg>
+  ),
+  rowtint: (
+    <svg className="w-3.5 h-3.5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+      <path d="M4 5h16v3H4V5zm0 5h16v3H4v-3zm0 5h16v3H4v-3z" />
+    </svg>
+  ),
+  bookmark: (
+    <svg className="w-3.5 h-3.5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+      <path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z" />
+    </svg>
+  ),
   default: (
     <svg className="w-3.5 h-3.5 text-theme-muted" fill="currentColor" viewBox="0 0 24 24">
       <path d="M4 6h16M4 12h16M4 18h16" />
@@ -113,7 +145,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [onClose]);
 
-  const entries = Object.values(registry);
+  const entries = Object.values(registry).filter((entry) => !entry.is_system_managed);
   const builtins = entries.filter((entry) => entry.is_builtin);
   const plugins = entries.filter((entry) => !entry.is_builtin);
   const menuHeight = Math.min(320, anchorRect.top - 8);
@@ -135,6 +167,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
       {builtins.map((entry) => (
         <button
           key={entry.type}
+          title={entry.description || entry.display_name}
           onMouseDown={(e) => {
             e.stopPropagation();
             onAddLayer(entry.type as LayerType);
@@ -157,6 +190,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
           {plugins.map((entry) => (
             <button
               key={entry.type}
+              title={entry.description || entry.display_name}
               onMouseDown={(e) => {
                 e.stopPropagation();
                 onAddLayer(entry.type as LayerType);
