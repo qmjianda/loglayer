@@ -13,15 +13,15 @@ from loglayer.ui import StrInput
 class TimeLayer(FilterLayer):
     """时间范围图层：按时间戳筛选日志"""
 
-    display_name = "时间范围"
-    description = "按时间戳筛选日志"
+    display_name = "自定义时间范围"
+    description = "按自定义时间正则与格式筛选日志（起止留空不限）"
     icon = "time"
 
     inputs = [
         StrInput("pattern", "时间正则", value=r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", info="需包含一个捕获组"),
         StrInput("format", "时间格式", value="%Y-%m-%d %H:%M:%S", info="Python strptime 格式"),
-        StrInput("start", "开始时间", value="2026-01-01 00:00:00"),
-        StrInput("end", "结束时间", value="2026-01-01 23:59:59"),
+        StrInput("start", "开始时间", value="", info="留空表示不限"),
+        StrInput("end", "结束时间", value="", info="留空表示不限"),
     ]
 
     def __init__(self, config=None):
