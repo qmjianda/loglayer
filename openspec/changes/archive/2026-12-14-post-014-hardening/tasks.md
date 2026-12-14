@@ -44,9 +44,9 @@
 - [x] 6.4 `ruff check backend tests` 通过。
 - [x] 6.5 `npm run e2e` light 套件通过（本地 Node 22）。
 - [x] 6.6 `openspec-cn validate post-014-hardening --strict` 通过。
-- [ ] 6.7 推送后观察 CI/E2E workflow 全绿（GitHub Actions 环境）。
+- [x] 6.7 推送后观察 CI/E2E workflow 全绿（GitHub Actions 环境）。
 
 ## 7. 收尾
 
-- [ ] 7.1 更新 task checkbox 并归档变更。
-- [ ] 7.2 提交代码（按仓库提交风格）。
+- [x] 7.1 更新 task checkbox 并归档变更。
+- [x] 7.2 提交代码（按仓库提交风格）。
