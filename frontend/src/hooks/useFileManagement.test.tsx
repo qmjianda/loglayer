@@ -74,6 +74,37 @@ describe('mergeFileLoaded', () => {
     });
   });
 
+  it('更新或写入编码元数据', () => {
+    const prev = [makeFile({ encoding: 'utf-8', encodingLabel: 'UTF-8' })];
+
+    const next = mergeFileLoaded(prev, 'f1', {
+      ...info,
+      encoding: 'gbk',
+      encodingLabel: 'GBK',
+      encodingSource: 'user',
+    });
+
+    expect(next[0]).toMatchObject({
+      encoding: 'gbk',
+      encodingLabel: 'GBK',
+      encodingSource: 'user',
+    });
+
+    const cli = mergeFileLoaded([], 'cli-1', {
+      ...info,
+      name: 'cli.log',
+      path: undefined,
+      encoding: 'utf-16-le',
+      encodingLabel: 'UTF-16 LE',
+      encodingSource: 'bom',
+    });
+    expect(cli[0]).toMatchObject({
+      encoding: 'utf-16-le',
+      encodingLabel: 'UTF-16 LE',
+      encodingSource: 'bom',
+    });
+  });
+
   it('关闭文件返回原数组', () => {
     const prev = [makeFile({ wasOpen: false })];
 

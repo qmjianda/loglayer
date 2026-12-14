@@ -22,6 +22,9 @@ export interface FileData {
   layers: LogLayer[];
   isBridged: true;
   path?: string;
+  encoding?: string;
+  encodingLabel?: string;
+  encodingSource?: string;
   wasOpen?: boolean; // 文件当前是否在编辑区（用于工作区恢复）
   history?: {
     past: LogLayer[][];
@@ -126,6 +129,9 @@ export function mergeFileLoaded(
         layers: [],
         isBridged: true,
         path: info.path || info.name,
+        encoding: info.encoding,
+        encodingLabel: info.encodingLabel,
+        encodingSource: info.encodingSource,
         wasOpen: true,
         history: { past: [], future: [] },
       },
@@ -142,6 +148,9 @@ export function mergeFileLoaded(
     rawCount: info.lineCount,
     size: info.size,
     path: info.path || oldFile.path,
+    encoding: info.encoding ?? oldFile.encoding,
+    encodingLabel: info.encodingLabel ?? oldFile.encodingLabel,
+    encodingSource: info.encodingSource ?? oldFile.encodingSource,
     wasOpen: true,
   };
   return next;

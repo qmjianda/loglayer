@@ -34,6 +34,7 @@ class CachedFileIndex:
     line_count: int
     offsets_blob: bytes  # 分块压缩后的偏移数组
     file_size: int
+    encoding: str = "utf-8"  # 偏移对应的编码（行分隔符/BOM 布局不同）
 
 
 @dataclass(frozen=True)
@@ -131,10 +132,19 @@ class SqliteMetadataCache:
                     offsets_blob BLOB NOT NULL,
                     offset_bytes INTEGER NOT NULL,
                     last_access REAL NOT NULL,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    encoding TEXT NOT NULL DEFAULT 'utf-8'
                 )
                 """
             )
+            columns = {
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(file_index_cache)")
+            }
+            if "encoding" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE file_index_cache ADD COLUMN encoding TEXT NOT NULL DEFAULT 'utf-8'"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pipeline_cache (
@@ -169,18 +179,23 @@ class SqliteMetadataCache:
     # 基础读写
     # ---------------------------------------------------------------
 
-    def get(self, file_path: str) -> Optional[CachedFileIndex]:
+    def get(
+        self, file_path: str, encoding: str = "utf-8"
+    ) -> Optional[CachedFileIndex]:
         """读取缓存条目。
 
         校验文件是否变更：优先用文件大小对比（O(1)），大小一致即命中，
         无需重算 SHA-256；仅当大小不一致时才重算哈希复核（内容被等大小改写）。
+        编码不匹配时返回 None（调用方重建索引）。
         """
         with self._lock:
             row = self._conn.execute(
-                "SELECT file_hash, line_count, file_size, offsets_blob FROM file_index_cache WHERE file_path = ?",
+                "SELECT file_hash, line_count, file_size, offsets_blob, encoding FROM file_index_cache WHERE file_path = ?",
                 (file_path,),
             ).fetchone()
             if row is None:
+                return None
+            if (row[4] or "utf-8") != encoding:
                 return None
 
             # 文件变更检测：先比大小（廉价），再在需要时哈希复核
@@ -207,9 +222,19 @@ class SqliteMetadataCache:
                 line_count=row[1],
                 file_size=row[2],
                 offsets_blob=row[3],
+                encoding=row[4] or "utf-8",
             )
 
-    def cache_offsets_memory(self, file_path: str, offsets) -> None:
+    def _mem_key(self, file_path: str, encoding: str) -> tuple[str, str]:
+        return (file_path, encoding)
+
+    def _drop_mem_for_path(self, file_path: str) -> None:
+        for key in [k for k in list(self._offsets_mem.keys()) if k[0] == file_path]:
+            self._offsets_mem.pop(key, None)
+
+    def cache_offsets_memory(
+        self, file_path: str, offsets, encoding: str = "utf-8"
+    ) -> None:
         """索引完成后立即写入内存热缓存，供同进程二次打开命中。
 
         SQLite 异步落盘可能需数秒（序列化+压缩），此方法让内存层先就绪，
@@ -222,18 +247,22 @@ class SqliteMetadataCache:
             except OSError:
                 return
             try:
-                self._offsets_mem[file_path] = (offsets, size)
+                self._offsets_mem[self._mem_key(file_path, encoding)] = (offsets, size)
             except ValueError:
                 pass
 
-    def get_offsets(self, file_path: str) -> Optional[array.array]:
+    def get_offsets(
+        self, file_path: str, encoding: str = "utf-8"
+    ) -> Optional[array.array]:
         """读取已反序列化的偏移数组（array('Q')）。
 
         内存热缓存优先（同进程二次打开零磁盘 IO），命中时仍校验文件大小，
         文件变更即失效；未命中则从 SQLite 读 BLOB 并反序列化，结果存入内存缓存。
+        内存与磁盘均按 (file_path, encoding) 隔离。
         """
         with self._lock:
-            mem = self._offsets_mem.get(file_path)
+            key = self._mem_key(file_path, encoding)
+            mem = self._offsets_mem.get(key)
             if mem is not None:
                 mem_offsets, mem_size = mem
                 try:
@@ -241,16 +270,16 @@ class SqliteMetadataCache:
                 except OSError:
                     size_ok = False
                 if not size_ok:
-                    self._offsets_mem.pop(file_path, None)
+                    self._offsets_mem.pop(key, None)
                     return None
                 return mem_offsets
 
-            entry = self.get(file_path)
+            entry = self.get(file_path, encoding)
             if entry is None:
                 return None
             offsets = array.array("Q", self.deserialize_offsets(entry.offsets_blob))
             try:
-                self._offsets_mem[file_path] = (offsets, entry.file_size)
+                self._offsets_mem[key] = (offsets, entry.file_size)
             except ValueError:
                 pass
             return offsets
@@ -259,12 +288,12 @@ class SqliteMetadataCache:
         """写入缓存条目（覆盖旧条目）。"""
         with self._lock:
             # 写库后内存热缓存失效（下次 get 重新反序列化新 BLOB）
-            self._offsets_mem.pop(file_path, None)
+            self._drop_mem_for_path(file_path)
             offset_bytes = len(index.offsets_blob)
             self._conn.execute(
                 """INSERT OR REPLACE INTO file_index_cache
-                   (file_path, file_hash, line_count, file_size, offsets_blob, offset_bytes, last_access)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (file_path, file_hash, line_count, file_size, offsets_blob, offset_bytes, last_access, encoding)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     file_path,
                     index.file_hash,
@@ -273,6 +302,7 @@ class SqliteMetadataCache:
                     index.offsets_blob,
                     offset_bytes,
                     time.time(),
+                    index.encoding,
                 ),
             )
             self._conn.commit()
@@ -283,7 +313,7 @@ class SqliteMetadataCache:
         文件变更（哈希不匹配）或显式清理时，其派生结果缓存一并失效。
         """
         with self._lock:
-            self._offsets_mem.pop(file_path, None)
+            self._drop_mem_for_path(file_path)
             for table in ("file_index_cache", "pipeline_cache", "search_cache"):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE file_path = ?", (file_path,)

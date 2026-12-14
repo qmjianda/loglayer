@@ -79,6 +79,44 @@ def test_build_command_accepts_stdin_target():
     assert cmd[-2:] == ["--", "-"]
 
 
+def test_build_command_places_encoding_before_pattern_and_target(tmp_path):
+    target = tmp_path / "gbk.log"
+    cmd = build_command(
+        "rg",
+        "错误",
+        case_sensitive=True,
+        target=str(target),
+        line_number=True,
+        encoding="gbk",
+    )
+    assert cmd.count("--encoding") == 1
+    encoding_index = cmd.index("--encoding")
+    assert cmd[encoding_index + 1] == "gbk"
+    assert encoding_index < cmd.index("-e")
+    assert cmd[-2:] == ["--", str(target)]
+
+
+def test_build_command_omits_encoding_when_none(tmp_path):
+    cmd = build_command("rg", "ERROR", target=str(tmp_path / "a.log"))
+    assert "--encoding" not in cmd
+
+
+def test_build_command_encoding_searches_gbk_file(rg_path, tmp_path):
+    path = tmp_path / "gbk.log"
+    path.write_bytes("2026-12-14 10:00:00 ERROR 中文搜索\n".encode("gbk"))
+    cmd = build_command(
+        rg_path,
+        "中文搜索",
+        case_sensitive=True,
+        line_number=True,
+        target=str(path),
+        encoding="gbk",
+    )
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "中文搜索" in result.stdout
+
+
 def test_leading_dash_literal_query_is_not_parsed_as_option(rg_path, tmp_path):
     path = tmp_path / "dash.log"
     path.write_text("ERROR plain\n-ERROR prefixed\n", encoding="utf-8")

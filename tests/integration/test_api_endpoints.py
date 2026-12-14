@@ -62,6 +62,48 @@ def test_api_read_processed_lines_empty():
     assert response.json() == []
 
 
+def test_api_encodings_and_encoding_switch(tmp_path):
+    response = client.get("/api/encodings")
+    assert response.status_code == 200
+    ids = {item["id"] for item in response.json()}
+    assert {"utf-8", "utf-16-le", "gbk", "gb18030"}.issubset(ids)
+
+    path = tmp_path / "api-gbk.log"
+    path.write_bytes("错误 中文日志 用户登录失败\n".encode("gbk"))
+    file_id = "test-encoding-api"
+    response = client.post(
+        "/api/open_file",
+        json={"file_id": file_id, "file_path": str(path), "encoding": "gbk"},
+    )
+    assert response.status_code == 200
+    assert response.json() is True
+    session = bridge._sessions[file_id]
+    worker = session.workers.get("indexing")
+    if worker:
+        worker.wait(timeout=10)
+    try:
+        info = client.get("/api/file_info", params={"file_id": file_id}).json()
+        assert info["encoding"] == "gbk"
+        assert info["encodingSource"] == "user"
+
+        response = client.post(
+            "/api/set_file_encoding",
+            json={"file_id": file_id, "encoding": "auto"},
+        )
+        assert response.json() is True
+        assert session.encoding == "gbk"
+        assert session.encoding_source == "detected"
+
+        response = client.post(
+            "/api/set_file_encoding",
+            json={"file_id": file_id, "encoding": "not-a-real-encoding"},
+        )
+        assert response.json() is False
+        assert session.encoding == "gbk"
+    finally:
+        bridge.close_file(file_id)
+
+
 def test_api_bookmark_endpoints(temp_log_file):
     file_id = "test-bookmark-file"
 

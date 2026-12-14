@@ -196,6 +196,9 @@ class WebBridge implements FileBridgeAPI {
   async open_file(fileId: string, path: string) {
     return this.post('open_file', { file_id: fileId, file_path: path });
   }
+  async set_file_encoding(fileId: string, encoding: string) {
+    return this.post('set_file_encoding', { file_id: fileId, encoding });
+  }
   async close_file(fileId: string) {
     return this.post('close_file', { file_id: fileId });
   }
@@ -670,6 +673,16 @@ export async function openFile(fileId: string, path: string): Promise<boolean> {
   if (!fileBridge) return false;
   timingLog('open_file.request', fileId);
   return fileBridge.open_file(fileId, path);
+}
+
+export async function setFileEncoding(fileId: string, encoding: string): Promise<boolean> {
+  if (!fileBridge) return false;
+  try {
+    return Boolean(await fileBridge.set_file_encoding(fileId, encoding));
+  } catch (e) {
+    console.error('[Bridge] setFileEncoding error:', e);
+    return false;
+  }
 }
 
 export async function closeFile(fileId: string): Promise<void> {

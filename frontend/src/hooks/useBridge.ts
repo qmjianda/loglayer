@@ -15,6 +15,9 @@ export interface FileLoadedInfo {
   size: number;
   lineCount: number;
   path?: string;
+  encoding?: string;
+  encodingLabel?: string;
+  encodingSource?: string;
 }
 
 export interface PipelineResult {

@@ -43,6 +43,7 @@ def base_args(
     line_number: bool = False,
     only_matching: bool = False,
     json_output: bool = False,
+    encoding: str | None = None,
 ) -> list[str]:
     """返回输出格式参数；JSON 模式由 rg 自带结构化字段。"""
     if json_output:
@@ -52,6 +53,8 @@ def base_args(
         args.append("--line-number")
     if only_matching:
         args.append("--only-matching")
+    if encoding:
+        args.extend(["--encoding", encoding])
     return args
 
 
@@ -69,6 +72,7 @@ def build_command(
     json_output: bool = False,
     no_ignore_vcs: bool = False,
     exclude_globs: Sequence[str] | None = None,
+    encoding: str | None = None,
 ) -> list[str]:
     """构造完整的 rg 命令（不经过 shell）。
 
@@ -82,6 +86,7 @@ def build_command(
             line_number=line_number,
             only_matching=only_matching,
             json_output=json_output,
+            encoding=encoding,
         )
     )
     if no_ignore_vcs:

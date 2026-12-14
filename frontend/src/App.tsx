@@ -33,6 +33,7 @@ import {
   removeWorkspaceFile,
   physicalToVisualIndex,
 } from './bridge_client';
+import { makeEncodingChangeHandler } from './utils/encoding';
 import { basename, panelIdForFile, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
 import { splitActivePanel, closeActivePanel } from './utils/editorPanels';
@@ -1075,6 +1076,10 @@ const AppContent: React.FC = () => {
         pendingCliFiles={pendingCliFiles}
         isWatching={isWatching}
         watchState={activeWatch?.state}
+        encoding={activeFile?.encoding}
+        encodingLabel={activeFile?.encodingLabel}
+        encodingSource={activeFile?.encodingSource}
+        onEncodingChange={makeEncodingChangeHandler(activeFileId)}
         onGoToLine={() => setIsGoToLineVisible(true)}
         onOpenSettings={() => setIsSettingsVisible(true)}
         onOpenShortcuts={() => setIsShortcutsVisible(true)}

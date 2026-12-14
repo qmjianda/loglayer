@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from loglayer.core import FilterLayer, LayerCategory, LayerStage, ProcessedLine
+from loglayer.encoding import bom_length, get_encoding_info, rg_encoding_for
 from loglayer.rg_command import base_args, build_command, pattern_args
 
 from .signal import Signal
@@ -102,7 +103,7 @@ class IndexingWorker(CustomThread):
     已移除 preview/partial 两阶段：首次打开完整等待，命中缓存秒开。
     """
 
-    def __init__(self, mmap_obj, size, file_path=None):
+    def __init__(self, mmap_obj, size, file_path=None, encoding="utf-8"):
         super().__init__()
         self.finished = Signal(object)
         self.progress = Signal(float)
@@ -110,29 +111,34 @@ class IndexingWorker(CustomThread):
         self.mmap = mmap_obj
         self.size = size
         self.file_path = file_path
+        self.encoding = encoding
         self._is_running = True
 
     def run(self):
         try:
             start_time = time.time()
-            offsets = array.array("Q", [0])
+            spec = get_encoding_info(self.encoding)
+            head = bytes(self.mmap[: min(self.size, 4)])
+            skip = bom_length(head, self.encoding)
+            offsets = array.array("Q")
             scanned = 0
 
-            last_offset = 0
-            for m in re.finditer(b"\n", self.mmap):
-                if self.is_cancelled():
-                    return
-                offsets.append(m.start() + 1)
-                last_offset = m.end()
-                scanned += 1
+            if skip < self.size:
+                offsets.append(skip)
+                pattern = re.compile(re.escape(spec.line_break))
+                for m in pattern.finditer(self.mmap, skip):
+                    if self.is_cancelled():
+                        return
+                    offsets.append(m.end())
+                    scanned += 1
 
-                if scanned % 1000000 == 0:
-                    progress = min(100, (m.start() / max(1, self.size) * 100))
-                    self.progress.emit(progress)
+                    if scanned % 1000000 == 0:
+                        progress = min(100, (m.start() / max(1, self.size) * 100))
+                        self.progress.emit(progress)
 
-            # Cleanup tail
-            if len(offsets) > 1 and offsets[-1] >= self.size:
-                offsets.pop()
+                # Cleanup tail
+                if offsets and offsets[-1] >= self.size:
+                    offsets.pop()
 
             total_time = time.time() - start_time
             speed_mbps = self.size / total_time / 1024 / 1024 if total_time > 0 else 0
@@ -165,6 +171,7 @@ class PipelineWorker(CustomThread):
         line_base: int = 0,
         line_reader=None,
         time_index_cache=None,
+        encoding: str = "utf-8",
     ):
         super().__init__()
         self.finished = Signal(object, object)
@@ -174,6 +181,8 @@ class PipelineWorker(CustomThread):
         self.file_path = file_path
         self.layers = layers
         self.search = search_config
+        self.encoding = encoding
+        self._rg_encoding = rg_encoding_for(encoding)
         self.skip_filter = skip_filter  # True=仅计算搜索匹配，过滤结果复用缓存
         self.precomputed_visible = precomputed_visible  # skip_filter 时输出的可见行集
         self.precomputed_matches = precomputed_matches  # 搜索缓存命中时跳过 rg 计算
@@ -283,6 +292,7 @@ class PipelineWorker(CustomThread):
                 is_cancelled=self.is_cancelled,
                 bounded_input=self.bounded_input,
                 line_base=self.line_base,
+                encoding=self.encoding,
             )
         self.timing["search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return matches
@@ -351,7 +361,12 @@ class PipelineWorker(CustomThread):
 
         def build_rg_cmd(args, is_first):
             cmd = [self.rg_path]
-            cmd.extend(base_args(line_number=is_first))
+            cmd.extend(
+                base_args(
+                    line_number=is_first,
+                    encoding=self._rg_encoding if is_first else None,
+                )
+            )
             cmd.extend(args)
             target = (
                 "-"
@@ -477,7 +492,15 @@ class PipelineWorker(CustomThread):
 
 
 class StatsWorker(CustomThread):
-    def __init__(self, rg_path, layers, file_path, total_lines, search_config=None):
+    def __init__(
+        self,
+        rg_path,
+        layers,
+        file_path,
+        total_lines,
+        search_config=None,
+        encoding: str = "utf-8",
+    ):
         super().__init__()
         self.finished = Signal(str)
         self.error = Signal(str)
@@ -486,6 +509,8 @@ class StatsWorker(CustomThread):
         self.file_path = file_path
         self.total_lines = max(1, total_lines)
         self.search_config = search_config
+        self.encoding = encoding
+        self._rg_encoding = rg_encoding_for(encoding)
         self._is_running = True
         self._processes = []
 
@@ -554,7 +579,7 @@ class StatsWorker(CustomThread):
         if self.is_cancelled():
             return None, None
         cmd_chain = []
-        for f in parent_filters:
+        for index, f in enumerate(parent_filters):
             cmd_chain.append(
                 build_command(
                     self.rg_path,
@@ -562,6 +587,7 @@ class StatsWorker(CustomThread):
                     regex=bool(f.get("regex")),
                     case_sensitive=bool(f.get("caseSensitive")),
                     whole_word=bool(f.get("wholeWord")),
+                    encoding=self._rg_encoding if index == 0 else None,
                 )
             )
         final_cmd = build_command(
@@ -571,6 +597,7 @@ class StatsWorker(CustomThread):
             case_sensitive=bool(q_conf.get("caseSensitive")),
             whole_word=bool(q_conf.get("wholeWord")),
             line_number=True,
+            encoding=self._rg_encoding if not cmd_chain else None,
         )
         count = 0
         distribution = [0] * 20
@@ -587,6 +614,7 @@ class StatsWorker(CustomThread):
                 commands,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
                 errors="ignore",
             ) as chain:
                 if chain.stdout:

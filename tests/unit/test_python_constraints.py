@@ -16,6 +16,7 @@ DIRECT = {
     "cachetools",
     "pluggy",
     "packaging",
+    "chardet",
     "build",
     "diff-cover",
     "httpx",

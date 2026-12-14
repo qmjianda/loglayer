@@ -13,12 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-try:
-    import chardet as _chardet  # type: ignore[import-not-found]
-    _HAS_CHARDET = True
-except ImportError:
-    _chardet = None
-    _HAS_CHARDET = False
+from .encoding import (
+    DETECTION_SAMPLE_BYTES,
+    decode_bytes,
+    detect_encoding,
+    scan_line_offsets,
+)
 
 
 @dataclass(frozen=True)
@@ -118,12 +118,12 @@ class LocalFileProvider(ILogStreamProvider):
 
         if size == 0:
             mm = None
-            offsets = [0]
+            offsets = []
             encoding = "utf-8"
         else:
             mm = mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ)
             encoding = self._detect_encoding(mm, size)
-            offsets = self._build_line_offsets(mm, size)
+            offsets = list(scan_line_offsets(mm, size, encoding))
 
         self._file_objects[uri] = file_obj
         if mm is not None:
@@ -209,8 +209,7 @@ class LocalFileProvider(ILogStreamProvider):
             line_start = offsets[i]
             line_end = offsets[i + 1] if i + 1 < len(offsets) else mm.size()
             raw = mm[line_start:line_end]
-            decoded = raw.decode(encoding, errors="replace").rstrip("\n\r")
-            decoded = decoded.replace("\x00", "")
+            decoded = decode_bytes(raw, encoding, "replace").rstrip("\n\r")
             lines.append(decoded)
         return lines
 
@@ -256,48 +255,11 @@ class LocalFileProvider(ILogStreamProvider):
 
     @staticmethod
     def _detect_encoding(mm: Optional[mmap.mmap], size: int) -> str:
-        """使用 BOM 或 chardet（前 64KB）检测文件编码。"""
+        """使用统一检测器（BOM / UTF-16 / UTF-8 / chardet）检测文件编码。"""
         if size == 0 or mm is None:
             return "utf-8"
-
-        # 快速路径：BOM 检测（字节 0-4）
-        head = mm[: min(size, 4)]
-        bom_map = {
-            b"\xef\xbb\xbf": "utf-8-sig",
-            b"\xff\xfe": "utf-16-le",
-            b"\xfe\xff": "utf-16-be",
-        }
-        for bom, enc in bom_map.items():
-            if head[: len(bom)] == bom:
-                return enc
-
-        # chardet 检测前 64KB
-        if _HAS_CHARDET and _chardet is not None:
-            sample = bytes(mm[: min(size, 65536)])
-            detected = _detect_with_chardet(sample)
-            if detected:
-                return detected
-
-        return "utf-8"
-
-
-def _detect_with_chardet(sample: bytes) -> str:
-    """使用 chardet 检测编码（返回规范化后的 Python codec 名）。"""
-    if _chardet is None:
-        return ""
-    result = _chardet.detect(sample) or {}
-    encoding = result.get("encoding")
-    confidence = result.get("confidence")
-    if encoding and confidence is not None and confidence > 0.5:
-        detected = encoding.lower()
-        alias_map = {
-            "ascii": "utf-8",
-            "gb2312": "gbk",
-            "gb18030": "gbk",
-            "windows-1252": "latin-1",
-        }
-        return alias_map.get(detected, detected) or "utf-8"
-    return ""
+        sample = bytes(mm[: min(size, DETECTION_SAMPLE_BYTES)])
+        return detect_encoding(sample).encoding
 
     @staticmethod
     def _serialize_offsets(offsets: list) -> bytes:

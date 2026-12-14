@@ -96,6 +96,72 @@ def test_cache_offsets_memory_pre_writes(cache, temp_log_file):
     assert list(got) == offsets
 
 
+def test_offsets_cache_isolated_by_encoding(cache, temp_log_file):
+    offsets = [2, 6]
+    index = CachedFileIndex(
+        file_hash=SqliteMetadataCache.compute_file_hash(temp_log_file),
+        line_count=len(offsets),
+        offsets_blob=SqliteMetadataCache.serialize_offsets(offsets),
+        file_size=os.path.getsize(temp_log_file),
+        encoding="utf-16-le",
+    )
+    cache.put(temp_log_file, index)
+
+    got = cache.get_offsets(temp_log_file, "utf-16-le")
+    assert list(got) == offsets
+    assert cache.get_offsets(temp_log_file, "utf-8") is None
+    # 内存热缓存也按编码隔离
+    cache.cache_offsets_memory(
+        temp_log_file, array.array("Q", offsets), encoding="utf-16-le"
+    )
+    assert list(cache.get_offsets(temp_log_file, "utf-16-le")) == offsets
+    assert cache.get_offsets(temp_log_file, "gbk") is None
+
+
+def test_existing_database_without_encoding_column_migrates(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE file_index_cache (
+            file_path TEXT PRIMARY KEY,
+            file_hash TEXT NOT NULL,
+            line_count INTEGER NOT NULL,
+            file_size INTEGER NOT NULL,
+            offsets_blob BLOB NOT NULL,
+            offset_bytes INTEGER NOT NULL,
+            last_access REAL NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    log_path = tmp_path / "legacy.log"
+    log_path.write_text("a\nb\n", encoding="utf-8")
+    offsets = [0, 2]
+    blob = SqliteMetadataCache.serialize_offsets(offsets)
+    conn.execute(
+        "INSERT INTO file_index_cache VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        (
+            str(log_path),
+            SqliteMetadataCache.compute_file_hash(str(log_path)),
+            len(offsets),
+            log_path.stat().st_size,
+            blob,
+            len(blob),
+            0.0,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    cache = SqliteMetadataCache(db_path, cache_size_bytes=None)
+    assert cache.get_offsets(str(log_path), "utf-8") is not None
+    assert list(cache.get_offsets(str(log_path), "utf-8")) == offsets
+    assert cache.get_offsets(str(log_path), "gbk") is None
+
+
 def test_offsets_mem_byte_budget(cache, temp_log_file):
     """内存热缓存按字节预算 LRU 淘汰，与 cache_size_bytes 联动。"""
     fp1 = str(temp_log_file)

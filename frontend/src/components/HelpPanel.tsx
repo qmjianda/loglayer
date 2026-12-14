@@ -230,7 +230,10 @@ export const HelpPanel: React.FC = () => {
               性能与已知限制
             </h3>
             <ul className="text-xs text-theme-secondary space-y-2 leading-relaxed list-disc pl-5">
-              <li>日志内容采用 UTF-8 解码；非 UTF-8 文件可能出现替换字符或搜索结果不完整。</li>
+              <li>
+                系统自动检测常见日志编码（UTF-8、UTF-16、GBK、GB18030
+                等）；可在状态栏的编码控件中手动切换或恢复自动检测。
+              </li>
               <li>
                 视图使用虚拟化渲染，但完整行偏移索引仍会占用内存；文件越大，建议预留更多内存。
               </li>

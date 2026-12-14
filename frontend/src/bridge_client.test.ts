@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BridgeHttpError, requestJson } from './bridge_client';
+import { BridgeHttpError, ensureBridge, requestJson, setFileEncoding } from './bridge_client';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -57,5 +57,50 @@ describe('requestJson', () => {
     );
 
     await expect(requestJson('ok', { method: 'GET' })).resolves.toEqual({ ok: true });
+  });
+});
+
+describe('setFileEncoding', () => {
+  it('通过桥接 POST /api/set_file_encoding 并返回成功结果', async () => {
+    class FakeWebSocket {
+      onopen: (() => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      onmessage: ((event: unknown) => void) | null = null;
+      onclose: (() => void) | null = null;
+      close() {}
+    }
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(true), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const bridge = await ensureBridge();
+    if (!bridge) throw new Error('bridge init failed');
+    await expect(bridge.set_file_encoding('f1', 'gbk')).resolves.toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/set_file_encoding$/),
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ file_id: 'f1', encoding: 'gbk' }),
+      }),
+    );
+
+    await expect(setFileEncoding('f1', 'auto')).resolves.toBe(true);
+  });
+
+  it('请求失败时返回 false', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
+      await expect(setFileEncoding('f1', 'gbk')).resolves.toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

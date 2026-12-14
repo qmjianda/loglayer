@@ -6,6 +6,7 @@ utils/cache/signal/search_matching/workers/session。
 
 import os
 import bisect
+import inspect
 import mmap
 import array
 import json
@@ -26,6 +27,14 @@ except ImportError:
     tk = None
     filedialog = None
 
+from loglayer.encoding import (
+    DETECTION_SAMPLE_BYTES,
+    detect_encoding,
+    get_encoding_info,
+    list_encoding_options,
+    resolve_encoding,
+    scan_line_offsets,
+)
 from loglayer.registry import LayerRegistry
 from loglayer.vfs import LocalFileProvider
 from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
@@ -97,9 +106,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         self._cache_store = None  # 统一缓存层（内存 LRU + SQLite），随 _cache 惰性构建
         self._cache_size_mb = 2048
         # 文件级级别统计缓存（log-level-stats）：服务持有 cache/latest/inflight/lock
-        self._level_stats = LevelStatsService(
-            lambda path: self._scan_log_level_stats(path)
-        )
+        self._level_stats = LevelStatsService(self._scan_stats_compat)
         # 工作区统一持久化存储（`.loglayer/workspace.db`，惰性初始化随工作区切换）
         self._workspace_store = None
         self._ensure_cache()
@@ -454,6 +461,51 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     f"[Warning] {len(self._zombie_workers)} zombie workers still running"
                 )
 
+    @staticmethod
+    def _encoding_fields(session) -> dict:
+        info = get_encoding_info(session.encoding)
+        return {
+            "encoding": info.id,
+            "encodingLabel": info.label,
+            "encodingSource": session.encoding_source,
+        }
+
+    @staticmethod
+    def _session_sample(session) -> bytes:
+        if session.size <= 0:
+            return b""
+        limit = min(session.size, DETECTION_SAMPLE_BYTES)
+        if session.mmap is not None:
+            return bytes(session.mmap[:limit])
+        if session.watch_reader is not None:
+            return session.watch_reader.read(0, limit, session.size, limit)
+        if session.file_obj is not None:
+            position = session.file_obj.tell()
+            try:
+                session.file_obj.seek(0)
+                return session.file_obj.read(limit)
+            finally:
+                session.file_obj.seek(position)
+        return b""
+
+    @staticmethod
+    def _scan_session_offsets(session):
+        if session.size <= 0:
+            return array.array("Q")
+        if session.mmap is not None:
+            return scan_line_offsets(session.mmap, session.size, session.encoding)
+        if session.file_obj is None:
+            return array.array("Q")
+        mapping = None
+        try:
+            mapping = mmap.mmap(
+                session.file_obj.fileno(), session.size, access=mmap.ACCESS_READ
+            )
+            return scan_line_offsets(mapping, session.size, session.encoding)
+        finally:
+            if mapping is not None:
+                mapping.close()
+
     def _get_rg_path(self):
         """定位可用的 ripgrep 二进制；找不到时返回 None（调用方需降级）。"""
         rg_path = find_rg_binary(bin_candidates())
@@ -464,7 +516,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             )
         return rg_path
 
-    def open_file(self, file_id: str, file_path: str) -> bool:
+    def open_file(self, file_id: str, file_path: str, encoding: str | None = None) -> bool:
         t0_open = timing_start()
         try:
             self.close_file(file_id)
@@ -484,14 +536,24 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
             session = LogSession(file_id, resolved_path, self._provider)
             timing("open_file.entry", file_id, t0_open)
-
-            # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
-            t0_lookup = timing_start()
-            offsets = self._cache.get_offsets(resolved_path)
-            timing("open_file.cache_lookup", file_id, t0_lookup, f"hit={offsets is not None}")
             session.file_obj, session.mmap, session.size = self._provider.open_session_mapping(
                 resolved_path
             )
+            try:
+                sample = self._session_sample(session)
+                detection = resolve_encoding(encoding, sample)
+            except ValueError as error:
+                print(f"[Bridge] Invalid encoding: {error}")
+                session.close()
+                return False
+            session.encoding = detection.encoding
+            session.encoding_source = detection.source
+            session.encoding_override = detection.source == "user"
+
+            # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
+            t0_lookup = timing_start()
+            offsets = self._cache.get_offsets(resolved_path, session.encoding)
+            timing("open_file.cache_lookup", file_id, t0_lookup, f"hit={offsets is not None}")
             if offsets is not None:
                 t0_hit = timing_start()
                 # 缓存数组可被其他会话引用，监视追加只允许修改会话自己的偏移表。
@@ -509,6 +571,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             "size": session.size,
                             "lineCount": len(session.line_offsets),
                             "path": resolved_path,
+                            **self._encoding_fields(session),
                         }
                     ),
                 )
@@ -528,6 +591,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             "size": 0,
                             "lineCount": 0,
                             "path": resolved_path,
+                            **self._encoding_fields(session),
                         }
                     ),
                 )
@@ -542,7 +606,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
             # 单阶段完整索引（无 preview）
             worker = IndexingWorker(
-                session.mmap or session.file_obj, session.size, resolved_path
+                session.mmap or session.file_obj,
+                session.size,
+                resolved_path,
+                encoding=session.encoding,
             )
             session.workers["indexing"] = worker
             worker.finished.connect(
@@ -614,6 +681,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     "size": session.size,
                     "lineCount": line_count,
                     "path": session.path,
+                    **self._encoding_fields(session),
                 }
             ),
         )
@@ -628,14 +696,16 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if not getattr(session, "from_cache", False):
             path = session.path
             offsets_snapshot = session.line_offsets
-            self._cache.cache_offsets_memory(path, offsets_snapshot[:])
+            self._cache.cache_offsets_memory(
+                path, offsets_snapshot[:], session.encoding
+            )
             threading.Thread(
                 target=self._write_cache,
-                args=(path, offsets_snapshot),
+                args=(path, offsets_snapshot, session.encoding),
                 daemon=True,
             ).start()
 
-    def _write_cache(self, file_path: str, offsets) -> None:
+    def _write_cache(self, file_path: str, offsets, encoding: str = "utf-8") -> None:
         """将行偏移索引分块压缩后写入 SQLite 缓存，并触发 LRU 淘汰。"""
         try:
             blob = SqliteMetadataCache.serialize_offsets(list(offsets))
@@ -644,6 +714,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 line_count=len(offsets),
                 offsets_blob=blob,
                 file_size=os.path.getsize(file_path),
+                encoding=encoding,
             )
             self._cache.put(file_path, index)
             # 当前编辑中的文件豁免淘汰
@@ -688,12 +759,17 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             # 相同配置的重复同步（例如 watch 更新 lineCount 后 useSearch 再次
             # syncAll）不应递增 analysis_version 或触发全量重算。
             old_search_hash = (
-                compute_query_hash(session.search_config) if session.search_config else ""
+                compute_query_hash(session.search_config, session.encoding)
+                if session.search_config
+                else ""
             )
-            new_search_hash = compute_query_hash(next_search) if next_search else ""
+            new_search_hash = (
+                compute_query_hash(next_search, session.encoding) if next_search else ""
+            )
             if (
                 session.watch_reader is not None
-                and compute_layers_hash(session.layers) == compute_layers_hash(next_layers)
+                and compute_layers_hash(session.layers, session.encoding)
+                == compute_layers_hash(next_layers, session.encoding)
                 and old_search_hash == new_search_hash
             ):
                 return True
@@ -788,6 +864,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     session.path,
                     len(session.line_offsets),
                     session.search_config,
+                    encoding=session.encoding,
                 )
                 session.workers["stats"] = stat_worker
                 stat_worker.finished.connect(
@@ -828,14 +905,16 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session._search_from_cache = False
         t0_cache = timing_start()
         if cache_store is not None and layer_instances:
-            session.layers_hash = compute_layers_hash(session.layers)
+            session.layers_hash = compute_layers_hash(session.layers, session.encoding)
             cache_hit, cached_visible = cache_store.get_pipeline(
                 session.path, session.layers_hash
             )
         else:
             session.layers_hash = None
         if cache_store is not None and has_search:
-            session.query_hash = compute_query_hash(session.search_config)
+            session.query_hash = compute_query_hash(
+                session.search_config, session.encoding
+            )
             search_hit, cached_matches = cache_store.get_search(
                 session.path, session.query_hash
             )
@@ -883,6 +962,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     session.search_config,
                     skip_filter=True,
                     precomputed_visible=cached_visible,
+                    encoding=session.encoding,
                 )
                 session.workers["pipeline"] = worker
                 worker.finished.connect(
@@ -925,6 +1005,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 session.size,
                 read_bytes=session.read_bytes,
                 mmap_obj=session.mmap,
+                encoding=session.encoding,
             )
             worker = PipelineWorker(
                 self._rg_path,
@@ -934,6 +1015,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 precomputed_matches=cached_matches if search_hit else None,
                 line_reader=line_reader,
                 time_index_cache=session.time_index_cache,
+                encoding=session.encoding,
             )
             session.workers["pipeline"] = worker
             worker.finished.connect(
@@ -957,6 +1039,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 session.path,
                 len(session.line_offsets),
                 session.search_config,
+                encoding=session.encoding,
             )
             session.workers["stats"] = stat_worker
             stat_worker.finished.connect(
@@ -1005,17 +1088,32 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
     def _stats_cache_limit(self, value: int) -> None:
         self._level_stats.cache_limit = value
 
-    def _scan_log_level_stats(self, file_path: str) -> dict:
+    def _scan_log_level_stats(self, file_path: str, encoding: str = "utf-8") -> dict:
         """单次 rg 扫描（委托 level_stats，保留 monkeypatch 接缝）。"""
-        return scan_log_level_stats(self._rg_path, file_path)
+        return scan_log_level_stats(self._rg_path, file_path, encoding)
+
+    def _scan_stats_compat(self, file_path: str, encoding: str = "utf-8") -> dict:
+        scan = self._scan_log_level_stats
+        try:
+            inspect.signature(scan).bind(file_path, encoding)
+        except (TypeError, ValueError):
+            return scan(file_path)
+        return scan(file_path, encoding)
 
     def update_log_level_stats_append(
-        self, file_path: str, old_size: int, new_size: int, handle
+        self,
+        file_path: str,
+        old_size: int,
+        new_size: int,
+        handle,
+        encoding: str = "utf-8",
     ) -> bool:
         """合并追加区间的级别计数；委托 LevelStatsService。"""
-        return self._level_stats.append(file_path, old_size, new_size, handle)
+        return self._level_stats.append(
+            file_path, old_size, new_size, handle, encoding=encoding
+        )
 
-    def _calculate_log_level_stats(self, file_path: str) -> dict:
+    def _calculate_log_level_stats(self, file_path: str, encoding: str = "utf-8") -> dict:
         """计算文件级级别统计（按行计，带缓存与并发去重）。"""
         # rg 不可用（未找到二进制 / 路径失效）时返回全 0 并告警，
         # 不做慢速替代（大文件逐行统计违反性能红线）；错误结果不缓存。
@@ -1025,7 +1123,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 f"for {file_path}"
             )
             return {level: 0 for level in LOG_LEVELS}
-        return self._level_stats.get(file_path)
+        return self._level_stats.get(file_path, encoding)
 
     def invalidate_stats(self, file_path: str) -> None:
         """失效指定文件的统计缓存（供 live-tail 追加/截断后调用）。"""
@@ -1042,7 +1140,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
         t0 = timing_start()
         session = self._sessions[file_id]
-        stats = self._calculate_log_level_stats(session.path)
+        stats = self._calculate_log_level_stats(session.path, session.encoding)
         timing("stats.total", file_id, t0)
         return json.dumps(stats)
 
@@ -1203,6 +1301,66 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
     def reload_plugins(self) -> bool:
         return self._registry.reload_plugins()
 
+    def get_encoding_options(self) -> str:
+        return json.dumps(list_encoding_options(), ensure_ascii=False)
+
+    def set_file_encoding(self, file_id: str, encoding: str = "auto") -> bool:
+        """切换会话编码；"auto" 恢复自动检测。切换后重建偏移/缓存并刷新视图。"""
+        session = self._sessions.get(file_id)
+        if session is None:
+            return False
+        with session.read_lock:
+            if session.closed:
+                return False
+            try:
+                sample = self._session_sample(session)
+                detection = resolve_encoding(encoding, sample)
+            except ValueError:
+                return False
+            except Exception as error:
+                print(f"[Bridge] Encoding switch error: {error}")
+                return False
+
+            old_encoding = session.encoding
+            session.encoding = detection.encoding
+            session.encoding_source = detection.source
+            session.encoding_override = detection.source == "user"
+            session.time_index_cache.clear()
+            session.processing_cache.clear()
+            session.rendering_cache.clear()
+            encoding_changed = detection.encoding != old_encoding
+
+            if encoding_changed:
+                session.line_offsets = self._scan_session_offsets(session)
+                session.visible_indices = None
+                session.base_visible_indices = None
+                session.search_matches = None
+                session.watch_analysis_version = -1
+                if self._cache is not None:
+                    self._cache.invalidate(session.path)
+                self.invalidate_stats(session.path)
+
+            name = (
+                session.provider.get_name(session.path)
+                if session.provider
+                else Path(session.path).name
+            )
+            self.fileLoaded.emit(
+                file_id,
+                json.dumps(
+                    {
+                        "name": name,
+                        "size": session.size,
+                        "lineCount": len(session.line_offsets),
+                        "path": session.path,
+                        **self._encoding_fields(session),
+                    }
+                ),
+            )
+            if encoding_changed:
+                self._start_pipeline(file_id, session.layer_instances)
+            return True
+
     def _apply_search_filter(self, session):
         """按搜索过滤模式收敛最终可见行集（fix-search-mode-parity D1）。
 
@@ -1294,6 +1452,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     return
                 baseline = session.watch_baseline
                 layers, search = session.layer_instances, session.search_config
+                session_encoding = session.encoding
+                encoding_source = session.encoding_source
+                encoding_override = session.encoding_override
                 analysis_version = session.analysis_version
                 analysis_changed = session.watch_analysis_version != analysis_version
                 layer_configs = json.loads(json.dumps(session.layers))
@@ -1301,7 +1462,29 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 old_visible = session.base_visible_indices
                 old_matches = session.search_matches
                 session.watch_dirty = False
-            candidate = build_watch_candidate(session.path, baseline)
+            candidate_kwargs = {
+                "encoding": session_encoding,
+                "encoding_source": encoding_source,
+                "allow_redetect": not encoding_override,
+            }
+            try:
+                signature = inspect.signature(build_watch_candidate)
+                has_var_kw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in signature.parameters.values()
+                )
+                if not has_var_kw:
+                    candidate_kwargs = {
+                        key: value
+                        for key, value in candidate_kwargs.items()
+                        if key in signature.parameters
+                    }
+            except (TypeError, ValueError):
+                pass
+            candidate = build_watch_candidate(
+                session.path, baseline, **candidate_kwargs
+            )
+            analysis_encoding = candidate.encoding
             visible = matches = None
             has_search = bool((search or {}).get("query"))
             fast_append = (
@@ -1345,6 +1528,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             search,
                             bounded_input=bounded,
                             line_base=old_line_count,
+                            encoding=analysis_encoding,
                         )
                         new_visible, new_matches = worker.run_sync()
                     elif has_search:
@@ -1354,6 +1538,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             search,
                             bounded_input=bounded,
                             line_base=old_line_count,
+                            encoding=analysis_encoding,
                         )
                     if analysis_layers and new_visible is not None:
                         visible = array.array("I", old_visible)
@@ -1391,6 +1576,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             analysis_offsets,
                             candidate.snapshot.size,
                             mmap_obj=reader_mmap,
+                            encoding=analysis_encoding,
                         )
                     try:
                         worker = PipelineWorker(
@@ -1401,6 +1587,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             bounded_input=bounded,
                             line_reader=line_reader,
                             time_index_cache=session.time_index_cache,
+                            encoding=analysis_encoding,
                         )
                         visible, matches = worker.run_sync()
                     finally:
@@ -1423,6 +1610,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         baseline.size,
                         candidate.snapshot.size,
                         candidate.handle,
+                        encoding=analysis_encoding,
                     )
                 if not session.use_watch_reader():
                     raise OSError("File reader is not ready")
@@ -1431,6 +1619,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 snapshot = candidate.snapshot
                 change = candidate.change
                 new_lines = candidate.delta.new_lines if change == "append" else 0
+                encoding_changed = candidate.encoding != session.encoding
                 if change != "unchanged" or analysis_changed:
                     if change == "append":
                         session.line_offsets.extend(candidate.delta.offsets)
@@ -1441,6 +1630,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         change == "append" and candidate.delta.touched_last_line
                     ):
                         session.time_index_cache.clear()
+                    if change != "unchanged":
+                        session.encoding = candidate.encoding
+                        session.encoding_source = candidate.encoding_source
+                        if encoding_changed:
+                            session.time_index_cache.clear()
                     old_handle = session.file_obj
                     session.file_obj = candidate.handle
                     session.watch_reader = WatchReader(candidate.handle)
@@ -1454,11 +1648,32 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     session.watch_analysis_version = analysis_version
                     session.processing_cache.clear()
                     session.rendering_cache.clear()
-                    if change in ("replace", "rewrite", "truncate"):
-                        self._invalidate_bookmarks_for_replaced_file(session)
+                    if change in ("replace", "rewrite", "truncate") or encoding_changed:
+                        if change in ("replace", "rewrite", "truncate"):
+                            self._invalidate_bookmarks_for_replaced_file(session)
                         self.invalidate_stats(session.path)
-                    if self._cache is not None:
+                    if self._cache is not None and (
+                        encoding_changed or change in ("replace", "rewrite", "truncate")
+                    ):
                         self._cache.invalidate(session.path)
+                    if encoding_changed:
+                        name = (
+                            session.provider.get_name(session.path)
+                            if session.provider
+                            else Path(session.path).name
+                        )
+                        self.fileLoaded.emit(
+                            session.id,
+                            json.dumps(
+                                {
+                                    "name": name,
+                                    "size": session.size,
+                                    "lineCount": len(session.line_offsets),
+                                    "path": session.path,
+                                    **self._encoding_fields(session),
+                                }
+                            ),
+                        )
                 self._publish_watch_status(session, snapshot, change, new_lines, analysis_changed)
         except Exception as error:
             with session.read_lock:

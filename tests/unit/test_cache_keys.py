@@ -75,6 +75,14 @@ class TestComputeLayersHash:
         b = compute_layers_hash([_layer("l1", "ERROR", extra={"caseSensitive": True})])
         assert a != b
 
+    def test_encoding_affects_non_utf8_key_but_keeps_utf8_hash(self):
+        layers = [_layer("l1", "ERROR")]
+        assert compute_layers_hash(layers) == compute_layers_hash(layers, encoding="utf-8")
+        assert compute_layers_hash(layers, encoding="gbk") != compute_layers_hash(layers)
+        assert compute_layers_hash(layers, encoding="gbk") != compute_layers_hash(
+            layers, encoding="utf-16-le"
+        )
+
 
 class TestComputeQueryHash:
     def test_same_input_same_key(self):
@@ -122,3 +130,9 @@ class TestComputeQueryHash:
         a = compute_query_hash({"query": "INFO", "regex": False})
         b = compute_query_hash({"regex": False, "query": "INFO"})
         assert a == b
+
+    def test_encoding_affects_non_utf8_key_but_keeps_utf8_hash(self):
+        q = {"query": "中文"}
+        assert compute_query_hash(q) == compute_query_hash(q, encoding="utf-8")
+        assert compute_query_hash(q, encoding="gbk") != compute_query_hash(q)
+        assert compute_query_hash(q, encoding="utf-16-le") != compute_query_hash(q, encoding="gbk")

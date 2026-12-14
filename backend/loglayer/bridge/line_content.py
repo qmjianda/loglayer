@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Iterator, Optional
 
 from loglayer.core import LayerStage, ProcessedLine
+from loglayer.encoding import decode_bytes
 
 from .session import LogSession
 
@@ -46,7 +47,7 @@ class LineContentView:
         if mark_truncated and len(chunk) > max_bytes:
             chunk = chunk[:max_bytes] + b"... [truncated]"
 
-        content = chunk.decode("utf-8", errors="replace").replace("\r", "")
+        content = decode_bytes(chunk, session.encoding, "replace").replace("\r", "")
         if strip_newlines:
             content = content.replace("\n", "").strip()
         else:
