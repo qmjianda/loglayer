@@ -106,8 +106,8 @@ def test_workspace_search_opens_file_at_line(page, tmp_path, frontend_errors):
     page.get_by_test_id("workspace-result").filter(has_text="ERROR beta deep").click()
 
     expect(page.locator('.dv-tab:has-text("b.log")')).to_be_visible(timeout=15000)
-    expect(page.get_by_text("ERROR beta deep")).to_be_visible(timeout=10000)
     view = page.locator('[data-logviewer="true"]:visible')
+    expect(view.get_by_text("ERROR beta deep")).to_be_visible(timeout=10000)
     expect(view.locator('mark', has_text="ERROR").first).to_be_visible(timeout=10000)
     expect(view.locator('[data-highlighted="true"]')).to_have_count(1)
 
