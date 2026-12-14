@@ -53,9 +53,12 @@ export function isFilteringLayer(layer: LogLayer): boolean {
   if (!layer.enabled || layer.type === LayerType.FOLDER) return false;
   return [
     LayerType.FILTER,
+    LayerType.JSON_FIELD,
     LayerType.LEVEL,
     LayerType.RANGE,
     LayerType.TIME_RANGE,
+    LayerType.TIME_RANGE_FILTER,
+    LayerType.RELATIVE_TIME_FILTER,
     LayerType.TRANSFORM,
   ].includes(layer.type as LayerType);
 }

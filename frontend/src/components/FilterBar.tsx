@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clock3, Filter, Layers, ListFilter, Replace, Search, X } from 'lucide-react';
+import { Braces, Clock3, Filter, Layers, ListFilter, Replace, Search, X } from 'lucide-react';
 import type { LogLayer, SearchConfig } from '../types';
 import { LayerType } from '../types';
 import { getQuickLevels, isFilteringLayer, isQuickLevelLayer } from '../utils/levelFilter';
@@ -15,11 +15,68 @@ interface FilterBarProps {
 
 const LAYER_ICONS: Partial<Record<LayerType, React.ReactNode>> = {
   FILTER: <ListFilter size={11} />,
+  JSON_FIELD: <Braces size={11} />,
   LEVEL: <Layers size={11} />,
   RANGE: <ListFilter size={11} />,
   TIME_RANGE: <Clock3 size={11} />,
+  TIME_RANGE_FILTER: <Clock3 size={11} />,
+  RELATIVE_TIME_FILTER: <Clock3 size={11} />,
   TRANSFORM: <Replace size={11} />,
 };
+
+const JSON_OPERATOR_SYMBOLS: Record<string, string> = {
+  equals: '=',
+  contains: '包含',
+  regex: '匹配',
+  gt: '>',
+  lt: '<',
+};
+
+const RELATIVE_TIME_UNITS: Record<string, string> = {
+  minutes: '分钟',
+  hours: '小时',
+  days: '天',
+};
+
+function jsonFieldDetail(config: Record<string, any>): string {
+  const field = typeof config.field === 'string' ? config.field.trim() : '';
+  if (!field) return '';
+  const operator =
+    typeof config.operator === 'string' && config.operator ? config.operator : 'equals';
+  if (operator === 'exists') return `${field} 存在`;
+  const rawValue = config.value;
+  const value =
+    typeof rawValue === 'number' && Number.isFinite(rawValue)
+      ? String(rawValue)
+      : typeof rawValue === 'string'
+        ? rawValue.trim()
+        : '';
+  if (!value) return field;
+  const symbol = JSON_OPERATOR_SYMBOLS[operator] ?? operator;
+  return `${field} ${symbol} ${value}`;
+}
+
+function timeRangeFilterDetail(config: Record<string, any>): string {
+  const start = typeof config.start_time === 'string' ? config.start_time.trim() : '';
+  const end = typeof config.end_time === 'string' ? config.end_time.trim() : '';
+  if (!start && !end) return '';
+  return `${start || '不限'} ~ ${end || '不限'}`;
+}
+
+function relativeTimeDetail(config: Record<string, any>): string {
+  const unit = typeof config.unit === 'string' ? config.unit : '';
+  const unitLabel = RELATIVE_TIME_UNITS[unit];
+  if (!unitLabel) return '';
+  const rawValue = config.value;
+  const value =
+    typeof rawValue === 'number' && Number.isFinite(rawValue)
+      ? String(rawValue)
+      : typeof rawValue === 'string'
+        ? rawValue.trim()
+        : '';
+  if (!value) return '';
+  return `最近 ${value} ${unitLabel}`;
+}
 
 function layerLabel(layer: LogLayer): string {
   if (isQuickLevelLayer(layer)) {
@@ -27,11 +84,20 @@ function layerLabel(layer: LogLayer): string {
     return `等级：${levels.join(' / ') || '无'}`;
   }
   const config = layer.config || {};
-  const detail =
-    (typeof config.query === 'string' && config.query) ||
-    (typeof config.pattern === 'string' && config.pattern) ||
-    (Array.isArray(config.levels) && config.levels.join(' / ')) ||
-    '';
+  let detail: string;
+  if (layer.type === LayerType.JSON_FIELD) {
+    detail = jsonFieldDetail(config);
+  } else if (layer.type === LayerType.TIME_RANGE_FILTER) {
+    detail = timeRangeFilterDetail(config);
+  } else if (layer.type === LayerType.RELATIVE_TIME_FILTER) {
+    detail = relativeTimeDetail(config);
+  } else {
+    detail =
+      (typeof config.query === 'string' && config.query) ||
+      (typeof config.pattern === 'string' && config.pattern) ||
+      (Array.isArray(config.levels) && config.levels.join(' / ')) ||
+      '';
+  }
   return detail ? `${layer.name}：${detail}` : layer.name;
 }
 

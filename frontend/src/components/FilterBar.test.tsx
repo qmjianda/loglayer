@@ -68,4 +68,109 @@ describe('FilterBar', () => {
     fireEvent.click(screen.getByLabelText('移除过滤图层 过滤图层'));
     expect(onRemoveLayer).toHaveBeenCalledWith('f1');
   });
+
+  it('仅启用 JSON 字段过滤时不显示空态，展示字段摘要并支持选中/移除', () => {
+    const onSelectLayer = vi.fn();
+    const onRemoveLayer = vi.fn();
+    const jsonLayer: LogLayer = {
+      id: 'j1',
+      name: 'JSON 过滤',
+      type: 'JSON_FIELD' as LayerType,
+      enabled: true,
+      config: { field: 'user.name', operator: 'equals', value: 'alice' },
+    };
+    render(
+      <FilterBar
+        layers={[jsonLayer, highlightLayer]}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={onSelectLayer}
+        onRemoveLayer={onRemoveLayer}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    const bar = screen.getByTestId('filter-bar');
+    expect(bar.getAttribute('data-empty')).toBe('false');
+    expect(screen.queryByText('无过滤条件')).toBeNull();
+    expect(screen.getByText('JSON 过滤：user.name = alice')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('JSON 过滤：user.name = alice'));
+    expect(onSelectLayer).toHaveBeenCalledWith('j1');
+
+    fireEvent.click(screen.getByLabelText('移除过滤图层 JSON 过滤'));
+    expect(onRemoveLayer).toHaveBeenCalledWith('j1');
+  });
+
+  it('JSON exists、时间范围与相对时间过滤展示可读摘要', () => {
+    const layers: LogLayer[] = [
+      {
+        id: 'j2',
+        name: 'JSON 过滤',
+        type: 'JSON_FIELD' as LayerType,
+        enabled: true,
+        config: { field: 'ctx.id', operator: 'exists' },
+      },
+      {
+        id: 'tr1',
+        name: '时间范围过滤',
+        type: 'TIME_RANGE_FILTER' as LayerType,
+        enabled: true,
+        config: { start_time: '2026-01-01T00:00:00', end_time: '' },
+      },
+      {
+        id: 'rel1',
+        name: '相对过滤',
+        type: 'RELATIVE_TIME_FILTER' as LayerType,
+        enabled: true,
+        config: { unit: 'hours', value: '3' },
+      },
+    ];
+    render(
+      <FilterBar
+        layers={layers}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('JSON 过滤：ctx.id 存在')).toBeTruthy();
+    expect(screen.getByText('时间范围过滤：2026-01-01T00:00:00 ~ 不限')).toBeTruthy();
+    expect(screen.getByText('相对过滤：最近 3 小时')).toBeTruthy();
+  });
+
+  it('过滤图层缺少关键配置时回退为图层名称', () => {
+    const layers: LogLayer[] = [
+      {
+        id: 'j3',
+        name: 'JSON 过滤',
+        type: 'JSON_FIELD' as LayerType,
+        enabled: true,
+        config: {},
+      },
+      {
+        id: 'rel2',
+        name: '相对过滤',
+        type: 'RELATIVE_TIME_FILTER' as LayerType,
+        enabled: true,
+        config: {},
+      },
+    ];
+    render(
+      <FilterBar
+        layers={layers}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('JSON 过滤')).toBeTruthy();
+    expect(screen.getByText('相对过滤')).toBeTruthy();
+  });
 });
