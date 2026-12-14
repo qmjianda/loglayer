@@ -3,6 +3,8 @@
 // 渲染器为纯函数；所有调用经错误隔离包装，单个渲染器异常不影响其他图层与日志显示。
 import { HighlightSegment, Renderer, RenderResult } from './types';
 import { JSON_STRUCTURED_TYPE, jsonStructuredRenderer } from './jsonRenderer';
+import { JSON_FIELD_HIGHLIGHT_TYPE, jsonFieldHighlightRenderer } from './jsonHighlightRenderer';
+import { tintBackground } from './color';
 import type {
   WidgetRenderInput,
   WidgetRenderOutput,
@@ -213,33 +215,6 @@ function pickStyle(config: TextMatchConfig): { color: string; opacity: number; i
   };
 }
 
-/** 行背景默认不透明度（与后端 RowTintLayer schema 默认 20 一致） */
-const ROWTINT_DEFAULT_OPACITY = 20;
-
-function normalizeRowTintOpacity(raw: unknown): number {
-  if (raw === undefined || raw === null || raw === '') return ROWTINT_DEFAULT_OPACITY;
-  const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
-  if (!Number.isFinite(num)) return ROWTINT_DEFAULT_OPACITY;
-  return Math.min(100, Math.max(0, num));
-}
-
-/** hex 颜色按 opacity（百分比）转为 rgba；非 hex 保持原色避免丢失行样式 */
-function rowTintBackground(color: string, rawOpacity: unknown): string {
-  const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(color.trim());
-  if (!match) return color;
-  const digits =
-    match[1].length === 3
-      ? match[1]
-          .split('')
-          .map((c) => c + c)
-          .join('')
-      : match[1];
-  const r = parseInt(digits.slice(0, 2), 16);
-  const g = parseInt(digits.slice(2, 4), 16);
-  const b = parseInt(digits.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${normalizeRowTintOpacity(rawOpacity) / 100})`;
-}
-
 /** ROWTINT：匹配则整行着色，按 opacity 生成半透明背景 */
 registerRenderer('ROWTINT', ((content: string, rawConfig: unknown): RenderResult => {
   const config = (rawConfig ?? {}) as TextMatchConfig;
@@ -250,7 +225,7 @@ registerRenderer('ROWTINT', ((content: string, rawConfig: unknown): RenderResult
   const color = typeof config.color === 'string' ? config.color : '#3b82f6';
   return {
     segments: [],
-    rowStyle: { backgroundColor: rowTintBackground(color, config.opacity) },
+    rowStyle: { backgroundColor: tintBackground(color, config.opacity) },
   };
 }) as Renderer);
 
@@ -288,6 +263,9 @@ registerRenderer('LEVEL', ((content: string, rawConfig: unknown): RenderResult =
 
 /** JSON_STRUCTURED：可见 JSON Lines 行的 key/value 着色 */
 registerRenderer(JSON_STRUCTURED_TYPE, jsonStructuredRenderer);
+
+/** JSON_FIELD_HIGHLIGHT：按 JSON 字段条件给可见行着色 */
+registerRenderer(JSON_FIELD_HIGHLIGHT_TYPE, jsonFieldHighlightRenderer);
 
 type WidgetRendererRegistry = Map<string, WidgetRenderer>;
 const widgetRegistry: WidgetRendererRegistry = new Map();

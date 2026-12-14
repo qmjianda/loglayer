@@ -64,6 +64,7 @@ const LAYER_SHORT_NAMES: Record<string, string> = {
   HIGHLIGHT: '高亮',
   FILTER: '过滤',
   JSON_FIELD: 'JSON 过滤',
+  JSON_FIELD_HIGHLIGHT: 'JSON 高亮',
   ROWTINT: '行着色',
   LEVEL: '级别',
   TIME_RANGE: '自定义时间',
