@@ -59,4 +59,21 @@ describe('levelFilter', () => {
     expect(isFilteringLayer({ ...filter, enabled: false })).toBe(false);
     expect(isFilteringLayer(highlight)).toBe(false);
   });
+
+  it('把 JSON 字段过滤与时间过滤图层视为过滤条件，排除渲染层与系统层', () => {
+    const make = (type: string): LogLayer => ({
+      id: `id-${type}`,
+      name: type,
+      type: type as LayerType,
+      enabled: true,
+      config: {},
+    });
+    for (const type of ['JSON_FIELD', 'TIME_RANGE_FILTER', 'RELATIVE_TIME_FILTER']) {
+      expect(isFilteringLayer(make(type))).toBe(true);
+    }
+    for (const type of ['HIGHLIGHT', 'ROWTINT', 'BOOKMARK', 'FOLDER']) {
+      expect(isFilteringLayer(make(type))).toBe(false);
+    }
+    expect(isFilteringLayer({ ...make('JSON_FIELD'), enabled: false })).toBe(false);
+  });
 });
