@@ -142,6 +142,43 @@ describe('FilterBar', () => {
     expect(screen.getByText('相对过滤：最近 3 小时')).toBeTruthy();
   });
 
+  it('自定义时间范围图层展示起止摘要，无边界时回退图层名', () => {
+    const layers: LogLayer[] = [
+      {
+        id: 'tc1',
+        name: '自定义时间',
+        type: 'TIME_RANGE' as LayerType,
+        enabled: true,
+        config: {
+          pattern: '^(\\d{4}-\\d{2}-\\d{2})',
+          start: '2026-01-01 00:00:00',
+          end: '',
+        },
+      },
+      {
+        id: 'tc2',
+        name: '自定义时间 2',
+        type: 'TIME_RANGE' as LayerType,
+        enabled: true,
+        config: { pattern: '^(\\d{4}-\\d{2}-\\d{2})', start: '', end: '' },
+      },
+    ];
+    render(
+      <FilterBar
+        layers={layers}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('自定义时间：2026-01-01 00:00:00 ~ 不限')).toBeTruthy();
+    expect(screen.getByText('自定义时间 2')).toBeTruthy();
+    expect(screen.queryByText(/\\^\(\\d/)).toBeNull();
+  });
+
   it('过滤图层缺少关键配置时回退为图层名称', () => {
     const layers: LogLayer[] = [
       {

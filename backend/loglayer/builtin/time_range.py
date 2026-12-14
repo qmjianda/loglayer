@@ -38,8 +38,8 @@ class TimeRangeFilterLayer(FilterLayer):
     stage = LayerStage.LOGIC
     
     inputs = [
-        StrInput("start_time", "开始时间 (ISO 格式)", value="2024-01-01T00:00:00"),
-        StrInput("end_time", "结束时间 (ISO 格式)", value="2024-12-31T23:59:59"),
+        StrInput("start_time", "开始时间 (ISO 格式)", value="", info="留空表示不限"),
+        StrInput("end_time", "结束时间 (ISO 格式)", value="", info="留空表示不限"),
         DropdownInput("time_format", "时间格式", options=[
             {"value": "auto", "label": "自动检测"},
             {"value": "iso", "label": "ISO 8601"},
@@ -108,10 +108,21 @@ class TimeRangeFilterLayer(FilterLayer):
 
         return None
     
+    # time_format 取值 → 对应的内置时间戳模式
+    _FORMAT_PATTERNS = {
+        "iso": (TIMESTAMP_PATTERNS[0],),
+        "standard": (TIMESTAMP_PATTERNS[1], TIMESTAMP_PATTERNS[3]),
+        "unix": (TIMESTAMP_PATTERNS[5],),
+    }
+
     def _compile_patterns(self):
-        """编译时间戳匹配正则"""
+        """按 time_format 编译时间戳匹配正则；auto/未知值使用全部内置格式"""
+        raw_format = getattr(self, "time_format", "auto")
+        selected = TIMESTAMP_PATTERNS
+        if raw_format and raw_format != "auto":
+            selected = self._FORMAT_PATTERNS.get(str(raw_format), TIMESTAMP_PATTERNS)
         self._compiled_patterns = []
-        for pattern, fmt in TIMESTAMP_PATTERNS:
+        for pattern, fmt in selected:
             try:
                 self._compiled_patterns.append((re.compile(pattern), fmt))
             except re.error:

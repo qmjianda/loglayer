@@ -56,9 +56,9 @@ function jsonFieldDetail(config: Record<string, any>): string {
   return `${field} ${symbol} ${value}`;
 }
 
-function timeRangeFilterDetail(config: Record<string, any>): string {
-  const start = typeof config.start_time === 'string' ? config.start_time.trim() : '';
-  const end = typeof config.end_time === 'string' ? config.end_time.trim() : '';
+function timeRangeDetail(config: Record<string, any>, startKey: string, endKey: string): string {
+  const start = typeof config[startKey] === 'string' ? config[startKey].trim() : '';
+  const end = typeof config[endKey] === 'string' ? config[endKey].trim() : '';
   if (!start && !end) return '';
   return `${start || '不限'} ~ ${end || '不限'}`;
 }
@@ -87,8 +87,10 @@ function layerLabel(layer: LogLayer): string {
   let detail: string;
   if (layer.type === LayerType.JSON_FIELD) {
     detail = jsonFieldDetail(config);
+  } else if (layer.type === LayerType.TIME_RANGE) {
+    detail = timeRangeDetail(config, 'start', 'end');
   } else if (layer.type === LayerType.TIME_RANGE_FILTER) {
-    detail = timeRangeFilterDetail(config);
+    detail = timeRangeDetail(config, 'start_time', 'end_time');
   } else if (layer.type === LayerType.RELATIVE_TIME_FILTER) {
     detail = relativeTimeDetail(config);
   } else {

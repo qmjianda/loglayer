@@ -145,8 +145,8 @@ def test_time_range_filter_config_binding_is_honoured():
             "exclude_outside_range": True,
         }
     )
-    assert layer.filter_line("2024-01-01 12:00:00 INFO inside")
-    assert not layer.filter_line("2024-01-02 12:00:00 INFO outside")
+    assert layer.filter_line("2024-01-01T12:00:00 INFO inside")
+    assert not layer.filter_line("2024-01-02T12:00:00 INFO outside")
 
 
 def test_parse_datetime_iso_parity():
