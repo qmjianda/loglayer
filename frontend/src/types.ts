@@ -1,5 +1,6 @@
 export enum LayerType {
   FILTER = 'FILTER',
+  JSON_FIELD = 'JSON_FIELD',
   HIGHLIGHT = 'HIGHLIGHT',
   RANGE = 'RANGE',
   MARK = 'MARK',

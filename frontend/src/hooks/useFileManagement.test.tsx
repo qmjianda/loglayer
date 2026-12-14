@@ -105,6 +105,33 @@ describe('mergeFileLoaded', () => {
     });
   });
 
+  it('更新或写入 JSON Lines 元数据', () => {
+    const prev = [makeFile({ jsonLines: false, jsonFieldPaths: [] })];
+    const next = mergeFileLoaded(prev, 'f1', {
+      ...info,
+      jsonLines: true,
+      jsonFieldPaths: ['level', 'user.id'],
+    });
+    expect(next[0]).toMatchObject({
+      jsonLines: true,
+      jsonFieldPaths: ['level', 'user.id'],
+    });
+
+    const cleared = mergeFileLoaded(next, 'f1', {
+      ...info,
+      jsonLines: false,
+      jsonFieldPaths: [],
+    });
+    expect(cleared[0]).toMatchObject({ jsonLines: false, jsonFieldPaths: [] });
+
+    const cli = mergeFileLoaded([], 'cli-1', {
+      ...info,
+      name: 'cli.log',
+      path: undefined,
+    });
+    expect(cli[0]).toMatchObject({ jsonLines: false, jsonFieldPaths: [] });
+  });
+
   it('关闭文件返回原数组', () => {
     const prev = [makeFile({ wasOpen: false })];
 

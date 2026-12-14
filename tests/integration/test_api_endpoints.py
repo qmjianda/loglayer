@@ -104,6 +104,41 @@ def test_api_encodings_and_encoding_switch(tmp_path):
         bridge.close_file(file_id)
 
 
+def test_api_json_lines_metadata(tmp_path):
+    json_path = tmp_path / "api-json.jsonl"
+    json_path.write_text(
+        '{"level":"ERROR","message":"失败","user":{"id":1}}\n'
+        '{"level":"INFO","message":"正常","user":{"id":2}}\n',
+        encoding="utf-8",
+    )
+    plain_path = tmp_path / "api-plain.log"
+    plain_path.write_text("INFO boot\n", encoding="utf-8")
+
+    for file_id, path in (("api-json", json_path), ("api-plain", plain_path)):
+        response = client.post(
+            "/api/open_file",
+            json={"file_id": file_id, "file_path": str(path)},
+        )
+        assert response.json() is True
+        session = bridge._sessions[file_id]
+        worker = session.workers.get("indexing")
+        if worker:
+            worker.wait(timeout=10)
+
+    try:
+        info = client.get("/api/file_info", params={"file_id": "api-json"}).json()
+        assert info["jsonLines"] is True
+        assert "user.id" in info["jsonFieldPaths"]
+        assert "message" in info["jsonFieldPaths"]
+
+        plain = client.get("/api/file_info", params={"file_id": "api-plain"}).json()
+        assert plain["jsonLines"] is False
+        assert plain["jsonFieldPaths"] == []
+    finally:
+        bridge.close_file("api-json")
+        bridge.close_file("api-plain")
+
+
 def test_api_bookmark_endpoints(temp_log_file):
     file_id = "test-bookmark-file"
 

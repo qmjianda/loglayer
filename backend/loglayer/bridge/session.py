@@ -35,6 +35,8 @@ class LogSession:
         self.encoding = "utf-8"
         self.encoding_source = "fallback"
         self.encoding_override = False
+        self.json_lines = False
+        self.json_field_paths: list[str] = []
         self.visible_indices = None
         self.base_visible_indices = None  # 仅图层过滤后的可见集（过滤模式求交的基准）
         self.search_matches = None  # 匹配行的物理行号（有序 array），非视觉索引

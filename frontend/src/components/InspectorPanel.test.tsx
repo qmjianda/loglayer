@@ -73,13 +73,16 @@ const renderPanel = (opts: {
   layers?: LogLayer[];
   selectedLayerId?: string | null;
   presets?: LayerPreset[];
+  activeFile?: typeof activeFile & { jsonLines?: boolean; jsonFieldPaths?: string[] };
+  onAddLayer?: ReturnType<typeof vi.fn>;
 }): PanelHarness => {
   const onLayerUpdate = vi.fn();
   const onPresetApply = vi.fn();
   const onSavePresetWithName = vi.fn();
+  const onAddLayer = opts.onAddLayer ?? vi.fn();
   render(
     <InspectorPanel
-      activeFile={activeFile}
+      activeFile={opts.activeFile ?? activeFile}
       layers={opts.layers ?? []}
       selectedLayerId={opts.selectedLayerId ?? null}
       setSelectedLayerId={vi.fn()}
@@ -88,7 +91,7 @@ const renderPanel = (opts: {
       onLayerToggle={vi.fn()}
       onLayerUpdate={onLayerUpdate}
       onLayerDrop={vi.fn()}
-      onAddLayer={vi.fn()}
+      onAddLayer={onAddLayer}
       onJumpToLine={vi.fn()}
       canUndo={false}
       canRedo={false}
@@ -121,6 +124,31 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     expect(screen.getByText('app.log')).toBeTruthy();
     expect(screen.getByText('/logs/app.log')).toBeTruthy();
     expect(screen.getByTestId('summary-stats')).toBeTruthy();
+  });
+
+  it('JSON Lines 文件点击字段生成预填 JSON_FIELD 图层', () => {
+    const onAddLayer = vi.fn();
+    renderPanel({
+      activeFile: {
+        ...activeFile,
+        jsonLines: true,
+        jsonFieldPaths: ['level', 'user.name'],
+      },
+      onAddLayer,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '按字段 user.name 过滤' }));
+    expect(onAddLayer).toHaveBeenCalledWith(LayerType.JSON_FIELD, {
+      field: 'user.name',
+      operator: 'exists',
+    });
+  });
+
+  it('纯文本文件不显示 JSON 字段入口', () => {
+    renderPanel({
+      activeFile: { ...activeFile, jsonLines: false, jsonFieldPaths: [] },
+    });
+    expect(screen.queryByTestId('json-fields-section')).toBeNull();
   });
 
   it('选中图层时属性区显示配置表单（搜索输入框出现）', async () => {

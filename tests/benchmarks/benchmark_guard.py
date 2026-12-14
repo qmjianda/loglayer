@@ -13,11 +13,12 @@
 
 """Run the small CI performance guard against a deterministic local fixture.
 
-The 1.0-second indexing, 0.5-second search and 0.5-second encoded-index budgets
-are conservative round numbers. On the local Linux baseline measured with this
-command on 2026-12-15, the 50k-line fixtures measured about 0.01 seconds each.
-The guard is designed to catch order-of-magnitude regressions while tolerating
-CI variance; it is not a source of README performance claims.
+The 1.0-second indexing, 0.5-second search, 0.5-second encoded-index and
+2.0-second 100k-line JSON-filter budgets are conservative round numbers. On the
+local Linux baseline measured with this command on 2026-12-15, the fixtures
+measured 0.004-0.17 seconds each. The guard is designed to catch
+order-of-magnitude regressions while tolerating CI variance; it is not a source
+of README performance claims.
 """
 
 from __future__ import annotations
@@ -41,10 +42,12 @@ if str(BACKEND_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIRECTORY))
 
 from benchmark_indexing import fast_indexing
+from loglayer.builtin.json_field import JsonFieldLayer
 from loglayer.encoding import scan_line_offsets
 
 
 FIXTURE_LINE_COUNT: Final = 50_000
+JSON_FIXTURE_LINE_COUNT: Final = 100_000
 JsonScalar = int | float | str | bool | None
 
 
@@ -53,6 +56,7 @@ class BenchmarkThresholds:
     index_duration_seconds: float
     search_duration_seconds: float
     encoded_index_duration_seconds: float
+    json_filter_duration_seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +66,7 @@ class BenchmarkResult:
     index_duration_seconds: float
     search_duration_seconds: float
     encoded_index_duration_seconds: float
+    json_filter_duration_seconds: float
 
 
 class BenchmarkResultError(ValueError):
@@ -72,6 +77,7 @@ DEFAULT_THRESHOLDS: Final = BenchmarkThresholds(
     index_duration_seconds=1.0,
     search_duration_seconds=0.5,
     encoded_index_duration_seconds=0.5,
+    json_filter_duration_seconds=2.0,
 )
 
 
@@ -112,6 +118,9 @@ def parse_result(raw_json: str) -> BenchmarkResult:
         encoded_index_duration_seconds=_positive_number(
             payload_values, "encoded_index_duration_seconds"
         ),
+        json_filter_duration_seconds=_positive_number(
+            payload_values, "json_filter_duration_seconds"
+        ),
     )
 
 
@@ -142,6 +151,12 @@ def evaluate_thresholds(
             f"{result.encoded_index_duration_seconds:.6f}s exceeds "
             f"{thresholds.encoded_index_duration_seconds:.6f}s"
         )
+    if result.json_filter_duration_seconds > thresholds.json_filter_duration_seconds:
+        failures.append(
+            "json_filter_duration_seconds="
+            f"{result.json_filter_duration_seconds:.6f}s exceeds "
+            f"{thresholds.json_filter_duration_seconds:.6f}s"
+        )
     return tuple(failures)
 
 
@@ -159,6 +174,25 @@ def generate_encoded_fixture(path: Path, line_count: int = FIXTURE_LINE_COUNT) -
         for index in range(line_count):
             level = "错误" if index % 10 == 0 else "正常"
             fixture.write(f"{index:08d} {level} 编码行扫描测试\n".encode("gbk"))
+
+
+def generate_json_fixture(path: Path, line_count: int = JSON_FIXTURE_LINE_COUNT) -> None:
+    """Write a JSON Lines fixture with a known number of matching ERROR rows."""
+    with path.open("w", encoding="utf-8") as fixture:
+        for index in range(line_count):
+            level = "ERROR" if index % 10 == 0 else "INFO"
+            fixture.write(
+                json.dumps(
+                    {
+                        "level": level,
+                        "message": "deterministic json log entry",
+                        "index": index,
+                        "context": {"id": index % 100},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
 
 
 def run_benchmark() -> BenchmarkResult:
@@ -193,12 +227,30 @@ def run_benchmark() -> BenchmarkResult:
             msg = f"encoded fixture measurements invalid: lines={len(offsets)}"
             raise BenchmarkResultError(msg)
 
+        json_path = Path(directory) / "fixture.jsonl"
+        generate_json_fixture(json_path)
+        layer = JsonFieldLayer(
+            {"field": "level", "operator": "equals", "value": "ERROR"}
+        )
+        json_start = time.perf_counter()
+        matched = 0
+        with json_path.open("r", encoding="utf-8") as json_fixture:
+            for line in json_fixture:
+                if layer.filter_line(line):
+                    matched += 1
+        json_filter_duration = time.perf_counter() - json_start
+        expected_json_matches = (JSON_FIXTURE_LINE_COUNT + 9) // 10
+        if matched != expected_json_matches:
+            msg = f"json fixture measurements invalid: matches={matched}"
+            raise BenchmarkResultError(msg)
+
         return BenchmarkResult(
             fixture_size_bytes=fixture_size,
             line_count=indexed_lines,
             index_duration_seconds=index_duration,
             search_duration_seconds=search_duration,
             encoded_index_duration_seconds=encoded_index_duration,
+            json_filter_duration_seconds=json_filter_duration,
         )
 
 
@@ -217,6 +269,7 @@ def main() -> int:
             "index_duration_seconds": result.index_duration_seconds,
             "search_duration_seconds": result.search_duration_seconds,
             "encoded_index_duration_seconds": result.encoded_index_duration_seconds,
+            "json_filter_duration_seconds": result.json_filter_duration_seconds,
         },
         sort_keys=True,
     )

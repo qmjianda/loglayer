@@ -2,6 +2,7 @@
 // type → render(content, config) → {segments, rowStyle}
 // 渲染器为纯函数；所有调用经错误隔离包装，单个渲染器异常不影响其他图层与日志显示。
 import { HighlightSegment, Renderer, RenderResult } from './types';
+import { JSON_STRUCTURED_TYPE, jsonStructuredRenderer } from './jsonRenderer';
 import type {
   WidgetRenderInput,
   WidgetRenderOutput,
@@ -254,6 +255,9 @@ registerRenderer('LEVEL', ((content: string, rawConfig: unknown): RenderResult =
   }
   return { segments };
 }) as Renderer);
+
+/** JSON_STRUCTURED：可见 JSON Lines 行的 key/value 着色 */
+registerRenderer(JSON_STRUCTURED_TYPE, jsonStructuredRenderer);
 
 type WidgetRendererRegistry = Map<string, WidgetRenderer>;
 const widgetRegistry: WidgetRendererRegistry = new Map();
