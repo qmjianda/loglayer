@@ -32,7 +32,7 @@ LogLayer is a local log viewer and analysis tool for developers, SREs, and opera
 - **Two search modes**: highlight matches or filter out non-matching rows.
 - **Layered analysis**: built-in filtering, level, range, time, relative-time, transform, highlight, row-background, and bookmark capabilities.
 - **Bookmarks and annotations**: mark rows, add comments, jump between bookmarks, and export bookmark JSON from the command palette.
-- **File watching**: poll the active file for changes and show a “new content” prompt. The current release detects changes but does not automatically re-index the file.
+- **File watching**: polls the active file for changes and incrementally indexes appended content; truncation, replacement, or rotation triggers a rebuild. A follow toggle and new-content prompt keep you at the tail only when you choose.
 - **Workspace persistence**: restore files, open/closed state, layers, bookmarks, and editor layout for a workspace.
 - **Plugin slots**: trusted plugins can register layers and widgets through the documented plugin contract.
 - **Local API**: FastAPI REST endpoints, WebSocket signals, and automatic API docs at `/docs`.
@@ -77,7 +77,7 @@ Open <http://127.0.0.1:12345>. Only files mounted into the container are visible
 
 #### Option 3: From source (development)
 
-Requirements: Node.js 18+ and Python 3.10+.
+Requirements: Node.js 22.12+ and Python 3.10+.
 
 ```bash
 git clone https://github.com/qmjianda/loglayer.git
@@ -200,7 +200,7 @@ The service has no user authentication. Keep the default loopback host for local
 - The UI renders visible rows virtually, but the complete line-offset index still consumes memory proportional to the number of lines.
 - The bundled `ripgrep` binary is required for search, filtering, and the backend pipeline. In a source checkout, keep `bin/` or provide `rg` on `PATH`.
 - The current read/search pipeline decodes text as UTF-8. Non-UTF-8 logs may contain replacement characters or incomplete matches.
-- File watching polls metadata every two seconds. It reports changes but does not automatically re-index appended content in v0.1.0.
+- File watching polls metadata every 1.2 seconds. Appends are indexed incrementally; truncation, replacement, or rotation triggers a rebuild.
 - Large-file performance depends on disk speed, CPU, available memory, file encoding, and the complexity of regex/layer rules.
 
 ### Benchmarks
@@ -301,7 +301,7 @@ docker run --rm -p 12345:12345 -v "$PWD:/workspace" ghcr.io/qmjianda/loglayer:la
 
 #### 方式三：源码运行（开发）
 
-环境要求：Node.js 18+、Python 3.10+。
+环境要求：Node.js 22.12+、Python 3.10+。
 
 ```bash
 git clone https://github.com/qmjianda/loglayer.git
@@ -424,7 +424,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 - 日志视图使用虚拟化渲染，但完整行偏移索引仍会按行数占用内存。
 - 搜索、过滤和后端管线依赖 `ripgrep`。源码运行请保留 `bin/`，或确保系统 `PATH` 中存在 `rg`。
 - 当前读取/搜索链路按 UTF-8 解码，非 UTF-8 日志可能出现替换字符或匹配不完整。
-- 日志轮转或截断时，监视会重建行索引；文件暂不可读时保留可用的上次结果并重试。轮转后无法验证的旧书签不再标记或导航到新内容。
+- 文件监视每 1.2 秒轮询一次；追加内容会增量索引，轮转、截断或替换时重建行索引；文件暂不可读时保留可用的上次结果并重试。轮转后无法验证的旧书签不再标记或导航到新内容。
 - 大文件性能受磁盘、CPU、可用内存、编码以及正则/图层复杂度影响。
 
 ### 性能基准

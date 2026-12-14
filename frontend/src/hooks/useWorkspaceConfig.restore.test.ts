@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getWorkspaceState, loadWorkspaceConfig, openFile } from '../bridge_client';
 import type { WorkspaceConfig } from '../bridge_client';
+import { showToast } from '../components/common/Toast';
 import type { FileData } from './useFileManagement';
 import { useWorkspaceConfig } from './useWorkspaceConfig';
 
@@ -12,6 +13,10 @@ vi.mock('../bridge_client', () => ({
   openFile: vi.fn(),
   putWorkspaceState: vi.fn(),
   saveWorkspaceConfig: vi.fn(),
+}));
+
+vi.mock('../components/common/Toast', () => ({
+  showToast: vi.fn(),
 }));
 
 type Deferred<T> = {
@@ -129,6 +134,40 @@ describe('useWorkspaceConfig 工作区恢复生命周期（fix-workspace-restore
     // Then: 文件降级为历史条目，不再暴露永久恢复/加载状态
     expect(result.current.files[0]?.name).toBe('app.log');
     expect(Reflect.get(result.current, 'restoreState')).toBe('ready');
+  });
+
+  it('恢复文件打开失败时显示一次错误 toast', async () => {
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(savedConfig('/workspace/missing.log'));
+    vi.mocked(openFile).mockResolvedValue(false);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.files[0]?.wasOpen).toBe(false));
+
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(
+      '无法打开文件',
+      'error',
+      expect.objectContaining({
+        description: expect.stringContaining('app.log'),
+      }),
+    );
+  });
+
+  it('恢复文件成功时不显示错误 toast', async () => {
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(savedConfig('/workspace/app.log'));
+    vi.mocked(openFile).mockResolvedValue(true);
+
+    renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(openFile).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(showToast).not.toHaveBeenCalled();
   });
 
   it('切换工作区后忽略旧工作区的迟到恢复结果', async () => {

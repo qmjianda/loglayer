@@ -16,6 +16,7 @@ import {
   WorkspaceConfigFile,
 } from '../bridge_client';
 import { FileData } from './useFileManagement';
+import { showToast } from '../components/common/Toast';
 import type { LogLayer } from '../types';
 
 const SAVE_DEBOUNCE_MS = 1000;
@@ -223,6 +224,9 @@ export function useWorkspaceConfig({
             const markRestoreFailure = () => {
               if (!isCurrentRequest()) return;
               setFiles((prev) => prev.map((x) => (x.id === f.id ? { ...x, wasOpen: false } : x)));
+              showToast('无法打开文件', 'error', {
+                description: `${f.name} 路径不存在或已变更`,
+              });
             };
             openFile(f.id, f.path).then((ok) => {
               // 打开失败（如路径不存在）：降级为历史文件，避免永久 loading

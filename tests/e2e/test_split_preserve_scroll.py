@@ -11,9 +11,6 @@ element.remove()（把内容 DOM 移出文档树），重新激活时 appendChil
 → 断言左侧面板 scrollTop 仍保持在中间位置（而非被归零）。
 """
 
-import os
-import tempfile
-
 import pytest
 
 from . import helpers
@@ -21,7 +18,8 @@ from . import helpers
 pytestmark = pytest.mark.e2e
 
 # 第二个文件：5000 行，足以滚动，且不触发 scroll-scaling（固定行高 1:1）
-SECOND_LOG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "large_dummy.log")
+# 在 tmp_path 生成，避免依赖 gitignored 的 tests/logs/large_dummy.log
+SECOND_LOG_LINES = 5000
 
 
 def _scroll_to_middle_and_read(page, lv_index):
@@ -77,13 +75,18 @@ def test_split_switch_tab_preserves_scroll_position(page, frontend_errors, tmp_p
     # 第一个文件：临时小文件（滚动位置保持与文件大小无关，避免大文件索引成本）
     first_log = tmp_path / "first.log"
     first_log.write_text("".join(f"first line {i}\n" for i in range(200)), encoding="utf-8")
+    second_log = tmp_path / "large_dummy.log"
+    second_log.write_text(
+        "".join(f"second line {i}\n" for i in range(SECOND_LOG_LINES)),
+        encoding="utf-8",
+    )
     first_name = first_log.name
-    second_name = os.path.basename(SECOND_LOG)
+    second_name = second_log.name
 
     helpers.open_file_via_picker(page, str(first_log), timeout=120000)
 
     # 打开第二个文件（与第一个在同一组内堆叠成两个 tab）
-    helpers.open_file_via_picker(page, SECOND_LOG, timeout=120000)
+    helpers.open_file_via_picker(page, str(second_log), timeout=120000)
     page.wait_for_selector('.log-row:visible', timeout=60000)
     page.wait_for_timeout(2000)
 

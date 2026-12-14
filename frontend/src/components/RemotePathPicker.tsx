@@ -9,7 +9,7 @@
  * - 键盘快捷键支持
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Command } from 'cmdk';
 import { usePlatformInfo } from '../hooks/usePlatformInfo';
 import { STORAGE_KEYS, readString, writeString } from '../utils/storage';
@@ -153,6 +153,8 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
   const [error, setError] = useState<string | null>(null);
   // 展示历史路径
   const [pathHistory, setPathHistory] = useState<string[]>([]);
+  // 目录请求序号：只允许最新请求写回，避免慢的旧请求覆盖新目录
+  const loadRequestRef = useRef(0);
 
   // 获取用户主目录和驱动器列表 (跨平台)
   const { isWindows } = usePlatformInfo();
@@ -215,12 +217,14 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
     async (path: string) => {
       if (!path) return;
 
+      const requestId = ++loadRequestRef.current;
       setLoading(true);
       setError(null);
 
       try {
         const normalizedPath = normalizePath(path);
         const directoryItems = await listDirectory(normalizedPath);
+        if (requestId !== loadRequestRef.current) return;
         setItems(directoryItems);
         setCurrentPath(normalizedPath);
 
@@ -233,10 +237,11 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
         // 保存到上一次路径记忆
         writeString(STORAGE_KEYS.remotePickerLastPath, normalizedPath);
       } catch (err) {
+        if (requestId !== loadRequestRef.current) return;
         setError(err instanceof Error ? err.message : '无法加载目录');
         setItems([]);
       } finally {
-        setLoading(false);
+        if (requestId === loadRequestRef.current) setLoading(false);
       }
     },
     [listDirectory, normalizePath],
