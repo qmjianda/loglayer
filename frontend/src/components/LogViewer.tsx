@@ -41,6 +41,8 @@ interface LogViewerProps {
   updateTrigger?: number;
   /** 当前文件的图层列表（前端渲染器按此计算图层高亮/行样式，替代后端逐行计算） */
   layers?: LogLayer[];
+  /** 是否为 JSON Lines 文件（自动追加结构化渲染器，仅作用于可见行） */
+  jsonLines?: boolean;
   layerStats?: Record<string, { count: number; distribution: number[] }>;
   bookmarks?: Record<number, string>;
   settings?: AppSettings;
@@ -90,6 +92,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   onSelectedTextChange,
   updateTrigger,
   layers = EMPTY_LAYERS,
+  jsonLines = false,
   layerStats = {},
   bookmarks = EMPTY_BOOKMARKS,
   settings,
@@ -196,7 +199,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   // 渲染依赖引用稳定：主题未变时 colors 引用不变，React.memo(LogRow) 浅比较可命中
   const colors = useMemo(() => getLogViewerColors(theme as 'dark' | 'light'), [theme]);
   // 图层计划按 layers 引用构建一次，所有可见行共享（避免逐行建 Map/过滤/序列化）
-  const layerPlan = useMemo(() => buildLayerPlan(layers), [layers]);
+  const layerPlan = useMemo(() => buildLayerPlan(layers, jsonLines), [layers, jsonLines]);
 
   // === FPS 采集（debugMode 专用）：默认关闭零开销，开启时仅只读测量（rAF 计数） ===
   // 采集结果仅在本组件内以 PerformanceIndicator 呈现（App 层不传 performanceMetrics 给

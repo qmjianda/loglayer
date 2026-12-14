@@ -508,7 +508,7 @@ def get_file_info(file_id: str):
             "size": stat.st_size,
             "mtime": stat.st_mtime,
             "lineCount": len(session.line_offsets),
-            **bridge._encoding_fields(session),
+            **bridge._file_metadata_fields(session),
         }
     except Exception as e:
         return {"error": str(e)}

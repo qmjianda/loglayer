@@ -29,12 +29,15 @@ except ImportError:
 
 from loglayer.encoding import (
     DETECTION_SAMPLE_BYTES,
+    bom_length,
+    decode_bytes,
     detect_encoding,
     get_encoding_info,
     list_encoding_options,
     resolve_encoding,
     scan_line_offsets,
 )
+from loglayer.json_logs import detect_json_lines
 from loglayer.registry import LayerRegistry
 from loglayer.vfs import LocalFileProvider
 from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
@@ -471,6 +474,62 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         }
 
     @staticmethod
+    def _file_metadata_fields(session) -> dict:
+        return {
+            **FileBridge._encoding_fields(session),
+            "jsonLines": bool(getattr(session, "json_lines", False)),
+            "jsonFieldPaths": list(getattr(session, "json_field_paths", []) or []),
+        }
+
+    @staticmethod
+    def _session_prefix_bytes(session, limit: int) -> bytes:
+        limit = min(max(limit, 0), session.size)
+        if limit <= 0:
+            return b""
+        if session.mmap is not None:
+            return bytes(session.mmap[:limit])
+        if session.watch_reader is not None:
+            return session.watch_reader.read(0, limit, session.size, limit)
+        if session.file_obj is not None:
+            position = session.file_obj.tell()
+            try:
+                session.file_obj.seek(0)
+                return session.file_obj.read(limit)
+            finally:
+                session.file_obj.seek(position)
+        return b""
+
+    @classmethod
+    def _session_json_lines(cls, session, max_lines: int = 200) -> list[str]:
+        size = int(getattr(session, "size", 0) or 0)
+        if size <= 0:
+            return []
+        limit = min(size, 256 * 1024)
+        while True:
+            data = cls._session_prefix_bytes(session, limit)
+            text = decode_bytes(
+                data[bom_length(data, session.encoding) :], session.encoding
+            )
+            lines = [line for line in text.splitlines() if line.strip()]
+            if limit < size and lines:
+                # 块边界可能截断最后一行，丢弃后继续扩大采样
+                lines = lines[:-1]
+            if len(lines) >= max_lines or limit >= size or limit >= 4 * 1024 * 1024:
+                return lines[:max_lines]
+            limit = min(size, limit * 2)
+
+    @classmethod
+    def _update_json_metadata(cls, session) -> bool:
+        previous = (
+            bool(getattr(session, "json_lines", False)),
+            tuple(getattr(session, "json_field_paths", []) or []),
+        )
+        info = detect_json_lines(cls._session_json_lines(session))
+        session.json_lines = info.is_json_lines
+        session.json_field_paths = list(info.field_paths)
+        return previous != (session.json_lines, tuple(session.json_field_paths))
+
+    @staticmethod
     def _session_sample(session) -> bytes:
         if session.size <= 0:
             return b""
@@ -549,6 +608,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.encoding = detection.encoding
             session.encoding_source = detection.source
             session.encoding_override = detection.source == "user"
+            self._update_json_metadata(session)
 
             # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
             t0_lookup = timing_start()
@@ -571,7 +631,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             "size": session.size,
                             "lineCount": len(session.line_offsets),
                             "path": resolved_path,
-                            **self._encoding_fields(session),
+                            **self._file_metadata_fields(session),
                         }
                     ),
                 )
@@ -591,7 +651,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                             "size": 0,
                             "lineCount": 0,
                             "path": resolved_path,
-                            **self._encoding_fields(session),
+                            **self._file_metadata_fields(session),
                         }
                     ),
                 )
@@ -681,7 +741,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     "size": session.size,
                     "lineCount": line_count,
                     "path": session.path,
-                    **self._encoding_fields(session),
+                    **self._file_metadata_fields(session),
                 }
             ),
         )
@@ -1340,6 +1400,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     self._cache.invalidate(session.path)
                 self.invalidate_stats(session.path)
 
+            self._update_json_metadata(session)
             name = (
                 session.provider.get_name(session.path)
                 if session.provider
@@ -1353,7 +1414,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         "size": session.size,
                         "lineCount": len(session.line_offsets),
                         "path": session.path,
-                        **self._encoding_fields(session),
+                        **self._file_metadata_fields(session),
                     }
                 ),
             )
@@ -1656,7 +1717,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         encoding_changed or change in ("replace", "rewrite", "truncate")
                     ):
                         self._cache.invalidate(session.path)
-                    if encoding_changed:
+                    metadata_changed = False
+                    if change in ("replace", "rewrite", "truncate") or encoding_changed:
+                        metadata_changed = self._update_json_metadata(session)
+                    if encoding_changed or metadata_changed:
                         name = (
                             session.provider.get_name(session.path)
                             if session.provider
@@ -1670,7 +1734,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                                     "size": session.size,
                                     "lineCount": len(session.line_offsets),
                                     "path": session.path,
-                                    **self._encoding_fields(session),
+                                    **self._file_metadata_fields(session),
                                 }
                             ),
                         )

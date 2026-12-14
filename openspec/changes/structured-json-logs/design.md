@@ -33,8 +33,8 @@
 
 - 配置：`field`（点路径，支持转义点号可后置）、`operator`（`equals`/`contains`/`regex`/`exists`/`gt`/`lt`）、`value`、`ignoreCase`。
 - 逐行 `json.loads` 后按路径取值：非 JSON 行、路径缺失、类型不符（如 `gt` 遇到字符串）不匹配；数组下标可作为路径段（`items.0.id`）。
-- 管线执行：`PipelineWorker` 逻辑过滤分支逐行读取解码后的行；`matches_line` 保持纯函数便于单测。
-- 性能：先对 `equals`/`contains` 等可字面化条件用轻量预筛减少 `json.loads` 次数（仅当预筛安全时启用），并用确定性护栏 + 手动基准验证大文件行为；复杂条件下退化为纯 Python 扫描并上报进度，不阻塞其他文件。
+- 管线执行：`PipelineWorker` 逻辑过滤分支逐行读取解码后的行（ripgrep 在首段按 `--encoding` 转码输出 UTF-8），`JsonFieldLayer.filter_line` 保持纯函数便于单测。
+- 性能：逐行仅调用一次 `json.loads`（非 JSON 行以 `{` 前缀快速拒绝）；10 万行 JSON 过滤本地约 0.19s，由 `benchmark_guard.py` 的 2.0s 预算护栏约束；后续如出现更慢场景再考虑预筛。
 - 注册沿用图层注册门面，工作区/预设持久化无需改动。
 
 ### 3. 前端结构化渲染使用独立纯函数渲染器

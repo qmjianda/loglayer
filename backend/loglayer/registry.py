@@ -146,6 +146,7 @@ class RegistryFacade:
         from loglayer.builtin.bookmark import BookmarkLayer
         from loglayer.builtin.filter import FilterLayer
         from loglayer.builtin.highlight import HighlightLayer
+        from loglayer.builtin.json_field import JsonFieldLayer
         from loglayer.builtin.level import LevelLayer
         from loglayer.builtin.range import RangeLayer
         from loglayer.builtin.replace import ReplaceLayer
@@ -155,6 +156,7 @@ class RegistryFacade:
 
         for type_id, layer in {
             "FILTER": FilterLayer,
+            "JSON_FIELD": JsonFieldLayer,
             "LEVEL": LevelLayer,
             "TRANSFORM": ReplaceLayer,
             "RANGE": RangeLayer,

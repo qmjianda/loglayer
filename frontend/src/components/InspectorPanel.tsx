@@ -3,6 +3,7 @@ import { LogLayer, LayerType, LayerPreset, LogLevelStats } from '../types';
 import { LayersPanel } from './LayersPanel';
 import { InspectorSummary } from './InspectorSummary';
 import { InspectorBookmarks } from './InspectorBookmarks';
+import { InspectorJsonFields } from './InspectorJsonFields';
 import { DynamicForm } from './DynamicUI/DynamicForm';
 import { useLayerRegistry } from '../hooks/useLayerRegistry';
 import { AddLayerMenu } from './inspector/AddLayerMenu';
@@ -26,7 +27,7 @@ interface InspectorPanelProps {
     targetId: string | null,
     position: 'inside' | 'before' | 'after',
   ) => void;
-  onAddLayer: (type: LayerType) => void;
+  onAddLayer: (type: LayerType, initialConfig?: Record<string, unknown>) => void;
   onJumpToLine: (idx: number) => void;
 
   // 撤销/重做
@@ -226,8 +227,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
       </div>
 
-      {/* 可滚动区域：图层 / 书签 */}
+      {/* 可滚动区域：JSON 字段 / 图层 / 书签 */}
       <div className="flex-1 overflow-y-auto custom-scrollbar bg-theme-surface min-h-0">
+        {activeFile.jsonLines &&
+          activeFile.jsonFieldPaths &&
+          activeFile.jsonFieldPaths.length > 0 && (
+            <InspectorJsonFields
+              fieldPaths={activeFile.jsonFieldPaths}
+              onSelectField={(path) =>
+                onAddLayer(LayerType.JSON_FIELD, { field: path, operator: 'exists' })
+              }
+            />
+          )}
+
         {/* 2. 图层区（默认展开） */}
         <div className="border-b border-theme-subtle">
           <SectionHeader

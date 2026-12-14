@@ -191,6 +191,7 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
           fileId={fileId}
           scrollKey={params.uri || fileId}
           layers={file.layers || []}
+          jsonLines={file.jsonLines}
           bookmarks={isActive ? data.bookmarks : {}}
           searchQuery={searchQuery}
           searchConfig={searchConfig}

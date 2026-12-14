@@ -18,6 +18,8 @@ export interface FileLoadedInfo {
   encoding?: string;
   encodingLabel?: string;
   encodingSource?: string;
+  jsonLines?: boolean;
+  jsonFieldPaths?: string[];
 }
 
 export interface PipelineResult {
