@@ -109,3 +109,11 @@ def test_changelog_generated():
     assert CHANGELOG.is_file(), "缺少 CHANGELOG.md"
     content = CHANGELOG.read_text(encoding="utf-8")
     assert content.strip(), "CHANGELOG.md 不应为空"
+
+
+def test_version_sources_are_synced():
+    """版本号在 package/lock/后端/README badge/AGENTS 中一致"""
+    from tools.release import check_versions
+
+    problems = check_versions(REPO_ROOT)
+    assert problems == [], f"版本来源不一致: {problems}"
