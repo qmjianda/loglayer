@@ -34,6 +34,7 @@
 - [x] 5.1 新增 `RemotePathPicker.test.tsx`：用可控 Promise 复现旧目录请求晚返回覆盖新目录（红）。
 - [x] 5.2 `RemotePathPicker` 增加请求序号，只允许最新目录请求写回 items/currentPath/error/loading。
 - [x] 5.3 单测转绿。
+- [x] 5.4 移除 e2e 对 gitignored `tests/logs/large_dummy.log` 的依赖，改为在 `tmp_path` 生成 5000 行日志。
 
 ## 6. 验证
 

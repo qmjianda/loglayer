@@ -72,6 +72,7 @@
   4. `python -m playwright install --with-deps chromium`
   5. `npm run e2e`（默认 light，`-m "e2e and not heavy"`）
 - 并发组按 workflow + ref 取消旧运行，避免同一 PR 多次推送堆积。
+- light e2e 不依赖 gitignored 的 `tests/logs/*.log`；测试需要的中等日志在 `tmp_path` 生成，保证本地与 CI 输入一致。
 - 失败时 pytest 输出已包含 backend/vite 日志；不额外引入 artifact 上传，避免为失败日志增加复杂度。
 
 ### 4. 文档修正用契约测试锁定
