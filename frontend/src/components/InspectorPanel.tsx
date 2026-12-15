@@ -237,6 +237,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               onSelectField={(path) =>
                 onAddLayer(LayerType.JSON_FIELD, { field: path, operator: 'exists' })
               }
+              onHighlightField={(path) =>
+                onAddLayer(LayerType.JSON_FIELD_HIGHLIGHT, { field: path, operator: 'exists' })
+              }
             />
           )}
 
