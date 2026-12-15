@@ -33,8 +33,48 @@ export const DEFAULT_SETTINGS: AppSettings = {
   debugMode: false,
 };
 
-function normalizeSettings(raw: unknown): Partial<AppSettings> {
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Partial<AppSettings>) : {};
+function clampSetting(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(raw)));
+}
+
+function boolSetting(raw: unknown, fallback: boolean): boolean {
+  return typeof raw === 'boolean' ? raw : fallback;
+}
+
+function normalizeSettings(raw: unknown): AppSettings {
+  const source =
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const theme: AppSettings['theme'] =
+    source.theme === 'dark' || source.theme === 'light' || source.theme === 'system'
+      ? source.theme
+      : DEFAULT_SETTINGS.theme;
+  return {
+    theme,
+    fontSize: clampSetting(source.fontSize, 10, 24, DEFAULT_SETTINGS.fontSize),
+    lineHeight: clampSetting(source.lineHeight, 14, 40, DEFAULT_SETTINGS.lineHeight),
+    showLineNumbers: boolSetting(source.showLineNumbers, DEFAULT_SETTINGS.showLineNumbers),
+    showVirtualLineNumbers: boolSetting(
+      source.showVirtualLineNumbers,
+      DEFAULT_SETTINGS.showVirtualLineNumbers,
+    ),
+    showRuler: boolSetting(source.showRuler, DEFAULT_SETTINGS.showRuler),
+    searchRegexDefault: boolSetting(source.searchRegexDefault, DEFAULT_SETTINGS.searchRegexDefault),
+    searchCaseSensitiveDefault: boolSetting(
+      source.searchCaseSensitiveDefault,
+      DEFAULT_SETTINGS.searchCaseSensitiveDefault,
+    ),
+    searchHistoryLimit: clampSetting(
+      source.searchHistoryLimit,
+      10,
+      200,
+      DEFAULT_SETTINGS.searchHistoryLimit,
+    ),
+    wordWrap: boolSetting(source.wordWrap, DEFAULT_SETTINGS.wordWrap),
+    showWhitespace: boolSetting(source.showWhitespace, DEFAULT_SETTINGS.showWhitespace),
+    cacheSizeMB: clampSetting(source.cacheSizeMB, 128, 16384, DEFAULT_SETTINGS.cacheSizeMB),
+    debugMode: boolSetting(source.debugMode, DEFAULT_SETTINGS.debugMode),
+  };
 }
 
 function getSystemTheme(): 'dark' | 'light' {
@@ -64,8 +104,8 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
   const [resolvedTheme, setResolvedTheme] = useState<'dark' | 'light'>('dark');
 
   useEffect(() => {
-    const saved = readJson(STORAGE_KEYS.settings, normalizeSettings, {});
-    setSettings({ ...DEFAULT_SETTINGS, ...saved });
+    const saved = readJson(STORAGE_KEYS.settings, normalizeSettings, DEFAULT_SETTINGS);
+    setSettings(saved);
     setIsLoaded(true);
   }, []);
 
