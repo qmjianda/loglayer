@@ -94,6 +94,18 @@ describe('JSON 字段高亮渲染器', () => {
     expect(tintOf(content, { field: 'count', operator: 'equals', value: '6' })).toBeUndefined();
   });
 
+  it('数值 equals 接受等价数字表示，字符串保持字符串语义', () => {
+    const content = '{"int":1,"float":1.0,"str":"1.0"}';
+    expect(tintOf(content, { field: 'int', operator: 'equals', value: '1.0' })).toBeDefined();
+    expect(tintOf(content, { field: 'int', operator: 'equals', value: '1e0' })).toBeDefined();
+    expect(tintOf(content, { field: 'float', operator: 'equals', value: '1' })).toBeDefined();
+    expect(tintOf(content, { field: 'float', operator: 'equals', value: '1e0' })).toBeDefined();
+    expect(tintOf(content, { field: 'int', operator: 'equals', value: '1.5' })).toBeUndefined();
+    expect(tintOf(content, { field: 'int', operator: 'equals', value: 'abc' })).toBeUndefined();
+    expect(tintOf(content, { field: 'str', operator: 'equals', value: '1' })).toBeUndefined();
+    expect(tintOf(content, { field: 'str', operator: 'equals', value: '1.0' })).toBeDefined();
+  });
+
   it('contains 仅对字符串生效并支持 ignoreCase', () => {
     const content = '{"msg":"Request Timeout happened","n":5}';
     expect(
