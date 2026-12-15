@@ -31,7 +31,7 @@ class JsonFieldLayer(FilterLayer):
             "field",
             "字段路径",
             value="",
-            info="点路径，如 context.user.id 或 items.0.id",
+            info="点路径，如 context.user.id、items.0.id 或字面键 k8s.pod",
         ),
         DropdownInput("operator", "运算符", options=OPERATOR_OPTIONS, value="equals"),
         StrInput("value", "匹配值", value="", info="gt/lt 按数值解析"),
