@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LayerType, type LogLayer } from '../types';
+import { LayerType, type LayerRegistryEntry, type LogLayer } from '../types';
 import {
   QUICK_LEVEL_LAYER_ID,
   getQuickLevels,
@@ -75,5 +75,37 @@ describe('levelFilter', () => {
       expect(isFilteringLayer(make(type))).toBe(false);
     }
     expect(isFilteringLayer({ ...make('JSON_FIELD'), enabled: false })).toBe(false);
+  });
+
+  it('按 registry category 识别插件过滤/转换图层', () => {
+    const make = (type: string): LogLayer => ({
+      id: `id-${type}`,
+      name: type,
+      type: type as LayerType,
+      enabled: true,
+      config: {},
+    });
+    const entry = (type: string, category: string): LayerRegistryEntry => ({
+      type,
+      display_name: type,
+      description: '',
+      icon: 'default',
+      ui_schema: [],
+      is_builtin: false,
+      category,
+    });
+    const registry: Record<string, LayerRegistryEntry> = {
+      'acme:filter': entry('acme:filter', 'filtering'),
+      'acme:transform': entry('acme:transform', 'transform'),
+      'acme:highlight': entry('acme:highlight', 'rendering'),
+    };
+
+    expect(isFilteringLayer(make('acme:filter'), registry)).toBe(true);
+    expect(isFilteringLayer(make('acme:transform'), registry)).toBe(true);
+    expect(isFilteringLayer(make('acme:highlight'), registry)).toBe(false);
+    expect(isFilteringLayer(make('acme:unknown'), registry)).toBe(false);
+    expect(isFilteringLayer({ ...make('acme:filter'), enabled: false }, registry)).toBe(false);
+    // 未提供 registry 时保持原行为
+    expect(isFilteringLayer(make('acme:filter'))).toBe(false);
   });
 });

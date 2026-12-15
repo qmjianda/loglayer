@@ -90,6 +90,8 @@ export interface UseLayerManagementProps {
 export interface UseLayerManagementReturn {
   // 图层状态
   layers: LogLayer[];
+  /** 后端注册表（供过滤条按 category 识别插件图层） */
+  registry: Record<string, LayerRegistryEntry>;
   selectedLayerId: string | null;
   setSelectedLayerId: (id: string | null) => void;
   past: LogLayer[][];
@@ -546,6 +548,7 @@ export function useLayerManagement({
 
   return {
     layers,
+    registry,
     selectedLayerId,
     setSelectedLayerId,
     past,
