@@ -232,4 +232,35 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     expect(() => getLayerConfigIssues(LayerType.HIGHLIGHT, undefined)).not.toThrow();
     expect(getLayerConfigIssues(LayerType.HIGHLIGHT, null)).toContain('未填写匹配内容');
   });
+
+  it('按执行引擎校验正则：后端语法不误报，渲染层保持 JS 校验', () => {
+    expect(
+      getLayerConfigIssues(LayerType.FILTER, { query: '(?P<word>ERROR)', regex: true }),
+    ).toEqual([]);
+    expect(getLayerConfigIssues(LayerType.TRANSFORM, { find: '(?i)error', regex: true })).toEqual(
+      [],
+    );
+    expect(
+      getLayerConfigIssues(LayerType.JSON_FIELD, {
+        field: 'level',
+        operator: 'regex',
+        value: '(?P<level>ERROR)',
+      }),
+    ).toEqual([]);
+    expect(getLayerConfigIssues(LayerType.TIME_RANGE, { pattern: '(?i)^(\\d{4})' })).toEqual([]);
+
+    expect(
+      getLayerConfigIssues(LayerType.HIGHLIGHT, { query: '(?P<word>ERROR)', regex: true }),
+    ).toEqual(['正则表达式无效']);
+    expect(
+      getLayerConfigIssues(LayerType.JSON_FIELD_HIGHLIGHT, {
+        field: 'level',
+        operator: 'regex',
+        value: '(?P<level>ERROR)',
+      }),
+    ).toEqual(['正则表达式无效']);
+    expect(getLayerConfigIssues(LayerType.FILTER, { query: '[', regex: true })).toEqual([
+      '正则表达式无效',
+    ]);
+  });
 });
