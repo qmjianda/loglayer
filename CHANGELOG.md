@@ -4,6 +4,55 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.2.0] - 2026-12-15
+
+### 🚀 Features
+
+- 支持日志文件编码自动检测与手动切换
+- 支持 JSON Lines 结构化日志与字段过滤
+- 新增 JSON 字段高亮图层
+- JSON 字段入口支持一键生成高亮图层
+
+### 🐛 Bug Fixes
+
+- 避免远程路径选择器旧请求覆盖新目录
+- E2e 分屏测试不再依赖 gitignored 日志
+- 稳定 e2e 二次打开行数断言
+- 工作区搜索 e2e 限定日志视图避免严格模式冲突
+- 修正替换图层搜索开关与 $1 捕获引用语义
+- 行背景图层按 opacity 输出半透明背景
+- 顶部过滤条覆盖 JSON 字段与时间过滤图层
+- 时间过滤图层默认不限边界并让 time_format 生效
+- 隐藏系统托管书签图层入口并补齐内置图层图标
+
+### 💼 Other
+
+- 升级运行时矩阵并接入 e2e CI
+- 加固编码 e2e/性能护栏并固化里程碑发版流程
+- 归档 post-encoding-hardening 变更
+
+### 📚 Documentation
+
+- 归档 post-014-hardening 变更
+- 提案结构化 JSON Lines 日志支持（0.2.0 主题）
+- 归档 structured-json-logs 变更并生成主规范
+
+### ⚡ Performance
+
+- LEVEL 渲染器复用级别匹配正则并修正整词区间
+
+### 🧪 Testing
+
+- 补充编码切换前端测试并抽离切换逻辑
+
+### Release checks
+
+- Backend: 470 pytest tests passed.
+- Frontend: 84 test files / 462 tests passed.
+- e2e: 60 passed; TypeScript, ESLint, Prettier, Ruff and production build passed.
+- Changed-line coverage: CI gate passed (70% threshold).
+- Local wheel build + clean install + browser smoke passed (`loglayer-0.2.0-py3-none-manylinux_2_17_x86_64.whl`).
+
 ## [0.1.4] - 2026-12-14
 
 ### 🐛 Bug Fixes
