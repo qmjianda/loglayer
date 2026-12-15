@@ -3,6 +3,27 @@ import { LayerType, type LayerConfig } from '../types';
 const JSON_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
 const NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const RELATIVE_UNITS = new Set(['minutes', 'hours', 'days']);
+const STRPTIME_DIRECTIVES = new Set('aAbBcdfHIjmMpSUwWxXyYzZGVu'.split(''));
+
+function invalidStrptimeFormat(format: string): boolean {
+  for (let i = 0; i < format.length; i++) {
+    if (format[i] !== '%') continue;
+    if (i + 1 >= format.length) return true;
+    const directive = format[i + 1];
+    if (directive === '%') {
+      i += 1;
+      continue;
+    }
+    if (directive === 'E' || directive === 'O') {
+      if (i + 2 >= format.length || !STRPTIME_DIRECTIVES.has(format[i + 2])) return true;
+      i += 2;
+      continue;
+    }
+    if (!STRPTIME_DIRECTIVES.has(directive)) return true;
+    i += 1;
+  }
+  return false;
+}
 
 type ConfigRecord = Record<string, unknown>;
 
@@ -157,6 +178,10 @@ export function getLayerConfigIssues(
       const pattern = typeof cfg.pattern === 'string' ? cfg.pattern : '';
       if (pattern.trim() === '') return ['未填写时间正则'];
       if (regexInvalid(pattern)) return ['时间正则表达式无效'];
+      if (cfg.format === undefined) return [];
+      const format = textOf(cfg.format);
+      if (format.trim() === '') return ['未填写时间格式'];
+      if (invalidStrptimeFormat(format)) return ['时间格式无效'];
       return [];
     }
     case LayerType.TIME_RANGE_FILTER: {

@@ -122,6 +122,25 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     ]);
   });
 
+  it('TIME_RANGE 时间格式校验常用 strptime 指令', () => {
+    const base = { pattern: '^(\\d{4}-\\d{2}-\\d{2})' };
+    for (const format of ['%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f%z', '%%Y']) {
+      expect(getLayerConfigIssues(LayerType.TIME_RANGE, { ...base, format })).toEqual([]);
+    }
+    expect(getLayerConfigIssues(LayerType.TIME_RANGE, { ...base, format: '%Q' })).toEqual([
+      '时间格式无效',
+    ]);
+    expect(getLayerConfigIssues(LayerType.TIME_RANGE, { ...base, format: '%Y-%m-%d %' })).toEqual([
+      '时间格式无效',
+    ]);
+    expect(getLayerConfigIssues(LayerType.TIME_RANGE, { ...base, format: '' })).toEqual([
+      '未填写时间格式',
+    ]);
+    // 未提供 format 时使用 schema 默认值；无 pattern 时不做格式提示
+    expect(getLayerConfigIssues(LayerType.TIME_RANGE, base)).toEqual([]);
+    expect(getLayerConfigIssues(LayerType.TIME_RANGE, { format: '%Q' })).toEqual([]);
+  });
+
   it('TIME_RANGE_FILTER 时间边界格式校验', () => {
     expect(getLayerConfigIssues(LayerType.TIME_RANGE_FILTER, {})).toEqual([]);
     expect(
