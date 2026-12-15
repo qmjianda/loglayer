@@ -135,7 +135,7 @@ For CentOS 7 / air-gapped Linux, `python tools/build_offline_bundle.py` produces
 | Group | Built-in capability | Behavior |
 | --- | --- | --- |
 | Processing | Filter | Text/regex filtering with optional invert mode |
-| Processing | Level | Filter `INFO`, `WARN`, `ERROR`, `DEBUG`, or `FATAL` rows |
+| Processing | Level | Filter `INFO`, `WARN`, `ERROR`, `DEBUG`, `TRACE`, or `FATAL` rows |
 | Processing | Range | Keep an inclusive line-number range |
 | Processing | Time range | Filter using a custom timestamp pattern and format |
 | Processing | Time range filter | Filter common timestamp formats, including ISO and Unix time |
@@ -361,7 +361,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 | --- | --- | --- |
 | 处理 | 过滤图层 | 文本/正则过滤，可启用排除模式 |
 | 处理 | JSON 字段过滤 | 按 JSON 字段路径（如 `context.user.id`）与值筛选行；非 JSON 行不匹配 |
-| 处理 | 等级图层 | 过滤 `INFO`、`WARN`、`ERROR`、`DEBUG`、`FATAL` |
+| 处理 | 等级图层 | 过滤 `INFO`、`WARN`、`ERROR`、`DEBUG`、`TRACE`、`FATAL` |
 | 处理 | 范围图层 | 保留包含起止行号的范围 |
 | 处理 | 自定义时间范围 | 使用自定义时间正则和 strptime 格式筛选，起止留空不限 |
 | 处理 | 时间范围过滤 | 自动识别或按 ISO、标准格式、Unix 时间戳筛选，起止留空不限 |

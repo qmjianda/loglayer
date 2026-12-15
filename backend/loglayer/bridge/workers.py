@@ -38,9 +38,9 @@ def _levels_stats_config(layer) -> dict | None:
     if not levels:
         return None
     return {
-        "query": f"\\b({'|'.join(map(re.escape, levels))})\\b",
+        "query": r"\b(?:" + "|".join(map(re.escape, levels)) + r")\b",
         "regex": True,
-        "caseSensitive": True,
+        "caseSensitive": False,
     }
 
 

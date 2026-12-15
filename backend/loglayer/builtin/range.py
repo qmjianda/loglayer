@@ -32,4 +32,7 @@ class RangeLayer(FilterLayer):
 
     def filter_line(self, content: str, index: int = -1) -> bool:
         self.current_count += 1
-        return self.start_line <= self.current_count <= self.end_line
+        # 管线会传入物理行索引；范围必须按文件行号判断，不能按过滤后的
+        # 顺序计数（native 过滤层总在 logic 层之前执行）。
+        line_number = index + 1 if index >= 0 else self.current_count
+        return self.start_line <= line_number <= self.end_line
