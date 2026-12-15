@@ -207,10 +207,36 @@ class BookmarkPipeline:
         except Exception as e:
             print(f"[Bookmark] Restore error for {file_id}: {e}")
 
+    @staticmethod
+    def _valid_bookmark_index(session, line_index) -> bool:
+        if (
+            not isinstance(line_index, int)
+            or isinstance(line_index, bool)
+            or line_index < 0
+        ):
+            return False
+        # 索引尚未完成（line_offsets 为空）时无法判断上界，只校验非负。
+        line_count = len(session.line_offsets)
+        return line_count == 0 or line_index < line_count
+
+    @staticmethod
+    def _visible_bookmarks(session, layer) -> dict:
+        if layer is None:
+            return {}
+        line_count = len(session.line_offsets)
+        return {
+            k: v
+            for k, v in layer.bookmarks.items()
+            if k >= 0 and (line_count == 0 or k < line_count)
+        }
+
     def toggle_bookmark(self, file_id: str, line_index: int) -> str:
         if file_id not in self._sessions:
             return "{}"
         session = self._sessions[file_id]
+        if not self._valid_bookmark_index(session, line_index):
+            layer = self._get_bookmark_layer(session)
+            return json.dumps(self._visible_bookmarks(session, layer))
         layer = self._ensure_bookmark_layer(session, file_id)
         if not layer:
             return "{}"
@@ -218,14 +244,14 @@ class BookmarkPipeline:
         layer.toggle(line_index)
         self._sync_bookmark_config_and_refresh(session, layer, file_id)
         self._persist_bookmarks(file_id)
-        return json.dumps(layer.bookmarks)
+        return json.dumps(self._visible_bookmarks(session, layer))
 
     def get_bookmarks(self, file_id: str) -> str:
         if file_id not in self._sessions:
             return "{}"
         session = self._sessions[file_id]
         layer = self._get_bookmark_layer(session)
-        return json.dumps(layer.bookmarks if layer else {})
+        return json.dumps(self._visible_bookmarks(session, layer))
 
     def update_bookmark_comment(
         self, file_id: str, line_index: int, comment: str
@@ -234,11 +260,11 @@ class BookmarkPipeline:
             return "{}"
         session = self._sessions[file_id]
         layer = self._get_bookmark_layer(session)
-        if layer:
+        if layer and self._valid_bookmark_index(session, line_index):
             layer.set_comment(line_index, comment)
             self._sync_bookmark_config_and_refresh(session, layer, file_id)
             self._persist_bookmarks(file_id)
-        return json.dumps(layer.bookmarks if layer else {})
+        return json.dumps(self._visible_bookmarks(session, layer))
 
     def get_nearest_bookmark_index(
         self, file_id: str, current_index: int, direction: str
@@ -255,6 +281,7 @@ class BookmarkPipeline:
             direction,
             session.visible_indices,
             lambda pi: self.physical_to_visual_index(file_id, pi),
+            line_count=len(session.line_offsets) or None,
         )
 
     def clear_bookmarks(self, file_id: str) -> str:

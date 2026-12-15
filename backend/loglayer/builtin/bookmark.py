@@ -20,22 +20,47 @@ class BookmarkLayer(RenderingLayer):
         super().__init__(config)
         # bookmarks is now a dict: {line_index: comment_str}
         raw_bookmarks = config.get("bookmarks", []) if config else []
+        self.bookmarks: dict[int, str] = {}
         if isinstance(raw_bookmarks, list):
             # Compatibility: convert old list format to dict
-            self.bookmarks = {int(idx): "" for idx in raw_bookmarks}
-        else:
-            # Ensure keys are integers even if loaded from JSON as strings
-            self.bookmarks = {int(k): v for k, v in raw_bookmarks.items()}
+            for idx in raw_bookmarks:
+                if self._valid_index(idx):
+                    self.bookmarks[int(idx)] = ""
+        elif isinstance(raw_bookmarks, dict):
+            for key, value in raw_bookmarks.items():
+                if isinstance(key, bool) or not isinstance(key, (int, str)):
+                    continue
+                if isinstance(key, str) and not key.strip().isdigit():
+                    continue
+                try:
+                    idx = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if idx < 0:
+                    continue
+                self.bookmarks[idx] = value if isinstance(value, str) else ""
+
+    @staticmethod
+    def _valid_index(line_index) -> bool:
+        return (
+            isinstance(line_index, int)
+            and not isinstance(line_index, bool)
+            and line_index >= 0
+        )
 
     def toggle(self, line_index: int):
-        """切换特定行的书签状态"""
+        """切换特定行的书签状态；非法索引直接忽略。"""
+        if not self._valid_index(line_index):
+            return
         if line_index in self.bookmarks:
             del self.bookmarks[line_index]
         else:
             self.bookmarks[line_index] = ""
 
     def set_comment(self, line_index: int, comment: str):
-        """设置书签注释"""
+        """设置书签注释；只更新已存在的合法书签。"""
+        if not self._valid_index(line_index) or not isinstance(comment, str):
+            return
         if line_index in self.bookmarks:
             self.bookmarks[line_index] = comment
 
@@ -43,12 +68,18 @@ class BookmarkLayer(RenderingLayer):
         """清除所有书签"""
         self.bookmarks.clear()
 
-    def get_nearest_index(self, current_index: int, direction: str, visual_indices: list, physical_to_visual_func) -> int:
-        """获取最近的书签索引（处理虚拟/物理索引映射）"""
-        if not self.bookmarks:
+    def get_nearest_index(self, current_index: int, direction: str, visual_indices: list, physical_to_visual_func, line_count: int | None = None) -> int:
+        """获取最近的书签索引（处理虚拟/物理索引映射）。
+
+        line_count 提供时只考虑小于该行数的书签，忽略历史/脏数据越界项。
+        """
+        sorted_bookmarks = [
+            idx
+            for idx in sorted(self.bookmarks)
+            if idx >= 0 and (line_count is None or idx < line_count)
+        ]
+        if not sorted_bookmarks:
             return -1
-        
-        sorted_bookmarks = sorted(list(self.bookmarks.keys()))
         
         # 确定当前物理索引
         current_physical = current_index
