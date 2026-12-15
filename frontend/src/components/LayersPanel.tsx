@@ -398,6 +398,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
               <input
                 autoFocus
                 className="no-drag w-full bg-theme-base border border-blue-500 text-[11px] px-1 rounded text-theme-primary h-6 outline-none shadow-[0_0_5px_rgba(59,130,246,0.3)]"
+                aria-label="重命名图层"
                 value={editValue}
                 onChange={(e) => setEditValue(e.target.value)}
                 onBlur={saveName}

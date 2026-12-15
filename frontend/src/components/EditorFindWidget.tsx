@@ -197,6 +197,7 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
           onFocus={() => setIsFocused(true)}
           onBlur={() => setIsFocused(false)}
           placeholder="查找"
+          aria-label="查找"
           className="bg-transparent text-theme-primary text-xs px-2 py-1 min-h-[25px] w-full focus:outline-none select-text"
         />
 

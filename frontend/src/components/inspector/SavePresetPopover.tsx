@@ -35,6 +35,7 @@ export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm,
           if (e.key === 'Escape') onClose();
         }}
         placeholder="输入预设名称..."
+        aria-label="预设名称"
         className="w-full bg-theme-base border border-blue-500 text-[11px] px-2 py-1.5 rounded text-theme-primary outline-none mb-2"
       />
       <div className="flex gap-1.5">

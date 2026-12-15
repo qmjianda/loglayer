@@ -41,6 +41,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
+        aria-label={placeholder}
         autoFocus={autoFocus}
         onMouseDown={(e) => e.stopPropagation()}
       />
@@ -52,6 +53,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
           }}
           className={`w-5 h-5 flex items-center justify-center rounded text-[10px] transition-colors ${config.caseSensitive ? 'bg-primary-color text-white' : 'text-muted hover:bg-hover'}`}
           title="区分大小写 (Alt+C)"
+          aria-label="区分大小写"
         >
           Aa
         </button>
@@ -62,6 +64,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
           }}
           className={`w-5 h-5 flex items-center justify-center rounded text-[10px] transition-colors ${config.wholeWord ? 'bg-primary-color text-white' : 'text-muted hover:bg-hover'}`}
           title="全字匹配 (Alt+W)"
+          aria-label="全字匹配"
         >
           <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeWidth="2.5" d="M3 12h18M3 6h18M3 18h18" />
@@ -74,6 +77,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
           }}
           className={`w-5 h-5 flex items-center justify-center rounded text-[10px] transition-colors ${config.regex ? 'bg-primary-color text-white' : 'text-muted'}`}
           title="使用正则表达式 (Alt+R)"
+          aria-label="使用正则表达式"
         >
           .*
         </button>
