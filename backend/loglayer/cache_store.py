@@ -131,9 +131,20 @@ class CacheStore:
             return True, res.visible_indices
         return False, None
 
-    def put_pipeline(self, file_path: str, layers_hash: str, visible_indices) -> None:
-        """写入过滤结果缓存（内存 + SQLite），并计入"实际计算"来源统计。"""
-        file_hash = SqliteMetadataCache.compute_file_hash(file_path)
+    def put_pipeline(
+        self,
+        file_path: str,
+        layers_hash: str,
+        visible_indices,
+        *,
+        file_hash: str | None = None,
+    ) -> None:
+        """写入过滤结果缓存（内存 + SQLite），并计入"实际计算"来源统计。
+
+        file_hash 为计算时的文件快照哈希；不传则用当前文件状态（兼容旧调用）。
+        """
+        if file_hash is None:
+            file_hash = SqliteMetadataCache.compute_file_hash(file_path)
         self._promote("pipeline", (file_path, layers_hash), visible_indices, file_hash)
         self._sqlite.put_pipeline(file_path, file_hash, layers_hash, visible_indices)
         self._bump("pipeline", "computed")
@@ -159,9 +170,20 @@ class CacheStore:
             return True, res.matches
         return False, None
 
-    def put_search(self, file_path: str, query_hash: str, matches) -> None:
-        """写入搜索结果缓存（内存 + SQLite），并计入"实际计算"来源统计。"""
-        file_hash = SqliteMetadataCache.compute_file_hash(file_path)
+    def put_search(
+        self,
+        file_path: str,
+        query_hash: str,
+        matches,
+        *,
+        file_hash: str | None = None,
+    ) -> None:
+        """写入搜索结果缓存（内存 + SQLite），并计入"实际计算"来源统计。
+
+        file_hash 为计算时的文件快照哈希；不传则用当前文件状态（兼容旧调用）。
+        """
+        if file_hash is None:
+            file_hash = SqliteMetadataCache.compute_file_hash(file_path)
         self._promote("search", (file_path, query_hash), matches, file_hash)
         self._sqlite.put_search(file_path, file_hash, query_hash, matches)
         self._bump("search", "computed")
