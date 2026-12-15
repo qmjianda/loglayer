@@ -1,11 +1,12 @@
 import React from 'react';
 import { Braces, Clock3, Filter, Layers, ListFilter, Replace, Search, X } from 'lucide-react';
-import type { LogLayer, SearchConfig } from '../types';
+import type { LayerRegistryEntry, LogLayer, SearchConfig } from '../types';
 import { LayerType } from '../types';
 import { getQuickLevels, isFilteringLayer, isQuickLevelLayer } from '../utils/levelFilter';
 
 interface FilterBarProps {
   layers: LogLayer[];
+  registry?: Record<string, LayerRegistryEntry>;
   searchQuery: string;
   searchConfig: SearchConfig;
   onSelectLayer: (id: string) => void;
@@ -105,13 +106,14 @@ function layerLabel(layer: LogLayer): string {
 
 export const FilterBar: React.FC<FilterBarProps> = ({
   layers,
+  registry,
   searchQuery,
   searchConfig,
   onSelectLayer,
   onRemoveLayer,
   onClearSearchFilter,
 }) => {
-  const activeLayers = layers.filter(isFilteringLayer);
+  const activeLayers = layers.filter((layer) => isFilteringLayer(layer, registry));
   const searchFiltering = searchConfig.mode === 'filter' && Boolean(searchQuery.trim());
   const isEmpty = activeLayers.length === 0 && !searchFiltering;
 

@@ -34,6 +34,8 @@ export interface LayerRegistryEntry {
   description: string;
   icon: string;
   ui_schema: LayerUIField[];
+  /** 后端注册表分类：filtering / transform / rendering */
+  category?: string;
   is_builtin: boolean;
   /** 系统托管图层（如 BOOKMARK）不在添加菜单展示，也不能手动添加 */
   is_system_managed?: boolean;

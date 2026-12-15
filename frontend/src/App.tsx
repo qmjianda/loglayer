@@ -137,6 +137,7 @@ const AppContent: React.FC = () => {
 
   const {
     layers,
+    registry,
     selectedLayerId,
     setSelectedLayerId,
     past,
@@ -968,6 +969,7 @@ const AppContent: React.FC = () => {
               {activeFile && (
                 <FilterBar
                   layers={layers}
+                  registry={registry}
                   searchQuery={searchQuery}
                   searchConfig={searchConfig}
                   onSelectLayer={handleSelectFilterLayer}

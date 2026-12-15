@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { FilterBar } from './FilterBar';
-import { LayerType, type LogLayer, type SearchConfig } from '../types';
+import { LayerType, type LayerRegistryEntry, type LogLayer, type SearchConfig } from '../types';
 
 afterEach(cleanup);
 
@@ -209,5 +209,89 @@ describe('FilterBar', () => {
 
     expect(screen.getByText('JSON 过滤')).toBeTruthy();
     expect(screen.getByText('相对过滤')).toBeTruthy();
+  });
+
+  it('按 registry category 展示插件过滤/转换图层，排除渲染图层', () => {
+    const entry = (type: string, category: string): LayerRegistryEntry => ({
+      type,
+      display_name: type,
+      description: '',
+      icon: 'filter',
+      ui_schema: [],
+      is_builtin: false,
+      category,
+    });
+    const registry: Record<string, LayerRegistryEntry> = {
+      'acme:filter': entry('acme:filter', 'filtering'),
+      'acme:transform': entry('acme:transform', 'transform'),
+      'acme:highlight': entry('acme:highlight', 'rendering'),
+    };
+    const layers: LogLayer[] = [
+      {
+        id: 'pf',
+        name: '插件过滤',
+        type: 'acme:filter' as LayerType,
+        enabled: true,
+        config: { query: 'boom' },
+      },
+      {
+        id: 'pt',
+        name: '插件转换',
+        type: 'acme:transform' as LayerType,
+        enabled: true,
+        config: { find: 'secret' },
+      },
+      {
+        id: 'ph',
+        name: '插件高亮',
+        type: 'acme:highlight' as LayerType,
+        enabled: true,
+        config: { query: 'warn' },
+      },
+    ];
+    const onSelectLayer = vi.fn();
+    const onRemoveLayer = vi.fn();
+    render(
+      <FilterBar
+        layers={layers}
+        registry={registry}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={onSelectLayer}
+        onRemoveLayer={onRemoveLayer}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('插件过滤：boom')).toBeTruthy();
+    expect(screen.getByText('插件转换')).toBeTruthy();
+    expect(screen.queryByText('插件高亮：warn')).toBeNull();
+
+    fireEvent.click(screen.getByText('插件过滤：boom'));
+    expect(onSelectLayer).toHaveBeenCalledWith('pf');
+    fireEvent.click(screen.getByLabelText('移除过滤图层 插件转换'));
+    expect(onRemoveLayer).toHaveBeenCalledWith('pt');
+  });
+
+  it('未提供 registry 时插件图层保持不显示', () => {
+    const plugin: LogLayer = {
+      id: 'pf2',
+      name: '插件过滤',
+      type: 'acme:filter' as LayerType,
+      enabled: true,
+      config: { query: 'boom' },
+    };
+    render(
+      <FilterBar
+        layers={[plugin]}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('filter-bar').getAttribute('data-empty')).toBe('true');
+    expect(screen.queryByText('插件过滤：boom')).toBeNull();
   });
 });
