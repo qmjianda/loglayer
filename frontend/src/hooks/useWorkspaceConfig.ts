@@ -17,7 +17,7 @@ import {
 } from '../bridge_client';
 import { FileData } from './useFileManagement';
 import { showToast } from '../components/common/Toast';
-import type { LogLayer } from '../types';
+import { LayerType, type LogLayer } from '../types';
 
 const SAVE_DEBOUNCE_MS = 1000;
 const CONFIG_VERSION = 2; // Bumped version for new schema
@@ -30,12 +30,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function normalizeRestoredLayers(raw: unknown): LogLayer[] {
   if (!Array.isArray(raw)) return [];
   const layers: LogLayer[] = [];
+  const seen = new Set<string>();
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const { id, name, type } = entry;
-    if (typeof id !== 'string' || !id) continue;
+    if (typeof id !== 'string' || !id || seen.has(id)) continue;
     if (typeof name !== 'string' || !name.trim()) continue;
     if (typeof type !== 'string' || !type) continue;
+    seen.add(id);
     layers.push({
       ...(entry as unknown as LogLayer),
       id,
@@ -46,7 +48,18 @@ function normalizeRestoredLayers(raw: unknown): LogLayer[] {
       config: isRecord(entry.config) ? entry.config : {},
     });
   }
-  return layers;
+
+  // 子图层必须挂在本次恢复的文件夹上；脏数据中的孤立/非文件夹 groupId
+  // 会让图层从树中消失，这里清空使其回到顶层可见。
+  const folderIds = new Set(
+    layers.filter((layer) => layer.type === LayerType.FOLDER).map((layer) => layer.id),
+  );
+  return layers.map((layer) => {
+    if (!layer.groupId || folderIds.has(layer.groupId)) return layer;
+    const result = { ...layer };
+    delete result.groupId;
+    return result;
+  });
 }
 
 function isConfigFile(value: unknown): value is WorkspaceConfigFile {

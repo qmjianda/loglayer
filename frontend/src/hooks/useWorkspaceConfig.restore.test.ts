@@ -275,4 +275,43 @@ describe('useWorkspaceConfig 工作区恢复生命周期（fix-workspace-restore
     await waitFor(() => expect(result.current.restoreState).toBe('empty'));
     expect(result.current.files).toHaveLength(0);
   });
+
+  it('恢复图层按 id 去重并清理无效 groupId', async () => {
+    const config = savedConfig('/workspace/app.log');
+    config.files![0].layers = [
+      { id: 'dup', name: 'first', type: 'HIGHLIGHT', enabled: true },
+      { id: 'dup', name: 'second', type: 'FILTER', enabled: true },
+      { id: 'orphan', name: 'orphan', type: 'HIGHLIGHT', enabled: true, groupId: 'missing' },
+      { id: 'notfolder', name: 'notfolder', type: 'HIGHLIGHT', enabled: true },
+      {
+        id: 'wrong-parent',
+        name: 'wrong',
+        type: 'HIGHLIGHT',
+        enabled: true,
+        groupId: 'notfolder',
+      },
+      { id: 'folder', name: 'folder', type: 'FOLDER', enabled: true },
+      { id: 'child', name: 'child', type: 'HIGHLIGHT', enabled: true, groupId: 'folder' },
+    ];
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(config);
+    vi.mocked(openFile).mockResolvedValue(true);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.files).toHaveLength(1));
+    const layers = result.current.files[0].layers;
+    expect(layers.map((layer) => layer.id)).toEqual([
+      'dup',
+      'orphan',
+      'notfolder',
+      'wrong-parent',
+      'folder',
+      'child',
+    ]);
+    expect(layers.find((layer) => layer.id === 'dup')?.name).toBe('first');
+    expect(layers.find((layer) => layer.id === 'orphan')?.groupId).toBeUndefined();
+    expect(layers.find((layer) => layer.id === 'wrong-parent')?.groupId).toBeUndefined();
+    expect(layers.find((layer) => layer.id === 'child')?.groupId).toBe('folder');
+  });
 });
