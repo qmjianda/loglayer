@@ -1,0 +1,165 @@
+import { LayerType, type LayerConfig } from '../types';
+
+const JSON_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
+const NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const RELATIVE_UNITS = new Set(['minutes', 'hours', 'days']);
+
+type ConfigRecord = Record<string, unknown>;
+
+function asRecord(config: LayerConfig | null | undefined): ConfigRecord {
+  return config && typeof config === 'object' && !Array.isArray(config)
+    ? (config as ConfigRecord)
+    : {};
+}
+
+function textOf(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === undefined || value === null) return '';
+  return String(value);
+}
+
+function regexInvalid(pattern: string): boolean {
+  try {
+    new RegExp(pattern);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function textMatchIssues(config: ConfigRecord, emptyMessage: string): string[] {
+  const raw = config.query !== undefined ? config.query : config.pattern;
+  const text = textOf(raw);
+  if (text.trim() === '') return [emptyMessage];
+  if (config.regex === true && regexInvalid(text)) return ['正则表达式无效'];
+  return [];
+}
+
+function jsonFieldIssues(config: ConfigRecord): string[] {
+  const issues: string[] = [];
+  const field = typeof config.field === 'string' ? config.field.trim() : '';
+  if (!field) issues.push('未填写字段路径');
+  const operator =
+    typeof config.operator === 'string' && config.operator ? config.operator : 'equals';
+  if (!JSON_OPERATORS.has(operator)) {
+    issues.push('未知运算符');
+    return issues;
+  }
+  if (operator === 'exists') return issues;
+  const rawValue = config.value;
+  const value =
+    rawValue === undefined || rawValue === null
+      ? ''
+      : typeof rawValue === 'string'
+        ? rawValue
+        : String(rawValue);
+  if (value === '') {
+    issues.push('未填写匹配值');
+    return issues;
+  }
+  if (operator === 'regex' && regexInvalid(value)) {
+    issues.push('正则表达式无效');
+  } else if ((operator === 'gt' || operator === 'lt') && !NUMBER_PATTERN.test(value.trim())) {
+    issues.push('大于/小于需要有效数值');
+  }
+  return issues;
+}
+
+function isValidTimeBound(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (NUMBER_PATTERN.test(trimmed)) return true;
+  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?$/.test(trimmed)) {
+    return !Number.isNaN(new Date(trimmed.replace(' ', 'T')).getTime());
+  }
+  if (/^\d{1,2}\/\d{1,2}\/\d{4}(?: \d{2}:\d{2}:\d{2})?$/.test(trimmed)) {
+    const [datePart, timePart] = trimmed.split(' ');
+    const [month, day, year] = datePart.split('/').map(Number);
+    const [hour = 0, minute = 0, second = 0] = timePart ? timePart.split(':').map(Number) : [];
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      return false;
+    }
+    const date = new Date(year, month - 1, day, hour, minute, second);
+    return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
+  }
+  return false;
+}
+
+function parseLineNumber(value: unknown, fallback: number): number | null {
+  if (value === undefined || value === null || value === '') return fallback;
+  const text = String(value).trim();
+  if (!/^[+-]?\d+$/.test(text)) return null;
+  const parsed = Number(text);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+}
+
+/**
+ * 校验内置图层配置并返回可读提示列表。
+ * 无问题/未知插件类型返回空数组；空配置按 schema 默认值安全处理。
+ */
+export function getLayerConfigIssues(
+  type: LayerType | string,
+  config?: LayerConfig | null,
+): string[] {
+  const cfg = asRecord(config);
+  switch (type) {
+    case LayerType.FILTER: {
+      const query = textOf(cfg.query);
+      if (query.trim() === '') return ['未填写搜索模式'];
+      if (cfg.regex === true && regexInvalid(query)) return ['正则表达式无效'];
+      return [];
+    }
+    case LayerType.TRANSFORM: {
+      const find = textOf(cfg.find);
+      if (find.trim() === '') return ['未填写查找内容'];
+      if (cfg.regex === true && regexInvalid(find)) return ['正则表达式无效'];
+      return [];
+    }
+    case LayerType.HIGHLIGHT:
+    case LayerType.ROWTINT:
+      return textMatchIssues(cfg, '未填写匹配内容');
+    case LayerType.JSON_FIELD:
+    case LayerType.JSON_FIELD_HIGHLIGHT:
+      return jsonFieldIssues(cfg);
+    case LayerType.TIME_RANGE: {
+      if (cfg.pattern === undefined) return [];
+      const pattern = typeof cfg.pattern === 'string' ? cfg.pattern : '';
+      if (pattern.trim() === '') return ['未填写时间正则'];
+      if (regexInvalid(pattern)) return ['时间正则表达式无效'];
+      return [];
+    }
+    case LayerType.TIME_RANGE_FILTER: {
+      const issues: string[] = [];
+      const start = typeof cfg.start_time === 'string' ? cfg.start_time : '';
+      const end = typeof cfg.end_time === 'string' ? cfg.end_time : '';
+      if (start.trim() && !isValidTimeBound(start)) issues.push('开始时间格式无效');
+      if (end.trim() && !isValidTimeBound(end)) issues.push('结束时间格式无效');
+      return issues;
+    }
+    case LayerType.RELATIVE_TIME_FILTER: {
+      const issues: string[] = [];
+      const rawValue = cfg.value === undefined || cfg.value === null ? '1' : String(cfg.value);
+      const numeric = rawValue.trim();
+      if (!NUMBER_PATTERN.test(numeric) || !(Number(numeric) > 0)) {
+        issues.push('时间数值需为正数');
+      }
+      const unit = cfg.unit === undefined || cfg.unit === null ? 'hours' : String(cfg.unit);
+      if (!RELATIVE_UNITS.has(unit)) issues.push('时间单位无效');
+      return issues;
+    }
+    case LayerType.RANGE: {
+      const start = parseLineNumber(cfg.start, 1);
+      const end = parseLineNumber(cfg.end, 100);
+      if (start === null || end === null) return ['行号需为正整数'];
+      if (start > end) return ['开始行号大于结束行号'];
+      return [];
+    }
+    case LayerType.LEVEL:
+      if (Array.isArray(cfg.levels) && cfg.levels.length === 0) {
+        return ['未选择任何日志等级（会隐藏所有日志）'];
+      }
+      return [];
+    default:
+      return [];
+  }
+}

@@ -8,7 +8,7 @@
  * - "统计"占位折叠区移除
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { InspectorPanel } from './InspectorPanel';
 import { LayerType } from '../types';
 import type { LogLayer, LayerPreset, LogLevelStats } from '../types';
@@ -192,6 +192,27 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
       activeFile: { ...activeFile, jsonLines: false, jsonFieldPaths: [] },
     });
     expect(screen.queryByTestId('json-fields-section')).toBeNull();
+  });
+
+  it('选中非法配置图层时配置区显示配置提示面板，合法配置不显示', async () => {
+    renderPanel({
+      layers: [
+        makeLayer({
+          id: 'bad',
+          name: '非法高亮',
+          config: { query: '[', regex: true, color: '#ef4444' },
+        }),
+      ],
+      selectedLayerId: 'bad',
+    });
+    expect(screen.getByTestId('layer-config-issues').textContent).toContain('正则表达式无效');
+
+    cleanup();
+    renderPanel({
+      layers: [makeLayer({ id: 'good', name: '合法高亮', config: { query: 'ERROR' } })],
+      selectedLayerId: 'good',
+    });
+    expect(screen.queryByTestId('layer-config-issues')).toBeNull();
   });
 
   it('选中图层时属性区显示配置表单（搜索输入框出现）', async () => {

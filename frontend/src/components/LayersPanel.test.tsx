@@ -217,6 +217,34 @@ describe('LayersPanel 图层图标映射', () => {
   });
 });
 
+describe('LayersPanel 图层配置提示徽标', () => {
+  it('非法配置显示警告徽标与提示文本，合法配置不显示', () => {
+    renderPanel(
+      [
+        makeLayer({
+          id: 'invalid',
+          name: '非法高亮',
+          config: { query: '[', regex: true, color: '#ef4444' },
+        }),
+        makeLayer({ id: 'valid', name: '合法高亮', config: { query: 'ERROR' } }),
+      ],
+      null,
+    );
+
+    const warning = screen.getByTestId('layer-warning-invalid');
+    expect(warning.getAttribute('title')).toContain('正则表达式无效');
+    expect(warning.getAttribute('aria-label')).toContain('正则表达式无效');
+    expect(screen.queryByTestId('layer-warning-valid')).toBeNull();
+  });
+
+  it('空配置提示未填写匹配内容', () => {
+    renderPanel([makeLayer({ id: 'empty', name: '空高亮', config: {} })], null);
+    expect(screen.getByTestId('layer-warning-empty').getAttribute('title')).toContain(
+      '未填写匹配内容',
+    );
+  });
+});
+
 describe('LayersPanel 图层项信息显示（图层项信息显示）', () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -9,6 +9,7 @@ import { useLayerRegistry } from '../hooks/useLayerRegistry';
 import { AddLayerMenu } from './inspector/AddLayerMenu';
 import { SavePresetPopover } from './inspector/SavePresetPopover';
 import { FileData } from '../hooks/useFileManagement';
+import { getLayerConfigIssues } from '../utils/layerValidation';
 
 interface InspectorPanelProps {
   // 文件
@@ -113,6 +114,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   // 过滤系统托管图层
   const visibleLayers = layers.filter((l) => !l.isSystemManaged);
   const selectedLayer = selectedLayerId ? layers.find((l) => l.id === selectedLayerId) : null;
+  const selectedLayerIssues = selectedLayer
+    ? getLayerConfigIssues(selectedLayer.type, selectedLayer.config)
+    : [];
 
   const toggleSection = (section: InspectorSection) => {
     setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }));
@@ -206,6 +210,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </svg>
               </button>
             </div>
+            {selectedLayerIssues.length > 0 && (
+              <div
+                role="status"
+                data-testid="layer-config-issues"
+                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-700 dark:text-amber-300"
+              >
+                <div className="font-medium mb-0.5">配置提示</div>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {selectedLayerIssues.map((issue) => (
+                    <li key={issue}>{issue}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <DynamicForm
               registryEntry={registry[selectedLayer.type]}
               config={selectedLayer.config ?? {}}
