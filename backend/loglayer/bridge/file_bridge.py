@@ -767,28 +767,73 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         timing("indexing.notify", file_id, t0)
 
         # 未命中缓存：索引完成后先注入内存热缓存（同进程二次打开立即命中），
-        # 再后台写回 SQLite（序列化+压缩耗时，不阻塞 fileLoaded）
+        # 再后台写回 SQLite（序列化+压缩耗时，不阻塞 fileLoaded）。
+        # 缓存必须绑定本次索引快照的 hash/size，不能用后台线程执行时的文件状态。
         if not getattr(session, "from_cache", False):
             path = session.path
             offsets_snapshot = session.line_offsets
-            self._cache.cache_offsets_memory(
-                path, offsets_snapshot[:], session.encoding
-            )
-            threading.Thread(
-                target=self._write_cache,
-                args=(path, offsets_snapshot, session.encoding),
-                daemon=True,
-            ).start()
+            file_hash = self._snapshot_file_hash(session)
+            if file_hash is not None:
+                self._cache.cache_offsets_memory(
+                    path,
+                    offsets_snapshot[:],
+                    session.encoding,
+                    file_hash=file_hash,
+                )
+                threading.Thread(
+                    target=self._write_cache,
+                    args=(path, offsets_snapshot, session.encoding),
+                    kwargs={"file_hash": file_hash, "file_size": session.size},
+                    daemon=True,
+                ).start()
 
-    def _write_cache(self, file_path: str, offsets, encoding: str = "utf-8") -> None:
-        """将行偏移索引分块压缩后写入 SQLite 缓存，并触发 LRU 淘汰。"""
+    @staticmethod
+    def _snapshot_file_hash(session) -> str | None:
+        """从本次索引读取的 mmap/句柄快照计算哈希，避免路径后续变化污染缓存。"""
         try:
+            if session.size <= 0:
+                return None
+            if session.mmap is not None:
+                return SqliteMetadataCache.compute_file_hash_from_mapping(
+                    session.mmap, session.size
+                )
+            if session.file_obj is not None:
+                return SqliteMetadataCache.compute_file_hash_from_handle(
+                    session.file_obj, session.size
+                )
+        except (OSError, ValueError, BufferError):
+            return None
+        return None
+
+    def _write_cache(
+        self,
+        file_path: str,
+        offsets,
+        encoding: str = "utf-8",
+        *,
+        file_hash: str | None = None,
+        file_size: int | None = None,
+    ) -> None:
+        """将行偏移索引分块压缩后写入 SQLite 缓存，并触发 LRU 淘汰。
+
+        file_hash/file_size 为索引快照元数据；若当前文件已变化则跳过写入，
+        避免把旧偏移打上新文件的哈希。
+        """
+        try:
+            if file_hash is None or file_size is None:
+                file_hash = SqliteMetadataCache.compute_file_hash(file_path)
+                file_size = os.path.getsize(file_path)
+            else:
+                if os.path.getsize(file_path) != file_size:
+                    return
+                if SqliteMetadataCache.compute_file_hash(file_path) != file_hash:
+                    return
             blob = SqliteMetadataCache.serialize_offsets(list(offsets))
             index = CachedFileIndex(
-                file_hash=SqliteMetadataCache.compute_file_hash(file_path),
+                file_hash=file_hash,
                 line_count=len(offsets),
                 offsets_blob=blob,
-                file_size=os.path.getsize(file_path),
+                file_size=file_size,
                 encoding=encoding,
             )
             self._cache.put(file_path, index)
@@ -969,6 +1014,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         timing("pipeline.start", file_id, t0)
 
         has_search = bool(session.search_config and session.search_config.get("query"))
+        # 管线结果缓存绑定本次索引快照；文件在管线期间变化时缓存会在下次读取失效。
+        session.pipeline_file_hash = self._snapshot_file_hash(session)
 
         # 过滤/搜索缓存：同文件同配置命中则跳过对应计算
         cache_store = self._get_cache_store()
@@ -1475,14 +1522,20 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             cache_store = self._get_cache_store()
             if cache_store is not None:
                 cache_store.put_pipeline(
-                    session.path, session.layers_hash, session.base_visible_indices
+                    session.path,
+                    session.layers_hash,
+                    session.base_visible_indices,
+                    file_hash=getattr(session, "pipeline_file_hash", None),
                 )
         # 搜索匹配写回缓存（仅真实计算路径；搜索缓存命中路径跳过）
         if session.query_hash and not session._search_from_cache:
             cache_store = self._get_cache_store()
             if cache_store is not None and search_matches is not None:
                 cache_store.put_search(
-                    session.path, session.query_hash, search_matches
+                    session.path,
+                    session.query_hash,
+                    search_matches,
+                    file_hash=getattr(session, "pipeline_file_hash", None),
                 )
         self._apply_search_filter(session)
         indices_len = (

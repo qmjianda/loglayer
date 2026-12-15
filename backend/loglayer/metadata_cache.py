@@ -184,9 +184,8 @@ class SqliteMetadataCache:
     ) -> Optional[CachedFileIndex]:
         """读取缓存条目。
 
-        校验文件是否变更：优先用文件大小对比（O(1)），大小一致即命中，
-        无需重算 SHA-256；仅当大小不一致时才重算哈希复核（内容被等大小改写）。
-        编码不匹配时返回 None（调用方重建索引）。
+        校验文件是否变更：大小不一致直接失效；大小一致时复算哈希，
+        检测同大小内容改写。编码不匹配时返回 None（调用方重建索引）。
         """
         with self._lock:
             row = self._conn.execute(
@@ -198,17 +197,18 @@ class SqliteMetadataCache:
             if (row[4] or "utf-8") != encoding:
                 return None
 
-            # 文件变更检测：先比大小（廉价），再在需要时哈希复核
+            # 文件变更检测：大小变化必定失效；大小相同仍需哈希复核。
             try:
                 current_size = os.path.getsize(file_path)
             except OSError:
                 self.invalidate(file_path)
                 return None
             if current_size != row[2]:
-                current_hash = self.compute_file_hash(file_path)
-                if current_hash != row[0]:
-                    self.invalidate(file_path)
-                    return None
+                self.invalidate(file_path)
+                return None
+            if self.compute_file_hash(file_path) != row[0]:
+                self.invalidate(file_path)
+                return None
 
             # 更新 LRU 访问时间
             self._conn.execute(
@@ -233,21 +233,32 @@ class SqliteMetadataCache:
             self._offsets_mem.pop(key, None)
 
     def cache_offsets_memory(
-        self, file_path: str, offsets, encoding: str = "utf-8"
+        self,
+        file_path: str,
+        offsets,
+        encoding: str = "utf-8",
+        file_hash: str | None = None,
     ) -> None:
         """索引完成后立即写入内存热缓存，供同进程二次打开命中。
 
         SQLite 异步落盘可能需数秒（序列化+压缩），此方法让内存层先就绪，
         避免"刚索引完立刻再打开"时因磁盘未落盘而重复索引。
+        条目同时记录快照哈希；文件被追加或同大小改写时失效。
         单条目超过字节预算时静默跳过（回退 SQLite），不中断索引流程。
         """
         with self._lock:
             try:
                 size = os.path.getsize(file_path)
+                if file_hash is None:
+                    file_hash = self.compute_file_hash(file_path)
             except OSError:
                 return
             try:
-                self._offsets_mem[self._mem_key(file_path, encoding)] = (offsets, size)
+                self._offsets_mem[self._mem_key(file_path, encoding)] = (
+                    offsets,
+                    size,
+                    file_hash,
+                )
             except ValueError:
                 pass
 
@@ -256,20 +267,23 @@ class SqliteMetadataCache:
     ) -> Optional[array.array]:
         """读取已反序列化的偏移数组（array('Q')）。
 
-        内存热缓存优先（同进程二次打开零磁盘 IO），命中时仍校验文件大小，
-        文件变更即失效；未命中则从 SQLite 读 BLOB 并反序列化，结果存入内存缓存。
-        内存与磁盘均按 (file_path, encoding) 隔离。
+        内存热缓存优先（同进程二次打开零磁盘 IO），命中时校验文件大小与
+        快照哈希，文件变更即失效；未命中则从 SQLite 读 BLOB 并反序列化，
+        结果存入内存缓存。内存与磁盘均按 (file_path, encoding) 隔离。
         """
         with self._lock:
             key = self._mem_key(file_path, encoding)
             mem = self._offsets_mem.get(key)
             if mem is not None:
-                mem_offsets, mem_size = mem
+                mem_offsets, mem_size, mem_hash = mem
                 try:
-                    size_ok = os.path.getsize(file_path) == mem_size
+                    if os.path.getsize(file_path) != mem_size:
+                        self._offsets_mem.pop(key, None)
+                        return None
+                    if self.compute_file_hash(file_path) != mem_hash:
+                        self._offsets_mem.pop(key, None)
+                        return None
                 except OSError:
-                    size_ok = False
-                if not size_ok:
                     self._offsets_mem.pop(key, None)
                     return None
                 return mem_offsets
@@ -279,7 +293,7 @@ class SqliteMetadataCache:
                 return None
             offsets = array.array("Q", self.deserialize_offsets(entry.offsets_blob))
             try:
-                self._offsets_mem[key] = (offsets, entry.file_size)
+                self._offsets_mem[key] = (offsets, entry.file_size, entry.file_hash)
             except ValueError:
                 pass
             return offsets
@@ -439,14 +453,46 @@ class SqliteMetadataCache:
         if not path.exists():
             return ""
         size = path.stat().st_size
-        hasher = hashlib.sha256()
-        hasher.update(str(size).encode())
         with open(path, "rb") as f:
-            hasher.update(f.read(8192))
+            head = f.read(min(8192, size))
+            tail = b""
             if size > 8192:
                 f.seek(max(0, size - 8192))
-                hasher.update(f.read(8192))
+                tail = f.read(8192)
+        return SqliteMetadataCache._hash_snapshot(size, head, tail)
+
+    @staticmethod
+    def _hash_snapshot(size: int, head: bytes, tail: bytes) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(str(size).encode())
+        hasher.update(head)
+        if size > 8192:
+            hasher.update(tail)
         return hasher.hexdigest()
+
+    @staticmethod
+    def compute_file_hash_from_mapping(mapping, size: int) -> str:
+        """计算 mmap 快照哈希（不读路径当前状态）。"""
+        if size <= 0:
+            return SqliteMetadataCache._hash_snapshot(0, b"", b"")
+        head = bytes(mapping[: min(8192, size)])
+        tail = bytes(mapping[max(0, size - 8192) : size]) if size > 8192 else b""
+        return SqliteMetadataCache._hash_snapshot(size, head, tail)
+
+    @staticmethod
+    def compute_file_hash_from_handle(handle, size: int) -> str:
+        """从已打开句柄计算快照哈希；恢复原文件位置。"""
+        position = handle.tell()
+        try:
+            handle.seek(0)
+            head = handle.read(min(8192, size))
+            tail = b""
+            if size > 8192:
+                handle.seek(max(0, size - 8192))
+                tail = handle.read(8192)
+            return SqliteMetadataCache._hash_snapshot(size, head, tail)
+        finally:
+            handle.seek(position)
 
     # ---------------------------------------------------------------
     # 偏移数组 分块序列化 + zlib 压缩
