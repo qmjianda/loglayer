@@ -111,7 +111,12 @@ class JsonFieldLayer(FilterLayer):
         if value is None:
             return self.value.lower() == "null"
         if isinstance(value, (int, float)):
-            return str(value) == self.value
+            # Python str(1.0) == "1.0"，而前端 JSON.parse 后是 1；
+            # 按数值比较，保证 1/1.0/1e0 在过滤与高亮中语义一致。
+            try:
+                return float(value) == float(self.value)
+            except (TypeError, ValueError, OverflowError):
+                return False
         return False
 
     def _contains(self, value) -> bool:
