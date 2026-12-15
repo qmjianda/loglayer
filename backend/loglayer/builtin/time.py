@@ -5,7 +5,7 @@ import os
 import re
 
 from loglayer.core import FilterLayer, PrefilterResult
-from loglayer.time_index import TimeRangeIndex
+from loglayer.time_index import TimeRangeIndex, match_timestamp_text
 from loglayer.time_parse import TimeRangeMatcher
 from loglayer.ui import StrInput
 
@@ -18,7 +18,7 @@ class TimeLayer(FilterLayer):
     icon = "time"
 
     inputs = [
-        StrInput("pattern", "时间正则", value=r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", info="需包含一个捕获组"),
+        StrInput("pattern", "时间正则", value=r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", info="需包含一个捕获组；无捕获组时使用整个匹配"),
         StrInput("format", "时间格式", value="%Y-%m-%d %H:%M:%S", info="Python strptime 格式"),
         StrInput("start", "开始时间", value="", info="留空表示不限"),
         StrInput("end", "结束时间", value="", info="留空表示不限"),
@@ -48,7 +48,7 @@ class TimeLayer(FilterLayer):
         match = self.pattern_re.search(content)
         if not match:
             return False
-        return self.matcher.strict_contains(match.group(1))
+        return self.matcher.strict_contains(match_timestamp_text(match))
 
     def build_prefilter(self, reader, *, cancel=None, progress=None, cache=None):
         if os.environ.get("LOGLAYER_DISABLE_TIME_INDEX") == "1":

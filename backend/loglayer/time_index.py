@@ -43,6 +43,12 @@ def _compile_bytes_pattern(pattern: re.Pattern) -> re.Pattern | None:
         return None
 
 
+
+
+def match_timestamp_text(match: re.Match) -> str | bytes:
+    """提取时间戳文本：有捕获组取 group(1)，无捕获组取整个匹配。"""
+    return match.group(1) if match.re.groups else match.group(0)
+
 def _read_key(
     reader,
     index: int,
@@ -65,7 +71,9 @@ def _read_key(
         if match is None:
             return None
         try:
-            return key_of(match.group(1).decode("utf-8", errors="ignore"))
+            return key_of(
+                match_timestamp_text(match).decode("utf-8", errors="ignore")
+            )
         except Exception:
             return None
 
@@ -74,7 +82,7 @@ def _read_key(
     if match is None:
         return None
     try:
-        return key_of(match.group(1))
+        return key_of(match_timestamp_text(match))
     except Exception:
         return None
 
@@ -306,7 +314,7 @@ class TimeRangeIndex:
                     if include_missing:
                         result.append(line_index)
                     continue
-                value = matcher.parse_strict(match.group(1))
+                value = matcher.parse_strict(match_timestamp_text(match))
                 if value is None:
                     if include_missing:
                         result.append(line_index)
