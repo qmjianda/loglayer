@@ -294,4 +294,52 @@ describe('FilterBar', () => {
     expect(screen.getByTestId('filter-bar').getAttribute('data-empty')).toBe('true');
     expect(screen.queryByText('插件过滤：boom')).toBeNull();
   });
+
+  it('展示 RANGE 范围与 TRANSFORM 查找替换摘要', () => {
+    const layers: LogLayer[] = [
+      {
+        id: 'r1',
+        name: '范围图层',
+        type: LayerType.RANGE,
+        enabled: true,
+        config: { start: 10, end: 20 },
+      },
+      {
+        id: 't1',
+        name: '替换图层',
+        type: LayerType.TRANSFORM,
+        enabled: true,
+        config: { find: 'secret', replace: '***' },
+      },
+      {
+        id: 'r2',
+        name: '空范围',
+        type: LayerType.RANGE,
+        enabled: true,
+        config: {},
+      },
+      {
+        id: 't2',
+        name: '空替换',
+        type: LayerType.TRANSFORM,
+        enabled: true,
+        config: {},
+      },
+    ];
+    render(
+      <FilterBar
+        layers={layers}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('范围图层：10 ~ 20')).toBeTruthy();
+    expect(screen.getByText('替换图层：secret → ***')).toBeTruthy();
+    expect(screen.getByText('空范围')).toBeTruthy();
+    expect(screen.getByText('空替换')).toBeTruthy();
+  });
 });
