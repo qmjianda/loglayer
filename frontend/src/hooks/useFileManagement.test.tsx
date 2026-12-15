@@ -106,30 +106,41 @@ describe('mergeFileLoaded', () => {
   });
 
   it('更新或写入 JSON Lines 元数据', () => {
-    const prev = [makeFile({ jsonLines: false, jsonFieldPaths: [] })];
+    const prev = [makeFile({ jsonLines: false, jsonFieldPaths: [], jsonFieldValues: {} })];
     const next = mergeFileLoaded(prev, 'f1', {
       ...info,
       jsonLines: true,
       jsonFieldPaths: ['level', 'user.id'],
+      jsonFieldValues: { level: ['ERROR', 'INFO'], 'user.id': ['1', '2'] },
     });
     expect(next[0]).toMatchObject({
       jsonLines: true,
       jsonFieldPaths: ['level', 'user.id'],
+      jsonFieldValues: { level: ['ERROR', 'INFO'], 'user.id': ['1', '2'] },
     });
 
     const cleared = mergeFileLoaded(next, 'f1', {
       ...info,
       jsonLines: false,
       jsonFieldPaths: [],
+      jsonFieldValues: {},
     });
-    expect(cleared[0]).toMatchObject({ jsonLines: false, jsonFieldPaths: [] });
+    expect(cleared[0]).toMatchObject({
+      jsonLines: false,
+      jsonFieldPaths: [],
+      jsonFieldValues: {},
+    });
 
     const cli = mergeFileLoaded([], 'cli-1', {
       ...info,
       name: 'cli.log',
       path: undefined,
     });
-    expect(cli[0]).toMatchObject({ jsonLines: false, jsonFieldPaths: [] });
+    expect(cli[0]).toMatchObject({
+      jsonLines: false,
+      jsonFieldPaths: [],
+      jsonFieldValues: {},
+    });
   });
 
   it('关闭文件返回原数组', () => {

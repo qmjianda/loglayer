@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import math
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 MAX_SAMPLE_LINES = 200
 JSON_LINES_RATIO = 0.8
 MAX_FIELD_PATHS = 40
 MAX_FIELD_DEPTH = 4
+MAX_FIELD_VALUES = 5
+MAX_FIELD_VALUE_LENGTH = 80
 
 
 @dataclass(frozen=True)
 class JsonLinesInfo:
     is_json_lines: bool
     field_paths: list[str]
+    field_values: dict[str, list[str]] = field(default_factory=dict)
 
 
 def parse_json_object(content: str) -> dict[str, Any] | None:
@@ -79,6 +84,43 @@ def _collect_field_paths(
         _collect_field_paths(value[0], index_path, depth + 1, paths, seen)
 
 
+def _format_field_value(value: Any) -> str | None:
+    """把标量字段值格式化为候选值文本；空串/超长串/非标量返回 None。"""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return str(value)
+    if isinstance(value, str):
+        if not value or len(value) > MAX_FIELD_VALUE_LENGTH:
+            return None
+        return value
+    return None
+
+
+def _collect_field_values(
+    objects: list[dict[str, Any]], paths: list[str]
+) -> dict[str, list[str]]:
+    """从已采样对象与字段路径中收集每个字段的高频标量值（最多 MAX_FIELD_VALUES 个）。"""
+    result: dict[str, list[str]] = {}
+    for path in paths:
+        counts: Counter[str] = Counter()
+        for obj in objects:
+            found, value = resolve_field(obj, path)
+            if not found:
+                continue
+            formatted = _format_field_value(value)
+            if formatted is not None:
+                counts[formatted] += 1
+        if counts:
+            top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            result[path] = [value for value, _ in top[:MAX_FIELD_VALUES]]
+    return result
+
+
 def detect_json_lines(
     lines: Iterable[str], *, max_lines: int = MAX_SAMPLE_LINES
 ) -> JsonLinesInfo:
@@ -107,4 +149,4 @@ def detect_json_lines(
         _collect_field_paths(obj, "", 1, paths, seen)
         if len(paths) >= MAX_FIELD_PATHS:
             break
-    return JsonLinesInfo(True, paths)
+    return JsonLinesInfo(True, paths, _collect_field_values(objects, paths))

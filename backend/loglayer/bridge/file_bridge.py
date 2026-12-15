@@ -479,6 +479,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             **FileBridge._encoding_fields(session),
             "jsonLines": bool(getattr(session, "json_lines", False)),
             "jsonFieldPaths": list(getattr(session, "json_field_paths", []) or []),
+            "jsonFieldValues": {
+                path: list(values)
+                for path, values in (getattr(session, "json_field_values", {}) or {}).items()
+            },
         }
 
     @staticmethod
@@ -523,11 +527,22 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         previous = (
             bool(getattr(session, "json_lines", False)),
             tuple(getattr(session, "json_field_paths", []) or []),
+            {
+                path: list(values)
+                for path, values in (getattr(session, "json_field_values", {}) or {}).items()
+            },
         )
         info = detect_json_lines(cls._session_json_lines(session))
         session.json_lines = info.is_json_lines
         session.json_field_paths = list(info.field_paths)
-        return previous != (session.json_lines, tuple(session.json_field_paths))
+        session.json_field_values = {
+            path: list(values) for path, values in info.field_values.items()
+        }
+        return previous != (
+            session.json_lines,
+            tuple(session.json_field_paths),
+            session.json_field_values,
+        )
 
     @staticmethod
     def _session_sample(session) -> bytes:

@@ -234,11 +234,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           activeFile.jsonFieldPaths.length > 0 && (
             <InspectorJsonFields
               fieldPaths={activeFile.jsonFieldPaths}
+              fieldValues={activeFile.jsonFieldValues}
               onSelectField={(path) =>
                 onAddLayer(LayerType.JSON_FIELD, { field: path, operator: 'exists' })
               }
               onHighlightField={(path) =>
                 onAddLayer(LayerType.JSON_FIELD_HIGHLIGHT, { field: path, operator: 'exists' })
+              }
+              onSelectFieldValue={(path, value) =>
+                onAddLayer(LayerType.JSON_FIELD, {
+                  field: path,
+                  operator: 'equals',
+                  value,
+                })
               }
             />
           )}
