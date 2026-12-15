@@ -7,7 +7,7 @@
  * - 远程选择结果：目录设为工作区根目录、文件直接打开
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook } from '@testing-library/react';
+import { act, renderHook } from '@testing-library/react';
 import { useFileActions } from './useFileActions';
 import * as bridgeClient from '../bridge_client';
 
@@ -111,6 +111,35 @@ describe('useFileActions 打开文件夹统一回退（remote-dialog-fallback）
         'server.log',
       );
       expect(deps.setWorkspaceRoot).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('openFileInEditor 激活与 dock 解耦', () => {
+    it('dock 未就绪时仍调用 handleFileActivate', () => {
+      const deps = baseDeps();
+      const { result } = renderHook(() => useFileActions(deps));
+
+      act(() => {
+        result.current.openFileInEditor('f1');
+      });
+
+      expect(deps.handleFileActivate).toHaveBeenCalledWith('f1');
+    });
+
+    it('dock 可用时创建面板且只激活一次', () => {
+      const deps = baseDeps();
+      const addPanel = vi.fn();
+      deps.dockApiRef = { current: { panels: [], addPanel } as never };
+      deps.files = [{ id: 'f1', name: 'a.log', path: '/logs/a.log' } as never];
+      const { result } = renderHook(() => useFileActions(deps));
+
+      act(() => {
+        result.current.openFileInEditor('f1');
+      });
+
+      expect(addPanel).toHaveBeenCalledTimes(1);
+      expect(deps.handleFileActivate).toHaveBeenCalledTimes(1);
+      expect(deps.handleFileActivate).toHaveBeenCalledWith('f1');
     });
   });
 });

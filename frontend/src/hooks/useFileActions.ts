@@ -37,6 +37,9 @@ export const useFileActions = ({
   // 统一打开文件入口：已打开则激活面板，否则 addPanel（经 dockview API）
   const openFileInEditor = useCallback(
     (fileId: string) => {
+      // 先激活/加载文件；面板创建依赖 dock，不应阻断后端打开流程。
+      handleFileActivate(fileId);
+
       const api = dockApiRef.current;
       if (!api) return;
 
@@ -58,7 +61,6 @@ export const useFileActions = ({
           params: { fileId, uri: file?.path },
         });
       }
-      handleFileActivate(fileId);
     },
     [files, handleFileActivate, dockApiRef],
   );
