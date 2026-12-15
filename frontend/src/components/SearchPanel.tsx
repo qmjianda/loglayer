@@ -223,6 +223,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             onKeyDown={handleKeyDown}
             onFocus={() => searchHistory.length > 0 && setShowHistory(true)}
             placeholder={config.regex ? '输入正则表达式...' : '搜索日志...'}
+            aria-label="搜索日志"
             className="w-full bg-transparent text-theme-primary text-xs px-2 py-1.5 focus:outline-none pr-28"
           />
 

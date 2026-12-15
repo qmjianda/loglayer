@@ -378,6 +378,7 @@ const NumberInput: React.FC<{
         value={value}
         min={min}
         max={max}
+        aria-label={label}
         onChange={(e) => onChange(Math.min(max, Math.max(min, Number(e.target.value) || min)))}
         className="w-20 bg-theme-base border border-theme-default rounded px-2 py-1 text-sm text-theme-primary"
       />

@@ -99,6 +99,7 @@ export const KeyboardShortcutsPanel: React.FC<KeyboardShortcutsPanelProps> = ({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜索快捷键"
+              aria-label="搜索快捷键"
               className="w-full bg-transparent text-theme-primary text-xs py-1.5 outline-none placeholder:text-theme-muted"
               autoFocus
             />
