@@ -2,6 +2,7 @@
 Time Range Filter Layer - 时间范围过滤层
 支持按时间范围过滤日志，自动检测常见时间戳格式
 """
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple, List
@@ -251,6 +252,7 @@ class RelativeTimeFilterLayer(FilterLayer):
     def __init__(self, config=None):
         super().__init__(config)
         self.cutoff_time: Optional[datetime] = None
+        self._active = False
         self._compiled_patterns: List[Tuple[re.Pattern, str]] = []
         self._compile_patterns()
         self._calculate_cutoff()
@@ -264,24 +266,32 @@ class RelativeTimeFilterLayer(FilterLayer):
                 pass
     
     def _calculate_cutoff(self):
-        """计算截止时间"""
+        """计算截止时间；非法配置保持 no-op，不静默回退为 1 小时。"""
+        self.cutoff_time = None
+        self._active = False
+        raw_value = getattr(self, "value", 1)
+        unit = getattr(self, "unit", "hours")
+        if isinstance(raw_value, bool):
+            return
         try:
-            value = float(getattr(self, 'value', 1))
-            unit = getattr(self, 'unit', 'hours')
-            
-            now = datetime.now()
-            
-            if unit == 'minutes':
-                self.cutoff_time = now - timedelta(minutes=value)
-            elif unit == 'hours':
-                self.cutoff_time = now - timedelta(hours=value)
-            elif unit == 'days':
-                self.cutoff_time = now - timedelta(days=value)
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value) or value <= 0:
+            return
+        if unit not in ("minutes", "hours", "days"):
+            return
+        try:
+            if unit == "minutes":
+                delta = timedelta(minutes=value)
+            elif unit == "hours":
+                delta = timedelta(hours=value)
             else:
-                self.cutoff_time = now - timedelta(hours=1)
-        except Exception as e:
-            print(f"[RelativeTimeFilter] Error calculating cutoff: {e}")
-            self.cutoff_time = datetime.now() - timedelta(hours=1)
+                delta = timedelta(days=value)
+        except OverflowError:
+            return
+        self.cutoff_time = datetime.now() - delta
+        self._active = True
     
     def _extract_timestamp(self, line: str) -> Optional[datetime]:
         """从日志行中提取时间戳（复用 TimeRangeFilterLayer 的逻辑）"""
@@ -298,8 +308,8 @@ class RelativeTimeFilterLayer(FilterLayer):
         return None
     
     def filter_line(self, content: str, index: int = -1) -> bool:
-        """过滤日志行"""
-        if not self.cutoff_time:
+        """过滤日志行；非法配置/未激活时不过滤。"""
+        if not self._active or not self.cutoff_time:
             return True
         
         timestamp = self._extract_timestamp(content)
