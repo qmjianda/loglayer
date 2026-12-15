@@ -23,6 +23,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from .sqlite_resilience import quarantine_database
+
 # 数据版本：持久化格式变更时 +1；不一致触发整体删除重建（开发版策略）。
 # 1 为"无版本机制的遗留数据"，天然触发一次重置以清除历史脏数据。
 DATA_VERSION = 2
@@ -44,15 +46,36 @@ class WorkspaceStore:
         loglayer_dir = self.root / ".loglayer"
         loglayer_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = loglayer_dir / "workspace.db"
-        # check_same_thread=False：REST worker 线程与主线程都会读写
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._lock = threading.RLock()
+        self._conn = None
+        try:
+            self._open()
+        except sqlite3.DatabaseError as error:
+            print(f"[WorkspaceStore] Database unreadable ({error}); recreating")
+            self._close_connection()
+            quarantine_database(self._db_path, "WorkspaceStore")
+            self._open()
+
+    def _open(self) -> None:
+        """建立连接、设置事务模式并完成建表/版本保障。"""
+        self._close_connection()
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn = conn
         # isolation_level=None：关闭隐式事务，显式 BEGIN/COMMIT 控制原子性
-        self._conn.isolation_level = None
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        conn.isolation_level = None
+        conn.execute("PRAGMA journal_mode=WAL")
         self._init_schema()
         # 版本保障单一入口：建表后立即执行（服务就绪前完成，无并发窗口）
         self.ensure_data_version()
+
+    def _close_connection(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     @property
     def db_path(self) -> Path:
@@ -61,10 +84,7 @@ class WorkspaceStore:
     def close(self) -> None:
         """关闭数据库连接（切换工作区时调用）。"""
         with self._lock:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+            self._close_connection()
 
     def _init_schema(self) -> None:
         with self._lock:
