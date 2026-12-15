@@ -36,24 +36,41 @@ def parse_json_object(content: str) -> dict[str, Any] | None:
 
 
 def resolve_field(data: Any, path: str) -> tuple[bool, Any]:
-    """按点路径读取字段（支持嵌套 dict 与数组下标），返回 (是否存在, 值)。"""
+    """按点路径读取字段（支持嵌套 dict、数组下标与含点号的字面键）。
+
+    每一层优先匹配“剩余路径的最长字面前缀”作为键，例如
+    ``{"nested": {"a.b": 2}}`` 的 ``nested.a.b`` 会先命中 ``nested``，
+    再在子对象中命中字面键 ``a.b``。若同一层同时存在嵌套结构与字面键，
+    字面键优先；数组下标仍按数字段访问。
+    """
     if not path:
         return False, None
+    segments = path.split(".")
     current = data
-    for segment in path.split("."):
-        if segment == "":
-            return False, None
+    index = 0
+    while index < len(segments):
         if isinstance(current, dict):
-            if segment not in current:
+            matched_key: str | None = None
+            matched_end = index
+            for end in range(len(segments), index, -1):
+                key = ".".join(segments[index:end])
+                if key in current:
+                    matched_key = key
+                    matched_end = end
+                    break
+            if matched_key is None:
                 return False, None
-            current = current[segment]
+            current = current[matched_key]
+            index = matched_end
         elif isinstance(current, list):
+            segment = segments[index]
             if not segment.isdigit():
                 return False, None
-            index = int(segment)
-            if index >= len(current):
+            item_index = int(segment)
+            if item_index >= len(current):
                 return False, None
-            current = current[index]
+            current = current[item_index]
+            index += 1
         else:
             return False, None
     return True, current
@@ -73,6 +90,8 @@ def _collect_field_paths(
             if len(paths) >= MAX_FIELD_PATHS:
                 return
             key_text = str(key)
+            if not key_text:
+                continue
             path = f"{prefix}.{key_text}" if prefix else key_text
             if path not in seen:
                 seen.add(path)

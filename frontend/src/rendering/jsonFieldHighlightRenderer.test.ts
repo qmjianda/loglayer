@@ -49,6 +49,20 @@ describe('JSON 字段高亮渲染器', () => {
     expect(tintOf(content, { field: 'items.notDigit', operator: 'exists' })).toBeUndefined();
   });
 
+  it('支持键名本身包含点号（字面键优先）', () => {
+    const content =
+      '{"k8s.pod":"api-1","nested":{"a.b":2},"a":{"b":1},"a.b":3,"items":[{"k8s.pod":"x"}]}';
+    expect(tintOf(content, { field: 'k8s.pod', operator: 'equals', value: 'api-1' })).toBeDefined();
+    expect(tintOf(content, { field: 'nested.a.b', operator: 'equals', value: '2' })).toBeDefined();
+    expect(
+      tintOf(content, { field: 'items.0.k8s.pod', operator: 'equals', value: 'x' }),
+    ).toBeDefined();
+    // 同一路径同时匹配嵌套结构与字面键时，字面键优先
+    expect(tintOf(content, { field: 'a.b', operator: 'equals', value: '3' })).toBeDefined();
+    expect(tintOf(content, { field: 'a.b', operator: 'equals', value: '1' })).toBeUndefined();
+    expect(tintOf(content, { field: 'items.1.k8s.pod', operator: 'exists' })).toBeUndefined();
+  });
+
   it('gt/lt 仅比较数值且为严格比较', () => {
     const slow = '{"duration_ms":1200}';
     const boundary = '{"duration_ms":500}';

@@ -80,17 +80,31 @@ function parseJsonObject(content: string): Record<string, unknown> | null {
 }
 
 function resolveField(data: unknown, path: string): { found: boolean; value?: unknown } {
+  if (!path) return { found: false };
+  const segments = path.split('.');
   let current: unknown = data;
-  for (const segment of path.split('.')) {
-    if (!segment) return { found: false };
+  let index = 0;
+  while (index < segments.length) {
     if (Array.isArray(current)) {
+      const segment = segments[index];
       if (!/^\d+$/.test(segment)) return { found: false };
-      const index = Number(segment);
-      if (index >= current.length) return { found: false };
-      current = current[index];
+      const itemIndex = Number(segment);
+      if (itemIndex >= current.length) return { found: false };
+      current = current[itemIndex];
+      index += 1;
     } else if (current !== null && typeof current === 'object') {
-      if (!Object.prototype.hasOwnProperty.call(current, segment)) return { found: false };
-      current = (current as Record<string, unknown>)[segment];
+      const record = current as Record<string, unknown>;
+      let matchedEnd = -1;
+      for (let end = segments.length; end > index; end--) {
+        const key = segments.slice(index, end).join('.');
+        if (Object.prototype.hasOwnProperty.call(record, key)) {
+          current = record[key];
+          matchedEnd = end;
+          break;
+        }
+      }
+      if (matchedEnd === -1) return { found: false };
+      index = matchedEnd;
     } else {
       return { found: false };
     }
