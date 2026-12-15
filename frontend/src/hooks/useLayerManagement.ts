@@ -486,6 +486,7 @@ export function useLayerManagement({
       // 预设中 FOLDER id → 应用后实际 FOLDER id 的映射，保证子图层挂在真实父节点下
       const folderIdMap = new Map<string, string>();
       const presetLayers = Array.isArray(preset.layers) ? preset.layers : [];
+      const registryReady = Object.keys(registry).length > 0;
 
       presetLayers.forEach((l) => {
         if (l.type === LayerType.FOLDER) {
@@ -510,6 +511,11 @@ export function useLayerManagement({
           }
           return;
         }
+
+        // registry 已加载时，旧预设中的已删除/未知类型与系统托管层不应复活；
+        // registry 尚未加载时保持旧行为，避免启动早期误跳过。
+        const entry = registry[l.type];
+        if (registryReady && (!entry || entry.is_system_managed)) return;
 
         const existing = layers.find((el) => el.type === l.type && el.name === l.name);
         if (existing) {

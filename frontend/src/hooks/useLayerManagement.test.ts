@@ -347,4 +347,117 @@ describe('toggleLayer 文件夹启停级联（图层选中与重命名语义）'
 
     expect(updated.find((l) => l.id === 'l1')?.enabled).toBe(false);
   });
+
+  describe('applyPreset 类型兼容性（preset-layer-compatibility）', () => {
+    it('registry 非空时跳过未知类型与系统托管图层', () => {
+      mockRegistry.HIGHLIGHT = {
+        type: 'HIGHLIGHT',
+        display_name: '高亮',
+        description: '',
+        icon: 'highlight',
+        ui_schema: [],
+        is_builtin: true,
+      };
+      mockRegistry.BOOKMARK = {
+        type: 'BOOKMARK',
+        display_name: '书签',
+        description: '',
+        icon: 'bookmark',
+        ui_schema: [],
+        is_builtin: true,
+        is_system_managed: true,
+      };
+      try {
+        const preset: LayerPreset = {
+          id: 'compat',
+          name: '兼容预设',
+          layers: [
+            {
+              id: 'folder',
+              name: '分组',
+              type: LayerType.FOLDER,
+              enabled: true,
+              config: {},
+            },
+            {
+              id: 'highlight',
+              name: '高亮层',
+              type: LayerType.HIGHLIGHT,
+              enabled: true,
+              groupId: 'folder',
+              config: { query: 'ERROR' },
+            },
+            {
+              id: 'removed',
+              name: '已删除图层',
+              type: 'REMOVED' as LayerType,
+              enabled: true,
+              config: {},
+            },
+            {
+              id: 'bookmark',
+              name: '系统书签',
+              type: LayerType.BOOKMARK,
+              enabled: true,
+              config: {},
+            },
+          ],
+        };
+        const file = makeFile([]);
+        const props = baseProps(file);
+        const { result } = renderHook(() => useLayerManagement(props));
+
+        act(() => {
+          result.current.applyPreset(preset);
+        });
+
+        const setFilesCall = props.setFiles.mock.calls[0][0];
+        let applied: LogLayer[] = [];
+        act(() => {
+          applied = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+        });
+
+        expect(applied.some((layer) => layer.name === '已删除图层')).toBe(false);
+        expect(applied.some((layer) => layer.name === '系统书签')).toBe(false);
+        const folder = applied.find((layer) => layer.type === LayerType.FOLDER);
+        const highlight = applied.find((layer) => layer.name === '高亮层');
+        expect(folder).toBeTruthy();
+        expect(highlight?.groupId).toBe(folder?.id);
+      } finally {
+        delete mockRegistry.HIGHLIGHT;
+        delete mockRegistry.BOOKMARK;
+      }
+    });
+
+    it('registry 为空时保持旧行为，不因类型过滤跳过图层', () => {
+      expect(Object.keys(mockRegistry)).toHaveLength(0);
+      const preset: LayerPreset = {
+        id: 'legacy',
+        name: '旧预设',
+        layers: [
+          {
+            id: 'legacy-layer',
+            name: '旧类型',
+            type: 'LEGACY' as LayerType,
+            enabled: true,
+            config: {},
+          },
+        ],
+      };
+      const file = makeFile([]);
+      const props = baseProps(file);
+      const { result } = renderHook(() => useLayerManagement(props));
+
+      act(() => {
+        result.current.applyPreset(preset);
+      });
+
+      const setFilesCall = props.setFiles.mock.calls[0][0];
+      let applied: LogLayer[] = [];
+      act(() => {
+        applied = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+      });
+      expect(applied.some((layer) => layer.name === '旧类型')).toBe(true);
+    });
+  });
 });
