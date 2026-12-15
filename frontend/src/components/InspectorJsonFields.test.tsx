@@ -17,9 +17,34 @@ describe('InspectorJsonFields', () => {
     expect(onSelectField).toHaveBeenCalledWith('user.name');
   });
 
+  it('点击高亮按钮回调字段路径且不触发过滤回调', () => {
+    const onSelectField = vi.fn();
+    const onHighlightField = vi.fn();
+    render(
+      <InspectorJsonFields
+        fieldPaths={['user.name']}
+        onSelectField={onSelectField}
+        onHighlightField={onHighlightField}
+      />,
+    );
+
+    const highlight = screen.getByRole('button', { name: '按字段 user.name 高亮' });
+    expect(highlight.getAttribute('title')).toContain('user.name');
+    fireEvent.click(highlight);
+
+    expect(onHighlightField).toHaveBeenCalledWith('user.name');
+    expect(onSelectField).not.toHaveBeenCalled();
+  });
+
   it('空字段列表不渲染区块', () => {
     const { container } = render(<InspectorJsonFields fieldPaths={[]} onSelectField={vi.fn()} />);
     expect(container.firstChild).toBeNull();
     expect(screen.queryByTestId('json-fields-section')).toBeNull();
+  });
+
+  it('未提供高亮回调时不渲染高亮按钮', () => {
+    render(<InspectorJsonFields fieldPaths={['user.name']} onSelectField={vi.fn()} />);
+    expect(screen.getByRole('button', { name: '按字段 user.name 过滤' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '按字段 user.name 高亮' })).toBeNull();
   });
 });

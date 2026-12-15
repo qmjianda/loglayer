@@ -144,6 +144,24 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     });
   });
 
+  it('JSON Lines 文件点击字段高亮按钮生成预填 JSON_FIELD_HIGHLIGHT 图层', () => {
+    const onAddLayer = vi.fn();
+    renderPanel({
+      activeFile: {
+        ...activeFile,
+        jsonLines: true,
+        jsonFieldPaths: ['level', 'user.name'],
+      },
+      onAddLayer,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '按字段 user.name 高亮' }));
+    expect(onAddLayer).toHaveBeenCalledWith(LayerType.JSON_FIELD_HIGHLIGHT, {
+      field: 'user.name',
+      operator: 'exists',
+    });
+  });
+
   it('纯文本文件不显示 JSON 字段入口', () => {
     renderPanel({
       activeFile: { ...activeFile, jsonLines: false, jsonFieldPaths: [] },
