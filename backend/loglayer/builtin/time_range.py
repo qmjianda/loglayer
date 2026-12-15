@@ -3,7 +3,7 @@ Time Range Filter Layer - 时间范围过滤层
 支持按时间范围过滤日志，自动检测常见时间戳格式
 """
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple, List
 from loglayer.ui import StrInput, DropdownInput, BoolInput
 from loglayer.core import FilterLayer, LayerStage
@@ -12,19 +12,53 @@ from loglayer.time_parse import parse_datetime
 
 # 常见时间戳格式
 TIMESTAMP_PATTERNS = [
-    # ISO 8601: 2024-01-15T10:30:45.123Z
-    (r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', '%Y-%m-%dT%H:%M:%S'),
-    # Standard: 2024-01-15 10:30:45.123
-    (r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)', '%Y-%m-%d %H:%M:%S'),
+    # ISO 8601: 2024-01-15T10:30:45.123Z / +08:00
+    (r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', '%Y-%m-%dT%H:%M:%S'),
+    # Standard: 2024-01-15 10:30:45.123 / ,123
+    (r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)', '%Y-%m-%d %H:%M:%S'),
     # US format: 01/15/2024 10:30:45
     (r'(\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2})', '%m/%d/%Y %H:%M:%S'),
     # Log4j: 2024-01-15 10:30:45,123
     (r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3})', '%Y-%m-%d %H:%M:%S,%f'),
     # Simple: 10:30:45
     (r'(\d{2}:\d{2}:\d{2})', '%H:%M:%S'),
-    # Unix timestamp: 1705312245
-    (r'^.*?(\d{10})(?:\d{3})?', 'unix'),
+    # Unix timestamp: 10 位秒或 13 位毫秒
+    (r'(?<!\d)(\d{13}|\d{10})(?!\d)', 'unix'),
 ]
+
+_TZ_SUFFIX = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
+
+
+def _normalize_datetime(value: datetime) -> datetime:
+    """把 aware 时间归一到 UTC naive，保证可与无时区日志行/边界比较。"""
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _parse_timestamp(text: str, fmt: str) -> datetime:
+    """按基础格式及毫秒/时区变体解析时间戳，统一返回 UTC naive。
+
+    内置 ISO 正则允许 ``Z``/偏移与毫秒，但基础 fmt 不含 ``%z``/``%f``；
+    这里生成候选格式，避免带时区的常见日志被当作 1900 年或直接丢弃。
+    """
+    candidates = [fmt]
+    if "%f" not in fmt and "%S" in fmt:
+        if "." in text:
+            candidates.append(fmt.replace("%S", "%S.%f"))
+        if "," in text:
+            candidates.append(fmt.replace("%S", "%S,%f"))
+    if "%z" not in fmt and _TZ_SUFFIX.search(text):
+        candidates.extend([candidate + "%z" for candidate in list(candidates)])
+
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            return _normalize_datetime(parse_datetime(text, candidate))
+        except (ValueError, TypeError, OSError) as error:
+            last_error = error
+    raise ValueError(f"cannot parse timestamp {text!r} with {fmt!r}") from last_error
+
 
 
 class TimeRangeFilterLayer(FilterLayer):
@@ -81,14 +115,20 @@ class TimeRangeFilterLayer(FilterLayer):
         if not dt_str:
             return None
         if isinstance(dt_str, datetime):
-            return dt_str
+            return _normalize_datetime(dt_str)
 
-        # 尝试常见格式
+        # 尝试常见格式（含毫秒与时区后缀）
         formats = [
             '%Y-%m-%dT%H:%M:%S',
             '%Y-%m-%dT%H:%M:%S.%f',
+            '%Y-%m-%dT%H:%M:%S%z',
+            '%Y-%m-%dT%H:%M:%S.%f%z',
             '%Y-%m-%d %H:%M:%S',
             '%Y-%m-%d %H:%M:%S.%f',
+            '%Y-%m-%d %H:%M:%S,%f',
+            '%Y-%m-%d %H:%M:%S%z',
+            '%Y-%m-%d %H:%M:%S.%f%z',
+            '%Y-%m-%d %H:%M:%S,%f%z',
             '%Y-%m-%d',
             '%m/%d/%Y %H:%M:%S',
             '%m/%d/%Y',
@@ -96,13 +136,13 @@ class TimeRangeFilterLayer(FilterLayer):
 
         for fmt in formats:
             try:
-                return parse_datetime(dt_str, fmt)
+                return _normalize_datetime(parse_datetime(dt_str, fmt))
             except (ValueError, TypeError):
                 continue
 
         # 尝试 Unix 时间戳
         try:
-            return parse_datetime(dt_str, "unix")
+            return _normalize_datetime(parse_datetime(dt_str, "unix"))
         except (ValueError, TypeError, OSError):
             pass
 
@@ -137,22 +177,9 @@ class TimeRangeFilterLayer(FilterLayer):
             ts_str = match.group(1)
 
             try:
-                return parse_datetime(ts_str, fmt)
+                return _parse_timestamp(ts_str, fmt)
             except (ValueError, TypeError, OSError):
-                # 自动检测模式兼容：格式未声明毫秒但捕获串包含毫秒
-                if '.' in ts_str and '%f' not in fmt:
-                    fmt_with_ms = fmt.replace('%S', '%S.%f')
-                    try:
-                        return parse_datetime(ts_str, fmt_with_ms)
-                    except (ValueError, TypeError, OSError):
-                        pass
-                if '.' in ts_str:
-                    ts_no_ms = ts_str.split('.')[0]
-                    fmt_no_ms = fmt.replace('.%f', '').replace(',%f', '')
-                    try:
-                        return parse_datetime(ts_no_ms, fmt_no_ms)
-                    except (ValueError, TypeError, OSError):
-                        pass
+                continue
 
         return None
 
@@ -264,15 +291,9 @@ class RelativeTimeFilterLayer(FilterLayer):
                 continue
             ts_str = match.group(1)
             try:
-                return parse_datetime(ts_str, fmt)
+                return _parse_timestamp(ts_str, fmt)
             except (ValueError, TypeError, OSError):
-                if '.' in ts_str:
-                    ts_no_ms = ts_str.split('.')[0]
-                    fmt_no_ms = fmt.replace('.%f', '').replace(',%f', '')
-                    try:
-                        return parse_datetime(ts_no_ms, fmt_no_ms)
-                    except (ValueError, TypeError, OSError):
-                        pass
+                continue
 
         return None
     

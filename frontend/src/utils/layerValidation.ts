@@ -65,13 +65,44 @@ function jsonFieldIssues(config: ConfigRecord): string[] {
   return issues;
 }
 
+const ISO_BOUND_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,6}))?(Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function isValidIsoBound(text: string): boolean {
+  const match = ISO_BOUND_PATTERN.exec(text);
+  if (!match) return false;
+  const [, year, month, day, hour = '0', minute = '0', second = '0', fraction = '', zone] = match;
+  const y = Number(year);
+  const mo = Number(month);
+  const d = Number(day);
+  const h = Number(hour);
+  const mi = Number(minute);
+  const s = Number(second);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  if (h > 23 || mi > 59 || s > 59) return false;
+  if (zone && zone !== 'Z') {
+    const digits = zone.slice(1).replace(':', '');
+    const zoneHour = Number(digits.slice(0, 2));
+    const zoneMinute = Number(digits.slice(2, 4));
+    if (zoneHour > 23 || zoneMinute > 59) return false;
+  }
+  const millis = Number((fraction + '000').slice(0, 3));
+  const date = new Date(Date.UTC(y, mo - 1, d, h, mi, s, millis));
+  return (
+    date.getUTCFullYear() === y &&
+    date.getUTCMonth() === mo - 1 &&
+    date.getUTCDate() === d &&
+    date.getUTCHours() === h &&
+    date.getUTCMinutes() === mi &&
+    date.getUTCSeconds() === s
+  );
+}
+
 function isValidTimeBound(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
   if (NUMBER_PATTERN.test(trimmed)) return true;
-  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?$/.test(trimmed)) {
-    return !Number.isNaN(new Date(trimmed.replace(' ', 'T')).getTime());
-  }
+  if (isValidIsoBound(trimmed)) return true;
   if (/^\d{1,2}\/\d{1,2}\/\d{4}(?: \d{2}:\d{2}:\d{2})?$/.test(trimmed)) {
     const [datePart, timePart] = trimmed.split(' ');
     const [month, day, year] = datePart.split('/').map(Number);

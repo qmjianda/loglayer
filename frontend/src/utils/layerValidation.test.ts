@@ -144,6 +144,27 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     ]);
   });
 
+  it('TIME_RANGE_FILTER 接受时区后缀与逗号毫秒并严格校验日期', () => {
+    for (const start_time of [
+      '2024-01-01T00:00:00Z',
+      '2024-01-01T00:00:00+08:00',
+      '2024-01-01T00:00:00.123+0800',
+      '2024-01-01 10:00:00,123',
+    ]) {
+      expect(getLayerConfigIssues(LayerType.TIME_RANGE_FILTER, { start_time })).toEqual([]);
+    }
+    expect(
+      getLayerConfigIssues(LayerType.TIME_RANGE_FILTER, {
+        start_time: '2024-02-30T10:00:00',
+      }),
+    ).toEqual(['开始时间格式无效']);
+    expect(
+      getLayerConfigIssues(LayerType.TIME_RANGE_FILTER, {
+        end_time: '2024-01-01T24:00:00',
+      }),
+    ).toEqual(['结束时间格式无效']);
+  });
+
   it('RELATIVE_TIME_FILTER 数值与单位校验', () => {
     expect(getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, {})).toEqual([]);
     expect(
