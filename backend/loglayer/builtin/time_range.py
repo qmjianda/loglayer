@@ -314,9 +314,11 @@ class RelativeTimeFilterLayer(FilterLayer):
         
         timestamp = self._extract_timestamp(content)
         
+        exclude_older = bool(getattr(self, "exclude_older", True))
         if timestamp is None:
-            return not getattr(self, 'exclude_older', True)
-        
+            return not exclude_older
+        if not exclude_older:
+            return True
         # 检查是否在时间范围内（最近 N 时间单位）
         return timestamp >= self.cutoff_time
     
