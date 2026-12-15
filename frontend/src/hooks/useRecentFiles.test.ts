@@ -38,4 +38,33 @@ describe('useRecentFiles', () => {
     const second = renderHook(() => useRecentFiles());
     expect(second.result.current.recentFiles[0].path).toBe('/logs/a.log');
   });
+
+  it('读取时过滤脏数据、trim 并按路径去重', () => {
+    localStorage.setItem(
+      'loglayer_recent_files',
+      JSON.stringify([
+        { path: ' /logs/a.log ', name: ' a.log ', lastOpened: 123 },
+        { path: '/logs/a.log', name: 'duplicate', lastOpened: 456 },
+        { path: '', name: 'empty path' },
+        { path: '/logs/b.log', name: '' },
+        { path: '/logs/c.log', name: 'c.log', lastOpened: 'bad' },
+        { path: '/logs/d.log', name: 'd.log', lastOpened: -1 },
+        null,
+        'bad',
+      ]),
+    );
+
+    const { result } = renderHook(() => useRecentFiles());
+    expect(result.current.recentFiles).toEqual([
+      { path: '/logs/a.log', name: 'a.log', lastOpened: 123 },
+      { path: '/logs/c.log', name: 'c.log', lastOpened: 0 },
+      { path: '/logs/d.log', name: 'd.log', lastOpened: 0 },
+    ]);
+  });
+
+  it('非数组载荷回退空列表', () => {
+    localStorage.setItem('loglayer_recent_files', JSON.stringify({ path: '/logs/a.log' }));
+    const { result } = renderHook(() => useRecentFiles());
+    expect(result.current.recentFiles).toEqual([]);
+  });
 });

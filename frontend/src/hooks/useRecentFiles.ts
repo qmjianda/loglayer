@@ -11,15 +11,25 @@ const MAX_RECENT_FILES = 12;
 
 function normalizeRecentFiles(raw: unknown): RecentFile[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .filter(
-      (item): item is RecentFile =>
-        !!item &&
-        typeof item === 'object' &&
-        typeof (item as RecentFile).path === 'string' &&
-        typeof (item as RecentFile).name === 'string',
-    )
-    .slice(0, MAX_RECENT_FILES);
+  const files: RecentFile[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Partial<RecentFile>;
+    const path = typeof candidate.path === 'string' ? candidate.path.trim() : '';
+    const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+    if (!path || !name || seen.has(path)) continue;
+    seen.add(path);
+    const lastOpened =
+      typeof candidate.lastOpened === 'number' &&
+      Number.isFinite(candidate.lastOpened) &&
+      candidate.lastOpened > 0
+        ? candidate.lastOpened
+        : 0;
+    files.push({ path, name, lastOpened });
+    if (files.length >= MAX_RECENT_FILES) break;
+  }
+  return files;
 }
 
 function persist(files: RecentFile[]) {
