@@ -94,6 +94,17 @@ function layerLabel(layer: LogLayer): string {
     detail = timeRangeDetail(config, 'start_time', 'end_time');
   } else if (layer.type === LayerType.RELATIVE_TIME_FILTER) {
     detail = relativeTimeDetail(config);
+  } else if (layer.type === LayerType.RANGE) {
+    const start = config.start;
+    const end = config.end;
+    const valid = (value: unknown) =>
+      (typeof value === 'number' && Number.isFinite(value)) ||
+      (typeof value === 'string' && value.trim() !== '');
+    detail = valid(start) && valid(end) ? `${start} ~ ${end}` : '';
+  } else if (layer.type === LayerType.TRANSFORM) {
+    const find = typeof config.find === 'string' ? config.find.trim() : '';
+    const replace = typeof config.replace === 'string' ? config.replace : '';
+    detail = find ? `${find} → ${replace || '空'}` : '';
   } else {
     detail =
       (typeof config.query === 'string' && config.query) ||
