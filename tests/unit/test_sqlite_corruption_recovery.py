@@ -1,6 +1,9 @@
 """SQLite 存储损坏恢复验收测试。"""
 
+import sqlite3
 import threading
+
+import pytest
 
 from loglayer.bridge import FileBridge
 from loglayer.metadata_cache import SqliteMetadataCache
@@ -87,3 +90,38 @@ def test_valid_databases_are_not_quarantined(tmp_path):
     cache.close()
 
     assert list(loglayer.glob("*.corrupt-*")) == []
+
+
+def test_locked_workspace_database_is_not_quarantined(tmp_path, monkeypatch):
+    loglayer = tmp_path / ".loglayer"
+    store = WorkspaceStore(tmp_path)
+    store.put("layout", "keep")
+    store.close()
+    db_path = loglayer / "workspace.db"
+    assert db_path.exists()
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sqlite3, "connect", locked)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        WorkspaceStore(tmp_path)
+
+    assert db_path.exists()
+    assert list(loglayer.glob("workspace.db.corrupt-*")) == []
+
+
+def test_permission_error_cache_is_not_quarantined(tmp_path, monkeypatch):
+    db_path = tmp_path / "cache.db"
+    cache = SqliteMetadataCache(str(db_path))
+    cache.close()
+
+    def denied(*_args, **_kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite3, "connect", denied)
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        SqliteMetadataCache(str(db_path))
+
+    assert db_path.exists()
+    assert list(tmp_path.glob("cache.db.corrupt-*")) == []

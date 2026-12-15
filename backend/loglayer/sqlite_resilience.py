@@ -6,6 +6,20 @@ import os
 import time
 from pathlib import Path
 
+_CORRUPTION_MARKERS = (
+    "file is not a database",
+    "file is encrypted or is not a database",
+    "database disk image is malformed",
+    "malformed database schema",
+    "database corruption",
+)
+
+
+def is_corruption_error(error: BaseException) -> bool:
+    """仅把明确的 SQLite 损坏消息视为需要隔离；锁/权限错误不应动文件。"""
+    text = str(error).lower()
+    return any(marker in text for marker in _CORRUPTION_MARKERS)
+
 
 def quarantine_database(db_path, label: str) -> Path | None:
     """把损坏的主库及 -wal/-shm 移到带时间戳的旁路文件。
