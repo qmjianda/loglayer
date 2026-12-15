@@ -1,6 +1,7 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { LogLayer, LayerType } from '../types';
 import { useLayerRegistry } from '../hooks/useLayerRegistry';
+import { getLayerConfigIssues } from '../utils/layerValidation';
 
 interface LayersPanelProps {
   layers: LogLayer[];
@@ -268,6 +269,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         : typeof layer.config?.pattern === 'string'
           ? layer.config.pattern
           : null;
+    const configIssues = isFolder ? [] : getLayerConfigIssues(layer.type, layer.config);
 
     const saveName = () => {
       if (editValue.trim() && editValue.trim() !== layer.name) {
@@ -421,6 +423,29 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 className="text-[9px] text-theme-muted truncate max-w-[90px] shrink ml-1.5 font-mono"
               >
                 {matchPreview}
+              </span>
+            )}
+            {!isFolder && configIssues.length > 0 && (
+              <span
+                data-testid={`layer-warning-${layer.id}`}
+                title={configIssues.join('；')}
+                aria-label={`图层配置提示：${configIssues.join('；')}`}
+                className="ml-1 shrink-0 text-amber-500 flex items-center"
+              >
+                <svg
+                  className="w-3 h-3"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M12 9v4m0 3h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"
+                  />
+                </svg>
               </span>
             )}
             {!isFolder && layerCount > 0 && (
