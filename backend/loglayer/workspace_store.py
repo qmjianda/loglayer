@@ -23,7 +23,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from .sqlite_resilience import quarantine_database
+from .sqlite_resilience import is_corruption_error, quarantine_database
 
 # 数据版本：持久化格式变更时 +1；不一致触发整体删除重建（开发版策略）。
 # 1 为"无版本机制的遗留数据"，天然触发一次重置以清除历史脏数据。
@@ -51,6 +51,8 @@ class WorkspaceStore:
         try:
             self._open()
         except sqlite3.DatabaseError as error:
+            if not is_corruption_error(error):
+                raise
             print(f"[WorkspaceStore] Database unreadable ({error}); recreating")
             self._close_connection()
             quarantine_database(self._db_path, "WorkspaceStore")

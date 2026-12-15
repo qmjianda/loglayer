@@ -22,7 +22,7 @@ from typing import Optional
 
 from cachetools import LRUCache
 
-from .sqlite_resilience import quarantine_database
+from .sqlite_resilience import is_corruption_error, quarantine_database
 
 # 每块偏移数量（100 万行/块）。千万行文件约 10 块，单块压缩后体积可控。
 CHUNK_ROWS = 1_000_000
@@ -99,6 +99,8 @@ class SqliteMetadataCache:
         try:
             self._open()
         except sqlite3.DatabaseError as error:
+            if not is_corruption_error(error):
+                raise
             print(f"[Cache] Database unreadable ({error}); recreating")
             self._close_connection()
             self._offsets_mem.clear()
