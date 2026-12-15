@@ -73,7 +73,11 @@ const renderPanel = (opts: {
   layers?: LogLayer[];
   selectedLayerId?: string | null;
   presets?: LayerPreset[];
-  activeFile?: typeof activeFile & { jsonLines?: boolean; jsonFieldPaths?: string[] };
+  activeFile?: typeof activeFile & {
+    jsonLines?: boolean;
+    jsonFieldPaths?: string[];
+    jsonFieldValues?: Record<string, string[]>;
+  };
   onAddLayer?: ReturnType<typeof vi.fn>;
 }): PanelHarness => {
   const onLayerUpdate = vi.fn();
@@ -159,6 +163,27 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     expect(onAddLayer).toHaveBeenCalledWith(LayerType.JSON_FIELD_HIGHLIGHT, {
       field: 'user.name',
       operator: 'exists',
+    });
+  });
+
+  it('展开 JSON 字段候选值并点击值生成 equals 过滤图层', () => {
+    const onAddLayer = vi.fn();
+    renderPanel({
+      activeFile: {
+        ...activeFile,
+        jsonLines: true,
+        jsonFieldPaths: ['level'],
+        jsonFieldValues: { level: ['ERROR', 'INFO'] },
+      },
+      onAddLayer,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '显示字段 level 的候选值' }));
+    fireEvent.click(screen.getByRole('button', { name: '按字段 level 等于 ERROR 过滤' }));
+    expect(onAddLayer).toHaveBeenCalledWith(LayerType.JSON_FIELD, {
+      field: 'level',
+      operator: 'equals',
+      value: 'ERROR',
     });
   });
 

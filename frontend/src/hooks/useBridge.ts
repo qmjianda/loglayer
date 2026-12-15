@@ -20,6 +20,7 @@ export interface FileLoadedInfo {
   encodingSource?: string;
   jsonLines?: boolean;
   jsonFieldPaths?: string[];
+  jsonFieldValues?: Record<string, string[]>;
 }
 
 export interface PipelineResult {

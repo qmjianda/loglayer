@@ -27,6 +27,7 @@ export interface FileData {
   encodingSource?: string;
   jsonLines?: boolean;
   jsonFieldPaths?: string[];
+  jsonFieldValues?: Record<string, string[]>;
   wasOpen?: boolean; // 文件当前是否在编辑区（用于工作区恢复）
   history?: {
     past: LogLayer[][];
@@ -136,6 +137,7 @@ export function mergeFileLoaded(
         encodingSource: info.encodingSource,
         jsonLines: info.jsonLines ?? false,
         jsonFieldPaths: info.jsonFieldPaths ?? [],
+        jsonFieldValues: info.jsonFieldValues ?? {},
         wasOpen: true,
         history: { past: [], future: [] },
       },
@@ -157,6 +159,7 @@ export function mergeFileLoaded(
     encodingSource: info.encodingSource ?? oldFile.encodingSource,
     jsonLines: info.jsonLines ?? oldFile.jsonLines ?? false,
     jsonFieldPaths: info.jsonFieldPaths ?? oldFile.jsonFieldPaths ?? [],
+    jsonFieldValues: info.jsonFieldValues ?? oldFile.jsonFieldValues ?? {},
     wasOpen: true,
   };
   return next;

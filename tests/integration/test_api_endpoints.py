@@ -133,10 +133,14 @@ def test_api_json_lines_metadata(tmp_path):
         assert info["jsonLines"] is True
         assert "user.id" in info["jsonFieldPaths"]
         assert "message" in info["jsonFieldPaths"]
+        assert set(info["jsonFieldValues"]["level"]) == {"ERROR", "INFO"}
+        assert info["jsonFieldValues"]["user.id"] == ["1", "2"]
+        assert set(info["jsonFieldValues"]).issubset(set(info["jsonFieldPaths"]))
 
         plain = client.get("/api/file_info", params={"file_id": "api-plain"}).json()
         assert plain["jsonLines"] is False
         assert plain["jsonFieldPaths"] == []
+        assert plain["jsonFieldValues"] == {}
     finally:
         bridge.close_file("api-json")
         bridge.close_file("api-plain")

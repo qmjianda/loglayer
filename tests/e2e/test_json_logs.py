@@ -54,4 +54,18 @@ def test_json_lines_structured_render_and_field_filter(page, json_log, frontend_
     expect(view.get_by_text("启动完成")).to_be_visible(timeout=15000)
     expect(view.get_by_text("not a json line")).to_be_visible(timeout=15000)
 
+    # 展开字段候选值并点击值生成 equals 过滤图层
+    level_toggle = fields_section.get_by_role("button", name="显示字段 level 的候选值")
+    expect(level_toggle).to_be_visible()
+    level_toggle.click()
+    value_button = fields_section.get_by_role("button", name="按字段 level 等于 INFO 过滤")
+    expect(value_button).to_be_visible()
+    value_button.click()
+    expect(page.get_by_label("字段路径")).to_have_value("level")
+    expect(page.get_by_label("运算符")).to_have_value("equals")
+    expect(page.get_by_label("匹配值")).to_have_value("INFO")
+    expect(view.get_by_text("启动完成")).to_be_visible(timeout=15000)
+    expect(view.get_by_text("数据库连接失败")).to_have_count(0, timeout=15000)
+    expect(view.get_by_text("not a json line")).to_have_count(0, timeout=15000)
+
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"

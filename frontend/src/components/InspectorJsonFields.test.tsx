@@ -47,4 +47,55 @@ describe('InspectorJsonFields', () => {
     expect(screen.getByRole('button', { name: '按字段 user.name 过滤' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '按字段 user.name 高亮' })).toBeNull();
   });
+
+  it('展开候选值并点击值回调 equals 过滤，不触发字段过滤回调', () => {
+    const onSelectField = vi.fn();
+    const onSelectFieldValue = vi.fn();
+    render(
+      <InspectorJsonFields
+        fieldPaths={['level']}
+        fieldValues={{ level: ['ERROR', 'INFO'] }}
+        onSelectField={onSelectField}
+        onSelectFieldValue={onSelectFieldValue}
+      />,
+    );
+
+    const toggle = screen.getByRole('button', { name: '显示字段 level 的候选值' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('button', { name: '按字段 level 等于 ERROR 过滤' })).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const errorValue = screen.getByRole('button', { name: '按字段 level 等于 ERROR 过滤' });
+    expect(errorValue.getAttribute('title')).toContain('level = ERROR');
+    fireEvent.click(errorValue);
+
+    expect(onSelectFieldValue).toHaveBeenCalledWith('level', 'ERROR');
+    expect(onSelectField).not.toHaveBeenCalled();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('button', { name: '按字段 level 等于 ERROR 过滤' })).toBeNull();
+  });
+
+  it('无候选值或未提供值回调时不显示展开按钮', () => {
+    const { rerender } = render(
+      <InspectorJsonFields
+        fieldPaths={['level', 'user.name']}
+        fieldValues={{ level: [] }}
+        onSelectField={vi.fn()}
+        onSelectFieldValue={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /显示字段 .* 的候选值/ })).toBeNull();
+
+    rerender(
+      <InspectorJsonFields
+        fieldPaths={['level']}
+        fieldValues={{ level: ['ERROR'] }}
+        onSelectField={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '显示字段 level 的候选值' })).toBeNull();
+  });
 });

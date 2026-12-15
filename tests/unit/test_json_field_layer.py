@@ -211,6 +211,7 @@ def test_bridge_filters_json_field_and_removes_layer(tmp_path):
         assert payload["jsonLines"] is True
         assert "level" in payload["jsonFieldPaths"]
         assert "user.id" in payload["jsonFieldPaths"]
+        assert set(payload["jsonFieldValues"]["level"]) == {"ERROR", "INFO", "WARN"}
 
         _sync_and_wait(
             bridge,
@@ -270,6 +271,7 @@ def test_plain_text_file_has_no_json_metadata(tmp_path):
         _, payload = _open_file(bridge, "plain", path)
         assert payload["jsonLines"] is False
         assert payload["jsonFieldPaths"] == []
+        assert payload["jsonFieldValues"] == {}
     finally:
         bridge.close_file("plain")
 
