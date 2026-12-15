@@ -22,6 +22,8 @@ from typing import Optional
 
 from cachetools import LRUCache
 
+from .sqlite_resilience import quarantine_database
+
 # 每块偏移数量（100 万行/块）。千万行文件约 10 块，单块压缩后体积可控。
 CHUNK_ROWS = 1_000_000
 
@@ -91,17 +93,35 @@ class SqliteMetadataCache:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._cache_size_bytes = cache_size_bytes
-        # check_same_thread=False：索引 worker 线程与主线程都会读写缓存
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._lock = threading.RLock()
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn = None
+        self._offsets_mem = LRUCache(maxsize=64, getsizeof=self._offsets_sizeof)
+        try:
+            self._open()
+        except sqlite3.DatabaseError as error:
+            print(f"[Cache] Database unreadable ({error}); recreating")
+            self._close_connection()
+            self._offsets_mem.clear()
+            quarantine_database(self._db_path, "Cache")
+            self._open()
+
+    def _open(self) -> None:
+        """建立连接、设置 WAL 并初始化 schema。"""
+        self._close_connection()
+        # check_same_thread=False：索引 worker 线程与主线程都会读写缓存
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn = conn
+        conn.execute("PRAGMA journal_mode=WAL")
         self._init_schema()
-        # 内存热缓存：反序列化后的偏移数组（key=file_path），避免大文件二次打开时
-        # 重复读磁盘 BLOB（WSL2 drvfs 上 40MB BLOB 读取可达数秒）。
-        # 与 SQLite 层共用 cache_size_bytes 字节预算：getsizeof 按 array('Q') 实际字节计。
-        self._offsets_mem = LRUCache(
-            maxsize=64, getsizeof=self._offsets_sizeof
-        )
+
+    def _close_connection(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _offsets_sizeof(value) -> int:
@@ -111,10 +131,7 @@ class SqliteMetadataCache:
         """关闭数据库连接（切换工作区时调用）。"""
         with self._lock:
             self._offsets_mem.clear()
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+            self._close_connection()
 
     @property
     def db_path(self) -> Path:
