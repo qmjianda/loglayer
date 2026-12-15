@@ -39,7 +39,12 @@ function textOf(value: unknown): string {
   return String(value);
 }
 
-function regexInvalid(pattern: string): boolean {
+const NON_JS_REGEX_CONSTRUCTS = /\(\?P[<=]|\(\?#|\(\?[imsx]+[):]|\(\?\(/;
+
+function regexInvalid(pattern: string, jsEngine = true): boolean {
+  // 后端 Python/ripgrep 支持部分 JS 不具备的语法；这些构造不能仅因
+  // JS RegExp 编译失败就提示无效（渲染层仍按 JS 严格校验）。
+  if (!jsEngine && NON_JS_REGEX_CONSTRUCTS.test(pattern)) return false;
   try {
     new RegExp(pattern);
     return false;
@@ -56,7 +61,7 @@ function textMatchIssues(config: ConfigRecord, emptyMessage: string): string[] {
   return [];
 }
 
-function jsonFieldIssues(config: ConfigRecord): string[] {
+function jsonFieldIssues(config: ConfigRecord, jsEngine = true): string[] {
   const issues: string[] = [];
   const field = typeof config.field === 'string' ? config.field.trim() : '';
   if (!field) issues.push('未填写字段路径');
@@ -78,7 +83,7 @@ function jsonFieldIssues(config: ConfigRecord): string[] {
     issues.push('未填写匹配值');
     return issues;
   }
-  if (operator === 'regex' && regexInvalid(value)) {
+  if (operator === 'regex' && regexInvalid(value, jsEngine)) {
     issues.push('正则表达式无效');
   } else if ((operator === 'gt' || operator === 'lt') && !NUMBER_PATTERN.test(value.trim())) {
     issues.push('大于/小于需要有效数值');
@@ -158,26 +163,27 @@ export function getLayerConfigIssues(
     case LayerType.FILTER: {
       const query = textOf(cfg.query);
       if (query.trim() === '') return ['未填写搜索模式'];
-      if (cfg.regex === true && regexInvalid(query)) return ['正则表达式无效'];
+      if (cfg.regex === true && regexInvalid(query, false)) return ['正则表达式无效'];
       return [];
     }
     case LayerType.TRANSFORM: {
       const find = textOf(cfg.find);
       if (find.trim() === '') return ['未填写查找内容'];
-      if (cfg.regex === true && regexInvalid(find)) return ['正则表达式无效'];
+      if (cfg.regex === true && regexInvalid(find, false)) return ['正则表达式无效'];
       return [];
     }
     case LayerType.HIGHLIGHT:
     case LayerType.ROWTINT:
       return textMatchIssues(cfg, '未填写匹配内容');
     case LayerType.JSON_FIELD:
+      return jsonFieldIssues(cfg, false);
     case LayerType.JSON_FIELD_HIGHLIGHT:
-      return jsonFieldIssues(cfg);
+      return jsonFieldIssues(cfg, true);
     case LayerType.TIME_RANGE: {
       if (cfg.pattern === undefined) return [];
       const pattern = typeof cfg.pattern === 'string' ? cfg.pattern : '';
       if (pattern.trim() === '') return ['未填写时间正则'];
-      if (regexInvalid(pattern)) return ['时间正则表达式无效'];
+      if (regexInvalid(pattern, false)) return ['时间正则表达式无效'];
       if (cfg.format === undefined) return [];
       const format = textOf(cfg.format);
       if (format.trim() === '') return ['未填写时间格式'];
