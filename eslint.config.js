@@ -33,6 +33,14 @@ export default tseslint.config(
     },
   },
   {
+    // 统一前端日志出口：业务源码禁止直接调用 console（见 AGENTS.md Debug 日志规范）。
+    files: ['frontend/src/**/*.{ts,tsx}'],
+    ignores: ['frontend/src/utils/logger.ts', 'frontend/src/**/*.test.{ts,tsx}'],
+    rules: {
+      'no-console': 'error',
+    },
+  },
+  {
     // 持久化边界：禁止绕过 utils/storage.ts 直接访问 localStorage。
     // 背景：search history 曾被两个模块用同一 key 写不同格式，导致渲染期崩溃。
     files: ['frontend/src/**/*.{ts,tsx}'],

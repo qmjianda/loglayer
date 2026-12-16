@@ -5,6 +5,7 @@
  * Works with useBridge callbacks for backend integration.
  */
 
+import { logger } from '../utils/logger';
 import React, { useState, useCallback, useMemo, useRef } from 'react';
 import { LogLayer, LayerType } from '../types';
 import { openFile, closeFile, selectFiles, selectFolder, listLogsInFolder } from '../bridge_client';
@@ -232,8 +233,9 @@ export function useFileManagement(): UseFileManagementReturn {
           .then((ok) => {
             // 打开失败（如文件不存在/路径已变更）：清除 loading 态，避免卡死
             if (!ok) {
-              console.error(
-                `[useFileManagement] Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
+              logger.error(
+                'useFileManagement',
+                `Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
               );
               openingFileIdsRef.current.delete(fileId);
               setLoadingFileIds((prev) => removeFromSet(prev, fileId));
@@ -252,7 +254,7 @@ export function useFileManagement(): UseFileManagementReturn {
 
       // 1. Notify backend to close file and release resources
       closeFile(fileId).catch((err) =>
-        console.error(`[useFileManagement] Error closing file ${fileId}:`, err),
+        logger.error('useFileManagement', `Error closing file ${fileId}:`, err),
       );
 
       // 2. Clean up local metadata（清除计数，重新打开时才能触发 openFile）
@@ -285,7 +287,7 @@ export function useFileManagement(): UseFileManagementReturn {
     if (!current) return;
     if (current.wasOpen === false) return; // 已关闭，避免重复处理
     closeFile(fileId).catch((err) =>
-      console.error(`[useFileManagement] Error closing file ${fileId}:`, err),
+      logger.error('useFileManagement', `Error closing file ${fileId}:`, err),
     );
     clearBridgedCount(fileId);
     setProcessedCache((prev) => {
@@ -377,13 +379,13 @@ export function useFileManagement(): UseFileManagementReturn {
         if (!ok) {
           openingFileIdsRef.current.delete(fileId);
           setLoadingFileIds((prev) => removeFromSet(prev, fileId));
-          console.error(`[useFileManagement] Failed to reopen file after reconnect: ${path}`);
+          logger.error('useFileManagement', `Failed to reopen file after reconnect: ${path}`);
         }
         return ok;
       } catch (error) {
         openingFileIdsRef.current.delete(fileId);
         setLoadingFileIds((prev) => removeFromSet(prev, fileId));
-        console.error(`[useFileManagement] Error reopening file after reconnect: ${path}`, error);
+        logger.error('useFileManagement', `Error reopening file after reconnect: ${path}`, error);
         return false;
       }
     },
@@ -404,7 +406,7 @@ export function useFileManagement(): UseFileManagementReturn {
 
       addNewFiles(validFiles);
     } catch (e) {
-      console.error('[useFileManagement] Native file select error:', e);
+      logger.error('useFileManagement', 'Native file select error:', e);
     }
   }, [addNewFiles]);
 
@@ -423,7 +425,7 @@ export function useFileManagement(): UseFileManagementReturn {
       const folderName = basename(folderPath);
       return { path: folderPath, name: folderName };
     } catch (e) {
-      console.error('[useFileManagement] Native folder select error:', e);
+      logger.error('useFileManagement', 'Native folder select error:', e);
       return null;
     }
   }, []);
@@ -450,13 +452,16 @@ export function useFileManagement(): UseFileManagementReturn {
     (event: React.ChangeEvent<HTMLInputElement>) => {
       const rawFiles = event.target.files;
       if (!rawFiles || rawFiles.length === 0) return;
-      const logFiles = Array.from(rawFiles).filter(
-        (file: any) =>
-          file.name.endsWith('.log') ||
-          file.name.endsWith('.txt') ||
-          file.name.endsWith('.json') ||
-          !file.name.includes('.'),
-      ) as any[];
+      const logFiles = Array.from(rawFiles).filter((file: any) => {
+        const name = String(file.name || '').toLowerCase();
+        return (
+          name.endsWith('.log') ||
+          name.endsWith('.txt') ||
+          name.endsWith('.json') ||
+          name.endsWith('.gz') ||
+          !name.includes('.')
+        );
+      }) as any[];
 
       const validFiles = logFiles
         .filter((f) => f.path)

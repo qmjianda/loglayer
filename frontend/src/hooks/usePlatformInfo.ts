@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger';
 import { useState, useEffect } from 'react';
 import { getPlatformInfo } from '../bridge_client';
 
@@ -18,7 +19,7 @@ export const usePlatformInfo = () => {
         setPlatform(info);
         setIsWindows(info.toLowerCase().includes('windows'));
       } catch (error) {
-        console.error('[Hook] Failed to fetch platform info:', error);
+        logger.error('Hook', 'Failed to fetch platform info:', error);
       } finally {
         setLoading(false);
       }

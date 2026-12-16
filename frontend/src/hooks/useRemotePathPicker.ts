@@ -4,7 +4,9 @@
  * 封装后端 API 调用，提供简单的接口来使用远程路径选择器。
  */
 
+import { logger } from '../utils/logger';
 import { useState, useCallback } from 'react';
+import { apiFetch } from '../utils/auth';
 
 export interface DirectoryItem {
   name: string;
@@ -60,7 +62,7 @@ export const useRemotePathPicker = (options: UseRemotePathPickerOptions = {}) =>
       const backendUrl = getBackendUrl();
 
       try {
-        const response = await fetch(`${backendUrl}/api/list_directory`, {
+        const response = await apiFetch(`${backendUrl}/api/list_directory`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -75,7 +77,7 @@ export const useRemotePathPicker = (options: UseRemotePathPickerOptions = {}) =>
         const data = await response.json();
         return data.items || [];
       } catch (error) {
-        console.error('[RemotePathPicker] Failed to list directory:', error);
+        logger.error('RemotePathPicker', 'Failed to list directory:', error);
         throw error;
       }
     },

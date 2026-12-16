@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger';
 import { useState, useEffect } from 'react';
 import { LayerRegistryEntry } from '../types';
 import { getLayerRegistry } from '../bridge_client';
@@ -16,7 +17,7 @@ export function useLayerRegistry() {
       });
       setRegistry(map);
     } catch (e) {
-      console.error('Failed to load layer registry:', e);
+      logger.error('LayerRegistry', 'Failed to load layer registry:', e);
     } finally {
       setLoading(false);
     }

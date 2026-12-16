@@ -4,6 +4,7 @@
  * Manages text selection in LogViewer with normalization and clipboard support.
  */
 
+import { logger } from '../utils/logger';
 import { useState, useCallback, useEffect } from 'react';
 import { LogLine } from '../types';
 
@@ -113,7 +114,7 @@ export function useSelection({
     try {
       await navigator.clipboard.writeText(text);
     } catch (err) {
-      console.error('[useSelection] Failed to copy:', err);
+      logger.error('useSelection', 'Failed to copy:', err);
     }
   }, []);
 

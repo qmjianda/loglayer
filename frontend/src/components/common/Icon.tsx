@@ -4,6 +4,7 @@
  * Provides consistent icons across the application.
  */
 
+import { logger } from '../../utils/logger';
 import React from 'react';
 import {
   FileText,
@@ -329,7 +330,7 @@ export const Icon: React.FC<IconProps> = ({
   const IconComponent = iconMap[name];
 
   if (!IconComponent) {
-    console.warn(`Icon "${name}" not found`);
+    logger.warn('Icon', `Icon "${name}" not found`);
     return null;
   }
 

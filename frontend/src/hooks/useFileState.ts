@@ -5,8 +5,10 @@
  * Merged from useFileWatch and useLoadingState.
  */
 
+import { logger } from '../utils/logger';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { getBackendUrl } from '../utils';
+import { apiFetch } from '../utils/auth';
 
 export interface FileInfo {
   path: string;
@@ -67,7 +69,7 @@ export function useFileState(options: UseFileStateOptions = {}): UseFileStateRet
 
     try {
       const backendUrl = getBackendUrl();
-      const res = await fetch(`${backendUrl}/api/file_info?file_id=${fileId}`);
+      const res = await apiFetch(`${backendUrl}/api/file_info?file_id=${fileId}`);
       const data = await res.json();
 
       if (data.error) return;
@@ -92,7 +94,7 @@ export function useFileState(options: UseFileStateOptions = {}): UseFileStateRet
         }
       }
     } catch (err) {
-      console.error('[FileState] Error checking for changes:', err);
+      logger.error('FileState', 'Error checking for changes:', err);
     }
   }, [options.onNewContent, options.onNewLines]);
 

@@ -10,6 +10,7 @@
  * - 存储不可用（隐私模式、配额不足）时记录错误并回退，不向 React 渲染链抛异常。
  */
 
+import { logger } from './logger';
 export const STORAGE_KEYS = {
   /** 所有者：hooks/useSettings */
   settings: 'loglayer_settings',
@@ -33,7 +34,7 @@ export function readJson<T>(key: StorageKey, normalize: (raw: unknown) => T, fal
     if (raw === null) return fallback;
     return normalize(JSON.parse(raw));
   } catch (error) {
-    console.error(`[Storage] Failed to read ${key}:`, error);
+    logger.error('Storage', `Failed to read ${key}:`, error);
     return fallback;
   }
 }
@@ -42,7 +43,7 @@ export function writeJson(key: StorageKey, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (error) {
-    console.error(`[Storage] Failed to write ${key}:`, error);
+    logger.error('Storage', `Failed to write ${key}:`, error);
   }
 }
 
@@ -50,7 +51,7 @@ export function removeKey(key: StorageKey): void {
   try {
     localStorage.removeItem(key);
   } catch (error) {
-    console.error(`[Storage] Failed to remove ${key}:`, error);
+    logger.error('Storage', `Failed to remove ${key}:`, error);
   }
 }
 
@@ -58,7 +59,7 @@ export function readString(key: StorageKey): string | null {
   try {
     return localStorage.getItem(key);
   } catch (error) {
-    console.error(`[Storage] Failed to read ${key}:`, error);
+    logger.error('Storage', `Failed to read ${key}:`, error);
     return null;
   }
 }
@@ -67,6 +68,6 @@ export function writeString(key: StorageKey, value: string): void {
   try {
     localStorage.setItem(key, value);
   } catch (error) {
-    console.error(`[Storage] Failed to write ${key}:`, error);
+    logger.error('Storage', `Failed to write ${key}:`, error);
   }
 }

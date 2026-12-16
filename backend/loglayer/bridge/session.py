@@ -10,9 +10,13 @@ from .file_watch import FileSnapshot, WatchReader
 
 
 class LogSession:
-    def __init__(self, file_id, path, provider=None):
+    def __init__(self, file_id, path, provider=None, source_path=None):
         self.id = file_id
+        # path = 实际读取/索引路径（压缩日志为解压缓存文件）
         self.path = str(path)
+        # source_path = 用户打开的原始文件路径（展示/工作区/书签键）
+        self.source_path = str(source_path) if source_path else self.path
+        self.compressed = self.source_path != self.path
         self.provider = provider
         self.file_obj = None  # type: ignore[assignment]
         self.mmap = None  # type: ignore[assignment]

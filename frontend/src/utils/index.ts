@@ -4,6 +4,8 @@
  * 提取重复的逻辑，提高代码复用性和可测试性。
  */
 
+import { apiFetch } from './auth';
+
 /**
  * 从完整路径中提取文件/文件夹名称
  * @param path 完整路径（支持 Windows 和 Unix 风格）
@@ -127,7 +129,7 @@ export async function fetchJson<T>(
   body?: any,
 ): Promise<T> {
   const BACKEND_URL = getBackendUrl();
-  const res = await fetch(`${BACKEND_URL}${endpoint}`, {
+  const res = await apiFetch(`${BACKEND_URL}${endpoint}`, {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,

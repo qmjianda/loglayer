@@ -8,6 +8,7 @@
  * 4. 保存与平铺预案 (Presets)。
  */
 
+import { logger } from '../utils/logger';
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { LogLayer, LayerType, LayerPreset, LayerRegistryEntry } from '../types';
 import { syncAll, getLayerRegistry } from '../bridge_client';
@@ -328,11 +329,11 @@ export function useLayerManagement({
       // 从 Registry 中获取默认配置（Schema）
       const entry = registry[type];
       if (!entry) {
-        console.warn(`[useLayerManagement] Unknown layer type: ${type}`);
+        logger.warn('useLayerManagement', `Unknown layer type: ${type}`);
         return;
       }
       if (entry.is_system_managed) {
-        console.warn(`[useLayerManagement] System-managed layer cannot be added: ${type}`);
+        logger.warn('useLayerManagement', `System-managed layer cannot be added: ${type}`);
         return;
       }
 
@@ -389,7 +390,7 @@ export function useLayerManagement({
           let curr: string | undefined = targetId;
           while (curr) {
             if (curr === draggedId) {
-              console.warn('[LayerManagement] Circular drop prevented');
+              logger.warn('LayerManagement', 'Circular drop prevented');
               return prev;
             }
             curr = next.find((l) => l.id === curr)?.groupId;

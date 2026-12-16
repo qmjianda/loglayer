@@ -112,7 +112,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
         <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
         <Dialog.Content
           aria-modal="true"
-          className="fixed left-1/2 top-[15vh] z-[100] w-[560px] max-w-[calc(100vw-2rem)] -translate-x-1/2 overflow-hidden rounded-lg border border-theme-default bg-theme-surface shadow-2xl focus:outline-none"
+          className="fixed left-1/2 top-[15vh] z-[100] w-[560px] max-w-[calc(100vw-2rem)] -translate-x-1/2 overflow-hidden rounded-lg border border-theme-default bg-theme-surface shadow-2xl focus:outline-none text-theme-primary"
           data-testid="command-palette"
           onOpenAutoFocus={(event) => {
             captureReturnFocus();

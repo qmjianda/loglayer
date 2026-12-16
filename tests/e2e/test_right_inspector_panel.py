@@ -77,8 +77,8 @@ def test_inspector_summary_fields(page, two_log_files, frontend_errors):
     copy_btn = page.locator('button[title="复制完整路径"]')
     copy_btn.first.hover(timeout=5000)
     copy_btn.first.click(force=True)
-    # 复制成功反馈：按钮自身变绿（text-green-400 加在 button 上，非 svg）
-    page.wait_for_selector('button[title="复制完整路径"].text-green-400', timeout=5000)
+    # 复制成功反馈：按钮自身变绿（text-theme-success 加在 button 上，非 svg）
+    page.wait_for_selector('button[title="复制完整路径"].text-theme-success', timeout=5000)
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 

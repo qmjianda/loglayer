@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getLogLevelStats } from '../bridge_client';
 import type { LogLevelStats } from '../types';
@@ -55,7 +56,7 @@ export function useLogLevelStats(activeFileId: string | null): UseLogLevelStatsR
         FATAL: raw.FATAL || 0,
       });
     } catch (e) {
-      console.error('[LogLevelStats] Failed to fetch:', e);
+      logger.error('LogLevelStats', 'Failed to fetch:', e);
     } finally {
       if (seqRef.current === seq && activeRef.current === fileId) {
         setLoading(false);

@@ -90,7 +90,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
         <Dialog.Content
           aria-modal="true"
-          className="fixed left-1/2 top-1/2 z-[100] flex h-[550px] max-h-[calc(100vh-2rem)] w-[720px] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border border-theme-default bg-theme-surface shadow-2xl focus:outline-none"
+          className="fixed left-1/2 top-1/2 z-[100] flex h-[550px] max-h-[calc(100vh-2rem)] w-[720px] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border border-theme-default bg-theme-surface shadow-2xl focus:outline-none text-theme-primary"
           data-testid="settings-panel"
           onOpenAutoFocus={captureReturnFocus}
           onCloseAutoFocus={handleCloseAutoFocus}

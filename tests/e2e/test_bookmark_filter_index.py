@@ -126,10 +126,10 @@ def test_filter_bookmark_physical_index_and_jump(page, filter_log_path, frontend
     # 书签列表在右侧操作台「书签」折叠区内，先展开再断言
     page.locator(':text-is("书签")').first.click()
     # 书签列表出现 #4（物理行号 +1），证明书签 key 锚定物理行号
-    page.wait_for_selector('span.text-amber-500:text-is("#4")', timeout=10000)
+    page.wait_for_selector('span.text-theme-warning:text-is("#4")', timeout=10000)
 
     # --- 5. 点击书签条目跳转 → 精确滚动到物理行 4 对应的可见位置 ---
-    page.locator('span.text-amber-500:text-is("#4")').click(timeout=10000)
+    page.locator('span.text-theme-warning:text-is("#4")').click(timeout=10000)
     page.wait_for_function(
         """() => {
             const el = document.querySelector('.log-row .gutter-number');

@@ -1,5 +1,7 @@
+import { logger } from './utils/logger';
 import { FileBridgeAPI } from './types';
 import { timingLog } from './utils/timing';
+import { apiFetch, authWebSocketUrl } from './utils/auth';
 
 // Connection state types
 export type ConnectionState = 'connected' | 'connecting' | 'disconnected' | 'reconnecting';
@@ -24,7 +26,7 @@ const BACKEND_URL = isDev
   : `${window.location.protocol}//${window.location.host}`;
 const WS_URL = BACKEND_URL.replace('http', 'ws') + '/ws';
 
-console.log(`[Bridge] Connecting to backend: ${BACKEND_URL}`);
+logger.debug('Bridge', `Connecting to backend: ${BACKEND_URL}`);
 
 export class BridgeHttpError extends Error {
   constructor(
@@ -38,7 +40,7 @@ export class BridgeHttpError extends Error {
 }
 
 export async function requestJson<T = unknown>(endpoint: string, init: RequestInit): Promise<T> {
-  const res = await fetch(`${BACKEND_URL}/api/${endpoint}`, init);
+  const res = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, init);
   if (!res.ok) {
     throw new BridgeHttpError(
       res.status,
@@ -114,7 +116,7 @@ class WebBridge implements FileBridgeAPI {
 
   private initWebSocket() {
     this.setConnectionState('connecting');
-    this.ws = new WebSocket(WS_URL);
+    this.ws = new WebSocket(authWebSocketUrl(WS_URL));
 
     this.ws.onopen = () => {
       const isReconnect = this.hasConnectedOnce;
@@ -126,7 +128,7 @@ class WebBridge implements FileBridgeAPI {
     };
 
     this.ws.onerror = (event) => {
-      console.error('[Bridge] WS error:', event);
+      logger.error('Bridge', 'WS error:', event);
     };
 
     this.ws.onmessage = (event) => {
@@ -136,7 +138,7 @@ class WebBridge implements FileBridgeAPI {
           (this[signal as keyof WebBridge] as Signal).emit(...args);
         }
       } catch (e) {
-        console.error('[Bridge] WS message error:', e);
+        logger.error('Bridge', 'WS message error:', e);
       }
     };
 
@@ -148,7 +150,7 @@ class WebBridge implements FileBridgeAPI {
 
   private handleReconnect() {
     if (this.retryCount >= this.maxRetries) {
-      console.error('[Bridge] Max reconnection attempts reached');
+      logger.error('Bridge', 'Max reconnection attempts reached');
       return;
     }
 
@@ -421,7 +423,7 @@ export async function readProcessedLines(
     const data = JSON.parse(jsonStr);
     return Array.isArray(data) ? data : [];
   } catch (e) {
-    console.error(`Failed to read processed lines:`, e);
+    logger.error('Bridge', `Failed to read processed lines:`, e);
     return [];
   }
 }
@@ -449,7 +451,7 @@ export function syncAll(
     .sync_all(fileId, JSON.stringify(layers), JSON.stringify(search), effectiveSignal)
     .catch((e) => {
       if (!isAbortError(e)) {
-        console.error('[Bridge] syncAll error:', e);
+        logger.error('Bridge', 'syncAll error:', e);
       }
     });
   return controller;
@@ -510,7 +512,7 @@ export async function getLogLevelStats(fileId: string): Promise<Record<string, n
   try {
     return await fileBridge.get_log_level_stats(fileId);
   } catch (e) {
-    console.error('[Bridge] get_log_level_stats error:', e);
+    logger.error('Bridge', 'get_log_level_stats error:', e);
     return {};
   }
 }
@@ -526,7 +528,7 @@ export async function getCacheConfig(): Promise<CacheConfig | null> {
   try {
     return await fileBridge.get_cache_config();
   } catch (e) {
-    console.error('[Bridge] get_cache_config error:', e);
+    logger.error('Bridge', 'get_cache_config error:', e);
     return null;
   }
 }
@@ -536,7 +538,7 @@ export async function setCacheConfig(cacheSizeMB: number): Promise<boolean> {
   try {
     return await fileBridge.set_cache_config(cacheSizeMB);
   } catch (e) {
-    console.error('[Bridge] set_cache_config error:', e);
+    logger.error('Bridge', 'set_cache_config error:', e);
     return false;
   }
 }
@@ -546,7 +548,7 @@ export async function clearCache(): Promise<boolean> {
   try {
     return await fileBridge.clear_cache();
   } catch (e) {
-    console.error('[Bridge] clear_cache error:', e);
+    logger.error('Bridge', 'clear_cache error:', e);
     return false;
   }
 }
@@ -590,7 +592,7 @@ export async function searchWorkspace(
   options: WorkspaceSearchOptions = {},
 ): Promise<WorkspaceSearchResult> {
   try {
-    const response = await fetch(`${BACKEND_URL}/api/search_workspace`, {
+    const response = await apiFetch(`${BACKEND_URL}/api/search_workspace`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -628,7 +630,7 @@ export async function exportVisibleContent(
   includeLineNumbers = true,
 ): Promise<ExportVisibleContentResult> {
   try {
-    const response = await fetch(`${BACKEND_URL}/api/export_visible_content`, {
+    const response = await apiFetch(`${BACKEND_URL}/api/export_visible_content`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -675,7 +677,7 @@ export async function getSearchResultsPage(
     const json = await fileBridge.get_search_results_page(fileId, startRank, count);
     return JSON.parse(json);
   } catch (e) {
-    console.error('[Bridge] getSearchResultsPage error:', e);
+    logger.error('Bridge', 'getSearchResultsPage error:', e);
     return [];
   }
 }
@@ -692,7 +694,7 @@ export async function getOpenFileIds(): Promise<string[] | null> {
   try {
     return await fileBridge.get_open_file_ids();
   } catch (e) {
-    console.error('[Bridge] get_open_file_ids error:', e);
+    logger.error('Bridge', 'get_open_file_ids error:', e);
     return null;
   }
 }
@@ -702,7 +704,7 @@ export async function setFileEncoding(fileId: string, encoding: string): Promise
   try {
     return Boolean(await fileBridge.set_file_encoding(fileId, encoding));
   } catch (e) {
-    console.error('[Bridge] setFileEncoding error:', e);
+    logger.error('Bridge', 'setFileEncoding error:', e);
     return false;
   }
 }
@@ -807,7 +809,7 @@ export async function getWorkspaceState(key: string, folderPath?: string): Promi
     const value = await fileBridge.get_workspace_state(key, folderPath);
     return typeof value === 'string' && value.length > 0 ? value : null;
   } catch (e) {
-    console.error(`[Bridge] getWorkspaceState(${key}) error:`, e);
+    logger.error('Bridge', `getWorkspaceState(${key}) error:`, e);
     return null;
   }
 }
@@ -824,7 +826,7 @@ export async function putWorkspaceState(
   try {
     return !!(await fileBridge.put_workspace_state(folderPath, key, value));
   } catch (e) {
-    console.error(`[Bridge] putWorkspaceState(${key}) error:`, e);
+    logger.error('Bridge', `putWorkspaceState(${key}) error:`, e);
     return false;
   }
 }
@@ -837,7 +839,7 @@ export async function removeWorkspaceFile(folderPath: string, path: string): Pro
   try {
     return !!(await fileBridge.remove_workspace_file(folderPath, path));
   } catch (e) {
-    console.error(`[Bridge] removeWorkspaceFile(${path}) error:`, e);
+    logger.error('Bridge', `removeWorkspaceFile(${path}) error:`, e);
     return false;
   }
 }
@@ -859,7 +861,7 @@ export async function toggleBookmark(
     const res = await fileBridge.toggle_bookmark(fileId, lineIndex);
     return typeof res === 'string' ? JSON.parse(res) : res;
   } catch (e) {
-    console.error('[Bridge] toggleBookmark error:', e);
+    logger.error('Bridge', 'toggleBookmark error:', e);
     return {};
   }
 }
@@ -873,7 +875,7 @@ export async function getBookmarks(fileId: string): Promise<Record<number, strin
     const res = await fileBridge.get_bookmarks(fileId);
     return typeof res === 'string' ? JSON.parse(res) : res;
   } catch (e) {
-    console.error('[Bridge] getBookmarks error:', e);
+    logger.error('Bridge', 'getBookmarks error:', e);
     return {};
   }
 }
@@ -890,7 +892,7 @@ export async function getNearestBookmarkIndex(
   try {
     return await fileBridge.get_nearest_bookmark_index(fileId, currentIndex, direction);
   } catch (e) {
-    console.error('[Bridge] getNearestBookmarkIndex error:', e);
+    logger.error('Bridge', 'getNearestBookmarkIndex error:', e);
     return -1;
   }
 }
@@ -904,7 +906,7 @@ export async function clearBookmarks(fileId: string): Promise<Record<number, str
     const res = await fileBridge.clear_bookmarks(fileId);
     return typeof res === 'string' ? JSON.parse(res) : res;
   } catch (e) {
-    console.error('[Bridge] clearBookmarks error:', e);
+    logger.error('Bridge', 'clearBookmarks error:', e);
     return {};
   }
 }
@@ -923,7 +925,7 @@ export async function updateBookmarkComment(
     const res = await bridge.update_bookmark_comment(fileId, lineIndex, comment);
     return typeof res === 'string' ? JSON.parse(res) : res;
   } catch (e) {
-    console.error('[Bridge] updateBookmarkComment error:', e);
+    logger.error('Bridge', 'updateBookmarkComment error:', e);
     return {};
   }
 }
@@ -940,7 +942,7 @@ export async function getLinesByIndices(
     const res = await fileBridge.get_lines_by_indices(fileId, indices);
     return typeof res === 'string' ? JSON.parse(res) : res;
   } catch (e) {
-    console.error('[Bridge] getLinesByIndices error:', e);
+    logger.error('Bridge', 'getLinesByIndices error:', e);
     return [];
   }
 }
@@ -957,7 +959,7 @@ export async function physicalToVisualIndex(
     const res = await fileBridge.physical_to_visual_index(fileId, physicalIndex);
     return typeof res === 'number' ? res : physicalIndex;
   } catch (e) {
-    console.error('[Bridge] physicalToVisualIndex error:', e);
+    logger.error('Bridge', 'physicalToVisualIndex error:', e);
     return physicalIndex;
   }
 }

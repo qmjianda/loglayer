@@ -8,6 +8,7 @@
  * - useBridge: 处理前端与 Python 后端的信号监听与数据同步。
  */
 
+import { logger } from './utils/logger';
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Columns2, Search } from 'lucide-react';
 import { DockviewApi } from 'dockview-react';
@@ -409,7 +410,7 @@ const AppContent: React.FC = () => {
       // 状态更新器只做列表合并；副作用在 applyFileLoaded 内部、更新器之外执行。
       // 关闭文件/未知非 CLI 文件的迟到信号直接忽略，避免激活已关闭文件。
       if (!applyFileLoaded(fileId, info)) {
-        console.log(`[App] Ignoring onFileLoaded for closed file: ${fileId}`);
+        logger.debug('App', `Ignoring onFileLoaded for closed file: ${fileId}`);
         return;
       }
 
@@ -626,7 +627,7 @@ const AppContent: React.FC = () => {
       setFiles((prev) => prev.filter((f) => f.id !== fileId));
       if (path && workspaceRoot?.path) {
         removeWorkspaceFile(workspaceRoot.path, path).catch((e) =>
-          console.error(`[App] Failed to remove history file ${path}:`, e),
+          logger.error('App', `Failed to remove history file ${path}:`, e),
         );
       }
     },
@@ -837,7 +838,7 @@ const AppContent: React.FC = () => {
         multiple
         style={{ display: 'none' }}
         onChange={handleFileUpload}
-        accept=".log,.txt,.json,*"
+        accept=".log,.txt,.json,.gz,*"
       />
       <input
         ref={folderInputRef as any}

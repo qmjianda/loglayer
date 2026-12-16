@@ -43,6 +43,7 @@ from loglayer.vfs import LocalFileProvider
 from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
 from loglayer.workspace_store import WorkspaceStore
 from loglayer.cache_keys import compute_layers_hash, compute_query_hash
+from loglayer.compressed import is_gzip_path, materialize_gzip
 from loglayer.cache_store import CacheStore
 from loglayer.rg_command import build_command
 from loglayer.search_mixin import SearchPipeline, BookmarkPipeline
@@ -608,10 +609,21 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 self.set_workspace_dir(os.path.dirname(resolved_path))
             self._ensure_cache()
 
-            session = LogSession(file_id, resolved_path, self._provider)
+            source_path = resolved_path
+            read_path = source_path
+            if is_gzip_path(source_path):
+                try:
+                    read_path = materialize_gzip(source_path, self._workspace_dir)
+                except Exception as error:
+                    print(f"[Compressed] Failed to decompress {source_path}: {error}")
+                    return False
+
+            session = LogSession(
+                file_id, read_path, self._provider, source_path=source_path
+            )
             timing("open_file.entry", file_id, t0_open)
             session.file_obj, session.mmap, session.size = self._provider.open_session_mapping(
-                resolved_path
+                read_path
             )
             try:
                 sample = self._session_sample(session)
@@ -627,7 +639,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
             # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
             t0_lookup = timing_start()
-            offsets = self._cache.get_offsets(resolved_path, session.encoding)
+            offsets = self._cache.get_offsets(read_path, session.encoding)
             timing("open_file.cache_lookup", file_id, t0_lookup, f"hit={offsets is not None}")
             if offsets is not None:
                 t0_hit = timing_start()
@@ -636,16 +648,16 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 session.from_cache = True
                 # 旧缓存只验证大小，不能作为追加监视的已知内容基线。
                 self._sessions[file_id] = session
-                print(f"[Cache] Hit: {resolved_path} ({len(session.line_offsets)} lines)")
+                print(f"[Cache] Hit: {source_path} ({len(session.line_offsets)} lines)")
                 self.restore_bookmarks(file_id)
                 self.fileLoaded.emit(
                     file_id,
                     json.dumps(
                         {
-                            "name": self._provider.get_name(resolved_path),
+                            "name": self._provider.get_name(source_path),
                             "size": session.size,
                             "lineCount": len(session.line_offsets),
-                            "path": resolved_path,
+                            "path": source_path,
                             **self._file_metadata_fields(session),
                         }
                     ),
@@ -662,10 +674,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     file_id,
                     json.dumps(
                         {
-                            "name": self._provider.get_name(resolved_path),
+                            "name": self._provider.get_name(source_path),
                             "size": 0,
                             "lineCount": 0,
-                            "path": resolved_path,
+                            "path": source_path,
                             **self._file_metadata_fields(session),
                         }
                     ),
@@ -683,7 +695,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             worker = IndexingWorker(
                 session.mmap or session.file_obj,
                 session.size,
-                resolved_path,
+                read_path,
                 encoding=session.encoding,
             )
             session.workers["indexing"] = worker
@@ -741,10 +753,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session.processing_cache.clear()
         session.rendering_cache.clear()
 
+        source_path = session.source_path
         name = (
-            session.provider.get_name(session.path)
+            session.provider.get_name(source_path)
             if session.provider
-            else Path(session.path).name
+            else Path(source_path).name
         )
 
         # Emit fileLoaded with line count info（先通知前端，缓存写回放后台，避免阻塞打开）
@@ -755,7 +768,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     "name": name,
                     "size": session.size,
                     "lineCount": line_count,
-                    "path": session.path,
+                    "path": source_path,
                     **self._file_metadata_fields(session),
                 }
             ),
@@ -1386,7 +1399,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session = self._sessions.get(file_id)
         if session is None:
             return {"error": "文件未打开"}
-        exporter = LogExporter(file_id, session.path)
+        exporter = LogExporter(file_id, session.source_path)
         return exporter.render_visible_content(self, format, include_line_numbers)
 
     def collect_visible_line_data(
@@ -1471,10 +1484,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 self.invalidate_stats(session.path)
 
             self._update_json_metadata(session)
+            source_path = session.source_path
             name = (
-                session.provider.get_name(session.path)
+                session.provider.get_name(source_path)
                 if session.provider
-                else Path(session.path).name
+                else Path(source_path).name
             )
             self.fileLoaded.emit(
                 file_id,
@@ -1483,7 +1497,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                         "name": name,
                         "size": session.size,
                         "lineCount": len(session.line_offsets),
-                        "path": session.path,
+                        "path": source_path,
                         **self._file_metadata_fields(session),
                     }
                 ),
@@ -1570,6 +1584,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         with session.read_lock:
             if session.closed or self._sessions.get(file_id) is not session:
                 return {"error": "File not open"}
+            if getattr(session, "compressed", False):
+                return {**session.watch_status, "state": "unavailable"}
             indexer = session.workers.get("indexing")
             if indexer and indexer.isRunning():
                 return {**session.watch_status, "state": "updating"}
@@ -1864,7 +1880,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             return
         _, store = self._session_and_store(session.id)
         if store is not None:
-            key = self._to_stored_path(str(store.root), session.path)
+            key = self._to_stored_path(str(store.root), session.source_path)
             archive_key = f"bookmarks.invalidated.{key}.{session.instance_id}.{session.watch_status['generation']}"
             try:
                 store.put(archive_key, json.dumps(layer.bookmarks))

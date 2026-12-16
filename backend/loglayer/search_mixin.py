@@ -177,7 +177,7 @@ class BookmarkPipeline:
                 return
             layer = self._get_bookmark_layer(session)
             bookmarks = layer.bookmarks if layer else {}
-            key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.path)}"
+            key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.source_path)}"
             store.put(key, json.dumps(bookmarks))
         except Exception as e:
             print(f"[Bookmark] Persist error for {file_id}: {e}")
@@ -188,7 +188,7 @@ class BookmarkPipeline:
             session, store = self._session_and_store(file_id)
             if session is None:
                 return
-            key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.path)}"
+            key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.source_path)}"
             raw = store.get(key)
             if not raw:
                 return

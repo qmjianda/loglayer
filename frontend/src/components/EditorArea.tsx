@@ -5,6 +5,7 @@
  * 负责布局持久化（fromJSON/toJSON）、激活面板驱动与面板关闭事件回调。
  */
 
+import { logger } from '../utils/logger';
 import React, { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import {
   DockviewReact,
@@ -369,7 +370,7 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       const json = JSON.stringify(api.toJSON());
       propsRef.current.onLayoutChange?.(json);
     } catch (e) {
-      console.error('[EditorArea] Failed to save layout:', e);
+      logger.error('EditorArea', 'Failed to save layout:', e);
     }
   }, []);
 
@@ -383,7 +384,7 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
         lastAppliedLayoutRef.current = layoutJson;
         return true;
       } catch (e) {
-        console.error('[EditorArea] Failed to restore layout:', e);
+        logger.error('EditorArea', 'Failed to restore layout:', e);
         return false;
       }
     },

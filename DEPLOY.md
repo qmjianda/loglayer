@@ -25,7 +25,10 @@ loglayer
 loglayer path/to/log-directory   # 启动后打开指定工作区
 loglayer --port 12346            # 指定端口（占用时自动换端口）
 loglayer --no-browser            # 服务器/容器模式，不打开浏览器
-loglayer --host 0.0.0.0          # 允许外部访问（仅在可信网络使用）
+loglayer --host 0.0.0.0          # 允许外部访问（未配置令牌时自动生成并打印带 token 的 URL）
+loglayer --token my-secret       # 启用 Bearer 令牌鉴权（或 LOGLAYER_TOKEN）
+loglayer --read-only             # 拒绝导出/工作区/书签/缓存管理等显式写入 API（或 LOGLAYER_READ_ONLY=1）
+loglayer --allowed-root /data    # 限制可访问目录（可重复；或 LOGLAYER_ALLOWED_ROOTS）
 loglayer --version
 ```
 
@@ -102,7 +105,14 @@ PyPI 首次发布前需要在 PyPI 项目设置中配置 Trusted Publisher（Git
 
 ## 3. 网络与安全
 
-默认只监听 `127.0.0.1:12345`，无用户认证。`--host 0.0.0.0` 会暴露服务及其可读取的文件，请勿直接暴露到公网。
+默认只监听 `127.0.0.1:12345`，回环地址无认证以便本地零配置使用。
+
+- **令牌认证**：`--token <token>` 或 `LOGLAYER_TOKEN`。启用后 `/api/*`（除 `/api/version`）要求 `Authorization: Bearer <token>`，`/ws` 要求 `?token=<token>`；WebSocket 握手鉴权失败以 1008 关闭。
+- **非回环自动令牌**：`--host 0.0.0.0` 等非回环地址未显式配置令牌时，启动会自动生成随机令牌并打印带 `?token=` 的访问 URL；仍建议在不可信网络前加反向代理/防火墙。
+- **只读模式**：`--read-only` 或 `LOGLAYER_READ_ONLY=1`。拒绝导出到文件、工作区状态/文件历史/旧配置写入、书签写入、缓存配置/清理等显式写入 API（403）；计算/查看接口不受影响。
+- **允许根目录**：`--allowed-root DIR`（可重复）或 `LOGLAYER_ALLOWED_ROOTS`。所有文件系统路径 API（打开文件、列目录、工作区搜索、导出路径、工作区存储路径等）仅允许解析后真实路径位于根目录内，越界与符号链接逃逸返回 403。
+
+前端从 URL `?token=` 读取令牌一次，存入当前标签页 sessionStorage 并立即从地址栏移除；所有 REST/WebSocket 请求自动附带凭据。
 
 ## 4. 插件
 

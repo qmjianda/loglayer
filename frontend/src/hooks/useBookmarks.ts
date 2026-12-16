@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   getBookmarks,
@@ -65,7 +66,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
       const newPreviews: Record<number, string> = {};
       if (indices.length > 0) {
         const lines = await getLinesByIndices(activeFileId, indices.slice(0, 50));
-        console.debug('[useBookmarks] Preview fetch:', {
+        logger.debug('useBookmarks', 'Preview fetch:', {
           indices,
           linesReturned: lines?.length,
           lines,
@@ -82,7 +83,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
       setPreviews(newPreviews);
       cache.set(activeFileId, { bookmarks: b, previews: newPreviews });
     } catch (e) {
-      console.error('[useBookmarks] Fetch error:', e);
+      logger.error('useBookmarks', 'Fetch error:', e);
     } finally {
       setIsLoading(false);
     }
@@ -126,7 +127,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
         // Refresh both bookmarks AND previews
         setRefreshTrigger((t) => t + 1);
       } catch (e) {
-        console.error('[useBookmarks] Toggle error:', e);
+        logger.error('useBookmarks', 'Toggle error:', e);
         setRefreshTrigger((t) => t + 1); // Rollback/Refresh
       }
     },
@@ -152,7 +153,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
         // Refresh both bookmarks AND previews
         setRefreshTrigger((t) => t + 1);
       } catch (e) {
-        console.error('[useBookmarks] Comment update error:', e);
+        logger.error('useBookmarks', 'Comment update error:', e);
         setRefreshTrigger((t) => t + 1);
       }
     },
@@ -171,7 +172,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
       await apiClearBookmarks(activeFileId);
       setRefreshTrigger((t) => t + 1);
     } catch (e) {
-      console.error('[useBookmarks] Clear error:', e);
+      logger.error('useBookmarks', 'Clear error:', e);
       setRefreshTrigger((t) => t + 1);
     }
   }, [activeFileId, writeCache]);

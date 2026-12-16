@@ -19,14 +19,16 @@ if sys.platform == "win32":
         # Fallback if event loop policy not available
         pass
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body, Request
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List
+from pydantic import BaseModel, Field
+from typing import Any, List
 from contextlib import asynccontextmanager
 
 from loglayer import __version__
+from loglayer.access import AccessPolicy, url_with_token
 from loglayer.bridge import FileBridge
 from loglayer.paths import resolve_www_dir
 
@@ -59,10 +61,51 @@ async def lifespan(app: FastAPI):
 
 # 1. Initialize FastAPI with lifespan
 app = FastAPI(lifespan=lifespan)
+app.state.access_policy = AccessPolicy.from_env()
+
+# 令牌启用时仅 /api/version 保持公开（供 CLI 端口探测）
+_PUBLIC_API_PATHS = {"/api/version"}
+# 只读模式拒绝的显式写入类端点（内部索引/搜索缓存不在此列）
+_READ_ONLY_BLOCKED = {
+    ("POST", "/api/export_logs"),
+    ("PUT", "/api/workspace/state"),
+    ("PUT", "/api/workspace/files"),
+    ("POST", "/api/workspace/files/remove"),
+    ("POST", "/api/save_workspace_config"),
+    ("POST", "/api/toggle_bookmark"),
+    ("POST", "/api/clear_bookmarks"),
+    ("POST", "/api/update_bookmark_comment"),
+    ("POST", "/api/cache_config"),
+    ("POST", "/api/cache/clear"),
+}
+
+
+def _require_allowed_path(path: str) -> None:
+    """路径类 API 的白名单校验入口（未配置白名单时不限制）。"""
+    app.state.access_policy.require_path(path)
+
+
+@app.middleware("http")
+async def access_control_middleware(request: Request, call_next):
+    policy = app.state.access_policy
+    path = request.url.path
+    if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
+        if policy.token:
+            header = request.headers.get("authorization", "")
+            scheme, _, credentials = header.partition(" ")
+            if scheme.lower() != "bearer" or not policy.token_matches(credentials.strip()):
+                return JSONResponse(
+                    {"detail": "Unauthorized"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        if policy.read_only and (request.method.upper(), path) in _READ_ONLY_BLOCKED:
+            return JSONResponse({"detail": "Read-only mode"}, status_code=403)
+    return await call_next(request)
 
 
 # Enable CORS for development - restrict to localhost in production
-# In production, this should be limited to the actual frontend origin
+# 注意：CORS 在访问控制中间件之后注册，Starlette 使其位于外层，401/403 响应仍带 CORS 头。
 def get_cors_origins():
     import os
 
@@ -155,9 +198,128 @@ bridge.frontendReady.connect(lambda *args: broadcast_signal("frontendReady", *ar
 bridge.workspaceOpened.connect(lambda *args: broadcast_signal("workspaceOpened", *args))
 
 
+# ============================================================
+# Request Models（类型化 JSON 请求体，FastAPI 自动校验 422 + 生成 OpenAPI schema）
+# ============================================================
+
+
+class OpenFileRequest(BaseModel):
+    file_id: str
+    file_path: str
+    encoding: str | None = None
+
+
+class SetFileEncodingRequest(BaseModel):
+    file_id: str
+    encoding: str = "auto"
+
+
+class SyncLayersRequest(BaseModel):
+    file_id: str
+    layers_json: str
+    search_json: str | None = None
+
+
+class SyncDecorationsRequest(BaseModel):
+    file_id: str
+    layers_json: str
+
+
+class LinesByIndicesRequest(BaseModel):
+    file_id: str
+    indices: list[int]
+
+
+class SearchRipgrepRequest(BaseModel):
+    file_id: str
+    query: str
+    regex: bool = False
+    case_sensitive: bool = False
+    whole_word: bool = False
+    mode: str = "highlight"
+
+
+class SearchWorkspaceRequest(BaseModel):
+    root: str = ""
+    query: str = ""
+    regex: bool = False
+    case_sensitive: bool = False
+    whole_word: bool = False
+    max_results: int = 1000
+
+
+class FileIdRequest(BaseModel):
+    file_id: str
+
+
+class ListDirectoryRequest(BaseModel):
+    path: str = ""
+
+
+class SaveWorkspaceConfigRequest(BaseModel):
+    folder_path: str
+    config_json: str
+
+
+class PutWorkspaceStateRequest(BaseModel):
+    folder_path: str | None = None
+    key: str = ""
+    value: str = ""
+
+
+class PutWorkspaceFilesRequest(BaseModel):
+    folder_path: str | None = None
+    files: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class RemoveWorkspaceFileRequest(BaseModel):
+    folder_path: str | None = None
+    path: str = ""
+
+
+class CacheConfigRequest(BaseModel):
+    cache_size_mb: int = 2048
+
+
+class WorkerConfigRequest(BaseModel):
+    max_workers: int = 4
+
+
+class ToggleBookmarkRequest(BaseModel):
+    file_id: str
+    line_index: int
+
+
+class UpdateBookmarkCommentRequest(BaseModel):
+    file_id: str
+    line_index: int
+    comment: str
+
+
+class FileWatchRequest(BaseModel):
+    file_id: str
+
+
+class ExportLogsRequest(BaseModel):
+    file_id: str
+    output_path: str
+    format: str = "txt"
+    include_line_numbers: bool = True
+
+
+class ExportVisibleContentRequest(BaseModel):
+    file_id: str = ""
+    format: str = "txt"
+    include_line_numbers: bool = True
+
+
 # 2. Define API Endpoints (FastAPI)
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    policy = app.state.access_policy
+    if policy.token and not policy.token_matches(websocket.query_params.get("token")):
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket)
     try:
         while True:
@@ -184,10 +346,9 @@ def has_native_dialogs():
 
 
 @app.post("/api/open_file")
-def open_file(data: dict = Body(...)):
-    return bridge.open_file(
-        data["file_id"], data["file_path"], data.get("encoding")
-    )
+def open_file(data: OpenFileRequest):
+    _require_allowed_path(data.file_path)
+    return bridge.open_file(data.file_id, data.file_path, data.encoding)
 
 
 @app.get("/api/open_files")
@@ -204,31 +365,23 @@ def get_encodings():
 
 
 @app.post("/api/set_file_encoding")
-def set_file_encoding(data: dict = Body(...)):
-    return bridge.set_file_encoding(
-        data["file_id"], data.get("encoding", "auto")
-    )
+def set_file_encoding(data: SetFileEncodingRequest):
+    return bridge.set_file_encoding(data.file_id, data.encoding)
 
 
 @app.post("/api/sync_all")
-def sync_all(data: dict = Body(...)):
-    return bridge.sync_all(
-        data["file_id"],
-        data["layers_json"],
-        data["search_json"] if "search_json" in data else None,
-    )
+def sync_all(data: SyncLayersRequest):
+    return bridge.sync_all(data.file_id, data.layers_json, data.search_json)
 
 
 @app.post("/api/sync_layers")
-def sync_layers(data: dict = Body(...)):
-    return bridge.sync_layers(
-        data["file_id"], data["layers_json"], data.get("search_json")
-    )
+def sync_layers(data: SyncLayersRequest):
+    return bridge.sync_layers(data.file_id, data.layers_json, data.search_json)
 
 
 @app.post("/api/sync_decorations")
-def sync_decorations(data: dict = Body(...)):
-    return bridge.sync_decorations(data["file_id"], data["layers_json"])
+def sync_decorations(data: SyncDecorationsRequest):
+    return bridge.sync_decorations(data.file_id, data.layers_json)
 
 
 @app.get("/api/read_processed_lines")
@@ -243,9 +396,9 @@ def read_processed_lines(
 
 
 @app.post("/api/get_lines_by_indices")
-def get_lines_by_indices(data: dict = Body(...)):
+def get_lines_by_indices(data: LinesByIndicesRequest):
     """获取指定索引的行内容"""
-    return json.loads(bridge.get_lines_by_indices(data["file_id"], data["indices"]))
+    return json.loads(bridge.get_lines_by_indices(data.file_id, data.indices))
 
 
 @app.get("/api/get_search_match_index")
@@ -303,32 +456,33 @@ def ready():
 
 
 @app.post("/api/search_ripgrep")
-def search_ripgrep(data: dict = Body(...)):
+def search_ripgrep(data: SearchRipgrepRequest):
     return bridge.search_ripgrep(
-        data["file_id"],
-        data["query"],
-        data.get("regex", False),
-        data.get("case_sensitive", False),
-        data.get("whole_word", False),
-        data.get("mode", "highlight"),
+        data.file_id,
+        data.query,
+        data.regex,
+        data.case_sensitive,
+        data.whole_word,
+        data.mode,
     )
 
 
 @app.post("/api/search_workspace")
-def search_workspace(data: dict = Body(...)):
+def search_workspace(data: SearchWorkspaceRequest):
+    _require_allowed_path(data.root)
     return bridge.search_workspace(
-        data.get("root", ""),
-        data.get("query", ""),
-        data.get("regex", False),
-        data.get("case_sensitive", False),
-        data.get("whole_word", False),
-        data.get("max_results", 1000),
+        data.root,
+        data.query,
+        data.regex,
+        data.case_sensitive,
+        data.whole_word,
+        data.max_results,
     )
 
 
 @app.post("/api/close_file")
-def close_file(data: dict = Body(...)):
-    bridge.close_file(data["file_id"])
+def close_file(data: FileIdRequest):
+    bridge.close_file(data.file_id)
     return True
 
 
@@ -344,29 +498,34 @@ def select_folder():
 
 @app.get("/api/list_logs_in_folder")
 def list_logs_in_folder(folder_path: str):
+    _require_allowed_path(folder_path)
     return json.loads(bridge.list_logs_in_folder(folder_path))
 
 
 @app.get("/api/list_directory")
 def list_directory(folder_path: str):
+    _require_allowed_path(folder_path)
     return json.loads(bridge.list_directory(folder_path))
 
 
 @app.post("/api/list_directory")
-def list_directory_post(data: dict = Body(...)):
+def list_directory_post(data: ListDirectoryRequest):
     """POST 版本的目录列表 API，用于远程路径选择器"""
-    folder_path = data.get("path", "")
+    folder_path = data.path
+    _require_allowed_path(folder_path)
     items = json.loads(bridge.list_directory(folder_path))
     return {"items": items, "path": folder_path}
 
 
 @app.post("/api/save_workspace_config")
-def save_workspace_config(data: dict = Body(...)):
-    return bridge.save_workspace_config(data["folder_path"], data["config_json"])
+def save_workspace_config(data: SaveWorkspaceConfigRequest):
+    _require_allowed_path(data.folder_path)
+    return bridge.save_workspace_config(data.folder_path, data.config_json)
 
 
 @app.get("/api/load_workspace_config")
 def load_workspace_config(folder_path: str):
+    _require_allowed_path(folder_path)
     return bridge.load_workspace_config(folder_path)
 
 
@@ -378,33 +537,44 @@ def load_workspace_config(folder_path: str):
 @app.get("/api/workspace/state")
 def get_workspace_state(key: str, folder_path: str = ""):
     """读取一个工作区 KV 状态（如 layout / bookmarks.<path>）。"""
+    if folder_path:
+        _require_allowed_path(folder_path)
     return bridge.get_workspace_state(key, folder_path)
 
 
 @app.put("/api/workspace/state")
-def put_workspace_state(data: dict = Body(...)):
+def put_workspace_state(data: PutWorkspaceStateRequest):
     """原子写一个工作区 KV 状态。"""
-    return bridge.set_workspace_state(
-        data.get("folder_path"), data.get("key", ""), data.get("value", "")
-    )
+    folder_path = data.folder_path
+    if folder_path:
+        _require_allowed_path(folder_path)
+    return bridge.set_workspace_state(folder_path, data.key, data.value)
 
 
 @app.get("/api/workspace/files")
 def get_workspace_files(folder_path: str = ""):
     """读取工作区文件历史列表。"""
+    if folder_path:
+        _require_allowed_path(folder_path)
     return bridge.get_workspace_files(folder_path)
 
 
 @app.put("/api/workspace/files")
-def put_workspace_files(data: dict = Body(...)):
+def put_workspace_files(data: PutWorkspaceFilesRequest):
     """事务写工作区文件历史。"""
-    return bridge.set_workspace_files(data.get("folder_path"), data.get("files", []))
+    folder_path = data.folder_path
+    if folder_path:
+        _require_allowed_path(folder_path)
+    return bridge.set_workspace_files(folder_path, data.files)
 
 
 @app.post("/api/workspace/files/remove")
-def remove_workspace_file(data: dict = Body(...)):
+def remove_workspace_file(data: RemoveWorkspaceFileRequest):
     """从工作区文件历史中删除单条记录（幂等）。"""
-    return bridge.remove_workspace_file(data.get("folder_path"), data.get("path", ""))
+    folder_path = data.folder_path
+    if folder_path:
+        _require_allowed_path(folder_path)
+    return bridge.remove_workspace_file(folder_path, data.path)
 
 
 # ============================================================
@@ -419,10 +589,9 @@ def get_cache_config():
 
 
 @app.post("/api/cache_config")
-def set_cache_config(data: dict = Body(...)):
+def set_cache_config(data: CacheConfigRequest):
     """更新缓存大小（MB）。"""
-    cache_size_mb = data.get("cache_size_mb", 2048)
-    return bridge.set_cache_size_mb(cache_size_mb)
+    return bridge.set_cache_size_mb(data.cache_size_mb)
 
 
 @app.post("/api/cache/clear")
@@ -443,14 +612,13 @@ def get_worker_config():
 
 
 @app.post("/api/worker_config")
-def set_worker_config(data: dict = Body(...)):
+def set_worker_config(data: WorkerConfigRequest):
     """Set worker pool size dynamically.
 
     Request body:
         max_workers: int (1-32)
     """
-    max_workers = data.get("max_workers", 4)
-    return bridge.set_worker_count(max_workers)
+    return bridge.set_worker_count(data.max_workers)
 
 
 # ============================================================
@@ -459,9 +627,9 @@ def set_worker_config(data: dict = Body(...)):
 
 
 @app.post("/api/toggle_bookmark")
-def toggle_bookmark(data: dict = Body(...)):
+def toggle_bookmark(data: ToggleBookmarkRequest):
     """切换指定行的书签状态"""
-    return json.loads(bridge.toggle_bookmark(data["file_id"], data["line_index"]))
+    return json.loads(bridge.toggle_bookmark(data.file_id, data.line_index))
 
 
 @app.get("/api/get_bookmarks")
@@ -477,18 +645,16 @@ def get_nearest_bookmark_index(file_id: str, current_index: int, direction: str)
 
 
 @app.post("/api/clear_bookmarks")
-def clear_bookmarks(data: dict = Body(...)):
+def clear_bookmarks(data: FileIdRequest):
     """清除指定文件的所有书签"""
-    return json.loads(bridge.clear_bookmarks(data["file_id"]))
+    return json.loads(bridge.clear_bookmarks(data.file_id))
 
 
 @app.post("/api/update_bookmark_comment")
-def update_bookmark_comment(data: dict = Body(...)):
+def update_bookmark_comment(data: UpdateBookmarkCommentRequest):
     """更新书签注释"""
     return json.loads(
-        bridge.update_bookmark_comment(
-            data["file_id"], data["line_index"], data["comment"]
-        )
+        bridge.update_bookmark_comment(data.file_id, data.line_index, data.comment)
     )
 
 
@@ -508,9 +674,10 @@ def get_file_info(file_id: str):
     import os
 
     try:
-        stat = os.stat(session.path)
+        source_path = session.source_path
+        stat = os.stat(source_path)
         return {
-            "path": session.path,
+            "path": source_path,
             "size": stat.st_size,
             "mtime": stat.st_mtime,
             "lineCount": len(session.line_offsets),
@@ -518,10 +685,6 @@ def get_file_info(file_id: str):
         }
     except Exception as e:
         return {"error": str(e)}
-
-
-class FileWatchRequest(BaseModel):
-    file_id: str
 
 
 @app.post("/api/check_file_watch")
@@ -541,20 +704,21 @@ def get_log_level_stats(file_id: str):
 
 
 @app.post("/api/export_logs")
-def export_logs(data: dict = Body(...)):
+def export_logs(data: ExportLogsRequest):
     """导出日志文件"""
     from loglayer.export import LogExporter
 
-    file_id = data.get("file_id")
-    output_path = data.get("output_path")
-    format = data.get("format", "txt")
-    include_line_numbers = data.get("include_line_numbers", True)
+    _require_allowed_path(data.output_path)
+    file_id = data.file_id
+    output_path = data.output_path
+    format = data.format
+    include_line_numbers = data.include_line_numbers
 
     if file_id not in bridge._sessions:
         return {"success": False, "error": "File not found"}
 
     session = bridge._sessions[file_id]
-    exporter = LogExporter(file_id, session.path)
+    exporter = LogExporter(file_id, session.source_path)
 
     success = exporter.export_visible_lines(
         bridge, output_path, format, include_line_numbers
@@ -564,12 +728,12 @@ def export_logs(data: dict = Body(...)):
 
 
 @app.post("/api/export_visible_content")
-def export_visible_content(data: dict = Body(...)):
+def export_visible_content(data: ExportVisibleContentRequest):
     """渲染当前可见行并返回内容，供浏览器下载。"""
     return bridge.export_visible_content(
-        data.get("file_id", ""),
-        data.get("format", "txt"),
-        data.get("include_line_numbers", True),
+        data.file_id,
+        data.format,
+        data.include_line_numbers,
     )
 
 
@@ -625,7 +789,7 @@ def _browser_url(host: str, port: int) -> str:
     return f"http://{host}:{port}"
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="LogLayer - Log file viewer")
     parser.add_argument("paths", nargs="*", help="Files or folders to open")
     parser.add_argument("--port", type=int, default=12345, help="Backend server port")
@@ -641,8 +805,31 @@ def main():
         help="Do not open a browser window (server/Docker mode)",
     )
     parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Require Bearer token for API/WebSocket access (or LOGLAYER_TOKEN)",
+    )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Reject explicit write APIs (export to file, workspace/bookmarks writes, cache admin)",
+    )
+    parser.add_argument(
+        "--allowed-root",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Restrict filesystem APIs to this root directory (repeatable; or LOGLAYER_ALLOWED_ROOTS)",
+    )
+    parser.add_argument(
         "--version", action="version", version=f"LogLayer {__version__}"
     )
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     host = args.host
@@ -658,6 +845,14 @@ def main():
         port = _pick_free_port()
         print(f"[Main] Port {args.port} is busy; using {port}")
 
+    policy = AccessPolicy.resolve(
+        host,
+        token=args.token,
+        read_only=args.read_only,
+        allowed_roots=args.allowed_root,
+    )
+    app.state.access_policy = policy
+
     server = threading.Thread(target=run_server, args=(host, port), daemon=True)
     server.start()
 
@@ -665,20 +860,32 @@ def main():
         print(f"[Main] Server failed to start on {_browser_url(host, port)}")
         sys.exit(1)
 
-    url = _browser_url(host, port)
+    base_url = _browser_url(host, port)
+    access_url = url_with_token(base_url, policy.token)
+    if policy.generated_token:
+        print(
+            "[Access] Non-loopback host without --token; generated access token is embedded in the URL below."
+        )
     if www_dir is None:
-        print(f"Backend running on {url}")
+        print(f"Backend running on {base_url}")
+        if policy.token:
+            print(
+                f"[Access] Token required; append ?token={policy.token} to the frontend URL"
+            )
         print("Frontend not built; run `npm run dev` for http://localhost:3000")
     else:
-        print(f"LogLayer running at {url}")
+        print(f"LogLayer running at {access_url}")
         if not args.no_browser and host in ("127.0.0.1", "localhost", "0.0.0.0"):
-            webbrowser.open(url)
+            webbrowser.open(access_url)
 
     # Handle CLI paths
     def on_ready():
         if args.paths and len(args.paths) > 0:
             path = args.paths[0]
             abs_path = os.path.abspath(path)
+            if not policy.path_allowed(abs_path):
+                print(f"[Access] Path is outside allowed roots: {abs_path}")
+                return
 
             if os.path.isdir(abs_path):
                 # Only set workspace, don't open all files (as requested)

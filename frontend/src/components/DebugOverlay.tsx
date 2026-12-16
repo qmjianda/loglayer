@@ -11,6 +11,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useDialogFocusReturn } from '../hooks/useDialogFocusReturn';
 import { useSearchStore, selectActiveTab } from '../store/searchStore';
+import { apiFetch } from '../utils/auth';
 
 interface CacheStats {
   pipeline: { memory_hit: number; sqlite_hit: number; computed: number };
@@ -45,7 +46,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const resp = await fetch('/api/diagnostics');
+      const resp = await apiFetch('/api/diagnostics');
       if (resp.ok) {
         const data = await resp.json();
         setDiag(data);
@@ -91,7 +92,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
         <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/40" />
         <Dialog.Content
           aria-modal="true"
-          className="fixed left-1/2 top-1/2 z-[100] max-h-[80vh] w-[720px] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg border border-theme-default bg-theme-surface p-4 shadow-2xl select-text custom-scrollbar focus:outline-none"
+          className="fixed left-1/2 top-1/2 z-[100] max-h-[80vh] w-[720px] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg border border-theme-default bg-theme-surface p-4 shadow-2xl select-text custom-scrollbar focus:outline-none text-theme-primary"
           onOpenAutoFocus={captureReturnFocus}
           onCloseAutoFocus={handleCloseAutoFocus}
         >

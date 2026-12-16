@@ -5,6 +5,7 @@
  * for all backend signals. Other hooks should use the callbacks to update their state.
  */
 
+import { logger } from '../utils/logger';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { initBridge } from '../bridge_client';
 import { FileBridgeAPI } from '../types';
@@ -88,7 +89,7 @@ export function useBridge(callbacks: BridgeCallbacks): UseBridgeReturn {
         const info = typeof rawInfo === 'string' ? JSON.parse(rawInfo) : rawInfo;
         callbacksRef.current.onFileLoaded?.(fileId, info);
       } catch (e) {
-        console.error('[useBridge] Failed to parse fileLoaded info:', e);
+        logger.error('useBridge', 'Failed to parse fileLoaded info:', e);
       }
     };
     const onPipelineFinished = (fileId: string, newTotal: number, matchCount: number) => {
@@ -99,7 +100,7 @@ export function useBridge(callbacks: BridgeCallbacks): UseBridgeReturn {
         const stats = typeof statsJson === 'string' ? JSON.parse(statsJson) : statsJson;
         callbacksRef.current.onStatsFinished?.(fileId, stats);
       } catch (e) {
-        console.error('[useBridge] Stats parse error:', e);
+        logger.error('useBridge', 'Stats parse error:', e);
       }
     };
     const onOperationStarted = (fileId: string, op: string) => {

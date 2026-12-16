@@ -28,6 +28,7 @@ LogLayer is a local log viewer and analysis tool for developers, SREs, and opera
 ### What is included
 
 - **Large-file navigation**: line-offset indexing backed by `mmap`, with virtualized rendering in the browser.
+- **Compressed logs (`.gz`)**: gzip-compressed logs are decompressed on open into a workspace cache (`.loglayer/decompressed/`) and indexed read-only; encoding detection, JSON Lines, search, layers, statistics, export, and bookmarks work as usual, while live file watch reports unavailable.
 - **Current-file search**: text, regular expression, case-sensitive, and whole-word search powered by `ripgrep`.
 - **Two search modes**: highlight matches or filter out non-matching rows.
 - **Layered analysis**: built-in filtering, level, range, time, relative-time, transform, highlight, row-background, and bookmark capabilities.
@@ -67,6 +68,8 @@ loglayer
 loglayer path/to/log-directory
 loglayer --no-browser --port 12345
 ```
+
+Access control is optional and off by default on loopback: `--token <token>` / `LOGLAYER_TOKEN` enables Bearer-token auth, `--read-only` / `LOGLAYER_READ_ONLY=1` rejects explicit write APIs, and repeatable `--allowed-root DIR` / `LOGLAYER_ALLOWED_ROOTS` restricts file access to those directories. Binding a non-loopback `--host` without a token automatically generates one and prints a `?token=` access URL.
 
 #### Option 2: Docker
 
@@ -194,7 +197,7 @@ The backend defaults to `127.0.0.1:12345` and the development frontend defaults 
 - WebSocket: `/ws`
 - Diagnostics: `/api/diagnostics`
 
-The service has no user authentication. Keep the default loopback host for local use. Only use `--host 0.0.0.0` on a trusted network, because it exposes access to the service and the files it can read.
+The default loopback host has no authentication for zero-config local use. Use `--token <token>` (or `LOGLAYER_TOKEN`) to require `Authorization: Bearer <token>` on `/api/*` (only `/api/version` stays public) and `?token=<token>` on `/ws`. When binding a non-loopback host without an explicit token, LogLayer generates a random token and prints a URL containing `?token=`. Use `--read-only` (or `LOGLAYER_READ_ONLY=1`) to reject explicit write APIs — export to file, workspace/bookmark persistence and cache administration — with HTTP 403. Repeatable `--allowed-root DIR` (or path-separator-separated `LOGLAYER_ALLOWED_ROOTS`) restricts filesystem APIs to resolved real paths inside those roots; out-of-root and symlink-escaping paths return 403. When the frontend is opened with `?token=`, it stores the token in sessionStorage for that tab and removes it from the address bar. Internal `.loglayer` index/cache databases are still maintained automatically in read-only mode.
 
 ### Performance and limitations
 
@@ -202,6 +205,7 @@ The service has no user authentication. Keep the default loopback host for local
 - The bundled `ripgrep` binary is required for search, filtering, and the backend pipeline. In a source checkout, keep `bin/` or provide `rg` on `PATH`.
 - Common encodings (UTF-8, UTF-16 LE/BE, GBK, GB18030, Big5, Shift_JIS, EUC-JP/KR, Windows-1252/1251) are detected automatically and can be switched manually from the status bar encoding selector; decoding, search, filtering, statistics, time indexing, export, and file watching all use the selected encoding.
 - File watching polls metadata every 1.2 seconds. Appends are indexed incrementally; truncation, replacement, or rotation triggers a rebuild.
+- `.gz` files are read-only snapshots: the first open decompresses them into `.loglayer/decompressed/` (falling back to the system temp directory if the workspace is not writable) and later opens reuse the cache until the source file changes. Live watching is unavailable for compressed files; reopen to pick up updates.
 - Large-file performance depends on disk speed, CPU, available memory, file encoding, and the complexity of regex/layer rules.
 
 ### Benchmarks
@@ -253,6 +257,7 @@ LogLayer 是一款运行在本机的浏览器日志查看与分析工具，面�
 ### 当前版本包含的能力
 
 - **大文件导航**：基于 `mmap` 的行偏移索引和浏览器虚拟化渲染。
+- **压缩日志（`.gz`）**：首次打开时流式解压到工作区缓存（`.loglayer/decompressed/`）并只读索引；编码检测、JSON Lines、搜索、图层、统计、导出与书签等能力保持一致，实时文件监视返回不可用。
 - **当前文件搜索**：支持普通文本、正则、区分大小写和全字匹配，搜索引擎为 `ripgrep`。
 - **两种搜索模式**：高亮匹配项，或过滤掉不匹配行。
 - **图层分析**：内置过滤、等级、范围、时间、相对时间、替换、高亮、行背景和书签能力。
@@ -292,6 +297,8 @@ loglayer
 loglayer path/to/log-directory
 loglayer --no-browser --port 12345
 ```
+
+访问控制为可选能力，回环地址默认关闭：`--token <token>` / `LOGLAYER_TOKEN` 启用 Bearer 令牌鉴权，`--read-only` / `LOGLAYER_READ_ONLY=1` 拒绝显式写入类 API，可重复的 `--allowed-root DIR` / `LOGLAYER_ALLOWED_ROOTS` 将文件访问限制在这些目录内。非回环 `--host` 且未配置令牌时会自动生成令牌并打印带 `?token=` 的访问地址。
 
 #### 方式二：Docker
 
@@ -421,7 +428,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 - WebSocket：`/ws`
 - 诊断接口：`/api/diagnostics`
 
-服务没有用户认证。日常本地使用请保持回环地址；只有在可信网络中才使用 `--host 0.0.0.0`，因为这会暴露服务及其可读取的文件。
+回环地址默认不启用认证以便零配置使用。设置 `--token <token>`（或 `LOGLAYER_TOKEN`）后，`/api/*` 需要 `Authorization: Bearer <token>`（仅 `/api/version` 保持公开），`/ws` 需要 `?token=<token>`。绑定非回环地址且未显式配置令牌时会自动生成随机令牌并打印带 `?token=` 的访问 URL。`--read-only`（或 `LOGLAYER_READ_ONLY=1`）会以 HTTP 403 拒绝导出到文件、工作区/书签持久化写入与缓存管理类 API。可重复的 `--allowed-root DIR`（或使用路径分隔符连接的 `LOGLAYER_ALLOWED_ROOTS`）会把文件系统 API 限制在白名单根目录解析后的真实路径内，越界及符号链接逃逸返回 403。前端通过 `?token=` 打开时会把令牌保存到当前标签页的 sessionStorage 并立即从地址栏移除。只读模式下内部 `.loglayer` 索引/缓存数据库仍会自动维护。
 
 ### 性能与已知限制
 
@@ -430,6 +437,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 - 自动检测常见编码（UTF-8、UTF-16 LE/BE、GBK、GB18030、Big5、Shift_JIS、EUC-JP/KR、Windows-1252/1251）；可在状态栏编码控件中手动切换或恢复自动检测，读取、搜索、过滤、统计、时间索引、导出与文件监视均使用所选编码。
 - JSON Lines 仅支持单行 JSON 对象：JSON 字段过滤在后端按行解析（非 JSON 行、非法 JSON 行与缺失字段不匹配），结构化渲染只处理当前可见行；不支持完整 JSONPath、字段倒排索引或跨文件字段聚合。
 - 文件监视每 1.2 秒轮询一次；追加内容会增量索引，轮转、截断或替换时重建行索引；文件暂不可读时保留可用的上次结果并重试。轮转后无法验证的旧书签不再标记或导航到新内容。
+- `.gz` 文件为只读快照：首次打开会解压到 `.loglayer/decompressed/`（工作区不可写时回退系统临时目录），源文件不变时复用缓存，变化后重新解压并清理旧缓存。压缩日志不支持实时监视，需重新打开以获取更新。
 - 大文件性能受磁盘、CPU、可用内存、编码以及正则/图层复杂度影响。
 
 ### 性能基准

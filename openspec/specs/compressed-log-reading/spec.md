@@ -1,0 +1,79 @@
+# compressed-log-reading Specification
+
+## Purpose
+让 LogLayer 以只读方式打开 `.gz` 压缩日志并复用现有索引/搜索/图层分析链路，同时保持原始路径展示、书签持久化与对不支持的实时监视的明确降级。
+
+## Requirements
+
+### Requirement: 打开 .gz 日志必须解压到缓存并保持原始路径
+
+当用户打开扩展名为 `.gz`（大小写不敏感）的文件时，系统 MUST 将 gzip 内容流式解压到缓存文件（优先工作区 `.loglayer/decompressed/`，不可写时回退系统临时目录），并以解压内容建立索引/会话；原始 `.gz` 文件 MUST NOT 被修改。会话展示的 `fileLoaded.path`、`file_info.path` 与 `fileLoaded.name` MUST 为原始 `.gz` 路径/名称，`size` 与 `lineCount` MUST 反映解压后的可读内容。
+
+#### Scenario: 打开 gzip 日志并读取解压内容
+
+- **WHEN** 工作区存在包含 4 行文本的 `app.log.gz`，通过 `open_file` 打开
+- **THEN** 打开成功且 `fileLoaded` 报告 `path` 为原始 `.gz` 路径、`name` 为 `app.log.gz`、`lineCount` 为 4
+- **AND** 会话读取路径指向工作区 `.loglayer/decompressed/` 下的解压缓存文件且内容与原始日志一致
+
+#### Scenario: 解压缓存按源快照复用与失效
+
+- **WHEN** 同一源 `.gz` 文件未变化时再次调用解压准备
+- **THEN** 复用同一缓存文件而不重复解压
+- **AND** 当源文件内容或 mtime 变化后再次准备时生成新的缓存文件，且旧缓存被清理
+
+#### Scenario: 损坏的 gzip 文件打开失败但不留会话
+
+- **WHEN** 打开一个扩展名为 `.gz` 但内容不是合法 gzip 的文件
+- **THEN** `open_file` 返回 `false` 且该 `file_id` 未出现在会话列表中
+
+### Requirement: 解压内容支持编码、JSON 元数据、搜索统计与书签持久化
+
+对 `.gz` 会话，行读取、编码检测/手动编码切换、JSON Lines 字段采样、搜索与图层管线、级别统计、导出预览 MUST 基于解压内容产生与非压缩同内容文件等价的结果。书签与注释 MUST 以原始 `.gz` 路径为键持久化，关闭并重开后 MUST 恢复。
+
+#### Scenario: GBK 编码的 gzip 日志正确解码
+
+- **WHEN** 打开以 GBK 编码写入并 gzip 压缩的中文日志（显式 `encoding="gbk"`）
+- **THEN** 会话编码为 `gbk` 且读取行内容为正确中文（无替换字符）
+
+#### Scenario: gzip 内的 JSON Lines 被识别并采样字段
+
+- **WHEN** 打开包含 JSON 对象行的 `.gz` 文件
+- **THEN** `fileLoaded` 元数据中 `jsonLines` 为 `true` 且 `jsonFieldPaths` 包含字段路径
+
+#### Scenario: 搜索与级别统计读取解压内容
+
+- **WHEN** 对打开的 `.gz` 会话执行搜索与 `get_log_level_stats`
+- **THEN** 搜索命中解压内容中的关键字且级别统计反映解压内容中的级别计数
+
+#### Scenario: 书签以原始 .gz 路径持久化并跨重开恢复
+
+- **WHEN** 在打开的 `.gz` 会话切换书签并写入注释，然后关闭并重新打开同一 `.gz`
+- **THEN** 重新打开后书签与注释仍可读取
+
+### Requirement: 压缩日志不提供实时监视且明确降级
+
+对 `.gz` 会话调用 `check_file_watch` MUST 返回 `state` 为 `"unavailable"` 的状态且 MUST NOT 创建监视任务或把压缩字节作为追加日志解析；同一工作区中的普通未压缩文件实时监视为 MUST 保持原有行为。
+
+#### Scenario: 压缩文件监视返回 unavailable
+
+- **WHEN** 对打开的 `.gz` 会话调用 `check_file_watch`
+- **THEN** 返回状态中 `state` 等于 `"unavailable"` 且会话 `watch_task` 为空
+
+#### Scenario: 普通文件监视保持可用
+
+- **WHEN** 对打开的普通 `.log` 会话调用 `check_file_watch`
+- **THEN** 返回状态为 `ready` 或 `updating` 且监视流程正常推进
+
+### Requirement: 工作区日志发现包含 .gz 文件
+
+递归日志目录列表 `list_logs_in_folder` MUST 包含扩展名为 `.gz` 的普通文件（排除 `.loglayer` 内部目录）；前端文件夹上传过滤与文件选择 accept MUST 接受 `.gz` 文件。
+
+#### Scenario: 目录递归列表收录 gzip 日志
+
+- **WHEN** 目录中包含 `app.log.gz` 与 `plain.log`
+- **THEN** 递归日志列表同时包含两者而排除 `.loglayer` 下缓存文件
+
+#### Scenario: 前端文件夹上传接受 .gz 文件
+
+- **WHEN** 用户通过文件夹上传选择包含 `app.log.gz` 的目录文件列表
+- **THEN** `app.log.gz` 被纳入待打开文件（前端过滤接受 `.gz` 扩展名）

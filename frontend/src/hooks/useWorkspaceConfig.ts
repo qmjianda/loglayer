@@ -5,6 +5,7 @@
  * loads them when the same workspace is opened again.
  */
 
+import { logger } from '../utils/logger';
 import React, { useEffect, useRef, useCallback, useState } from 'react';
 import {
   saveWorkspaceConfig,
@@ -185,7 +186,7 @@ export function useWorkspaceConfig({
     const success = await saveWorkspaceConfig(configPath, config);
     if (success) {
       lastSavedHashRef.current = currentHash;
-      console.log(`[WorkspaceConfig] Saved session: ${files.length} files`);
+      logger.debug('WorkspaceConfig', `Saved session: ${files.length} files`);
     }
     return success;
   }, [getConfigPath, files, activeFilePath, getSessionHash]);
@@ -213,7 +214,7 @@ export function useWorkspaceConfig({
       // Handle new schema (files list)
       const configFiles = Array.isArray(config.files) ? config.files : [];
       if (configFiles.length > 0) {
-        console.log(`[WorkspaceConfig] Restoring session: ${configFiles.length} files`);
+        logger.debug('WorkspaceConfig', `Restoring session: ${configFiles.length} files`);
 
         // 相对路径基于 workspace 根目录解析为绝对路径
         const workspaceRoot = configPath.replace(/[/\\]\.loglayer$/, '');
@@ -303,8 +304,9 @@ export function useWorkspaceConfig({
         // Actually this case assumes files are already open, which contradicts the
         // requirement to "restore opened files".
         // We'll ignore legacy layer-only restoration for empty sessions.
-        console.log(
-          '[WorkspaceConfig] Legacy config found, skipping session restore (no files list)',
+        logger.debug(
+          'WorkspaceConfig',
+          'Legacy config found, skipping session restore (no files list)',
         );
       }
       return false;
@@ -336,7 +338,7 @@ export function useWorkspaceConfig({
             const hasUserFiles = restoreCancelledRef.current || filesRef.current.length > 0;
             setRestoreState(hasUserFiles ? 'ready' : 'empty');
             if (!hasUserFiles) {
-              console.log('[WorkspaceConfig] No config found for new workspace, cleared session');
+              logger.debug('WorkspaceConfig', 'No config found for new workspace, cleared session');
             }
           }
         })

@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger';
 import { useEffect, useRef } from 'react';
 import { getNearestBookmarkIndex } from '../bridge_client';
 
@@ -38,7 +39,7 @@ export const useBookmarkLogic = ({
           scrollTimeoutRef.current = window.setTimeout(() => setScrollToIndex(null), 150);
         }
       } catch (err) {
-        console.error('[Bookmark] Navigation failed:', err);
+        logger.error('Bookmark', 'Navigation failed:', err);
       }
     };
 

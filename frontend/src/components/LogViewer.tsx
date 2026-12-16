@@ -1,3 +1,4 @@
+import { isDebugEnabled, logger } from '../utils/logger';
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import type { FileWatchStatus } from '../hooks/useFileWatch';
 import { LogLine, LogLayer, LayerType } from '../types';
@@ -361,22 +362,15 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const fetchStart = windowStart;
   const fetchEnd = windowEnd;
 
-  // LOGLAYER_DEBUG 门控：关闭时零开销（O(1) 判断，不拼接字符串）
-  const _isDebug = (() => {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      return (import.meta as any).env?.VITE_DEBUG === '1';
-    } catch {
-      return false;
-    }
-  })();
+  // VITE_DEBUG 门控：关闭时零开销（O(1) 判断，不拼接字符串）
+  const _isDebug = isDebugEnabled();
   // Viewport 探针（D 视口失步）：仅 DEBUG 开启时输出，避免热路径拼接
   useEffect(() => {
     if (!_isDebug) return;
     const ratio = maxPhysicalScroll > 0 ? maxLogicalScroll / maxPhysicalScroll : 0;
-    // eslint-disable-next-line no-console
-    console.log(
-      `[Viewport] ws=[${windowStart},${windowEnd}) desired=${desiredWindowStart} topVisible=${topVisibleLine} logical=${Math.round(logicalScrollTop)} physical=${Math.round(scrollTop)} vpH=${viewportHeight} scaling=${useScaling} ratio=${ratio.toFixed(2)} itemCount=${itemCount}`,
+    logger.debug(
+      'Viewport',
+      `ws=[${windowStart},${windowEnd}) desired=${desiredWindowStart} topVisible=${topVisibleLine} logical=${Math.round(logicalScrollTop)} physical=${Math.round(scrollTop)} vpH=${viewportHeight} scaling=${useScaling} ratio=${ratio.toFixed(2)} itemCount=${itemCount}`,
     );
   }, [
     windowStart,
@@ -434,16 +428,15 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         }
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
-          // eslint-disable-next-line no-console
-          console.log(
-            `[Fetch] range=[${start},${end}) rows=${lines.length} expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} ok=${ok}`,
+          logger.debug(
+            'Fetch',
+            `range=[${start},${end}) rows=${lines.length} expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} ok=${ok}`,
           );
         }
         if (_isDebug) {
           const added = lines.filter((line) => line != null).length;
           if (added !== lines.length) {
-            // eslint-disable-next-line no-console
-            console.log(`[Fetch] nullSkipped=${lines.length - added} range=[${start},${end})`);
+            logger.debug('Fetch', `nullSkipped=${lines.length - added} range=[${start},${end})`);
           }
         }
         setBridgedLines((prev) =>
@@ -460,14 +453,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         if (dataVersionRef.current !== requestVersion) return;
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
-          // eslint-disable-next-line no-console
-          console.log(
-            `[Fetch] range=[${start},${end}) rows=0 expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} error=${String(e)}`,
+          logger.debug(
+            'Fetch',
+            `range=[${start},${end}) rows=0 expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} error=${String(e)}`,
           );
         }
         lastFetchRef.current = { start: -1, end: -1 };
         pendingFetchRef.current = { start: -1, end: -1 };
-        console.error('Failed to fetch lines:', e);
+        logger.error('LogViewer', 'Failed to fetch lines:', e);
       }
     })();
   }, [
@@ -490,9 +483,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       return;
     }
     if (_isDebug) {
-      // eslint-disable-next-line no-console
-      console.log(
-        `[Reconcile] window=[${windowStart},${windowEnd}) gaps=${JSON.stringify(gaps)} bridgedSize=${bridgedLines.size}`,
+      logger.debug(
+        'Reconcile',
+        `window=[${windowStart},${windowEnd}) gaps=${JSON.stringify(gaps)} bridgedSize=${bridgedLines.size}`,
       );
     }
     // 去重：与上次补拉区间相同则跳过
@@ -530,9 +523,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           return;
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
-          // eslint-disable-next-line no-console
-          console.log(
-            `[Fetch] range=[${gapStart},${gapEnd}) rows=${lines.length} expected=${gapEnd - gapStart} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=reconcile ok=${lines.length === gapEnd - gapStart && !lines.some((l) => l == null)}`,
+          logger.debug(
+            'Fetch',
+            `range=[${gapStart},${gapEnd}) rows=${lines.length} expected=${gapEnd - gapStart} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=reconcile ok=${lines.length === gapEnd - gapStart && !lines.some((l) => l == null)}`,
           );
         }
         setBridgedLines((prev) =>
@@ -549,7 +542,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         if (dataVersionRef.current !== requestVersion) return;
         // 允许下次对账重试
         lastGapFetchRef.current = { start: -1, end: -1 };
-        console.error('Failed to reconcile gaps:', e);
+        logger.error('LogViewer', 'Failed to reconcile gaps:', e);
       }
     })();
   }, [

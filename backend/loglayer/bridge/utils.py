@@ -97,7 +97,7 @@ def get_log_files_recursive(folder_path):
             dirs[:] = [d for d in dirs if d != ".loglayer"]
             for file in files:
                 if (
-                    file.lower().endswith((".log", ".txt", ".json", ".csv", ".md"))
+                    file.lower().endswith((".log", ".txt", ".json", ".csv", ".md", ".gz"))
                     or "." not in file
                 ):
                     full_path = os.path.join(root, file)

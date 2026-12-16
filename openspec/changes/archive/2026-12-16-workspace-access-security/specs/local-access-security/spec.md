@@ -1,0 +1,132 @@
+# Spec Delta
+
+## Purpose
+
+为本地 LogLayer 服务提供可选的访问控制：令牌认证、允许根目录限制与只读模式，并保证浏览器前端在所有 API/WebSocket 通道自动携带凭据。
+
+## ADDED Requirements
+
+### Requirement: 启用令牌时 API 与 WebSocket 必须鉴权
+
+当访问策略配置了非空令牌时，所有 `/api/*` 请求 MUST 携带有效的 `Authorization: Bearer <token>`，`/ws` WebSocket 握手 MUST 在查询参数 `token` 中提供有效令牌；缺失或错误令牌的 API 请求 MUST 返回 401，WebSocket 握手 MUST 以关闭码 1008 拒绝。`/api/version` MUST 保持公开以便 CLI 端口探测。
+
+#### Scenario: 缺少令牌访问受保护 API
+
+- **WHEN** 服务启用令牌 `secret-token`，客户端不带 Authorization 请求 `GET /api/encodings`
+- **THEN** 响应状态码为 401，且不返回编码列表数据
+
+#### Scenario: 携带正确令牌访问 API
+
+- **WHEN** 服务启用令牌 `secret-token`，客户端携带 `Authorization: Bearer secret-token` 请求 `GET /api/encodings`
+- **THEN** 响应状态码为 200 并返回正常数据
+
+#### Scenario: 错误令牌的 WebSocket 被拒绝
+
+- **WHEN** 服务启用令牌 `secret-token`，客户端连接 `/ws?token=wrong`
+- **THEN** 服务端以 1008 关闭连接且不向该连接广播信号
+
+#### Scenario: 正确令牌的 WebSocket 可连接
+
+- **WHEN** 服务启用令牌 `secret-token`，客户端连接 `/ws?token=secret-token`
+- **THEN** 连接保持打开并可接收广播信号
+
+#### Scenario: 版本端点无需令牌
+
+- **WHEN** 服务启用令牌，客户端不带 Authorization 请求 `GET /api/version`
+- **THEN** 响应状态码为 200 且包含 `version` 字段
+
+### Requirement: 非回环监听且未配置令牌时自动生成令牌
+
+服务绑定非回环主机且未通过命令行或环境变量配置令牌时，启动 MUST 自动生成不可预测的随机令牌并启用鉴权，启动输出 MUST 打印带 `token` 查询参数的访问 URL；绑定回环地址（`127.0.0.1`、`localhost`、`::1`）且未配置令牌时 MUST 保持无鉴权兼容模式。显式配置的令牌优先级高于自动生成。
+
+#### Scenario: 回环地址无令牌保持开放
+
+- **WHEN** 以 `--host 127.0.0.1` 且未配置令牌启动
+- **THEN** 生成的访问策略令牌为空，API 请求无需 Authorization 即可访问
+
+#### Scenario: 非回环地址自动生成令牌
+
+- **WHEN** 以 `--host 0.0.0.0` 且未配置令牌启动
+- **THEN** 访问策略包含非空随机令牌，且访问 URL 带有该 token 查询参数
+
+#### Scenario: 显式令牌优先
+
+- **WHEN** 以 `--host 0.0.0.0 --token my-token` 启动
+- **THEN** 访问策略使用 `my-token` 且不会生成新令牌
+
+### Requirement: 允许根目录白名单限制文件系统访问
+
+当配置了允许根目录白名单时，所有接收文件系统路径的 API（打开文件、列出目录、列出日志文件、工作区搜索根目录、导出输出路径、工作区配置/状态/文件历史路径）MUST 校验目标路径解析后的真实路径位于某个允许根目录内；越界或含符号链接逃逸的请求 MUST 返回 403。CLI 位置参数超出白名单时 MUST 跳过打开并打印错误。未配置白名单时保持原有不限制行为。
+
+#### Scenario: 打开白名单之外的文件被拒绝
+
+- **WHEN** 白名单为临时目录 A，客户端请求打开临时目录 B 中的日志文件
+- **THEN** 响应状态码为 403，且未创建该文件会话
+
+#### Scenario: 打开白名单之内的文件成功
+
+- **WHEN** 白名单为临时目录 A，客户端请求打开 A 内的日志文件
+- **THEN** 响应状态码为 200 且成功创建会话
+
+#### Scenario: 符号链接指向白名单之外被拒绝
+
+- **WHEN** 白名单为临时目录 A，A 内的符号链接指向 B 中的文件，客户端请求打开该符号链接
+- **THEN** 响应状态码为 403
+
+#### Scenario: 目录列表与导出路径越界被拒绝
+
+- **WHEN** 白名单生效，客户端请求列出白名单外目录或导出到白名单外输出路径
+- **THEN** 响应状态码为 403
+
+#### Scenario: 未配置白名单保持兼容
+
+- **WHEN** 访问策略未配置允许根目录，客户端打开任意存在的临时日志文件
+- **THEN** 请求成功而不会因路径限制返回 403
+
+### Requirement: 只读模式拒绝显式写入类 API
+
+当启用只读模式时，导出到文件、工作区状态写入、工作区文件历史写入/删除、旧工作区配置保存、书签切换/清空/注释更新、缓存配置更新与清理 MUST 返回 403 且不产生持久化副作用；读取与计算类端点 MUST 保持可用。
+
+#### Scenario: 只读模式拒绝导出到文件
+
+- **WHEN** 启用只读模式，客户端请求 `POST /api/export_logs`
+- **THEN** 响应状态码为 403 且输出路径不生成文件
+
+#### Scenario: 只读模式拒绝工作区状态写入
+
+- **WHEN** 启用只读模式，客户端请求 `PUT /api/workspace/state` 或 `POST /api/workspace/files/remove`
+- **THEN** 响应状态码为 403
+
+#### Scenario: 只读模式仍允许读取与计算请求
+
+- **WHEN** 启用只读模式，客户端请求 `GET /api/version` 或 `POST /api/sync_all`
+- **THEN** 请求不会被只读检查以 403 拒绝
+
+#### Scenario: 只读模式拒绝书签写入
+
+- **WHEN** 启用只读模式，客户端请求 `POST /api/toggle_bookmark`
+- **THEN** 响应状态码为 403 且书签数据未改变
+
+### Requirement: 前端从 URL 读取并统一注入访问凭据
+
+前端启动时 MUST 从地址栏 `token` 查询参数读取令牌，保存到当前标签页的 sessionStorage 并立即从地址栏移除该参数；后续所有 REST 请求 MUST 自动附带 `Authorization: Bearer <token>`，WebSocket MUST 携带 `?token=`；URL 与 sessionStorage 均无令牌时 MUST 不附加任何鉴权信息。令牌不得写入 localStorage 或日志。
+
+#### Scenario: 从查询参数提取令牌并清理地址栏
+
+- **WHEN** 页面以 `/?token=abc123` 加载并调用鉴权工具获取令牌
+- **THEN** 返回 `abc123`，地址栏不再包含 `token` 参数，sessionStorage 保存该令牌
+
+#### Scenario: 后续请求自动附带令牌
+
+- **WHEN** 当前标签页已有令牌 `abc123`，前端调用统一的鉴权 fetch 包装请求 API
+- **THEN** 发出的请求头包含 `Authorization: Bearer abc123`
+
+#### Scenario: 无令牌时不附加鉴权头
+
+- **WHEN** 地址栏与 sessionStorage 均无令牌，前端调用统一的鉴权 fetch 包装
+- **THEN** 请求头不包含 Authorization，WebSocket URL 不包含 token 参数
+
+#### Scenario: 重新加载后从 sessionStorage 恢复令牌
+
+- **WHEN** sessionStorage 已有令牌 `abc123` 且地址栏无 token 参数
+- **THEN** 鉴权工具返回 `abc123` 并继续为请求附带 Authorization

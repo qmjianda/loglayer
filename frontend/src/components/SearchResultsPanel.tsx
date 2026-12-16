@@ -4,6 +4,7 @@
  * 按 rank 分批请求匹配行（visual index + 预览内容 + 隐藏标记），
  * 使用 Virtuoso 虚拟化，滚动到底部时按需加载下一页。
  */
+import { logger } from '../utils/logger';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
 import { RotateCw } from 'lucide-react';
@@ -99,7 +100,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
       setLoadedCount(loadedCountRef.current);
     } catch (e) {
       if (seq === seqRef.current) {
-        console.error('[SearchResults] load error:', e);
+        logger.error('SearchResults', 'load error:', e);
         setError('加载搜索结果失败');
       }
     } finally {

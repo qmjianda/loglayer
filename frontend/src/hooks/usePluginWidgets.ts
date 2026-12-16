@@ -1,4 +1,6 @@
+import { logger } from '../utils/logger';
 import { useState, useEffect } from 'react';
+import { apiFetch } from '../utils/auth';
 
 export type WidgetSlot = 'sidebar' | 'inspector' | 'statusbar' | 'editor_toolbar';
 
@@ -60,7 +62,7 @@ export const usePluginWidgets = (role: WidgetSlot) => {
 
     const fetchWidgets = async () => {
       try {
-        const res = await fetch(`${BACKEND_URL}/api/get_ui_widgets`);
+        const res = await apiFetch(`${BACKEND_URL}/api/get_ui_widgets`);
         if (!res.ok) return;
         const raw: Array<Record<string, unknown>> = await res.json();
         const normalized = raw
@@ -68,7 +70,7 @@ export const usePluginWidgets = (role: WidgetSlot) => {
           .filter((w): w is UIWidgetInfo => w !== null && w.slot === role);
         if (!cancelled) setWidgets(normalized);
       } catch (e) {
-        console.error('[PluginWidgets] Failed to fetch widgets:', e);
+        logger.error('PluginWidgets', 'Failed to fetch widgets:', e);
       }
     };
 
@@ -86,14 +88,14 @@ export const usePluginWidgets = (role: WidgetSlot) => {
 
       const fetchOnce = async () => {
         try {
-          const res = await fetch(
+          const res = await apiFetch(
             `${BACKEND_URL}/api/get_widget_data?type_id=${encodeURIComponent(widget.type)}`,
           );
           if (!res.ok) return;
           const raw: Record<string, unknown> = await res.json();
           setWidgetData((prev) => ({ ...prev, [widget.type]: normalizeWidgetData(raw) }));
         } catch (e) {
-          console.error(`[PluginWidgets] Failed to fetch data for ${widget.type}:`, e);
+          logger.error('PluginWidgets', `Failed to fetch data for ${widget.type}:`, e);
         }
       };
 
