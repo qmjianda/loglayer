@@ -51,7 +51,7 @@ export const HelpPanel: React.FC = () => {
     <div className="p-8 flex flex-col h-full overflow-y-auto custom-scrollbar bg-theme-base text-theme-primary select-text">
       <div className="max-w-4xl mx-auto w-full">
         <header className="mb-8 border-b border-theme-subtle pb-6">
-          <h2 className="text-2xl font-black text-blue-400 mb-2 flex items-center tracking-tight">
+          <h2 className="text-2xl font-black text-theme-accent-text mb-2 flex items-center tracking-tight">
             <svg className="w-8 h-8 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 strokeWidth="2.5"
@@ -67,7 +67,7 @@ export const HelpPanel: React.FC = () => {
         </header>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-10">
-          <GuideCard index="1" title="打开文件与工作区" accent="text-blue-400">
+          <GuideCard index="1" title="打开文件与工作区" accent="text-theme-accent-text">
             <p>
               在<strong className="text-theme-primary">工作区</strong>
               视图中打开文件或文件夹；也可以从系统文件管理器复制路径后，用“浏览并打开”定位。
@@ -86,7 +86,7 @@ export const HelpPanel: React.FC = () => {
             </p>
           </GuideCard>
 
-          <GuideCard index="2" title="搜索与定位" accent="text-cyan-400">
+          <GuideCard index="2" title="搜索与定位" accent="text-theme-cyan">
             <p>
               <strong className="text-theme-primary">Ctrl/Cmd + F</strong>{' '}
               打开当前编辑面板的查找框，左侧
@@ -102,7 +102,7 @@ export const HelpPanel: React.FC = () => {
             </p>
           </GuideCard>
 
-          <GuideCard index="3" title="图层分析" accent="text-purple-400">
+          <GuideCard index="3" title="图层分析" accent="text-theme-violet">
             <p>
               在右侧操作台点击<strong className="text-theme-primary">添加图层</strong>
               ，配置后可启用、禁用、拖拽排序，并使用撤销/重做。
@@ -115,7 +115,7 @@ export const HelpPanel: React.FC = () => {
             </p>
           </GuideCard>
 
-          <GuideCard index="4" title="书签与文件监视" accent="text-amber-400">
+          <GuideCard index="4" title="书签与文件监视" accent="text-theme-warning">
             <p>
               点击日志行号区域添加书签；再次点击已有书签会打开注释浮层，可编辑备注或移除书签。右侧书签面板可跳转和清空书签。
             </p>
@@ -126,7 +126,7 @@ export const HelpPanel: React.FC = () => {
             </p>
           </GuideCard>
 
-          <GuideCard index="5" title="分屏与复制" accent="text-emerald-400">
+          <GuideCard index="5" title="分屏与复制" accent="text-theme-success">
             <p>
               右键日志标签页可向右/向下分屏、复制文件路径、关闭当前面板或其他面板；分屏布局会随工作区保存。
             </p>
@@ -141,8 +141,8 @@ export const HelpPanel: React.FC = () => {
         </div>
 
         <div className="space-y-8 pb-16">
-          <section className="bg-blue-900/10 border border-blue-500/20 p-6 rounded-lg">
-            <h3 className="text-sm font-black text-blue-400 mb-4 uppercase tracking-widest">
+          <section className="bg-theme-accent/10 border border-theme-accent/20 p-6 rounded-lg">
+            <h3 className="text-sm font-black text-theme-accent-text mb-4 uppercase tracking-widest">
               内置图层
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5 text-xs">
@@ -160,24 +160,24 @@ export const HelpPanel: React.FC = () => {
                 </div>
               ))}
             </div>
-            <p className="text-[11px] text-theme-muted mt-5 border-t border-theme-subtle pt-4">
+            <p className="text-[12px] text-theme-muted mt-5 border-t border-theme-subtle pt-4">
               图层只在视图和处理管线中生效，不会写回原始日志。受信任插件还可以向添加图层菜单和状态栏注册扩展能力。
             </p>
           </section>
 
           <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
-            <h3 className="text-sm font-black text-green-400 mb-4 uppercase tracking-widest">
+            <h3 className="text-sm font-black text-theme-success mb-4 uppercase tracking-widest">
               工作区数据与设置
             </h3>
             <div className="text-xs text-theme-secondary space-y-3 leading-relaxed">
               <p>
                 选择工作区后，文件历史、打开状态、图层、书签和编辑器布局会保存到工作区目录的
-                <code className="text-green-400 mx-1">.loglayer/workspace.db</code>。
+                <code className="text-theme-success mx-1">.loglayer/workspace.db</code>。
               </p>
               <p>
                 行偏移索引缓存位于同目录的{' '}
-                <code className="text-green-400 mx-1">.loglayer/cache.db</code>，可在设置的“高级 →
-                缓存”中调整上限或清空。清空缓存不会删除工作区配置。
+                <code className="text-theme-success mx-1">.loglayer/cache.db</code>，可在设置的“高级
+                → 缓存”中调整上限或清空。清空缓存不会删除工作区配置。
               </p>
               <p>
                 设置面板可调整主题、字体、行高、行号、虚拟行号、标尺、换行、空白字符、搜索默认选项、搜索历史上限、缓存大小和调试模式。
@@ -196,35 +196,37 @@ export const HelpPanel: React.FC = () => {
                   className="bg-theme-base p-2.5 rounded border border-theme-subtle flex justify-between items-center gap-3"
                 >
                   <span className="text-xs text-theme-secondary">{shortcut.description}</span>
-                  <kbd className="shrink-0 text-[10px] font-mono bg-theme-elevated px-2 py-1 rounded text-theme-primary">
+                  <kbd className="shrink-0 text-[11px] font-mono bg-theme-elevated px-2 py-1 rounded text-theme-primary">
                     {formatShortcut(shortcut.keys)}
                   </kbd>
                 </div>
               ))}
             </div>
-            <p className="text-[11px] text-theme-muted mt-4">
+            <p className="text-[12px] text-theme-muted mt-4">
               macOS 使用 Command；查找框内 Enter / Shift + Enter 可移动匹配项，Esc
               会先收起查找框，再清空搜索。
             </p>
           </section>
 
           <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
-            <h3 className="text-sm font-black text-orange-400 mb-4 uppercase tracking-widest">
+            <h3 className="text-sm font-black text-theme-warning mb-4 uppercase tracking-widest">
               服务与 API
             </h3>
             <div className="text-xs text-theme-secondary space-y-2 leading-relaxed">
               <p>
                 LogLayer 由本地 FastAPI 服务和浏览器前端组成。默认地址为
-                <code className="text-orange-300 mx-1">http://127.0.0.1:12345</code>，开发前端地址为
-                <code className="text-orange-300 mx-1">http://127.0.0.1:3000</code>。
+                <code className="text-theme-warning mx-1">http://127.0.0.1:12345</code>
+                ，开发前端地址为
+                <code className="text-theme-warning mx-1">http://127.0.0.1:3000</code>。
               </p>
               <p>
-                FastAPI 交互文档位于服务地址的 <code className="text-orange-300 mx-1">/docs</code>
+                FastAPI 交互文档位于服务地址的{' '}
+                <code className="text-theme-warning mx-1">/docs</code>
                 ，备用文档位于
-                <code className="text-orange-300 mx-1">/redoc</code>；实时信号使用
-                <code className="text-orange-300 mx-1">/ws</code>。
+                <code className="text-theme-warning mx-1">/redoc</code>；实时信号使用
+                <code className="text-theme-warning mx-1">/ws</code>。
               </p>
-              <p className="text-orange-200/80">
+              <p className="text-theme-warning/80">
                 默认服务只监听本机。使用 <code className="mx-1">--host 0.0.0.0</code>{' '}
                 前请确认网络可信；当前版本没有用户认证。
               </p>
@@ -232,7 +234,7 @@ export const HelpPanel: React.FC = () => {
           </section>
 
           <section className="bg-theme-surface p-6 rounded-lg border border-theme-subtle">
-            <h3 className="text-sm font-black text-red-300 mb-4 uppercase tracking-widest">
+            <h3 className="text-sm font-black text-theme-danger mb-4 uppercase tracking-widest">
               性能与已知限制
             </h3>
             <ul className="text-xs text-theme-secondary space-y-2 leading-relaxed list-disc pl-5">
@@ -258,7 +260,7 @@ export const HelpPanel: React.FC = () => {
         </div>
 
         <footer className="text-center pb-8 opacity-50">
-          <div className="text-[10px] font-mono tracking-widest uppercase">
+          <div className="text-[11px] font-mono tracking-widest uppercase">
             LogLayer v{__APP_VERSION__} · 本地服务模式
           </div>
         </footer>

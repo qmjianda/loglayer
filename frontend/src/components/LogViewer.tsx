@@ -772,7 +772,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         {/* 加载状态 */}
         {showLoading && (
           <div
-            className="absolute top-0 left-0 flex items-center justify-center text-gray-500 text-sm"
+            className="absolute top-0 left-0 flex items-center justify-center text-theme-muted text-sm"
             style={{ height: viewportHeight || 400, width: '100%' }}
           >
             {isIndexing ? (

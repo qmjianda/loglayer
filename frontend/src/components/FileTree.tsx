@@ -169,7 +169,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
 
       {openedFile && (
         <div
-          className="ml-2 w-1.5 h-1.5 rounded-full bg-green-500/50 shadow-[0_0_5px_rgba(34,197,94,0.3)] shrink-0"
+          className="ml-2 w-1.5 h-1.5 rounded-full bg-theme-success/50 shadow-[0_0_5px_rgba(34,197,94,0.3)] shrink-0"
           title="已打开"
         />
       )}
@@ -186,7 +186,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
           aria-expanded={isExpandable ? isExpanded : undefined}
           tabIndex={0}
           data-testid={`file-tree-item-${item.path}`}
-          className={`flex items-center hover:bg-theme-hover group transition-colors relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset ${
+          className={`flex items-center hover:bg-theme-hover group transition-colors relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent focus-visible:ring-inset ${
             isActive ? 'bg-theme-active text-theme-primary' : 'text-theme-primary'
           }`}
           style={{
@@ -219,20 +219,20 @@ const TreeNode: React.FC<TreeNodeProps> = ({
         </div>
         <ContextMenuPrimitive.Portal>
           <ContextMenuPrimitive.Content
-            className="z-[1000] min-w-[180px] bg-theme-surface border border-theme-default rounded-md p-1 shadow-2xl text-[11px] text-theme-primary"
+            className="z-[1000] min-w-[180px] bg-theme-surface border border-theme-default rounded-md p-1 shadow-2xl text-[12px] text-theme-primary"
             onClick={(e) => e.stopPropagation()}
           >
             {item.isDir ? (
               <>
                 <ContextMenuPrimitive.Item
-                  className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-blue-600 data-[highlighted]:text-white"
+                  className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-theme-accent-strong data-[highlighted]:text-white"
                   onSelect={() => setIsExpanded((value) => !value)}
                 >
                   <FolderOpen size={12} />
                   {isExpanded ? '折叠' : '展开'}
                 </ContextMenuPrimitive.Item>
                 <ContextMenuPrimitive.Item
-                  className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-blue-600 data-[highlighted]:text-white"
+                  className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-theme-accent-strong data-[highlighted]:text-white"
                   onSelect={() => {
                     setChildren(null);
                     setIsLoading(false);
@@ -244,7 +244,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
               </>
             ) : (
               <ContextMenuPrimitive.Item
-                className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-blue-600 data-[highlighted]:text-white"
+                className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-theme-accent-strong data-[highlighted]:text-white"
                 onSelect={() => onFileClick(item.path, item.name)}
               >
                 <FolderOpen size={12} />
@@ -253,7 +253,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
             )}
 
             <ContextMenuPrimitive.Item
-              className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-blue-600 data-[highlighted]:text-white"
+              className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-theme-accent-strong data-[highlighted]:text-white"
               onSelect={() => {
                 void copyTextWithFeedback(item.path, '已复制文件路径', item.path);
               }}
@@ -267,7 +267,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
             {!item.isDir && (
               <ContextMenuPrimitive.Item
                 disabled={!canClose}
-                className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[disabled]:opacity-40 data-[disabled]:cursor-not-allowed data-[highlighted]:bg-blue-600 data-[highlighted]:text-white"
+                className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[disabled]:opacity-40 data-[disabled]:cursor-not-allowed data-[highlighted]:bg-theme-accent-strong data-[highlighted]:text-white"
                 onSelect={() => {
                   if (canClose) onFileRemove?.(openedFile.id);
                 }}
@@ -278,7 +278,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
             )}
             {canRemoveHistory && (
               <ContextMenuPrimitive.Item
-                className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-blue-600 data-[highlighted]:text-white"
+                className="flex items-center gap-2 px-2 py-1.5 rounded outline-none cursor-pointer data-[highlighted]:bg-theme-accent-strong data-[highlighted]:text-white"
                 onSelect={() => onFileRemoveFromHistory?.(openedFile.id)}
               >
                 <X size={12} />
@@ -292,7 +292,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
       {isExpanded && item.isDir && (
         <div className="flex flex-col">
           {isLoading && (
-            <div className="py-1 opacity-60 italic text-[10px] pl-10 text-theme-muted">加载中…</div>
+            <div className="py-1 opacity-60 italic text-[11px] pl-10 text-theme-muted">加载中…</div>
           )}
           {children &&
             children.map((child, i) => (
@@ -308,7 +308,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
               />
             ))}
           {children && children.length === 0 && !isLoading && (
-            <div className="py-1 opacity-60 italic text-[10px] pl-10 text-theme-muted">
+            <div className="py-1 opacity-60 italic text-[11px] pl-10 text-theme-muted">
               空文件夹
             </div>
           )}
@@ -329,19 +329,19 @@ const FileIcon: React.FC<{ name: string; isDir: boolean; isExpanded: boolean }> 
 
     if (name === '.agent') {
       dot = (
-        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-purple-500 border border-theme-surface" />
+        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-theme-violet border border-theme-surface" />
       );
     } else if (name === 'docs') {
       dot = (
-        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-blue-500 border border-theme-surface" />
+        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-theme-accent border border-theme-surface" />
       );
     } else if (name === 'node_modules') {
       dot = (
-        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-green-500 border border-theme-surface" />
+        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-theme-success border border-theme-surface" />
       );
     } else if (name === 'tests') {
       dot = (
-        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-red-500 border border-theme-surface" />
+        <div className="absolute -right-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-theme-error border border-theme-surface" />
       );
     }
 
@@ -358,7 +358,7 @@ const FileIcon: React.FC<{ name: string; isDir: boolean; isExpanded: boolean }> 
   const ext = name.split('.').pop()?.toLowerCase();
 
   const iconMap: Record<string, React.ReactNode> = {
-    gitignore: <span className="text-[#f1502f] text-[9px] font-black">G</span>,
+    gitignore: <span className="text-[#f1502f] text-[11px] font-black">G</span>,
     log: (
       <svg
         className="w-3.5 h-3.5 text-theme-muted"
@@ -370,18 +370,18 @@ const FileIcon: React.FC<{ name: string; isDir: boolean; isExpanded: boolean }> 
         <path d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
       </svg>
     ),
-    json: <span className="text-[#facc15] font-black text-[9px]">{'{}'}</span>,
-    js: <span className="text-[#f7df1e] font-black text-[9px]">JS</span>,
-    sh: <span className="text-[#4caf50] font-black text-[9px]">&gt;_</span>,
-    py: <span className="text-[#3776ab] font-black text-[9px]">PY</span>,
-    md: <span className="text-[#007acc] font-black text-[9px]">M↓</span>,
-    ts: <span className="text-[#3178c6] font-black text-[9px]">TS</span>,
+    json: <span className="text-[#facc15] font-black text-[11px]">{'{}'}</span>,
+    js: <span className="text-[#f7df1e] font-black text-[11px]">JS</span>,
+    sh: <span className="text-[#4caf50] font-black text-[11px]">&gt;_</span>,
+    py: <span className="text-[#3776ab] font-black text-[11px]">PY</span>,
+    md: <span className="text-[#007acc] font-black text-[11px]">M↓</span>,
+    ts: <span className="text-[#3178c6] font-black text-[11px]">TS</span>,
   };
 
   if (name === 'tsconfig.json')
-    return <span className="text-[#3178c6] font-black text-[9px]">TS</span>;
+    return <span className="text-[#3178c6] font-black text-[11px]">TS</span>;
   if (name === 'vite.config.ts')
-    return <span className="text-[#bd34fe] font-black text-[9px]">V</span>;
+    return <span className="text-[#bd34fe] font-black text-[11px]">V</span>;
 
   return (
     <div className="w-4 h-4 flex items-center justify-center">

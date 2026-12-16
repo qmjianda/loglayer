@@ -52,7 +52,7 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
     >
       <button
         role={asMenuItem ? 'menuitem' : undefined}
-        className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary flex items-center gap-2"
+        className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary flex items-center gap-2"
         onClick={() => {
           if (!open) updatePlacement();
           setOpen((v) => !v);
@@ -87,7 +87,7 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
         >
           {recent.length > 0 && (
             <div className="mb-1.5">
-              <div className="text-[9px] text-theme-muted uppercase tracking-wide mb-1">最近</div>
+              <div className="text-[11px] text-theme-muted uppercase tracking-wide mb-1">最近</div>
               <div className="flex flex-wrap gap-1.5 w-[116px]">
                 {recent.slice(0, RECENT_COLORS_LIMIT).map((c) => (
                   <button

@@ -19,7 +19,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
     <div className="flex flex-col">
       {Object.keys(bookmarks).length === 0 ? (
         <div className="px-3 py-4 text-center">
-          <p className="text-[10px] text-theme-muted italic">暂无书签。点击行号区域可添加。</p>
+          <p className="text-[11px] text-theme-muted italic">暂无书签。点击行号区域可添加。</p>
         </div>
       ) : (
         Object.entries(bookmarks)
@@ -30,7 +30,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
             return (
               <div
                 key={idx}
-                className="group flex flex-col px-3 py-1.5 hover:bg-white/5 cursor-pointer border-l-2 border-transparent hover:border-amber-500 transition-all"
+                className="group flex flex-col px-3 py-1.5 hover:bg-white/5 cursor-pointer border-l-2 border-transparent hover:border-theme-warning transition-all"
                 onClick={(e) => {
                   e.stopPropagation();
                   onJumpToBookmark(idx);
@@ -38,11 +38,11 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
               >
                 <div className="flex items-center justify-between mb-0.5">
                   <div className="flex items-center gap-2">
-                    <span className="text-amber-500 text-[10px] font-mono">
+                    <span className="text-theme-warning text-[11px] font-mono">
                       #{(idx + 1).toLocaleString()}
                     </span>
                     {comment && (
-                      <span className="text-[10px] text-theme-primary truncate max-w-[140px] font-medium">
+                      <span className="text-[11px] text-theme-primary truncate max-w-[140px] font-medium">
                         {comment}
                       </span>
                     )}
@@ -52,7 +52,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                       e.stopPropagation();
                       onToggleBookmark(idx);
                     }}
-                    className="opacity-0 group-hover:opacity-100 text-theme-muted hover:text-red-400 transition-all p-1"
+                    className="opacity-0 group-hover:opacity-100 text-theme-muted hover:text-theme-danger transition-all p-1"
                     title="删除书签"
                   >
                     <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -66,11 +66,11 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                   </button>
                 </div>
                 {preview ? (
-                  <div className="text-[10px] text-theme-muted font-mono truncate bg-theme-elevated rounded px-1.5 py-0.5 border border-theme-subtle italic">
+                  <div className="text-[11px] text-theme-muted font-mono truncate bg-theme-elevated rounded px-1.5 py-0.5 border border-theme-subtle italic">
                     {preview}
                   </div>
                 ) : (
-                  <div className="text-[9px] text-theme-muted italic">正在加载预览...</div>
+                  <div className="text-[11px] text-theme-muted italic">正在加载预览...</div>
                 )}
               </div>
             );

@@ -14,9 +14,9 @@ export interface InputProps extends Omit<React.InputHTMLAttributes<HTMLInputElem
 }
 
 const variantStyles = {
-  default: 'border-gray-600 focus:border-blue-500 focus:ring-blue-500',
-  error: 'border-red-500 focus:border-red-500 focus:ring-red-500',
-  success: 'border-green-500 focus:border-green-500 focus:ring-green-500',
+  default: 'border-theme-default focus:border-theme-accent focus:ring-theme-accent',
+  error: 'border-theme-danger focus:border-theme-danger focus:ring-theme-danger',
+  success: 'border-theme-success focus:border-theme-success focus:ring-theme-success',
 };
 
 const sizeStyles = {
@@ -42,19 +42,19 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
     return (
       <div className="flex flex-col gap-1">
         <div className="relative flex items-center">
-          {leftIcon && <span className="absolute left-3 text-gray-400">{leftIcon}</span>}
+          {leftIcon && <span className="absolute left-3 text-theme-muted">{leftIcon}</span>}
           <input
             ref={ref}
             className={`
                         w-full
-                        bg-gray-800
-                        text-gray-100
+                        bg-theme-input
+                        text-theme-primary
                         rounded
                         border
                         transition-colors duration-150
-                        focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-900
+                        focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-theme-base
                         disabled:opacity-50 disabled:cursor-not-allowed
-                        placeholder-gray-500
+                        placeholder:text-theme-muted
                         ${variantStyles[variant]}
                         ${sizeStyles[size]}
                         ${leftIcon ? 'pl-10' : ''}
@@ -64,9 +64,9 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
             disabled={disabled}
             {...props}
           />
-          {rightIcon && <span className="absolute right-3 text-gray-400">{rightIcon}</span>}
+          {rightIcon && <span className="absolute right-3 text-theme-muted">{rightIcon}</span>}
         </div>
-        {errorMessage && <span className="text-xs text-red-500 mt-1">{errorMessage}</span>}
+        {errorMessage && <span className="text-xs text-theme-danger mt-1">{errorMessage}</span>}
       </div>
     );
   },

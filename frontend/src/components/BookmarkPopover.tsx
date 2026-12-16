@@ -64,15 +64,15 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
     >
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
-          <div className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" aria-hidden="true" />
-          <span className="text-[10px] text-theme-muted uppercase font-bold tracking-wider">
+          <div className="w-2 h-2 rounded-full bg-theme-warning animate-pulse" aria-hidden="true" />
+          <span className="text-[11px] text-theme-muted uppercase font-bold tracking-wider">
             书签注释 #{(lineIndex + 1).toLocaleString()}
           </span>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="p-0.5 rounded text-theme-muted hover:text-theme-primary hover:bg-theme-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+          className="p-0.5 rounded text-theme-muted hover:text-theme-primary hover:bg-theme-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-warning"
           aria-label="关闭书签注释"
         >
           <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -89,7 +89,7 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
       <textarea
         autoFocus
         aria-label="书签注释内容"
-        className="bg-theme-base border border-theme-default text-theme-primary p-2.5 text-xs rounded-md outline-none focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/20 transition-all resize-none h-28 mb-3 placeholder:text-theme-muted"
+        className="bg-theme-base border border-theme-default text-theme-primary p-2.5 text-xs rounded-md outline-none focus:border-theme-warning/50 focus:ring-1 focus:ring-theme-warning/20 transition-all resize-none h-28 mb-3 placeholder:text-theme-muted"
         placeholder="在此输入您的书签说明（Markdown 支持）..."
         value={comment}
         onChange={(e) => setComment(e.target.value)}
@@ -109,7 +109,7 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
         <button
           type="button"
           onClick={onRemove}
-          className="flex items-center gap-1.5 px-2 py-1.5 text-[10px] text-red-500 hover:text-red-400 hover:bg-red-500/10 rounded transition-all group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+          className="flex items-center gap-1.5 px-2 py-1.5 text-[11px] text-theme-danger hover:text-theme-danger hover:bg-theme-danger/10 rounded transition-all group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-danger"
         >
           <svg
             className="w-3 h-3 opacity-70 group-hover:opacity-100"
@@ -132,21 +132,21 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-[11px] text-theme-secondary hover:text-theme-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 rounded"
+            className="px-3 py-1.5 text-[12px] text-theme-secondary hover:text-theme-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-warning rounded"
           >
             取消
           </button>
           <button
             type="button"
             onClick={() => onSave(comment)}
-            className="px-4 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded text-[11px] font-medium transition-all shadow-lg shadow-amber-900/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            className="px-4 py-1.5 bg-theme-warning-strong hover:brightness-90 text-white rounded text-[12px] font-medium transition-all shadow-lg shadow-theme-warning/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-warning"
           >
             保存修改
           </button>
         </div>
       </div>
       <div className="mt-2.5 pt-2 border-t border-theme-subtle flex justify-end">
-        <span className="text-[9px] text-theme-muted">Ctrl + Enter 快速保存</span>
+        <span className="text-[11px] text-theme-muted">Ctrl + Enter 快速保存</span>
       </div>
     </div>
   );

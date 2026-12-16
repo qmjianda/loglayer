@@ -9,7 +9,7 @@ interface IndexingOverlayProps {
 export const IndexingOverlay: React.FC<IndexingOverlayProps> = ({ progress, fileName }) => (
   <div className="absolute inset-x-0 bottom-0 top-0 z-50 flex flex-col items-center justify-center bg-theme-base/80 backdrop-blur-sm transition-all">
     <div className="flex flex-col items-center p-8 rounded-2xl bg-theme-surface border border-theme-default shadow-2xl scale-in-center overflow-hidden relative">
-      <div className="absolute inset-0 bg-blue-500/5 animate-pulse" />
+      <div className="absolute inset-0 bg-theme-accent/5 animate-pulse" />
       <div className="relative w-24 h-24 mb-6">
         <svg className="w-full h-full rotate-[-90deg]" viewBox="0 0 100 100">
           <circle
@@ -33,18 +33,18 @@ export const IndexingOverlay: React.FC<IndexingOverlayProps> = ({ progress, file
             className="transition-all duration-300"
           />
         </svg>
-        <div className="absolute inset-0 flex items-center justify-center text-xl font-black text-blue-400 font-mono">
+        <div className="absolute inset-0 flex items-center justify-center text-xl font-black text-theme-accent-text font-mono">
           {Math.round(progress)}%
         </div>
       </div>
       <h3 className="text-[13px] font-bold text-theme-primary mb-1 uppercase tracking-wider">
         {FILE_LOADING_MESSAGE}
       </h3>
-      <p className="text-[10px] text-theme-muted font-mono truncate max-w-[200px]">{fileName}</p>
+      <p className="text-[11px] text-theme-muted font-mono truncate max-w-[200px]">{fileName}</p>
       <div className="mt-6 flex gap-1.5">
-        <div className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce [animation-delay:-0.3s]" />
-        <div className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce [animation-delay:-0.15s]" />
-        <div className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce" />
+        <div className="w-1.5 h-1.5 bg-theme-accent rounded-full animate-bounce [animation-delay:-0.3s]" />
+        <div className="w-1.5 h-1.5 bg-theme-accent rounded-full animate-bounce [animation-delay:-0.15s]" />
+        <div className="w-1.5 h-1.5 bg-theme-accent rounded-full animate-bounce" />
       </div>
     </div>
   </div>
@@ -85,18 +85,18 @@ export const FileLoadingSkeleton: React.FC<FileLoadingSkeletonProps> = ({ fileNa
           >
             <div className="w-20 pr-4 flex justify-end shrink-0">
               <div
-                className="h-3 bg-gray-700/50 rounded animate-pulse"
+                className="h-3 bg-theme-elevated/50 rounded animate-pulse"
                 style={{ width: `${lineNumWidth}px`, animationDelay: `${i * 50}ms` }}
               />
             </div>
             <div className="flex-1 flex items-center gap-2">
               <div
-                className="h-3 bg-gray-600/40 rounded animate-pulse"
+                className="h-3 bg-theme-elevated/40 rounded animate-pulse"
                 style={{ width: `${contentWidth}%`, animationDelay: `${i * 50 + 25}ms` }}
               />
               {hasSecondBlock && (
                 <div
-                  className="h-3 bg-gray-700/30 rounded animate-pulse"
+                  className="h-3 bg-theme-elevated/30 rounded animate-pulse"
                   style={{ width: `${secondBlockWidth}%`, animationDelay: `${i * 50 + 50}ms` }}
                 />
               )}

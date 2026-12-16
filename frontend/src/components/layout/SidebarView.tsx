@@ -148,7 +148,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
             );
           }}
         >
-          <div className="absolute inset-y-0 right-1 w-1 bg-blue-500/50" />
+          <div className="absolute inset-y-0 right-1 w-1 bg-theme-accent/50" />
         </div>
 
         {/* 资源管理器视图：文件树 + 历史文件（纯导航） */}

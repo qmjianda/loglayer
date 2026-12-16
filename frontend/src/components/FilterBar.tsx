@@ -131,7 +131,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 
   return (
     <div
-      className="flex h-7 items-center gap-1.5 px-2 border-b border-theme-subtle bg-theme-surface text-[10px] text-theme-secondary overflow-x-auto overflow-y-hidden custom-scrollbar shrink-0"
+      className="flex h-7 items-center gap-1.5 px-2 border-b border-theme-subtle bg-theme-surface text-[11px] text-theme-secondary overflow-x-auto overflow-y-hidden custom-scrollbar shrink-0"
       data-testid="filter-bar"
       data-empty={isEmpty ? 'true' : 'false'}
       aria-label="当前过滤条件"
@@ -148,13 +148,13 @@ export const FilterBar: React.FC<FilterBarProps> = ({
       )}
 
       {searchFiltering && (
-        <span className="flex items-center gap-1 rounded border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-300 px-1.5 py-0.5 shrink-0">
+        <span className="flex items-center gap-1 rounded border border-theme-accent/30 bg-theme-accent/10 text-theme-accent-text px-1.5 py-0.5 shrink-0">
           <Search size={10} />
           搜索：{searchQuery.trim()}
           <button
             type="button"
             onClick={onClearSearchFilter}
-            className="ml-0.5 rounded hover:bg-blue-500/20 p-0.5"
+            className="ml-0.5 rounded hover:bg-theme-accent/20 p-0.5"
             aria-label="取消搜索过滤"
             title="取消搜索过滤（保留搜索词）"
           >
@@ -180,7 +180,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           <button
             type="button"
             onClick={() => onRemoveLayer(layer.id)}
-            className="rounded hover:bg-red-500/15 hover:text-red-500 p-0.5"
+            className="rounded hover:bg-theme-danger/15 hover:text-theme-danger p-0.5"
             aria-label={`移除过滤图层 ${layer.name}`}
             title="移除该过滤图层"
           >

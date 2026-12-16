@@ -70,11 +70,11 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
               clipRule="evenodd"
             />
           </svg>
-          <span className="text-[10px] uppercase font-black tracking-wider opacity-60 whitespace-nowrap">
+          <span className="text-[11px] uppercase font-black tracking-wider opacity-60 whitespace-nowrap">
             资源管理器
           </span>
           {workspaceRoot && (
-            <span className="ml-2 text-[10px] text-blue-400 font-medium truncate shrink whitespace-nowrap">
+            <span className="ml-2 text-[11px] text-theme-accent-text font-medium truncate shrink whitespace-nowrap">
               {workspaceRoot.name}
             </span>
           )}
@@ -86,7 +86,7 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
             <div className="flex gap-1 p-2 border-b border-theme-subtle bg-theme-surface shrink-0">
               <button
                 onClick={onOpen}
-                className="flex-1 flex items-center justify-center gap-2 text-[10px] py-1.5 bg-theme-accent hover:bg-blue-600 text-white rounded transition-colors shadow-sm font-bold"
+                className="flex-1 flex items-center justify-center gap-2 text-[11px] py-1.5 bg-theme-accent-strong hover:brightness-90 text-white rounded transition-colors shadow-sm font-bold"
                 title="打开文件或项目文件夹"
               >
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -124,7 +124,7 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                     d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
                   />
                 </svg>
-                <p className="text-[11px] text-theme-muted leading-relaxed">
+                <p className="text-[12px] text-theme-muted leading-relaxed">
                   未选择项目文件夹。
                   <br />
                   通过上方“浏览并打开”按钮选择目录或文件。
@@ -153,10 +153,10 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                 clipRule="evenodd"
               />
             </svg>
-            <span className="text-[10px] uppercase font-black tracking-wider opacity-60">
+            <span className="text-[11px] uppercase font-black tracking-wider opacity-60">
               最近文件
             </span>
-            <span className="ml-auto text-[9px] text-theme-muted">{recentFiles.length}</span>
+            <span className="ml-auto text-[11px] text-theme-muted">{recentFiles.length}</span>
             {onClearRecent && (
               <button
                 type="button"
@@ -164,7 +164,7 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                   event.stopPropagation();
                   onClearRecent();
                 }}
-                className="ml-2 text-[9px] text-theme-muted hover:text-red-500"
+                className="ml-2 text-[11px] text-theme-muted hover:text-theme-danger"
                 title="清空最近文件"
               >
                 清空
@@ -189,11 +189,11 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                   >
                     <path strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
-                  <span className="text-[11px] truncate flex-1">{file.name}</span>
+                  <span className="text-[12px] truncate flex-1">{file.name}</span>
                   {onRemoveRecent && (
                     <button
                       type="button"
-                      className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-red-500/20 hover:text-red-400 text-theme-muted"
+                      className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-theme-danger/20 hover:text-theme-danger text-theme-muted"
                       title="从最近文件中移除"
                       onClick={(event) => {
                         event.stopPropagation();
@@ -239,10 +239,10 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
               clipRule="evenodd"
             />
           </svg>
-          <span className="text-[10px] uppercase font-black tracking-wider opacity-60">
+          <span className="text-[11px] uppercase font-black tracking-wider opacity-60">
             历史文件
           </span>
-          <span className="ml-auto text-[9px] text-theme-muted">{historyFiles.length}</span>
+          <span className="ml-auto text-[11px] text-theme-muted">{historyFiles.length}</span>
         </div>
 
         {!collapsedSections.history && historyFiles.length > 0 && (
@@ -262,9 +262,9 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                 >
                   <path strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
-                <span className="text-[11px] truncate flex-1">{file.name}</span>
+                <span className="text-[12px] truncate flex-1">{file.name}</span>
                 <button
-                  className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-red-500/20 hover:text-red-400 text-theme-muted"
+                  className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-theme-danger/20 hover:text-theme-danger text-theme-muted"
                   title="从历史中删除"
                   onClick={(e) => {
                     e.stopPropagation();

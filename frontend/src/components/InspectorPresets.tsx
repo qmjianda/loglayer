@@ -15,7 +15,7 @@ export const InspectorPresets: React.FC<InspectorPresetsProps> = ({
   if (presets.length === 0) {
     return (
       <div className="px-3 py-4 text-center">
-        <p className="text-[10px] text-theme-muted italic">暂无预设，可在图层区保存当前配置。</p>
+        <p className="text-[11px] text-theme-muted italic">暂无预设，可在图层区保存当前配置。</p>
       </div>
     );
   }
@@ -31,19 +31,19 @@ export const InspectorPresets: React.FC<InspectorPresetsProps> = ({
             onClick={() => onPresetApply(preset)}
             className={`group relative rounded p-2 transition-all cursor-pointer ${
               isDefault
-                ? 'bg-blue-900/10 border border-blue-500/30 hover:bg-blue-900/20'
-                : 'bg-theme-header border border-theme-default hover:border-blue-500/50'
+                ? 'bg-theme-accent/10 border border-theme-accent/30 hover:bg-theme-accent/20'
+                : 'bg-theme-header border border-theme-default hover:border-theme-accent/50'
             }`}
             title="点击应用预设（合并语义：同类型图层启用，缺失图层新增）"
           >
             <div className="flex items-center justify-between gap-1">
               <div className="min-w-0">
                 <div
-                  className={`text-[11px] font-medium truncate ${isDefault ? 'text-blue-400' : 'text-theme-primary'}`}
+                  className={`text-[12px] font-medium truncate ${isDefault ? 'text-theme-accent-text' : 'text-theme-primary'}`}
                 >
                   {preset.name}
                 </div>
-                <div className="text-[9px] text-theme-muted truncate">{layerCount} 个图层</div>
+                <div className="text-[11px] text-theme-muted truncate">{layerCount} 个图层</div>
               </div>
               <div className="flex items-center shrink-0 gap-0.5">
                 <button
@@ -51,7 +51,7 @@ export const InspectorPresets: React.FC<InspectorPresetsProps> = ({
                     e.stopPropagation();
                     onPresetApply(preset);
                   }}
-                  className="p-1 text-theme-muted hover:text-blue-400 transition-colors"
+                  className="p-1 text-theme-muted hover:text-theme-accent-text transition-colors"
                   title="应用预设"
                 >
                   <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -75,7 +75,7 @@ export const InspectorPresets: React.FC<InspectorPresetsProps> = ({
                       e.stopPropagation();
                       onPresetDelete(preset.id);
                     }}
-                    className="p-1 text-theme-muted opacity-0 group-hover:opacity-100 hover:text-red-400 transition-opacity"
+                    className="p-1 text-theme-muted opacity-0 group-hover:opacity-100 hover:text-theme-danger transition-opacity"
                     title="删除预设"
                   >
                     <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">

@@ -165,10 +165,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   return (
     <div className="p-4 flex flex-col shrink-0 min-h-0 max-h-[60%] overflow-y-auto custom-scrollbar select-none border-b border-theme-subtle">
       <div className="flex items-center justify-between mb-4">
-        <h2 className="text-[11px] uppercase tracking-wider font-bold opacity-70">搜索</h2>
+        <h2 className="text-[12px] uppercase tracking-wider font-bold opacity-70">搜索</h2>
         {matchCount > 0 && (
           <div className="flex items-center space-x-1">
-            <span className="text-[10px] text-theme-muted font-mono">
+            <span className="text-[11px] text-theme-muted font-mono">
               {matchCount > 0 ? `${currentIndex} / ${matchCount}` : '无结果'}
             </span>
             <div className="flex ml-2 border-l border-theme-subtle pl-2">
@@ -209,9 +209,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
         <div
           className={`relative flex items-center bg-theme-input border transition-all rounded overflow-hidden ${
             !isRegexValid
-              ? 'border-red-500/50'
+              ? 'border-theme-danger/50'
               : inputValue
-                ? 'border-blue-500/50'
+                ? 'border-theme-accent/50'
                 : 'border-transparent'
           }`}
         >
@@ -242,7 +242,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             {searchHistory.length > 0 && (
               <button
                 onClick={() => setShowHistory(!showHistory)}
-                className={`w-5 h-5 flex items-center justify-center rounded text-theme-secondary hover:text-theme-primary cursor-pointer transition-colors ${showHistory ? 'text-blue-400' : ''}`}
+                className={`w-5 h-5 flex items-center justify-center rounded text-theme-secondary hover:text-theme-primary cursor-pointer transition-colors ${showHistory ? 'text-theme-accent-text' : ''}`}
                 title="搜索历史"
               >
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -257,14 +257,14 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             )}
             <button
               onClick={() => setConfig((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))}
-              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.caseSensitive ? 'bg-blue-600 text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.caseSensitive ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="区分大小写 (Alt+C)"
             >
               Aa
             </button>
             <button
               onClick={() => setConfig((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))}
-              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.wholeWord ? 'bg-blue-600 text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.wholeWord ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="全字匹配 (Alt+W)"
             >
               <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -273,7 +273,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             </button>
             <button
               onClick={() => setConfig((prev) => ({ ...prev, regex: !prev.regex }))}
-              className={`w-6 h-6 flex items-center justify-center rounded text-[10px] transition-colors cursor-pointer ${config.regex ? 'bg-blue-600 text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.regex ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="使用正则表达式 (Alt+R)"
             >
               .*
@@ -288,10 +288,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             className="absolute top-full left-0 right-0 mt-1 bg-theme-elevated border border-theme-subtle rounded-lg shadow-xl z-50 max-h-60 overflow-y-auto custom-scrollbar"
           >
             <div className="flex items-center justify-between px-3 py-2 border-b border-theme-subtle">
-              <span className="text-[10px] text-theme-muted uppercase font-bold">搜索历史</span>
+              <span className="text-[11px] text-theme-muted uppercase font-bold">搜索历史</span>
               <button
                 onClick={() => clearHistory()}
-                className="text-[9px] text-theme-muted hover:text-red-400 cursor-pointer transition-colors"
+                className="text-[11px] text-theme-muted hover:text-theme-danger cursor-pointer transition-colors"
               >
                 清空
               </button>
@@ -304,24 +304,24 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                   onClick={() => handleHistoryClick(item)}
                 >
                   <div className="flex items-center gap-2 flex-1 min-w-0">
-                    <span className="text-[10px] text-theme-secondary truncate font-mono">
+                    <span className="text-[11px] text-theme-secondary truncate font-mono">
                       {item.query}
                     </span>
                     <div className="flex gap-1 shrink-0">
                       {item.config.regex && (
-                        <span className="text-[8px] px-1 bg-blue-500/20 text-blue-400 rounded">
+                        <span className="text-[11px] px-1 bg-theme-accent/20 text-theme-accent-text rounded">
                           .*
                         </span>
                       )}
                       {item.config.caseSensitive && (
-                        <span className="text-[8px] px-1 bg-blue-500/20 text-blue-400 rounded">
+                        <span className="text-[11px] px-1 bg-theme-accent/20 text-theme-accent-text rounded">
                           Aa
                         </span>
                       )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[9px] text-theme-muted">
+                    <span className="text-[11px] text-theme-muted">
                       {formatTimestamp(item.timestamp)}
                     </span>
                     <button
@@ -329,7 +329,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                         e.stopPropagation();
                         removeFromHistory(index);
                       }}
-                      className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center text-theme-muted hover:text-red-400 transition-all"
+                      className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center text-theme-muted hover:text-theme-danger transition-all"
                     >
                       <svg
                         className="w-3 h-3"
@@ -353,18 +353,20 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
         )}
 
         {!isRegexValid && (
-          <div className="absolute -bottom-4 left-0 text-[9px] text-red-400">无效的正则表达式</div>
+          <div className="absolute -bottom-4 left-0 text-[11px] text-theme-danger">
+            无效的正则表达式
+          </div>
         )}
       </div>
 
       {matchCount === 0 && (
         <div className="flex-1 overflow-y-auto custom-scrollbar">
-          <div className="text-[10px] opacity-40 uppercase font-bold mb-3 tracking-tighter">
+          <div className="text-[11px] opacity-40 uppercase font-bold mb-3 tracking-tighter">
             搜索技巧
           </div>
           <div className="space-y-4">
             <div className="group">
-              <div className="flex items-center text-[11px] text-blue-400 font-bold mb-1">
+              <div className="flex items-center text-[12px] text-theme-accent-text font-bold mb-1">
                 <svg
                   className="w-3 h-3 mr-1.5"
                   fill="none"
@@ -375,7 +377,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                 </svg>
                 快捷键支持
               </div>
-              <div className="text-[10px] text-theme-muted leading-relaxed px-4.5 space-y-1">
+              <div className="text-[11px] text-theme-muted leading-relaxed px-4.5 space-y-1">
                 <p>
                   按{' '}
                   <kbd className="bg-theme-elevated px-1 rounded border border-theme-subtle font-mono text-theme-primary">
@@ -398,19 +400,19 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             </div>
 
             <div className="group">
-              <div className="flex items-center text-[11px] text-yellow-500 font-bold mb-1">
+              <div className="flex items-center text-[12px] text-theme-warning font-bold mb-1">
                 <svg className="w-3 h-3 mr-1.5" fill="currentColor" viewBox="0 0 24 24">
                   <path d="M12 2L2 7l10 5 10-5-10-5z" />
                 </svg>
                 全局高亮
               </div>
-              <p className="text-[10px] text-theme-muted leading-relaxed px-4.5">
+              <p className="text-[11px] text-theme-muted leading-relaxed px-4.5">
                 匹配项将在所有日志中以黄色突出显示，包括过滤后的视图。非持久性。
               </p>
             </div>
 
-            <div className="p-3 bg-blue-500/5 border border-blue-500/10 rounded-lg">
-              <p className="text-[10px] text-blue-400 italic flex items-start">
+            <div className="p-3 bg-theme-accent/5 border border-theme-accent/10 rounded-lg">
+              <p className="text-[11px] text-theme-accent-text italic flex items-start">
                 <svg
                   className="w-3 h-3 mr-1.5 mt-0.5 shrink-0"
                   fill="none"

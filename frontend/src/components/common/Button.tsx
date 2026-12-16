@@ -17,10 +17,10 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
 }
 
 const variantStyles: Record<ButtonVariant, string> = {
-  primary: 'bg-blue-600 hover:bg-blue-500 text-white border-transparent',
-  secondary: 'bg-gray-600 hover:bg-gray-500 text-gray-100 border-transparent',
-  ghost: 'bg-transparent hover:bg-gray-700 text-gray-300 border-transparent',
-  danger: 'bg-red-600 hover:bg-red-500 text-white border-transparent',
+  primary: 'bg-theme-accent-strong hover:brightness-90 text-white border-transparent',
+  secondary: 'bg-theme-elevated hover:bg-theme-hover text-theme-primary border-transparent',
+  ghost: 'bg-transparent hover:bg-theme-hover text-theme-secondary border-transparent',
+  danger: 'bg-theme-danger-strong hover:brightness-90 text-white border-transparent',
 };
 
 const sizeStyles: Record<ButtonSize, string> = {
@@ -44,7 +44,7 @@ export const Button: React.FC<ButtonProps> = ({
         inline-flex items-center justify-center
         font-medium rounded
         transition-colors duration-150
-        focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 focus:ring-offset-gray-900
+        focus:outline-none focus:ring-2 focus:ring-theme-accent focus:ring-offset-2 focus:ring-offset-theme-base
         disabled:opacity-50 disabled:cursor-not-allowed
         border
     `;

@@ -5,6 +5,37 @@
    参考 shadcn/ui + Tailwind CSS 主题架构
    ============================================ */
 
+/* 语义主题色接入 Tailwind v4：支持 hover:/focus:/group-hover:/placeholder: 等变体与 /opacity 修饰。
+   inline 让生成样式直接引用运行时变量，[data-theme="light"] 切换无需重新构建 CSS。 */
+@theme inline {
+  --color-theme-base: var(--bg-primary);
+  --color-theme-surface: var(--bg-secondary);
+  --color-theme-elevated: var(--bg-tertiary);
+  --color-theme-header: var(--bg-elevated);
+  --color-theme-hover: var(--hover-bg);
+  --color-theme-active: var(--active-bg);
+  --color-theme-input: var(--input-bg);
+  --color-theme-primary: var(--fg-primary);
+  --color-theme-secondary: var(--fg-secondary);
+  --color-theme-muted: var(--fg-muted);
+  --color-theme-accent: var(--color-primary);
+  --color-theme-subtle: var(--border-subtle);
+  --color-theme-default: var(--border-default);
+  --color-theme-focus: var(--color-primary);
+  --color-theme-accent-strong: var(--color-primary-strong);
+  --color-theme-accent-text: var(--color-primary-text);
+  --color-theme-danger: var(--color-danger);
+  --color-theme-danger-strong: var(--color-danger-strong);
+  --color-theme-success: var(--color-success);
+  --color-theme-warning: var(--color-warning);
+  --color-theme-warning-strong: var(--color-warning-strong);
+  --color-theme-info: var(--color-info);
+  --color-theme-error: var(--color-error);
+  --color-theme-violet: var(--color-violet);
+  --color-theme-cyan: var(--color-cyan);
+  --color-theme-teal: var(--color-teal);
+}
+
 :root {
   /* ---------- 核心背景色 (3 层) ---------- */
   --bg-primary: #0d0d0d;
@@ -15,7 +46,7 @@
   /* ---------- 文本色 (3 层) ---------- */
   --fg-primary: #e5e5e5;
   --fg-secondary: #a1a1a1;
-  --fg-muted: #6b7280;
+  --fg-muted: #8f969f;
 
   /* ---------- 边框色 (2 层) ---------- */
   --border-default: #444444;
@@ -23,10 +54,18 @@
 
   /* ---------- 品牌/语义色 ---------- */
   --color-primary: #3b82f6;
+  --color-primary-strong: #2563eb;
+  --color-primary-text: #60a5fa;
   --color-success: #22c55e;
   --color-warning: #f59e0b;
+  --color-warning-strong: #b45309;
   --color-error: #ef4444;
+  --color-danger: #f87171;
+  --color-danger-strong: #dc2626;
   --color-info: #3b82f6;
+  --color-violet: #c084fc;
+  --color-cyan: #22d3ee;
+  --color-teal: #2dd4bf;
 
   /* ---------- 输入/交互状态 ---------- */
   --input-bg: #3c3c3c;
@@ -53,10 +92,25 @@
 
   --fg-primary: #0f172a;
   --fg-secondary: #334155;
-  --fg-muted: #64748b;
+  --fg-muted: #526074;
 
   --border-default: #cbd5e1;
   --border-subtle: #e2e8f0;
+
+  /* 浅色背景下加深语义色，保证文字对比度 >= 4.5:1 */
+  --color-primary: #1d4ed8;
+  --color-primary-strong: #1d4ed8;
+  --color-primary-text: #1d4ed8;
+  --color-success: #166534;
+  --color-warning: #92400e;
+  --color-warning-strong: #92400e;
+  --color-error: #b91c1c;
+  --color-danger: #b91c1c;
+  --color-danger-strong: #b91c1c;
+  --color-info: #1d4ed8;
+  --color-violet: #7e22ce;
+  --color-cyan: #155e75;
+  --color-teal: #115e59;
 
   --input-bg: #f1f5f9;
   --hover-bg: #e2e8f0;
@@ -72,7 +126,8 @@ html {
   padding: 0;
   background-color: var(--bg-primary);
   color: var(--fg-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", Helvetica, Arial, sans-serif;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
@@ -108,26 +163,6 @@ html {
 .bg-warning { background-color: var(--color-warning); }
 .bg-error { background-color: var(--color-error); }
 .bg-info { background-color: var(--color-info); }
-
-/* ============================================
-   Legacy Theme Classes (Backward Compatibility)
-   ============================================ */
-.bg-theme-base { background-color: var(--bg-primary); }
-.bg-theme-surface { background-color: var(--bg-secondary); }
-.bg-theme-elevated { background-color: var(--bg-tertiary); }
-.bg-theme-header { background-color: var(--bg-elevated); }
-.bg-theme-hover { background-color: var(--hover-bg); }
-.bg-theme-active { background-color: var(--active-bg); }
-.bg-theme-input { background-color: var(--input-bg); }
-
-.text-theme-primary { color: var(--fg-primary); }
-.text-theme-secondary { color: var(--fg-secondary); }
-.text-theme-muted { color: var(--fg-muted); }
-.text-theme-accent { color: var(--color-primary); }
-
-.border-theme-subtle { border-color: var(--border-subtle); }
-.border-theme-default { border-color: var(--border-default); }
-.border-theme-focus { border-color: var(--color-primary); }
 
 .bg-dark-1 { background-color: var(--bg-secondary); }
 .bg-dark-2 { background-color: var(--bg-primary); }

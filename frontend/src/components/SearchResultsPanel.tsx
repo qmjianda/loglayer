@@ -134,14 +134,14 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
 
   if (!query) {
     return (
-      <div className="px-3 py-6 text-center text-[10px] text-theme-muted select-none">
+      <div className="px-3 py-6 text-center text-[11px] text-theme-muted select-none">
         输入搜索词查看结果列表
       </div>
     );
   }
 
   const footer = error ? (
-    <div className="flex items-center justify-center gap-2 px-3 py-2 text-[10px] text-red-500 border-t border-theme-subtle">
+    <div className="flex items-center justify-center gap-2 px-3 py-2 text-[11px] text-theme-danger border-t border-theme-subtle">
       <span>{error}</span>
       <button
         type="button"
@@ -152,18 +152,18 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
       </button>
     </div>
   ) : isLoading && results.length > 0 ? (
-    <div className="px-3 py-2 text-center text-[10px] text-theme-muted border-t border-theme-subtle">
+    <div className="px-3 py-2 text-center text-[11px] text-theme-muted border-t border-theme-subtle">
       加载更多…
     </div>
   ) : loadedCount >= matchCount && matchCount > 0 ? (
-    <div className="px-3 py-2 text-center text-[10px] text-theme-muted border-t border-theme-subtle">
+    <div className="px-3 py-2 text-center text-[11px] text-theme-muted border-t border-theme-subtle">
       已加载全部 {matchCount.toLocaleString()} 条
     </div>
   ) : null;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 border-t border-theme-subtle">
-      <div className="px-3 py-1.5 text-[10px] uppercase tracking-wider font-bold text-theme-muted select-none flex items-center justify-between">
+      <div className="px-3 py-1.5 text-[11px] uppercase tracking-wider font-bold text-theme-muted select-none flex items-center justify-between">
         <span>结果</span>{' '}
         <span>
           {matchCount > 0
@@ -173,11 +173,15 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
       </div>
 
       {matchCount === 0 ? (
-        <div className="px-3 py-6 text-center text-[10px] text-red-500 select-none">无结果</div>
+        <div className="px-3 py-6 text-center text-[11px] text-theme-danger select-none">
+          无结果
+        </div>
       ) : results.length === 0 && isLoading ? (
         <SkeletonRows count={8} />
       ) : results.length === 0 && error ? (
-        <div className="px-3 py-6 text-center text-[10px] text-red-500 select-none">{error}</div>
+        <div className="px-3 py-6 text-center text-[11px] text-theme-danger select-none">
+          {error}
+        </div>
       ) : (
         <div className="flex-1 min-h-0">
           <Virtuoso
@@ -197,7 +201,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                   row.hidden
                     ? 'opacity-60 cursor-not-allowed'
                     : 'hover:bg-theme-hover cursor-pointer'
-                } ${row.rank === currentRank ? 'bg-blue-500/10' : ''}`}
+                } ${row.rank === currentRank ? 'bg-theme-accent/10' : ''}`}
                 title={
                   row.hidden
                     ? `该匹配被当前过滤层隐藏\n${row.line}`
@@ -205,14 +209,14 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                 }
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[9px] text-theme-muted font-mono shrink-0">
+                  <span className="text-[11px] text-theme-muted font-mono shrink-0">
                     {row.rank + 1}
                   </span>
-                  <span className="text-[10px] text-theme-secondary truncate font-mono">
+                  <span className="text-[11px] text-theme-secondary truncate font-mono">
                     <ResultLine line={row.line || ' '} query={query} config={config} />
                   </span>
                   {row.hidden && (
-                    <span className="text-[8px] text-theme-muted shrink-0">已隐藏</span>
+                    <span className="text-[11px] text-theme-muted shrink-0">已隐藏</span>
                   )}
                 </div>
               </button>

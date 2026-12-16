@@ -853,7 +853,7 @@ const AppContent: React.FC = () => {
       {/* 顶部标题栏：md+ 用对称三列网格，命令入口始终相对标题栏居中 */}
       <div className="h-9 bg-tertiary flex sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,28rem)_minmax(0,1fr)] items-center px-3 border-b border-subtle shrink-0 gap-3">
         <div className="flex items-center space-x-4 min-w-0">
-          <span className="text-blue-400 font-black tracking-tighter flex items-center cursor-default shrink-0">
+          <span className="text-theme-accent-text font-black tracking-tighter flex items-center cursor-default shrink-0">
             <svg className="w-5 h-5 mr-2" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 2L2 7l10 5 10-5-10-5-10-5zM2 17l10 5 10-5-10-5-10 5zM2 12l10 5 10-5-10-5-10 5z" />
             </svg>
@@ -869,14 +869,14 @@ const AppContent: React.FC = () => {
           title={`搜索命令 (${formatShortcut('Mod+Shift+P')})`}
         >
           <Search size={12} className="shrink-0" />
-          <span className="text-[11px] truncate">搜索命令…</span>
-          <kbd className="ml-auto shrink-0 text-[9px] font-mono px-1 py-0.5 rounded border border-theme-subtle text-theme-muted">
+          <span className="text-[12px] truncate">搜索命令…</span>
+          <kbd className="ml-auto shrink-0 text-[11px] font-mono px-1 py-0.5 rounded border border-theme-subtle text-theme-muted">
             {formatShortcut('Mod+Shift+P')}
           </kbd>
         </button>
 
         <div className="flex items-center gap-2 min-w-0 ml-auto md:justify-self-end">
-          <div className="text-[10px] text-theme-muted font-mono truncate max-w-[14rem] min-w-0 sm:hidden md:block">
+          <div className="text-[11px] text-theme-muted font-mono truncate max-w-[14rem] min-w-0 sm:hidden md:block">
             {fileName || (isProcessing ? `${FILE_LOADING_MESSAGE}...` : '就绪')}
             {files.length > 1 && ` (+${files.length - 1})`}
           </div>
@@ -920,7 +920,7 @@ const AppContent: React.FC = () => {
       <div className="absolute top-9 left-0 right-0 h-0.5 z-50 pointer-events-none">
         {(isProcessing || isLayerProcessing) && (
           <div
-            className={`h-full bg-blue-500 transition-all duration-300 ${isLayerProcessing ? 'animate-pulse' : ''}`}
+            className={`h-full bg-theme-accent transition-all duration-300 ${isLayerProcessing ? 'animate-pulse' : ''}`}
             style={{ width: isLayerProcessing ? '100%' : `${loadingProgress}%` }}
           />
         )}

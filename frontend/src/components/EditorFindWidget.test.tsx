@@ -53,9 +53,9 @@ describe('EditorFindWidget 结构对齐（1.3）', () => {
   it('无匹配时计数显示"无结果"且容器带错误态 class', () => {
     const { container } = render(<EditorFindWidget {...baseProps} matchCount={0} />);
     expect(screen.getByText('无结果')).toBeTruthy();
-    // 错误态：输入框容器带红边 class（border-red-500）或计数区域带错误色 class
+    // 错误态：输入框容器带语义错误边 class（border-theme-danger）或计数区域带错误色 class
     const hasErrorClass =
-      container.querySelector('.border-red-500') !== null ||
+      container.querySelector('.border-theme-danger') !== null ||
       container.querySelector('.text-error') !== null;
     expect(hasErrorClass).toBe(true);
   });
@@ -68,7 +68,7 @@ describe('EditorFindWidget 结构对齐（1.3）', () => {
     expect(screen.getByText('搜索中')).toBeTruthy();
     expect(screen.queryByText('无结果')).toBeNull();
     const hasErrorClass =
-      container.querySelector('.border-red-500') !== null ||
+      container.querySelector('.border-theme-danger') !== null ||
       container.querySelector('.text-error') !== null;
     expect(hasErrorClass).toBe(false);
   });
@@ -84,7 +84,7 @@ describe('EditorFindWidget 结构对齐（1.3）', () => {
     );
     expect(screen.getByText('正则无效')).toBeTruthy();
     expect(screen.queryByText('无结果')).toBeNull();
-    expect(container.querySelector('.border-red-500')).toBeTruthy();
+    expect(container.querySelector('.border-theme-danger')).toBeTruthy();
   });
 
   it('正则语法合法但无匹配时仍显示"无结果"', () => {

@@ -134,7 +134,7 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
           );
         }}
       >
-        <div className="absolute inset-y-0 left-1 w-1 bg-blue-500/50" />
+        <div className="absolute inset-y-0 left-1 w-1 bg-theme-accent/50" />
       </div>
 
       <InspectorPanel

@@ -37,7 +37,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
     >
       <input
         type="text"
-        className="bg-primary border border-default px-2 py-1 pr-20 text-[11px] rounded text-primary w-full focus:outline-none focus:border-primary-color select-text"
+        className="bg-primary border border-default px-2 py-1 pr-20 text-[12px] rounded text-primary w-full focus:outline-none focus:border-theme-accent select-text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
@@ -51,7 +51,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
             e.stopPropagation();
             onConfigChange({ ...config, caseSensitive: !config.caseSensitive });
           }}
-          className={`w-5 h-5 flex items-center justify-center rounded text-[10px] transition-colors ${config.caseSensitive ? 'bg-primary-color text-white' : 'text-muted hover:bg-hover'}`}
+          className={`w-5 h-5 flex items-center justify-center rounded text-[11px] transition-colors ${config.caseSensitive ? 'bg-theme-accent-strong text-white' : 'text-muted hover:bg-theme-hover'}`}
           title="区分大小写 (Alt+C)"
           aria-label="区分大小写"
         >
@@ -62,7 +62,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
             e.stopPropagation();
             onConfigChange({ ...config, wholeWord: !config.wholeWord });
           }}
-          className={`w-5 h-5 flex items-center justify-center rounded text-[10px] transition-colors ${config.wholeWord ? 'bg-primary-color text-white' : 'text-muted hover:bg-hover'}`}
+          className={`w-5 h-5 flex items-center justify-center rounded text-[11px] transition-colors ${config.wholeWord ? 'bg-theme-accent-strong text-white' : 'text-muted hover:bg-theme-hover'}`}
           title="全字匹配 (Alt+W)"
           aria-label="全字匹配"
         >
@@ -75,7 +75,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({
             e.stopPropagation();
             onConfigChange({ ...config, regex: !config.regex });
           }}
-          className={`w-5 h-5 flex items-center justify-center rounded text-[10px] transition-colors ${config.regex ? 'bg-primary-color text-white' : 'text-muted'}`}
+          className={`w-5 h-5 flex items-center justify-center rounded text-[11px] transition-colors ${config.regex ? 'bg-theme-accent-strong text-white' : 'text-muted'}`}
           title="使用正则表达式 (Alt+R)"
           aria-label="使用正则表达式"
         >

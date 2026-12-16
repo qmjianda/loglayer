@@ -85,7 +85,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             {item.icon}
           </svg>
-          <span className="absolute left-14 bg-theme-surface text-theme-primary text-[10px] px-2 py-1 rounded hidden group-hover:block whitespace-nowrap z-50 shadow-lg">
+          <span className="absolute left-14 bg-theme-surface text-theme-primary text-[11px] px-2 py-1 rounded hidden group-hover:block whitespace-nowrap z-50 shadow-lg">
             {item.label}
           </span>
         </button>
@@ -96,12 +96,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             onClick={onToggleWatch}
             className={`w-10 h-10 sm:w-12 sm:h-12 flex items-center justify-center transition-colors relative ${
-              isWatching ? 'text-green-400' : 'text-theme-muted hover:text-theme-secondary'
+              isWatching ? 'text-theme-success' : 'text-theme-muted hover:text-theme-secondary'
             }`}
             title={isWatching ? '停止监视' : '实时监视文件 (Ctrl+Shift+T)'}
             aria-label={isWatching ? '停止监视文件' : '实时监视文件'}
           >
-            {isWatching && <div className="absolute left-0 w-0.5 h-full bg-green-400" />}
+            {isWatching && <div className="absolute left-0 w-0.5 h-full bg-theme-success" />}
             <svg
               className="w-5 h-5 sm:w-6 sm:h-6"
               fill="none"
@@ -122,7 +122,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               />
             </svg>
             {hasNewContent && (
-              <span className="absolute top-1 right-1 w-2 h-2 bg-green-400 rounded-full animate-pulse" />
+              <span className="absolute top-1 right-1 w-2 h-2 bg-theme-success rounded-full animate-pulse" />
             )}
           </button>
         )}
@@ -152,7 +152,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
             />
           </svg>
-          <span className="absolute left-14 bg-theme-surface text-theme-primary text-[10px] px-2 py-1 rounded hidden group-hover:block whitespace-nowrap z-50 shadow-lg">
+          <span className="absolute left-14 bg-theme-surface text-theme-primary text-[11px] px-2 py-1 rounded hidden group-hover:block whitespace-nowrap z-50 shadow-lg">
             打开设置
           </span>
         </button>

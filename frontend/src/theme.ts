@@ -10,7 +10,7 @@ export const DARK_THEME = {
   foreground: {
     primary: '#e5e5e5',
     secondary: '#a1a1a1',
-    muted: '#6b7280',
+    muted: '#8f969f',
   },
   border: {
     default: '#444444',
@@ -40,18 +40,18 @@ export const LIGHT_THEME = {
   foreground: {
     primary: '#0f172a',
     secondary: '#334155',
-    muted: '#64748b',
+    muted: '#526074',
   },
   border: {
     default: '#cbd5e1',
     subtle: '#e2e8f0',
   },
   color: {
-    primary: '#3b82f6',
-    success: '#22c55e',
-    warning: '#f59e0b',
-    error: '#ef4444',
-    info: '#3b82f6',
+    primary: '#1d4ed8',
+    success: '#166534',
+    warning: '#92400e',
+    error: '#b91c1c',
+    info: '#1d4ed8',
   },
   input: {
     background: '#f1f5f9',
@@ -64,7 +64,7 @@ export const LOG_VIEWER_COLORS = {
   DARK: {
     BACKGROUND: '#1e1e1e',
     GUTTER: '#1e1e1e',
-    GUTTER_TEXT: '#666666',
+    GUTTER_TEXT: '#8a8a8a',
     HIGHLIGHT_LINE: 'rgba(34, 211, 238, 0.15)',
     BOOKMARK_BACKGROUND: 'rgba(245, 158, 11, 0.08)',
     BOOKMARK_INDICATOR: '#fbbf24',

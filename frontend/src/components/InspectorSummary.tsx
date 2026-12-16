@@ -12,12 +12,12 @@ interface InspectorSummaryProps {
 }
 
 const LEVELS: { key: keyof LogLevelStats; label: string; color: string }[] = [
-  { key: 'FATAL', label: 'FATAL', color: 'bg-red-700' },
-  { key: 'ERROR', label: 'ERROR', color: 'bg-red-500' },
-  { key: 'WARN', label: 'WARN', color: 'bg-yellow-500' },
-  { key: 'INFO', label: 'INFO', color: 'bg-green-500' },
-  { key: 'DEBUG', label: 'DEBUG', color: 'bg-blue-500' },
-  { key: 'TRACE', label: 'TRACE', color: 'bg-gray-500' },
+  { key: 'FATAL', label: 'FATAL', color: 'bg-theme-danger-strong' },
+  { key: 'ERROR', label: 'ERROR', color: 'bg-theme-error' },
+  { key: 'WARN', label: 'WARN', color: 'bg-theme-warning' },
+  { key: 'INFO', label: 'INFO', color: 'bg-theme-success' },
+  { key: 'DEBUG', label: 'DEBUG', color: 'bg-theme-accent' },
+  { key: 'TRACE', label: 'TRACE', color: 'bg-theme-muted' },
 ];
 
 const formatSize = (bytes: number): string => {
@@ -61,14 +61,14 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
       {activeFile.path && (
         <div className="flex items-center gap-1 group">
           <span
-            className="text-[10px] text-theme-muted font-mono truncate flex-1"
+            className="text-[11px] text-theme-muted font-mono truncate flex-1"
             title={activeFile.path}
           >
             {activeFile.path}
           </span>
           <button
             onClick={handleCopyPath}
-            className={`shrink-0 p-1 rounded transition-colors ${copied ? 'text-green-400' : 'text-theme-muted opacity-0 group-hover:opacity-100 hover:text-theme-primary'}`}
+            className={`shrink-0 p-1 rounded transition-colors ${copied ? 'text-theme-success' : 'text-theme-muted opacity-0 group-hover:opacity-100 hover:text-theme-primary'}`}
             title="复制完整路径"
           >
             {copied ? (
@@ -95,7 +95,7 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
       )}
 
       {/* 大小 / 总行数 */}
-      <div className="flex items-center gap-3 text-[10px] text-theme-muted">
+      <div className="flex items-center gap-3 text-[11px] text-theme-muted">
         <span className="flex items-center gap-1">
           <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
@@ -124,9 +124,9 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
       {loading ? (
         <div data-testid="summary-skeleton" className="space-y-1">
           <div className="flex h-1.5 rounded-full overflow-hidden bg-black/20">
-            <div className="h-full bg-red-500/40 animate-pulse" style={{ width: '30%' }} />
-            <div className="h-full bg-yellow-500/40 animate-pulse" style={{ width: '45%' }} />
-            <div className="h-full bg-green-500/40 animate-pulse" style={{ width: '25%' }} />
+            <div className="h-full bg-theme-danger/40 animate-pulse" style={{ width: '30%' }} />
+            <div className="h-full bg-theme-warning/40 animate-pulse" style={{ width: '45%' }} />
+            <div className="h-full bg-theme-success/40 animate-pulse" style={{ width: '25%' }} />
           </div>
           <div className="flex flex-wrap gap-x-2.5 gap-y-0.5">
             {Array.from({ length: 5 }).map((_, i) => (
@@ -173,9 +173,9 @@ export const InspectorSummary: React.FC<InspectorSummaryProps> = ({
                   onClick={() => onToggleLevel?.(String(l.key))}
                   disabled={!onToggleLevel || count === 0}
                   aria-pressed={selected}
-                  className={`flex items-center gap-1 text-[9px] rounded px-1 py-0.5 transition-colors ${
+                  className={`flex items-center gap-1 text-[11px] rounded px-1 py-0.5 transition-colors ${
                     selected
-                      ? 'bg-blue-500/15 text-theme-primary ring-1 ring-blue-500/40'
+                      ? 'bg-theme-accent/15 text-theme-primary ring-1 ring-theme-accent/40'
                       : 'text-theme-muted'
                   } ${onToggleLevel && count > 0 ? 'hover:bg-theme-hover cursor-pointer' : 'cursor-default disabled:opacity-60'}`}
                   title={

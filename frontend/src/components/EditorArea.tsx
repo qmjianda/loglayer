@@ -108,11 +108,11 @@ const LogViewerTab: React.FC<IDockviewPanelHeaderProps<LogViewerPanelParams>> = 
     >
       <span className="dv-default-tab-content flex items-center gap-1.5 min-w-0">
         {watching && (
-          <span className="w-1.5 h-1.5 rounded-full bg-green-500 shrink-0" title="监视中" />
+          <span className="w-1.5 h-1.5 rounded-full bg-theme-success shrink-0" title="监视中" />
         )}
         <span className="truncate">{file?.name ?? '日志'}</span>
         {filtering && (
-          <ListFilter size={10} className="text-blue-500 shrink-0" aria-label="搜索过滤中" />
+          <ListFilter size={10} className="text-theme-accent shrink-0" aria-label="搜索过滤中" />
         )}
       </span>
       <div
@@ -265,7 +265,7 @@ const WelcomeWatermark: React.FC<IWatermarkPanelProps> = () => {
         aria-busy="true"
       >
         <div
-          className="w-8 h-8 border-2 border-blue-500/30 border-t-blue-500 rounded-full animate-spin mb-4"
+          className="w-8 h-8 border-2 border-theme-accent/30 border-t-blue-500 rounded-full animate-spin mb-4"
           aria-hidden="true"
         />
         <p className="text-sm font-medium">正在恢复工作区…</p>
@@ -293,7 +293,7 @@ const WelcomeWatermark: React.FC<IWatermarkPanelProps> = () => {
         />
       </svg>
       <p className="text-sm font-medium">从左侧资源管理器打开日志文件</p>
-      <p className="text-[10px] mt-2 text-theme-secondary">或点击此处浏览文件/文件夹</p>
+      <p className="text-[11px] mt-2 text-theme-secondary">或点击此处浏览文件/文件夹</p>
     </button>
   );
 };

@@ -147,26 +147,26 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
       }}
       style={{ width: `${width}px` }}
       className={`absolute top-2 right-8 z-30 bg-theme-surface border border-theme-default rounded-lg flex items-center shadow-2xl p-1 space-x-1 animate-in slide-in-from-top-2 duration-150 select-none ${
-        isResizing ? 'ring-1 ring-blue-500/50' : ''
+        isResizing ? 'ring-1 ring-theme-accent/50' : ''
       } ${isActive ? '' : 'pointer-events-none opacity-40 invisible'}`}
     >
       {/* Resizer Handle (双击最大化) */}
       <div
         onMouseDown={startResizing}
         onDoubleClick={maximizeWidth}
-        className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-blue-500/30 transition-colors z-40 group"
+        className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-theme-accent/30 transition-colors z-40 group"
         title="拖动调整宽度，双击最大化"
       >
-        <div className="absolute left-0.5 top-1/2 -translate-y-1/2 w-[1px] h-4 bg-theme-muted group-hover:bg-blue-400" />
+        <div className="absolute left-0.5 top-1/2 -translate-y-1/2 w-[1px] h-4 bg-theme-muted group-hover:bg-theme-accent" />
       </div>
 
       {/* Search Mode Toggle */}
       {onSearchModeChange && (
         <button
           onClick={toggleSearchMode}
-          className={`ml-1 px-2 py-1 rounded text-[9px] font-medium tracking-wide transition-all shrink-0 ${
+          className={`ml-1 px-2 py-1 rounded text-[11px] font-medium tracking-wide transition-all shrink-0 ${
             searchMode === 'filter'
-              ? 'bg-primary-color text-white'
+              ? 'bg-theme-accent-strong text-white'
               : 'bg-theme-input text-theme-secondary hover:text-theme-primary'
           }`}
           title={
@@ -182,7 +182,7 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
       <div
         className={`flex-1 flex items-center bg-theme-input border rounded overflow-hidden ml-1 transition-colors ${
           hasError || isRegexInvalid
-            ? 'border-red-500'
+            ? 'border-theme-danger'
             : isFocused
               ? 'border-theme-focus'
               : 'border-theme-default'
@@ -206,9 +206,9 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
             onClick={() =>
               onConfigChange((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))
             }
-            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[10px] transition-colors ${
+            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[11px] transition-colors ${
               config.caseSensitive
-                ? 'bg-primary-color text-white'
+                ? 'bg-theme-accent-strong text-white'
                 : 'text-theme-secondary hover:bg-theme-hover'
             }`}
             title="区分大小写 (Alt+C)"
@@ -217,9 +217,9 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
           </button>
           <button
             onClick={() => onConfigChange((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))}
-            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[10px] transition-colors ${
+            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[11px] transition-colors ${
               config.wholeWord
-                ? 'bg-primary-color text-white'
+                ? 'bg-theme-accent-strong text-white'
                 : 'text-theme-secondary hover:bg-theme-hover'
             }`}
             title="全字匹配 (Alt+W)"
@@ -230,9 +230,9 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
           </button>
           <button
             onClick={() => onConfigChange((prev) => ({ ...prev, regex: !prev.regex }))}
-            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[10px] transition-colors ${
+            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[11px] transition-colors ${
               config.regex
-                ? 'bg-primary-color text-white'
+                ? 'bg-theme-accent-strong text-white'
                 : 'text-theme-secondary hover:bg-theme-hover'
             }`}
             title="使用正则表达式 (Alt+R)"
@@ -243,7 +243,7 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
       </div>
 
       <div
-        className={`flex items-center px-2 border-r border-theme-subtle text-[10px] font-mono min-w-[69px] justify-center shrink-0 select-none ${
+        className={`flex items-center px-2 border-r border-theme-subtle text-[11px] font-mono min-w-[69px] justify-center shrink-0 select-none ${
           hasError || isRegexInvalid ? 'text-error' : 'text-theme-secondary'
         }`}
         title={isRegexInvalid ? '正则表达式语法无效' : undefined}

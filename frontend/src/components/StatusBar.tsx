@@ -126,7 +126,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const gotoTitle = `跳转到行 (${formatShortcut('Mod+G').replace(/\s*\+\s*/g, '+')})`;
 
   return (
-    <div className="h-6 bg-theme-elevated text-theme-primary border-t border-theme-subtle flex items-center justify-between px-3 text-[11px] font-medium leading-none shrink-0 transition-colors duration-300 overflow-hidden">
+    <div className="h-6 bg-theme-elevated text-theme-primary border-t border-theme-subtle flex items-center justify-between px-3 text-[12px] font-medium leading-none shrink-0 transition-colors duration-300 overflow-hidden">
       <div className="flex items-center space-x-4 min-w-0 flex-1 overflow-hidden whitespace-nowrap">
         <div className="flex items-center space-x-1.5 px-1 rounded shrink-0">
           {busy ? (
@@ -145,7 +145,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             </svg>
           ) : (
             <svg
-              className="w-3.5 h-3.5 text-green-500"
+              className="w-3.5 h-3.5 text-theme-success"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -159,10 +159,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         </div>
 
         {isWatching && (
-          <div className="flex items-center space-x-1.5 text-green-500">
+          <div className="flex items-center space-x-1.5 text-theme-success">
             <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-theme-success opacity-75"></span>
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-theme-success"></span>
             </span>
             <span className="text-xs">
               {watchState === 'unavailable'
@@ -209,7 +209,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               title={encodingTitle}
               value={encodingSelectValue}
               onChange={handleEncodingChange}
-              className="bg-transparent text-theme-primary text-[11px] leading-none cursor-pointer outline-none hover:bg-theme-hover rounded px-1 py-0.5"
+              className="bg-transparent text-theme-primary text-[12px] leading-none cursor-pointer outline-none hover:bg-theme-hover rounded px-1 py-0.5"
             >
               <option value={AUTO_ENCODING_VALUE}>{autoOptionLabel}</option>
               {encodingOptions.map((option) => (
@@ -224,7 +224,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
       <div className="hidden sm:flex items-center space-x-3 shrink-0 whitespace-nowrap">
         {searchMatchCount !== undefined && searchMatchCount > 0 && (
-          <div className="flex bg-yellow-500/20 px-1.5 py-0.5 rounded text-theme-primary border border-yellow-500/30 items-center space-x-1">
+          <div className="flex bg-theme-warning/20 px-1.5 py-0.5 rounded text-theme-primary border border-theme-warning/30 items-center space-x-1">
             <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
               <path
                 fillRule="evenodd"
@@ -237,7 +237,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         )}
 
         {selectionStats && selectionStats.chars > 0 && (
-          <div className="px-1.5 py-0.5 rounded bg-blue-500/15 text-theme-primary border border-blue-500/20">
+          <div className="px-1.5 py-0.5 rounded bg-theme-accent/15 text-theme-primary border border-theme-accent/20">
             已选 {selectionStats.lines} 行 · {selectionStats.chars} 字符
           </div>
         )}

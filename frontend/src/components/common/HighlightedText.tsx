@@ -35,7 +35,7 @@ export const HighlightedText: React.FC<HighlightedTextProps> = ({ content, query
         <span
           key={`${segment.start}-${index}`}
           style={{ backgroundColor: segment.color, opacity: segment.opacity / 100 }}
-          className="rounded-sm text-slate-900 font-medium"
+          className="rounded-sm text-black font-medium"
         >
           {content.slice(segment.start, segment.end)}
         </span>,

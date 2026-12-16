@@ -153,9 +153,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           clipRule="evenodd"
         />
       </svg>
-      <span className="text-[10px] uppercase font-black tracking-wider opacity-60">{title}</span>
+      <span className="text-[11px] uppercase font-black tracking-wider opacity-60">{title}</span>
       {count !== undefined && (
-        <span className="ml-2 text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
+        <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
           {count}
         </span>
       )}
@@ -177,7 +177,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
         <div>
           <p className="text-xs font-medium text-theme-secondary">未打开文件</p>
-          <p className="text-[11px] text-theme-muted mt-1 leading-relaxed">
+          <p className="text-[12px] text-theme-muted mt-1 leading-relaxed">
             打开日志文件后，这里会显示摘要、图层、书签和级别统计。
           </p>
         </div>
@@ -192,7 +192,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {selectedLayer && registry[selectedLayer.type] ? (
           <div className="px-3 py-2.5 space-y-2.5 bg-theme-elevated select-none">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] uppercase font-black tracking-wider opacity-60 truncate">
+              <span className="text-[11px] uppercase font-black tracking-wider opacity-60 truncate">
                 图层配置 · {selectedLayer.name}
               </span>
               <button
@@ -214,7 +214,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <div
                 role="status"
                 data-testid="layer-config-issues"
-                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-700 dark:text-amber-300"
+                className="rounded border border-theme-warning/40 bg-theme-warning/10 px-2 py-1.5 text-[11px] leading-snug text-theme-warning"
               >
                 <div className="font-medium mb-0.5">配置提示</div>
                 <ul className="list-disc pl-4 space-y-0.5">
@@ -330,7 +330,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       e.stopPropagation();
                       toggleAddMenu();
                     }}
-                    className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${addMenuRect ? 'bg-blue-600 text-white' : 'text-theme-primary hover:bg-theme-elevated'}`}
+                    className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${addMenuRect ? 'bg-theme-accent-strong text-white' : 'text-theme-primary hover:bg-theme-elevated'}`}
                     title="添加图层"
                   >
                     <svg
@@ -375,7 +375,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div className="relative">
                   <button
                     onClick={() => setIsSaveOpen(true)}
-                    className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${saveStatus === 'saved' ? 'text-green-500' : 'text-theme-primary hover:bg-theme-elevated'}`}
+                    className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${saveStatus === 'saved' ? 'text-theme-success' : 'text-theme-primary hover:bg-theme-elevated'}`}
                     title="保存为预设"
                   >
                     <svg
@@ -438,8 +438,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 clipRule="evenodd"
               />
             </svg>
-            <span className="text-[10px] uppercase font-black tracking-wider opacity-60">书签</span>
-            <span className="ml-2 text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
+            <span className="text-[11px] uppercase font-black tracking-wider opacity-60">书签</span>
+            <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
               {Object.keys(bookmarks).length}
             </span>
             {Object.keys(bookmarks).length > 0 && (
@@ -448,7 +448,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   e.stopPropagation();
                   onClearBookmarks();
                 }}
-                className="ml-auto text-[9px] text-theme-muted hover:text-red-400 transition-colors"
+                className="ml-auto text-[11px] text-theme-muted hover:text-theme-danger transition-colors"
               >
                 清除全部
               </button>

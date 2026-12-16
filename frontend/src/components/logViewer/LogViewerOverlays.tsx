@@ -77,7 +77,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
               <>
                 <button
                   role="menuitem"
-                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                  className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
                   onClick={() => {
                     void copyTextWithFeedback(contextMenu.text, '已复制选中内容');
                     onCloseContextMenu();
@@ -97,7 +97,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
                 />
                 <button
                   role="menuitem"
-                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                  className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
                   onClick={() => {
                     onAddLayer?.(LayerType.FILTER, { query: contextMenu.text });
                     onCloseContextMenu();
@@ -111,7 +111,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
             {detectJson(contextMenu.text || contextMenu.lineContent || '').valid && (
               <button
                 role="menuitem"
-                className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+                className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
                 onClick={() => {
                   onExpandJson(contextMenu.lineIndex ?? null);
                   onCloseContextMenu();
@@ -122,7 +122,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
             )}
             <button
               role="menuitem"
-              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+              className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
               onClick={() => {
                 const line = bridgedLines.get(contextMenu.lineIndex!);
                 const phys =
@@ -137,7 +137,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
             </button>
             <button
               role="menuitem"
-              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+              className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
               onClick={() => {
                 const line = bridgedLines.get(contextMenu.lineIndex!);
                 const text = typeof line === 'string' ? line : (line as LogLine)?.content || '';
@@ -149,7 +149,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
             </button>
             <button
               role="menuitem"
-              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 text-theme-primary"
+              className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
               onClick={() => {
                 const line = bridgedLines.get(contextMenu.lineIndex!);
                 const content = typeof line === 'string' ? line : (line as LogLine)?.content || '';
@@ -214,7 +214,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
                 const line = bridgedLines.get(expandedJsonLine);
                 const content = typeof line === 'string' ? line : (line as LogLine)?.content || '';
                 const { valid, data } = detectJson(content);
-                if (!valid) return <div className="text-red-400">无效的 JSON</div>;
+                if (!valid) return <div className="text-theme-danger">无效的 JSON</div>;
                 return <JsonTreeView jsonString={JSON.stringify(data, null, 2)} />;
               })()}
             </div>

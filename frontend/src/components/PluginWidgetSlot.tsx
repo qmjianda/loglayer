@@ -37,7 +37,7 @@ export const PluginWidgetSlot: React.FC<PluginWidgetSlotProps> = ({ slot, classN
             title={tooltip}
             style={color ? { color } : undefined}
           >
-            <span className="text-[11px] font-medium truncate">{text}</span>
+            <span className="text-[12px] font-medium truncate">{text}</span>
           </div>
         );
       })}

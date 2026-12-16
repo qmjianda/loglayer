@@ -5,7 +5,7 @@ import { LayerPreset, LayerRegistryEntry, LayerType } from '../../types';
 const ICON_LIBRARY: Record<string, React.ReactNode> = {
   filter: (
     <svg
-      className="w-3.5 h-3.5 text-blue-400"
+      className="w-3.5 h-3.5 text-theme-accent-text"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -15,13 +15,13 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
     </svg>
   ),
   highlight: (
-    <svg className="w-3.5 h-3.5 text-yellow-400" fill="currentColor" viewBox="0 0 24 24">
+    <svg className="w-3.5 h-3.5 text-theme-warning" fill="currentColor" viewBox="0 0 24 24">
       <path d="M12 21a9 9 0 110-18 9 9 0 010 18z" />
     </svg>
   ),
   range: (
     <svg
-      className="w-3.5 h-3.5 text-teal-400"
+      className="w-3.5 h-3.5 text-theme-teal"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -32,7 +32,7 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
   ),
   time: (
     <svg
-      className="w-3.5 h-3.5 text-purple-400"
+      className="w-3.5 h-3.5 text-theme-violet"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -43,7 +43,7 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
   ),
   transform: (
     <svg
-      className="w-3.5 h-3.5 text-orange-400"
+      className="w-3.5 h-3.5 text-theme-warning"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -54,7 +54,7 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
   ),
   json: (
     <svg
-      className="w-3.5 h-3.5 text-cyan-400"
+      className="w-3.5 h-3.5 text-theme-cyan"
       fill="none"
       stroke="currentColor"
       strokeWidth="2"
@@ -65,7 +65,7 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
   ),
   level: (
     <svg
-      className="w-3.5 h-3.5 text-red-400"
+      className="w-3.5 h-3.5 text-theme-danger"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -76,7 +76,7 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
   ),
   clock: (
     <svg
-      className="w-3.5 h-3.5 text-purple-400"
+      className="w-3.5 h-3.5 text-theme-violet"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -87,7 +87,7 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
   ),
   history: (
     <svg
-      className="w-3.5 h-3.5 text-purple-400"
+      className="w-3.5 h-3.5 text-theme-violet"
       fill="none"
       stroke="currentColor"
       strokeWidth="2.5"
@@ -97,12 +97,12 @@ const ICON_LIBRARY: Record<string, React.ReactNode> = {
     </svg>
   ),
   rowtint: (
-    <svg className="w-3.5 h-3.5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+    <svg className="w-3.5 h-3.5 text-theme-warning" fill="currentColor" viewBox="0 0 24 24">
       <path d="M4 5h16v3H4V5zm0 5h16v3H4v-3zm0 5h16v3H4v-3z" />
     </svg>
   ),
   bookmark: (
-    <svg className="w-3.5 h-3.5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+    <svg className="w-3.5 h-3.5 text-theme-warning" fill="currentColor" viewBox="0 0 24 24">
       <path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z" />
     </svg>
   ),
@@ -161,7 +161,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
         maxHeight: menuHeight,
       }}
     >
-      <div className="px-3 py-1.5 text-[9px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-b border-theme-subtle">
+      <div className="px-3 py-1.5 text-[11px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-b border-theme-subtle">
         核心图层
       </div>
       {builtins.map((entry) => (
@@ -173,7 +173,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
             onAddLayer(entry.type as LayerType);
             onClose();
           }}
-          className="w-full flex items-center px-3 py-1.5 text-[11px] text-theme-primary hover:bg-blue-600 hover:text-white transition-colors"
+          className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white transition-colors"
         >
           <span className="mr-3 w-4 flex justify-center shrink-0">
             {ICON_LIBRARY[entry.icon] || ICON_LIBRARY.default}
@@ -184,7 +184,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
 
       {plugins.length > 0 && (
         <>
-          <div className="px-3 py-1.5 text-[9px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-y border-theme-subtle mt-1">
+          <div className="px-3 py-1.5 text-[11px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-y border-theme-subtle mt-1">
             扩展插件
           </div>
           {plugins.map((entry) => (
@@ -196,11 +196,11 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
                 onAddLayer(entry.type as LayerType);
                 onClose();
               }}
-              className="w-full flex items-center px-3 py-1.5 text-[11px] text-theme-primary hover:bg-blue-600 hover:text-white transition-colors"
+              className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white transition-colors"
             >
               <span className="mr-3 w-4 flex justify-center shrink-0">
                 <svg
-                  className="w-3.5 h-3.5 text-green-400"
+                  className="w-3.5 h-3.5 text-theme-success"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -219,7 +219,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
 
       {presets.length > 0 && (
         <>
-          <div className="px-3 py-1.5 text-[9px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-y border-theme-subtle mt-1">
+          <div className="px-3 py-1.5 text-[11px] uppercase font-black text-theme-muted tracking-wider bg-theme-elevated border-y border-theme-subtle mt-1">
             预设
           </div>
           {presets.slice(0, 8).map((preset) => (
@@ -230,12 +230,12 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
                   onApplyPreset(preset);
                   onClose();
                 }}
-                className="w-full flex items-center px-3 py-1.5 text-[11px] text-theme-primary hover:bg-blue-600 hover:text-white transition-colors"
+                className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white transition-colors"
                 title="应用预设（合并语义：同类型图层启用，缺失图层新增）"
               >
                 <span className="mr-3 w-4 flex justify-center shrink-0">
                   <svg
-                    className="w-3.5 h-3.5 text-teal-400"
+                    className="w-3.5 h-3.5 text-theme-teal"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -261,7 +261,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
                   e.stopPropagation();
                   onDeletePreset(preset.id);
                 }}
-                className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-theme-muted opacity-0 group-hover/preset:opacity-100 hover:text-red-400 transition-opacity"
+                className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-theme-muted opacity-0 group-hover/preset:opacity-100 hover:text-theme-danger transition-opacity"
                 title="删除预设"
               >
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -274,7 +274,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
             </div>
           ))}
           {presets.length > 8 && (
-            <div className="px-3 py-1.5 text-[9px] text-theme-muted italic">
+            <div className="px-3 py-1.5 text-[11px] text-theme-muted italic">
               共 {presets.length} 个预设（完整管理待扩展）
             </div>
           )}

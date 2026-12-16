@@ -246,8 +246,8 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     return (
       <div className="flex h-1 gap-[1px] mt-0.5 opacity-60 px-4">
         {distribution.map((v, i) => (
-          <div key={i} className="flex-1 bg-blue-500/20 rounded-full overflow-hidden">
-            <div className="h-full bg-blue-500" style={{ width: `${v * 100}%` }} />
+          <div key={i} className="flex-1 bg-theme-accent/20 rounded-full overflow-hidden">
+            <div className="h-full bg-theme-accent" style={{ width: `${v * 100}%` }} />
           </div>
         ))}
       </div>
@@ -314,9 +314,9 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             setIsInputActive(true);
           }
         }}
-        className={`layer-row flex flex-col border-b border-theme-subtle relative group transition-all duration-200 select-none overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset
+        className={`layer-row flex flex-col border-b border-theme-subtle relative group transition-all duration-200 select-none overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent focus-visible:ring-inset
           ${isSelected ? 'bg-theme-elevated' : 'bg-theme-surface hover:bg-theme-elevated'}
-          ${isDragOver && dropPosition === 'inside' ? 'bg-blue-500/15 ring-2 ring-blue-500/50 ring-inset' : ''}
+          ${isDragOver && dropPosition === 'inside' ? 'bg-theme-accent/15 ring-2 ring-theme-accent/50 ring-inset' : ''}
           ${effectivelyDisabled ? 'opacity-40' : ''}`}
       >
         {/* Layer Header */}
@@ -354,7 +354,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           {isFolder && (
             <button
               type="button"
-              className={`no-drag w-5 h-5 flex items-center justify-center shrink-0 text-theme-muted transition-transform cursor-pointer hover:text-theme-primary rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500
+              className={`no-drag w-5 h-5 flex items-center justify-center shrink-0 text-theme-muted transition-transform cursor-pointer hover:text-theme-primary rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent
               ${layer.isCollapsed ? '-rotate-90' : ''}`}
               title={layer.isCollapsed ? '展开' : '折叠'}
               aria-label={layer.isCollapsed ? '展开分组' : '折叠分组'}
@@ -397,7 +397,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             {isEditing ? (
               <input
                 autoFocus
-                className="no-drag w-full bg-theme-base border border-blue-500 text-[11px] px-1 rounded text-theme-primary h-6 outline-none shadow-[0_0_5px_rgba(59,130,246,0.3)]"
+                className="no-drag w-full bg-theme-base border border-theme-accent text-[12px] px-1 rounded text-theme-primary h-6 outline-none shadow-[0_0_5px_rgba(59,130,246,0.3)]"
                 aria-label="重命名图层"
                 value={editValue}
                 onChange={(e) => setEditValue(e.target.value)}
@@ -413,7 +413,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
               />
             ) : (
               <span
-                className={`text-[11px] truncate leading-tight flex-1 ${isFolder ? 'font-bold text-theme-primary' : 'text-theme-secondary'} ${isSelected ? 'text-theme-primary' : ''}`}
+                className={`text-[12px] truncate leading-tight flex-1 ${isFolder ? 'font-bold text-theme-primary' : 'text-theme-secondary'} ${isSelected ? 'text-theme-primary' : ''}`}
               >
                 {layer.name}
               </span>
@@ -421,7 +421,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             {!isFolder && matchPreview && (
               <span
                 data-testid={`layer-preview-${layer.id}`}
-                className="text-[9px] text-theme-muted truncate max-w-[90px] shrink ml-1.5 font-mono"
+                className="text-[11px] text-theme-muted truncate max-w-[90px] shrink ml-1.5 font-mono"
               >
                 {matchPreview}
               </span>
@@ -431,7 +431,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 data-testid={`layer-warning-${layer.id}`}
                 title={configIssues.join('；')}
                 aria-label={`图层配置提示：${configIssues.join('；')}`}
-                className="ml-1 shrink-0 text-amber-500 flex items-center"
+                className="ml-1 shrink-0 text-theme-warning flex items-center"
               >
                 <svg
                   className="w-3 h-3"
@@ -450,7 +450,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
               </span>
             )}
             {!isFolder && layerCount > 0 && (
-              <span className="text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono ml-2 shrink-0 border border-theme-subtle">
+              <span className="text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono ml-2 shrink-0 border border-theme-subtle">
                 {layerCount.toLocaleString()}
               </span>
             )}
@@ -466,7 +466,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 setEditValue(layer.name);
                 setIsInputActive(true);
               }}
-              className="p-1.5 text-theme-secondary hover:text-blue-400 hover:bg-theme-hover rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              className="p-1.5 text-theme-secondary hover:text-theme-accent-text hover:bg-theme-hover rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               title="重命名"
               aria-label="重命名"
             >
@@ -484,7 +484,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 e.stopPropagation();
                 onToggle(layer.id);
               }}
-              className={`p-1.5 ${layer.enabled ? 'text-blue-500' : 'text-theme-secondary'} hover:bg-theme-hover rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500`}
+              className={`p-1.5 ${layer.enabled ? 'text-theme-accent' : 'text-theme-secondary'} hover:bg-theme-hover rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent`}
               title={layer.enabled ? '禁用' : '启用'}
               aria-label={layer.enabled ? '禁用' : '启用'}
             >
@@ -497,7 +497,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 e.stopPropagation();
                 onRemove(layer.id);
               }}
-              className="p-1.5 text-theme-secondary hover:text-red-400 hover:bg-red-500/10 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              className="p-1.5 text-theme-secondary hover:text-theme-danger hover:bg-theme-danger/10 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               title="删除"
               aria-label="删除"
             >
@@ -513,10 +513,10 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
 
         {/* Drop Indicators */}
         {isDragOver && dropPosition === 'before' && (
-          <div className="absolute top-0 left-0 right-0 h-[2px] bg-blue-500 z-[100] pointer-events-none shadow-[0_0_5px_rgba(59,130,246,0.8)]" />
+          <div className="absolute top-0 left-0 right-0 h-[2px] bg-theme-accent z-[100] pointer-events-none shadow-[0_0_5px_rgba(59,130,246,0.8)]" />
         )}
         {isDragOver && dropPosition === 'after' && (
-          <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-blue-500 z-[100] pointer-events-none shadow-[0_0_5px_rgba(59,130,246,0.8)]" />
+          <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-theme-accent z-[100] pointer-events-none shadow-[0_0_5px_rgba(59,130,246,0.8)]" />
         )}
 
         {/* Render stats bar at bottom of card */}
@@ -576,7 +576,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         ))}
 
       {dragOverId === 'root' && (
-        <div className="h-[2px] bg-blue-500 m-4 rounded-full animate-pulse shadow-[0_0_10px_rgba(59,130,246,0.8)]" />
+        <div className="h-[2px] bg-theme-accent m-4 rounded-full animate-pulse shadow-[0_0_10px_rgba(59,130,246,0.8)]" />
       )}
     </div>
   );

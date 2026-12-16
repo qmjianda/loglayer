@@ -40,7 +40,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
       return (
         <input
           type="text"
-          className="bg-primary border border-default px-2 py-1 text-[11px] rounded text-primary w-full focus:outline-none focus:border-primary-color"
+          className="bg-primary border border-default px-2 py-1 text-[12px] rounded text-primary w-full focus:outline-none focus:border-theme-accent"
           value={value || ''}
           onChange={(e) => onChange(e.target.value)}
           placeholder={field.display_name}
@@ -69,7 +69,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
       return (
         <input
           type="number"
-          className="bg-primary border border-default px-2 py-1 text-[11px] rounded text-primary w-20 focus:outline-none focus:border-primary-color"
+          className="bg-primary border border-default px-2 py-1 text-[12px] rounded text-primary w-20 focus:outline-none focus:border-theme-accent"
           value={value ?? ''}
           min={field.min}
           max={field.max}
@@ -92,14 +92,14 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         <div className="flex items-center space-x-2 w-full">
           <input
             type="range"
-            className="w-full h-1 bg-default rounded appearance-none accent-primary-color cursor-pointer"
+            className="w-full h-1 bg-theme-default rounded appearance-none accent-primary-color cursor-pointer"
             value={value || 100}
             min={field.min}
             max={field.max}
             aria-label={field.display_name}
             onChange={(e) => onChange(parseInt(e.target.value, 10))}
           />
-          <span className="text-[10px] text-info font-mono w-8 text-right">{value}%</span>
+          <span className="text-[11px] text-info font-mono w-8 text-right">{value}%</span>
         </div>
       );
 
@@ -113,7 +113,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
             onChange={(e) => onChange(e.target.checked)}
           />
           <div
-            className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-1 ${value ? 'bg-primary-color border-primary-color' : 'border-default group-hover:border-muted'}`}
+            className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-theme-accent peer-focus-visible:ring-offset-1 ${value ? 'bg-theme-accent-strong border-theme-accent' : 'border-default group-hover:border-theme-default'}`}
           >
             {value && (
               <svg
@@ -127,7 +127,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
               </svg>
             )}
           </div>
-          <span className="text-[11px] text-secondary group-hover:text-primary">
+          <span className="text-[12px] text-theme-secondary group-hover:text-theme-primary">
             {field.display_name}
           </span>
         </label>
@@ -136,7 +136,7 @@ export const InputMapper: React.FC<InputMapperProps> = ({
     case 'dropdown':
       return (
         <select
-          className="bg-primary border border-default px-1 py-1 text-[11px] rounded text-primary focus:outline-none focus:border-primary-color"
+          className="bg-primary border border-default px-1 py-1 text-[12px] rounded text-primary focus:outline-none focus:border-theme-accent"
           value={value || ''}
           aria-label={field.display_name}
           onChange={(e) => onChange(e.target.value)}
@@ -185,10 +185,10 @@ export const InputMapper: React.FC<InputMapperProps> = ({
                     : [...((value as string[]) || []), optValue];
                   onChange(newValue);
                 }}
-                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   isActive
-                    ? 'bg-primary-color text-white'
-                    : 'bg-tertiary text-muted hover:bg-hover hover:text-secondary'
+                    ? 'bg-theme-accent-strong text-white'
+                    : 'bg-theme-elevated text-theme-muted hover:bg-theme-hover hover:text-theme-secondary'
                 }`}
               >
                 {optLabel}
@@ -198,6 +198,6 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         </div>
       );
     default:
-      return <div className="text-red-500 text-[10px]">Unknown field type: {field.type}</div>;
+      return <div className="text-theme-danger text-[11px]">Unknown field type: {field.type}</div>;
   }
 };

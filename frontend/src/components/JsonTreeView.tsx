@@ -10,7 +10,7 @@ interface JsonTreeViewProps {
 const TYPE_CLASS: Record<string, string> = {
   string: 'text-[var(--color-success)]',
   number: 'text-[var(--color-info)]',
-  boolean: 'text-purple-500',
+  boolean: 'text-theme-violet',
   null: 'text-theme-muted',
   object: 'text-[var(--color-warning)]',
   array: 'text-[var(--color-warning)]',
@@ -56,7 +56,7 @@ const TreeNode: React.FC<{ node: JsonTreeNode; depth: number }> = ({ node, depth
       aria-expanded={hasChildren ? expanded : undefined}
       aria-level={depth + 1}
       tabIndex={0}
-      className="ml-3 text-[11px] font-mono rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
+      className="ml-3 text-[12px] font-mono rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-theme-accent"
       onKeyDown={(event) => {
         const target = event.target as HTMLElement;
         if (target.closest('button')) return;
@@ -92,7 +92,7 @@ const TreeNode: React.FC<{ node: JsonTreeNode; depth: number }> = ({ node, depth
               event.stopPropagation();
               copyValue();
             }}
-            className="ml-1 p-0.5 rounded text-theme-muted opacity-0 group-hover:opacity-100 hover:text-theme-primary hover:bg-theme-hover transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
+            className="ml-1 p-0.5 rounded text-theme-muted opacity-0 group-hover:opacity-100 hover:text-theme-primary hover:bg-theme-hover transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-theme-accent"
             title="复制值"
             aria-label={`复制 ${node.key} 的值`}
           >
@@ -121,7 +121,7 @@ export const JsonTreeView: React.FC<JsonTreeViewProps> = ({ jsonString }) => {
   })();
 
   if (!valid) {
-    return <span className="text-red-500">JSON 格式无效</span>;
+    return <span className="text-theme-danger">JSON 格式无效</span>;
   }
 
   const tree = parseJsonToTree(data);

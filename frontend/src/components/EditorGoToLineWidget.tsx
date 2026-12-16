@@ -64,7 +64,7 @@ export const EditorGoToLineWidget: React.FC<EditorGoToLineWidgetProps> = ({
       <div className="bg-theme-surface shadow-2xl rounded-b border border-t-0 border-theme-default p-2">
         <div
           className={`flex items-center bg-theme-base border rounded overflow-hidden transition-colors ${
-            isValid ? 'border-blue-500/50' : 'border-red-500'
+            isValid ? 'border-theme-accent/50' : 'border-theme-danger'
           }`}
         >
           <div className="px-2 text-theme-muted text-xs select-none" aria-hidden="true">
@@ -86,19 +86,23 @@ export const EditorGoToLineWidget: React.FC<EditorGoToLineWidgetProps> = ({
           />
         </div>
         {!isValid && (
-          <div id="goto-line-error" className="text-[10px] text-red-500 mt-1 px-1" role="alert">
+          <div
+            id="goto-line-error"
+            className="text-[11px] text-theme-danger mt-1 px-1"
+            role="alert"
+          >
             行号必须在 1 到 {totalLines.toLocaleString()} 之间
           </div>
         )}
         <div className="mt-2 flex justify-between items-center px-1">
-          <span className="text-[10px] text-theme-muted uppercase tracking-tighter font-bold">
+          <span className="text-[11px] text-theme-muted uppercase tracking-tighter font-bold">
             跳转到行 · 共 {totalLines.toLocaleString()} 行
           </span>
           <div className="flex space-x-2">
-            <span className="text-[9px] text-theme-muted bg-theme-elevated px-1 rounded flex items-center">
+            <span className="text-[11px] text-theme-muted bg-theme-elevated px-1 rounded flex items-center">
               ENTER 跳转
             </span>
-            <span className="text-[9px] text-theme-muted bg-theme-elevated px-1 rounded flex items-center">
+            <span className="text-[11px] text-theme-muted bg-theme-elevated px-1 rounded flex items-center">
               ESC 取消
             </span>
           </div>

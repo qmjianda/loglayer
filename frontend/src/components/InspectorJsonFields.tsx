@@ -32,10 +32,10 @@ export const InspectorJsonFields: React.FC<InspectorJsonFieldsProps> = ({
   return (
     <div data-testid="json-fields-section" className="border-b border-theme-subtle">
       <div className="flex items-center px-3 py-2 bg-header border-b border-theme-subtle select-none">
-        <span className="text-[10px] uppercase font-black tracking-wider opacity-60">
+        <span className="text-[11px] uppercase font-black tracking-wider opacity-60">
           JSON 字段
         </span>
-        <span className="ml-2 text-[9px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
+        <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
           {fieldPaths.length}
         </span>
       </div>
@@ -52,7 +52,7 @@ export const InspectorJsonFields: React.FC<InspectorJsonFieldsProps> = ({
                   onClick={() => onSelectField(path)}
                   aria-label={`按字段 ${path} 过滤`}
                   title={`按字段 ${path} 过滤`}
-                  className="text-[10px] font-mono px-1.5 py-0.5 text-theme-secondary hover:text-theme-primary hover:bg-theme-hover cursor-pointer"
+                  className="text-[11px] font-mono px-1.5 py-0.5 text-theme-secondary hover:text-theme-primary hover:bg-theme-hover cursor-pointer"
                 >
                   {path}
                 </button>
@@ -62,7 +62,7 @@ export const InspectorJsonFields: React.FC<InspectorJsonFieldsProps> = ({
                     onClick={() => onHighlightField(path)}
                     aria-label={`按字段 ${path} 高亮`}
                     title={`按字段 ${path} 高亮（生成 JSON 字段高亮图层）`}
-                    className="px-1 flex items-center border-l border-theme-subtle text-theme-muted hover:text-amber-500 hover:bg-theme-hover cursor-pointer"
+                    className="px-1 flex items-center border-l border-theme-subtle text-theme-muted hover:text-theme-warning hover:bg-theme-hover cursor-pointer"
                   >
                     <Highlighter size={10} />
                   </button>
@@ -97,7 +97,7 @@ export const InspectorJsonFields: React.FC<InspectorJsonFieldsProps> = ({
                       onClick={() => onSelectFieldValue?.(path, value)}
                       aria-label={`按字段 ${path} 等于 ${value} 过滤`}
                       title={`按 ${path} = ${value} 过滤`}
-                      className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-theme-subtle bg-theme-surface text-theme-secondary hover:text-theme-primary hover:border-blue-500/60 cursor-pointer max-w-[180px] truncate"
+                      className="text-[11px] font-mono px-1.5 py-0.5 rounded border border-theme-subtle bg-theme-surface text-theme-secondary hover:text-theme-primary hover:border-theme-accent/60 cursor-pointer max-w-[180px] truncate"
                     >
                       {value}
                     </button>
