@@ -31,6 +31,11 @@ for arg in "$@"; do
 done
 
 # --- 1. 环境自检 ---
+if [ "$HEAVY" -eq 1 ] || [ "$ALL" -eq 1 ]; then
+    export LOGLAYER_E2E_HEAVY=1
+else
+    unset LOGLAYER_E2E_HEAVY
+fi
 bash "$ROOT/scripts/e2e-env-check.sh"
 check_code=$?
 if [ "$check_code" -eq 2 ] && [ "$SETUP" -ne 1 ]; then

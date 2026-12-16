@@ -29,6 +29,9 @@ jobs:
       - name: Run deterministic performance guards
         run: python -m pytest tests/unit/test_perf_guardrails.py -q
 
+      - name: Run medium-scale benchmark guard (128MB)
+        run: python tests/benchmarks/benchmark_scale_guard.py --size-mb 128
+
       - name: Run backend tests (unit + integration)
         run: python -m pytest tests/unit tests/integration -v
 

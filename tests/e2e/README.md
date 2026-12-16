@@ -47,6 +47,18 @@ LOGLAYER_E2E_REUSE=1 python3 -m pytest tests/e2e -v
 npm run e2e -- --reuse
 ```
 
+## 测试分层（常规 PR / 规模护栏 / heavy 专项）
+
+| 层级 | 触发 | 内容 | 资源要求 |
+|------|------|------|----------|
+| 常规 light e2e | 每个 PR + 每日定时 | `npm run e2e`（`e2e and not heavy`，19+ 文件） | 可用内存 ≥3GB |
+| 中等规模性能护栏 | 每个 PR 的 backend CI | `python tests/benchmarks/benchmark_scale_guard.py --size-mb 128`：128MB 日志的行索引/搜索/时间索引/查询耗时与峰值 RSS 阈值 | 可用内存 ≥2GB，磁盘临时空间 ≥200MB |
+| heavy 1.3GB 专项 | 每周定时 + `workflow_dispatch`（`.github/workflows/heavy-e2e.yml`）或本地手动 | `npm run e2e -- --heavy`（4 个大文件渲染测试，1.3GB 日志） | 建议专用 runner ≥10GB 总内存（12GB 更佳），峰值内存 2.4GB+ |
+
+- heavy 模式 (`--heavy`) 会启用更严格的环境自检：缺少 `tests/logs/large_test.log` 或可用内存 <6GB 时自检直接 crit（退出码 2）并提示生成命令/内存建议；light 模式缺大日志仍只警告。
+- 本地首次跑 heavy 前生成大日志：`python3 tests/benchmarks/gen_big_file.py tests/logs/large_test.log`。
+- 常规 PR 不会生成或打开 1.3GB 日志。
+
 ## 测试用例
 
 | 文件 | 验证内容 |

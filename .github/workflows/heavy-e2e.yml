@@ -1,0 +1,61 @@
+name: Heavy E2E
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每周日 UTC 19:00（北京时间周一 03:00）运行 1.3GB 大文件专项
+    - cron: '0 19 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heavy-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  heavy:
+    name: Heavy 1.3GB e2e (scheduled)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" -c constraints.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Preflight memory
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          info = {}
+          for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+              if line.startswith(('MemTotal:', 'MemAvailable:')):
+                  name, value = line.split(':', 1)
+                  info[name] = int(value.split()[0])
+          total_gb = info.get('MemTotal', 0) / 1024 / 1024
+          avail_gb = info.get('MemAvailable', 0) / 1024 / 1024
+          print(f'[heavy] total={total_gb:.1f}GB available={avail_gb:.1f}GB')
+          if total_gb < 10 or avail_gb < 6:
+              raise SystemExit('heavy e2e 需要 >=10GB 内存（建议专用 runner >=12GB）')
+          PY
+
+      - name: Generate 1.3GB large log
+        run: python tests/benchmarks/gen_big_file.py tests/logs/large_test.log
+
+      - name: Run heavy e2e
+        run: npm run e2e -- --heavy
