@@ -101,10 +101,34 @@ export function useWorkspaceConfig({
   const lastSavedHashRef = useRef<string>('');
   const isLoadingRef = useRef<boolean>(false);
   const restoreRequestRef = useRef(0);
+  const restoreInFlightRef = useRef(false);
+  const restoreCancelledRef = useRef(false);
+  // 记录本 hook 内部发起的 setFiles 次数，用于区分恢复期间的内部更新与用户操作。
+  const internalFileUpdatesRef = useRef(0);
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const [layout, setLayout] = useState<string | null>(null);
   const [restoreState, setRestoreState] = useState<RestoreState>(
     workspaceRoot?.path ? 'pending' : 'empty',
   );
+
+  const setFilesInternally = useCallback(
+    (value: React.SetStateAction<FileData[]>) => {
+      internalFileUpdatesRef.current += 1;
+      setFiles(value);
+    },
+    [setFiles],
+  );
+
+  // 恢复读取期间文件列表被外部修改（用户打开/关闭文件）→ 取消本次恢复结果应用。
+  useEffect(() => {
+    if (!restoreInFlightRef.current) return;
+    if (internalFileUpdatesRef.current > 0) {
+      internalFileUpdatesRef.current -= 1;
+      return;
+    }
+    restoreCancelledRef.current = true;
+  }, [files]);
 
   // Determine the config folder path
   const getConfigPath = useCallback((): string | null => {
@@ -172,7 +196,8 @@ export function useWorkspaceConfig({
     if (!configPath) return false;
 
     const requestId = restoreRequestRef.current;
-    const isCurrentRequest = () => requestId === restoreRequestRef.current;
+    const isCurrentRequest = () =>
+      requestId === restoreRequestRef.current && !restoreCancelledRef.current;
 
     isLoadingRef.current = true;
     try {
@@ -228,7 +253,7 @@ export function useWorkspaceConfig({
           };
         });
 
-        setFiles(newFiles);
+        setFilesInternally(newFiles);
         setRestoreState('ready');
 
         // 仅自动打开 wasOpen=true 的文件；wasOpen=false 的历史文件只进列表
@@ -286,34 +311,50 @@ export function useWorkspaceConfig({
     } finally {
       isLoadingRef.current = false;
     }
-  }, [getConfigPath, setFiles, setActiveFileId, getSessionHash]);
+  }, [getConfigPath, setFilesInternally, setActiveFileId, getSessionHash]);
 
   // Auto-load when workspace changes
   useEffect(() => {
     if (workspaceRoot?.path) {
       const requestId = restoreRequestRef.current + 1;
       restoreRequestRef.current = requestId;
+      restoreInFlightRef.current = true;
+      restoreCancelledRef.current = false;
+      internalFileUpdatesRef.current = 0;
       setRestoreState('pending');
-      setFiles([]);
+      setFilesInternally([]);
       setActiveFileId(null);
       loadConfig()
         .then((success) => {
           if (requestId !== restoreRequestRef.current) return;
+          restoreInFlightRef.current = false;
           if (!success) {
-            setFiles([]);
-            setActiveFileId(null);
-            setRestoreState('empty');
-            console.log('[WorkspaceConfig] No config found for new workspace, cleared session');
+            if (!restoreCancelledRef.current) {
+              setFilesInternally([]);
+              setActiveFileId(null);
+            }
+            const hasUserFiles = restoreCancelledRef.current || filesRef.current.length > 0;
+            setRestoreState(hasUserFiles ? 'ready' : 'empty');
+            if (!hasUserFiles) {
+              console.log('[WorkspaceConfig] No config found for new workspace, cleared session');
+            }
           }
         })
         .catch(() => {
           if (requestId !== restoreRequestRef.current) return;
-          setFiles([]);
-          setActiveFileId(null);
-          setRestoreState('empty');
+          restoreInFlightRef.current = false;
+          if (!restoreCancelledRef.current) {
+            setFilesInternally([]);
+            setActiveFileId(null);
+          }
+          const hasUserFiles = restoreCancelledRef.current || filesRef.current.length > 0;
+          setRestoreState(hasUserFiles ? 'ready' : 'empty');
         });
     } else {
       restoreRequestRef.current += 1;
+      restoreInFlightRef.current = false;
+      restoreCancelledRef.current = false;
+      internalFileUpdatesRef.current = 0;
       setLayout(null);
       setFiles([]);
       setActiveFileId(null);
@@ -345,7 +386,7 @@ export function useWorkspaceConfig({
     return () => {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
-  }, [files, activeFileId, activeFilePath]); // Triggers on any file/layer change
+  }, [files, activeFileId, activeFilePath, restoreState]); // Triggers on any file/layer change
 
   return { saveConfig, loadConfig, layout, saveLayout, restoreState };
 }
