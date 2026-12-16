@@ -29,10 +29,15 @@ else
     fi
 fi
 
-# --- 4. 大日志（仅 heavy 需要，缺失只警告） ---
+# --- 4. 大日志（light 缺失仅警告；heavy 模式缺失为关键缺失） ---
+HEAVY_MODE="${LOGLAYER_E2E_HEAVY:-0}"
 LARGE_LOG="$ROOT/tests/logs/large_test.log"
 if [ ! -f "$LARGE_LOG" ]; then
-    warn "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 tests/benchmarks/gen_big_file.py $LARGE_LOG"
+    if [ "$HEAVY_MODE" = "1" ]; then
+        crit "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 tests/benchmarks/gen_big_file.py $LARGE_LOG"
+    else
+        warn "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 tests/benchmarks/gen_big_file.py $LARGE_LOG"
+    fi
 fi
 
 # --- 5. 端口占用 ---
@@ -57,7 +62,10 @@ if [ -r /proc/meminfo ]; then
     total_gb=$((total_kb / 1024 / 1024))
     avail_gb=$((avail_kb / 1024 / 1024))
     say "内存: 总 ${total_gb}GB / 可用 ${avail_gb}GB"
-    if [ "$avail_kb" -lt 3145728 ]; then  # <3GB
+    if [ "$HEAVY_MODE" = "1" ] && [ "$avail_kb" -lt 6291456 ]; then  # <6GB
+        crit "heavy 模式可用内存 <6GB：1.3GB 日志索引峰值 2.4GB+ 叠加 Chromium/Vite 可能 OOM。"
+        say "  建议专用 runner/机器至少 10GB 总内存、12GB 更佳（WSL2 .wslconfig memory=12GB）。"
+    elif [ "$avail_kb" -lt 3145728 ]; then  # <3GB
         crit "可用内存 <3GB：backend 索引 1.3GB 大日志（峰值 2.4GB+）会被 OOM 杀死（本会话基线 14/14 全挂即此因）。"
         if [ -f /proc/version ] && grep -qi microsoft /proc/version; then
             say "  WSL2 请调大 .wslconfig（C:\\Users\\<你>\\.wslconfig）后 wsl --shutdown 重启："
