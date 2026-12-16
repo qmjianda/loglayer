@@ -105,8 +105,8 @@ def test_workspace_search_opens_file_at_line(page, tmp_path, frontend_errors):
     expect(results).to_have_count(2, timeout=30000)
     page.get_by_test_id("workspace-result").filter(has_text="ERROR beta deep").click()
 
-    expect(page.locator('.dv-tab:has-text("b.log")')).to_be_visible(timeout=15000)
-    view = page.locator('[data-logviewer="true"]:visible')
+    expect(page.locator('.dv-tab.dv-active-tab:has-text("b.log")')).to_be_visible(timeout=15000)
+    view = helpers.active_log_view(page, str(root / "b.log"), timeout=15000)
     expect(view.get_by_text("ERROR beta deep")).to_be_visible(timeout=10000)
     expect(view.locator('mark', has_text="ERROR").first).to_be_visible(timeout=10000)
     expect(view.locator('[data-highlighted="true"]')).to_have_count(1)
@@ -116,7 +116,7 @@ def test_workspace_search_opens_file_at_line(page, tmp_path, frontend_errors):
     expect(page.get_by_text("LogLayer 使用手册")).to_be_visible()
     expect(results).to_have_count(2)
     page.get_by_role("button", name="工作区搜索").click()
-    expect(page.locator('[data-logviewer="true"]:visible')).to_be_visible()
+    expect(helpers.active_log_view(page, str(root / "b.log"))).to_be_visible()
     expect(results).to_have_count(2)
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 

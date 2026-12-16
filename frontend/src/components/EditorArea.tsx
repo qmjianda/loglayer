@@ -156,6 +156,7 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
   // 文件尚未加载完成（可能刚被加入列表）
   if (data && file) {
     const fileId = file.id;
+    const panelFile = (file.path || fileId).replace(/\\/g, '/');
     const isLoading = data.loadingFileIds.has(fileId) || data.indexingFileIds.has(fileId);
     const isActive = data.activeFileId === fileId;
     const searchQuery = tab?.query ?? '';
@@ -170,7 +171,11 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
 
     if (isLoading) {
       return (
-        <div className="relative h-full w-full overflow-hidden">
+        <div
+          data-log-panel-file={panelFile}
+          data-log-panel-state="loading"
+          className="relative h-full w-full overflow-hidden"
+        >
           <FileLoadingSkeleton fileName={file.name} />
           {/* 索引中：在骨架屏之上叠加进度环（z-50 > FileLoadingSkeleton z-40），fileLoaded 后整体消失 */}
           {data.indexingFileIds.has(fileId) && (
@@ -183,6 +188,8 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
     return (
       <div
         data-find-widget-host="true"
+        data-log-panel-file={panelFile}
+        data-log-panel-state={file.lineCount === 0 ? 'empty' : 'ready'}
         className="h-full w-full flex flex-col relative min-h-0 overflow-hidden"
       >
         <LogViewer

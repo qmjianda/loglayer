@@ -7,6 +7,7 @@ e2e 公共交互工具：封装前端 UI 交互与断言，供各测试用例复
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -47,17 +48,72 @@ def wait_for_total_lines(page, expected: int, timeout: int = 15000):
 
 # ---------- 远程路径选择器（--no-browser 模式下打开文件） ----------
 
+def _normalize_path(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+def _file_panel_locator(page, file_path: str):
+    target = _normalize_path(file_path)
+    return page.locator(f'[data-log-panel-file={json.dumps(target)}]')
+
+
+def wait_for_active_file(page, file_path: str, timeout: int = 60000):
+    """等待指定路径的文件面板 ready 且可见，返回该面板 locator。
+
+    不依赖“任意可见日志视图/同名 tab”，避免多文件/隐藏面板下误判。
+    """
+    target = _normalize_path(file_path)
+    page.wait_for_function(
+        """(target) => {
+            const isVisible = (el) => {
+                if (!el || el.getClientRects().length === 0) return false;
+                let node = el;
+                while (node) {
+                    const style = getComputedStyle(node);
+                    if (
+                        style.display === 'none' ||
+                        style.visibility === 'hidden' ||
+                        style.opacity === '0'
+                    ) {
+                        return false;
+                    }
+                    node = node.parentElement;
+                }
+                return true;
+            };
+            const panels = Array.from(document.querySelectorAll('[data-log-panel-file]'));
+            return panels.some((panel) => {
+                const raw = panel.getAttribute('data-log-panel-file') || '';
+                const file = raw.split(String.fromCharCode(92)).join('/');
+                if (file !== target) return false;
+                if (panel.getAttribute('data-log-panel-state') !== 'ready') return false;
+                if (!isVisible(panel)) return false;
+                return !!panel.querySelector('[data-logviewer="true"]');
+            });
+        }""",
+        arg=target,
+        timeout=timeout,
+    )
+    return _file_panel_locator(page, file_path)
+
+
+def active_log_view(page, file_path: str, timeout: int = 60000):
+    """返回指定路径文件面板内的日志视图 locator（等待面板 ready）。"""
+    panel = wait_for_active_file(page, file_path, timeout=timeout)
+    return panel.locator('[data-logviewer="true"]')
+
+
 def open_file_via_picker(page, file_path: str, timeout: int = 60000):
     """通过前端 UI（远程路径选择器）打开指定文件。
 
     流程：点击"浏览并打开" → 输入框填入文件所在目录 → 点击文件项。
-    返回最终 dockview tab 文本列表。
+    等待选择器关闭、目标文件面板 ready 可见，再返回。
     """
     page.locator('button:has-text("浏览并打开")').first.click(timeout=10000)
     page.wait_for_selector('.rpp-input', timeout=10000)
 
     # 直接填入文件所在目录（带尾斜杠，与 picker 的 currentPath 一致），触发目录列表加载
-    dir_path = file_path.replace("\\", "/")
+    dir_path = _normalize_path(file_path)
     parts = [p for p in dir_path.split("/") if p]
     file_name = parts[-1]
     directory = "/" + "/".join(parts[:-1]) + "/"
@@ -70,7 +126,9 @@ def open_file_via_picker(page, file_path: str, timeout: int = 60000):
 
     # 点击文件项
     item.click(timeout=15000)
-
+    # 等待选择器关闭，避免下一次打开/点击被遮罩拦截
+    page.wait_for_selector('.rpp-input', state='detached', timeout=10000)
+    wait_for_active_file(page, file_path, timeout=timeout)
     wait_for_log_canvas(page, timeout=timeout)
     wait_for_tab(page, file_name, timeout=timeout)
 

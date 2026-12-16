@@ -61,8 +61,21 @@ const useRestoreHarness = () => {
     activeFilePath: undefined,
     handleFileActivate: vi.fn(),
   });
-  return { ...workspace, files };
+  return { ...workspace, files, activeFileId, setFiles, setActiveFileId };
 };
+
+const userFile = (path: string, id: string): FileData => ({
+  id,
+  name: path.split('/').pop() || path,
+  size: 42,
+  lineCount: 3,
+  rawCount: 3,
+  layers: [],
+  isBridged: true,
+  path,
+  wasOpen: true,
+  history: { past: [], future: [] },
+});
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -313,5 +326,71 @@ describe('useWorkspaceConfig 工作区恢复生命周期（fix-workspace-restore
     expect(layers.find((layer) => layer.id === 'orphan')?.groupId).toBeUndefined();
     expect(layers.find((layer) => layer.id === 'wrong-parent')?.groupId).toBeUndefined();
     expect(layers.find((layer) => layer.id === 'child')?.groupId).toBe('folder');
+  });
+  it('恢复无配置返回前用户已打开文件时不清空用户文件', async () => {
+    const config = defer<WorkspaceConfig | null>();
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockReturnValue(config.promise);
+
+    const { result } = renderHook(() => useRestoreHarness());
+    await waitFor(() => expect(loadWorkspaceConfig).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.setFiles([userFile('/user/b.log', 'user-b')]);
+      result.current.setActiveFileId('user-b');
+    });
+
+    await act(async () => {
+      config.resolve(null);
+    });
+
+    expect(result.current.files.map((f) => f.path)).toEqual(['/user/b.log']);
+    expect(result.current.activeFileId).toBe('user-b');
+    expect(Reflect.get(result.current, 'restoreState')).not.toBe('pending');
+  });
+
+  it('保存配置迟到返回时不覆盖用户已打开文件且不调用恢复 openFile', async () => {
+    const config = defer<WorkspaceConfig | null>();
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockReturnValue(config.promise);
+
+    const { result } = renderHook(() => useRestoreHarness());
+    await waitFor(() => expect(loadWorkspaceConfig).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.setFiles([userFile('/user/b.log', 'user-b')]);
+      result.current.setActiveFileId('user-b');
+    });
+
+    await act(async () => {
+      config.resolve(savedConfig('/workspace/app.log'));
+    });
+
+    expect(result.current.files.map((f) => f.path)).toEqual(['/user/b.log']);
+    expect(result.current.activeFileId).toBe('user-b');
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it('布局读取未返回时用户已打开文件，迟到布局结果不覆盖用户状态', async () => {
+    const layout = defer<string | null>();
+    vi.mocked(getWorkspaceState).mockReturnValue(layout.promise);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(savedConfig('/workspace/app.log'));
+
+    const { result } = renderHook(() => useRestoreHarness());
+    await waitFor(() => expect(getWorkspaceState).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.setFiles([userFile('/user/b.log', 'user-b')]);
+      result.current.setActiveFileId('user-b');
+    });
+
+    await act(async () => {
+      layout.resolve(null);
+    });
+
+    expect(result.current.files.map((f) => f.path)).toEqual(['/user/b.log']);
+    expect(result.current.activeFileId).toBe('user-b');
+    expect(loadWorkspaceConfig).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
   });
 });
