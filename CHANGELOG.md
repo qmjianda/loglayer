@@ -4,6 +4,54 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.3.0] - 2026-12-16
+
+### 🚀 Features
+
+- JSON 字段采样高频候选值并支持一键 equals 过滤
+- 图层配置校验提示（图层行警告与配置面板提示）
+- 相对时间过滤支持最新日志时间锚点
+- WebSocket 重连后自动恢复后端缺失的文件会话
+- 分层规模性能护栏与 heavy e2e 独立入口
+
+### 🐛 Bug Fixes
+
+- 修正范围图层物理行号与等级图层整词语义
+- 时间过滤支持时区/毫秒并统一前端边界校验
+- JSON 字段路径支持字面点号键并统一前后端解析
+- JSON 数值 equals 统一按数值语义比较
+- 索引与派生缓存绑定文件快照，避免追加后命中旧偏移
+- SQLite 存储损坏时隔离并自动重建
+- 书签索引与注释校验，忽略越界脏数据
+- 过滤条按 registry 分类覆盖插件过滤/转换图层
+- 自定义时间正则无捕获组时不再崩溃并统一索引语义
+- 自定义时间图层格式指令校验
+- 应用设置读取逐字段规范化，脏数据回退默认值
+- 仅对 SQLite 损坏错误隔离，锁定/权限错误保留原库
+- 正则校验按执行引擎区分，后端语法不再误报
+- 过滤条补全范围与替换图层摘要
+- 最近文件读取过滤脏数据并按路径去重
+- 工作区恢复图层去重并清理无效父子关系
+- 应用预设时跳过未知类型与系统托管图层
+- 表单输入补充可访问名称
+- 相对时间过滤非法配置保持 no-op
+- 相对时间 exclude_older 开关正确控制旧行
+- 文件激活与 dockview 就绪解耦，避免搜索/最近文件打不开
+- 工作区恢复期间保留用户文件操作并加固 E2E 确定性等待
+- 转换层管线生命周期与 native 过滤顺序执行
+
+### 🧪 Testing
+
+- 补齐重连恢复相关覆盖率
+
+### Release checks
+
+- Backend: 540 pytest tests passed.
+- Frontend: 90 test files / 521 tests passed.
+- e2e: light suite CI green; heavy 1.3GB local 5 passed in 61s.
+- Changed-line coverage: CI gate passed (70% threshold); reconnect recovery change reached 96%.
+- Local wheel build + clean install + browser smoke passed (`loglayer-0.3.0-py3-none-manylinux_2_17_x86_64.whl`).
+
 ## [0.2.0] - 2026-12-15
 
 ### 🚀 Features
