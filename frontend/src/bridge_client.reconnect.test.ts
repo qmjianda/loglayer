@@ -60,4 +60,17 @@ describe('WebBridge 重连信号与打开文件查询', () => {
 
     await expect(api.get_open_file_ids()).resolves.toEqual(['a', 'b']);
   });
+
+  it('getOpenFileIds 在请求失败时返回 null', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
+    try {
+      const module = await import('./bridge_client');
+      await module.initBridge();
+      await expect(module.getOpenFileIds()).resolves.toBeNull();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
 });

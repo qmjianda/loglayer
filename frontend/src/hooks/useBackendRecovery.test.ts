@@ -13,7 +13,7 @@ vi.mock('../bridge_client', () => ({
   syncAll: (...args: unknown[]) => mockSyncAll(...args),
 }));
 
-import { useBackendRecovery } from './useBackendRecovery';
+import { buildRecoverySearchPayload, useBackendRecovery } from './useBackendRecovery';
 
 class FakeSignal {
   private callbacks = new Set<(...args: any[]) => void>();
@@ -174,5 +174,44 @@ describe('useBackendRecovery 重连对账恢复', () => {
     });
     expect(mockGetOpenFileIds).toHaveBeenCalledTimes(1);
     expect(reopenFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('无 path / 无搜索页签返回 null，默认配置补齐 wholeWord/mode', () => {
+    const noPath = { ...makeFile('x', '/logs/x.log'), path: undefined };
+    expect(buildRecoverySearchPayload(noPath)).toBeNull();
+
+    const plain = makeFile('p', '/logs/plain.log');
+    expect(buildRecoverySearchPayload(plain)).toBeNull();
+
+    const panelId = panelIdForFile(plain.path as string);
+    useSearchStore.getState().ensureTab(panelId);
+    useSearchStore.getState().setQuery(panelId, 'err');
+    expect(buildRecoverySearchPayload(plain)).toEqual({
+      query: 'err',
+      regex: false,
+      caseSensitive: false,
+      wholeWord: false,
+      mode: 'highlight',
+    });
+  });
+
+  it('reopenFile 抛出异常时清理恢复标记并允许下次重试', async () => {
+    const bridge = makeBridge();
+    const a = makeFile('a', '/logs/a.log');
+    mockGetOpenFileIds.mockResolvedValue([]);
+    const reopenFile = vi.fn().mockRejectedValueOnce(new Error('network'));
+
+    renderHook(() => useBackendRecovery({ bridgeApi: bridge.api, files: [a], reopenFile }));
+
+    await act(async () => {
+      bridge.reconnected.emit();
+    });
+    await waitFor(() => expect(reopenFile).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockGetOpenFileIds).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      bridge.reconnected.emit();
+    });
+    await waitFor(() => expect(reopenFile).toHaveBeenCalledTimes(2));
   });
 });
