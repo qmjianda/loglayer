@@ -87,6 +87,7 @@ export interface UseFileManagementReturn {
   handleNativeFileSelect: () => Promise<void>;
   handleNativeFolderSelect: () => Promise<{ path: string; name: string } | null>;
   handleOpenFileByPath: (path: string, name: string) => void;
+  reopenFileForRecovery: (fileId: string, path: string) => Promise<boolean>;
 
   // Refs for file inputs
   fileInputRef: React.RefObject<HTMLInputElement | null>;
@@ -362,6 +363,33 @@ export function useFileManagement(): UseFileManagementReturn {
     [files, handleFileActivate, addNewFiles],
   );
 
+  // WebSocket 重连后按原 fileId/path 重开缺失的后端会话
+  const reopenFileForRecovery = useCallback(
+    async (fileId: string, path: string): Promise<boolean> => {
+      const current = filesRef.current.find((f) => f.id === fileId);
+      if (!current || current.wasOpen === false) return false;
+      clearBridgedCount(fileId);
+      openingFileIdsRef.current.add(fileId);
+      setLoadingFileIds((prev) => new Set(prev).add(fileId));
+      timingLog('loading.start', fileId, 'recover');
+      try {
+        const ok = await openFile(fileId, current.path || path);
+        if (!ok) {
+          openingFileIdsRef.current.delete(fileId);
+          setLoadingFileIds((prev) => removeFromSet(prev, fileId));
+          console.error(`[useFileManagement] Failed to reopen file after reconnect: ${path}`);
+        }
+        return ok;
+      } catch (error) {
+        openingFileIdsRef.current.delete(fileId);
+        setLoadingFileIds((prev) => removeFromSet(prev, fileId));
+        console.error(`[useFileManagement] Error reopening file after reconnect: ${path}`, error);
+        return false;
+      }
+    },
+    [],
+  );
+
   // Native file selection
   const handleNativeFileSelect = useCallback(async () => {
     try {
@@ -495,6 +523,7 @@ export function useFileManagement(): UseFileManagementReturn {
     handleNativeFileSelect,
     handleNativeFolderSelect,
     handleOpenFileByPath,
+    reopenFileForRecovery,
     fileInputRef,
     folderInputRef,
     handleFileUpload,

@@ -1174,6 +1174,14 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
     def get_layer_registry(self) -> str:
         return json.dumps(self._registry.get_all_types())
 
+    def get_open_file_ids(self) -> list[str]:
+        """返回当前未关闭会话的 file_id 列表（供前端重连对账）。"""
+        return sorted(
+            fid
+            for fid, session in list(self._sessions.items())
+            if not getattr(session, "closed", False)
+        )
+
     def get_diagnostics(self) -> str:
         """诊断接口（可观测，3.4）：缓存命中统计 + 各文件最近管线阶段耗时。"""
         cache_store = self._get_cache_store()

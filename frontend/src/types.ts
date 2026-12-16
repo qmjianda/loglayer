@@ -114,6 +114,7 @@ export interface ProcessedCache {
 export interface FileBridgeAPI {
   // File operations
   open_file(fileId: string, path: string): Promise<boolean>;
+  get_open_file_ids(): Promise<string[]>;
   set_file_encoding(fileId: string, encoding: string): Promise<boolean>;
   close_file(fileId: string): Promise<void>;
   select_files(): Promise<string>;
@@ -192,7 +193,14 @@ export interface FileBridgeAPI {
   clear_cache(): Promise<boolean>;
 
   // Signals
-  fileLoaded: { connect: (cb: (fileId: string, payloadJson: string) => void) => void };
+  reconnected: {
+    connect: (cb: () => void) => void;
+    disconnect: (cb: () => void) => void;
+  };
+  fileLoaded: {
+    connect: (cb: (fileId: string, payloadJson: string) => void) => void;
+    disconnect: (cb: (fileId: string, payloadJson: string) => void) => void;
+  };
   fileWatchUpdated?: {
     connect: (cb: (status: import('./hooks/useFileWatch').FileWatchStatus) => void) => void;
     disconnect: (cb: (status: import('./hooks/useFileWatch').FileWatchStatus) => void) => void;

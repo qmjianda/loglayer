@@ -82,6 +82,7 @@ class Signal {
  */
 class WebBridge implements FileBridgeAPI {
   // Signals
+  reconnected = new Signal();
   fileLoaded = new Signal();
   fileWatchUpdated = new Signal();
   pipelineFinished = new Signal();
@@ -105,6 +106,7 @@ class WebBridge implements FileBridgeAPI {
   private maxRetries = 10;
   private baseDelay = 2000;
   private reconnectTimer: number | null = null;
+  private hasConnectedOnce = false;
 
   constructor() {
     this.initWebSocket();
@@ -115,8 +117,12 @@ class WebBridge implements FileBridgeAPI {
     this.ws = new WebSocket(WS_URL);
 
     this.ws.onopen = () => {
+      const isReconnect = this.hasConnectedOnce;
+      this.hasConnectedOnce = true;
       this.setConnectionState('connected');
       this.retryCount = 0; // Reset on success
+      // 仅重连成功触发对账恢复；首次连接由 App 初始打开流程处理。
+      if (isReconnect) this.reconnected.emit();
     };
 
     this.ws.onerror = (event) => {
@@ -195,6 +201,11 @@ class WebBridge implements FileBridgeAPI {
   // API Methods
   async open_file(fileId: string, path: string) {
     return this.post('open_file', { file_id: fileId, file_path: path });
+  }
+  async get_open_file_ids(): Promise<string[]> {
+    const data = await this.get('open_files');
+    const ids = data && Array.isArray(data.file_ids) ? data.file_ids : [];
+    return ids.filter((id: unknown): id is string => typeof id === 'string');
   }
   async set_file_encoding(fileId: string, encoding: string) {
     return this.post('set_file_encoding', { file_id: fileId, encoding });
@@ -673,6 +684,17 @@ export async function openFile(fileId: string, path: string): Promise<boolean> {
   if (!fileBridge) return false;
   timingLog('open_file.request', fileId);
   return fileBridge.open_file(fileId, path);
+}
+
+/** 查询后端当前会话 file_id 列表；失败返回 null（调用方跳过恢复，不抛错）。 */
+export async function getOpenFileIds(): Promise<string[] | null> {
+  if (!fileBridge) return null;
+  try {
+    return await fileBridge.get_open_file_ids();
+  } catch (e) {
+    console.error('[Bridge] get_open_file_ids error:', e);
+    return null;
+  }
 }
 
 export async function setFileEncoding(fileId: string, encoding: string): Promise<boolean> {
