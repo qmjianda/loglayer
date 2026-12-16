@@ -7,6 +7,7 @@ import {
   clearBridgedCount,
   getBridgedCount,
   mergeFileLoaded,
+  setBridgedCount,
   useFileManagement,
   type FileData,
 } from './useFileManagement';
@@ -288,5 +289,75 @@ describe('useFileManagement.applyFileLoaded', () => {
     expect(result.current.activeFileId).toBe('f1');
     expect(getBridgedCount('f1')).toBe(42);
     expect(openFile).toHaveBeenCalledWith('f1', '/tmp/a.log');
+  });
+});
+
+describe('useFileManagement.reopenFileForRecovery', () => {
+  it('重开成功时保持 loading 直到 fileLoaded，并清除旧 bridged count', async () => {
+    const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+    act(() => {
+      result.current.setFiles([makeFile()]);
+    });
+    setBridgedCount('f1', 99);
+    vi.mocked(openFile).mockResolvedValueOnce(true);
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.reopenFileForRecovery('f1', '/tmp/a.log');
+    });
+
+    expect(ok).toBe(true);
+    expect(openFile).toHaveBeenCalledWith('f1', '/tmp/a.log');
+    expect(getBridgedCount('f1')).toBeUndefined();
+    expect(result.current.loadingFileIds.has('f1')).toBe(true);
+
+    act(() => {
+      result.current.applyFileLoaded('f1', { ...info, lineCount: 7 });
+      result.current.markFileLoaded('f1');
+    });
+    expect(result.current.loadingFileIds.has('f1')).toBe(false);
+    expect(getBridgedCount('f1')).toBe(7);
+  });
+
+  it('缺失或已关闭文件不调用 openFile', async () => {
+    const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+    act(() => {
+      result.current.setFiles([makeFile({ id: 'f-closed', wasOpen: false })]);
+    });
+
+    await expect(result.current.reopenFileForRecovery('missing', '/tmp/x.log')).resolves.toBe(
+      false,
+    );
+    await expect(result.current.reopenFileForRecovery('f-closed', '/tmp/a.log')).resolves.toBe(
+      false,
+    );
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it('openFile 返回 false 或抛错时清理 loading 并返回 false', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+      act(() => {
+        result.current.setFiles([
+          makeFile(),
+          makeFile({ id: 'f2', name: 'b.log', path: '/tmp/b.log' }),
+        ]);
+      });
+      vi.mocked(openFile).mockResolvedValueOnce(false);
+
+      await act(async () => {
+        await expect(result.current.reopenFileForRecovery('f1', '/tmp/a.log')).resolves.toBe(false);
+      });
+      expect(result.current.loadingFileIds.has('f1')).toBe(false);
+
+      vi.mocked(openFile).mockRejectedValueOnce(new Error('boom'));
+      await act(async () => {
+        await expect(result.current.reopenFileForRecovery('f2', '/tmp/b.log')).resolves.toBe(false);
+      });
+      expect(result.current.loadingFileIds.has('f2')).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

@@ -190,6 +190,12 @@ def open_file(data: dict = Body(...)):
     )
 
 
+@app.get("/api/open_files")
+def get_open_files():
+    """当前后端会话的 file_id 列表，用于前端重连对账恢复。"""
+    return {"file_ids": bridge.get_open_file_ids()}
+
+
 @app.get("/api/encodings")
 def get_encodings():
     from loglayer.encoding import list_encoding_options

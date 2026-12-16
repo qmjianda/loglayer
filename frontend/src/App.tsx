@@ -62,6 +62,7 @@ import { useSearchStore } from './store/searchStore';
 import { useBookmarkLogic } from './hooks/useBookmarkLogic';
 import { useBookmarks, invalidateBookmarkCache } from './hooks/useBookmarks';
 import { useFileActions } from './hooks/useFileActions';
+import { useBackendRecovery } from './hooks/useBackendRecovery';
 import { useCommands } from './hooks/useCommands';
 import { useSettings, SettingsProvider } from './hooks/useSettings';
 import { useResponsive } from './hooks/useResponsive';
@@ -102,6 +103,7 @@ const AppContent: React.FC = () => {
     handleNativeFileSelect,
     handleNativeFolderSelect,
     handleOpenFileByPath,
+    reopenFileForRecovery,
     fileInputRef,
     folderInputRef,
     handleFileUpload,
@@ -530,6 +532,13 @@ const AppContent: React.FC = () => {
     onWorkspaceOpened: (path) => {
       setWorkspaceRoot({ path, name: basename(path) });
     },
+  });
+
+  // WebSocket 重连后对账恢复后端缺失的打开文件（原 fileId/path 重开 + 重同步图层/搜索）
+  useBackendRecovery({
+    bridgeApi,
+    files,
+    reopenFile: reopenFileForRecovery,
   });
 
   // 保持 bridge 层的引用与当前激活文件一致

@@ -287,13 +287,37 @@ def servers():
                 details.append("\n(reuse 模式：请确认 12345/3000 端口已有服务在运行)")
             raise RuntimeError("前后端未在 15s 内就绪。" + "".join(details))
 
-        yield {
+        info = {
             "backend_proc": backend,
             "vite_proc": vite,
             "started_backend": started_backend,
             "started_vite": started_vite,
             "reused": reuse,
         }
+
+        def restart_backend():
+            """重启后端进程并等待就绪（供重连恢复用例使用）。"""
+            nonlocal backend
+            if backend is None:
+                raise RuntimeError("reuse 模式下无法重启后端")
+            backend.stop()
+            backend = ServerProc(
+                BACKEND_CMD,
+                PROJECT_ROOT,
+                os.path.join(proc_dir, "backend.log"),
+            )
+            backend.start()
+            info["backend_proc"] = backend
+            checks = {
+                "backend port": lambda: _wait_port(BACKEND_HOST, BACKEND_PORT),
+                "backend api": lambda: _wait_http(READY_ENDPOINT),
+            }
+            if not _wait_all(checks, timeout=15):
+                raise RuntimeError("重启后的后端未在 15s 内就绪。\n" + backend.read_log())
+            return backend
+
+        info["restart_backend"] = restart_backend
+        yield info
     finally:
         if backend is not None:
             backend.stop()
