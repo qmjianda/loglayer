@@ -43,7 +43,8 @@ backend/loglayer/
 ### 2. 转换层 (TransformLayer)
 - **职责**: 修改日志内容
 - **基类**: `TransformLayer`
-- **方法**: `process_line(content) -> ProcessedLine`
+- **方法**: `process_line(content) -> ProcessedLine`（基类已提供 `stage = logic`、无状态 `reset()` 与不改可见性的 `filter_line()`）
+- **顺序语义**: 当 native 过滤（内置 FILTER/LEVEL）排在 TRANSFORM 之后时，管线自动切换为按配置顺序逐行执行，native 过滤检查转换后的文本；其它情况保持 ripgrep 快速路径。
 
 ### 3. 渲染层 (RenderingLayer)
 - **职责**: 添加视觉装饰（高亮、颜色等）
@@ -55,7 +56,7 @@ backend/loglayer/
 ### 4. 原生处理层 (NativeFilterLayer)
 - **职责**: 使用 ripgrep 进行高性能过滤
 - **基类**: `NativeFilterLayer`
-- **方法**: `get_rg_args() -> list`
+- **方法**: `get_rg_args() -> list`；如需支持排在 TRANSFORM 之后的有序回退，实现 `supports_python_filter() -> True` 与语义等价的 `filter_line(content, index)`（内置 FILTER/LEVEL 已实现）
 
 ### 5. 可选预过滤 (build_prefilter)
 
