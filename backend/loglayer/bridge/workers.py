@@ -231,6 +231,28 @@ class PipelineWorker(CustomThread):
                     self.finished.emit(None, search_matches)
                 return
 
+            if self._requires_ordered_pipeline():
+                # TRANSFORM 之后存在 native 过滤：按配置顺序逐行执行，避免 native 提前读取旧内容。
+                visible_indices = self._run_ordered_pipeline()
+                self.timing["filter_ms"] = round(
+                    max(
+                        0,
+                        (
+                            time.perf_counter()
+                            - t_start
+                            - self.timing["search_ms"] / 1000
+                        )
+                        * 1000,
+                    ),
+                    1,
+                )
+                self.timing["total_ms"] = round(
+                    (time.perf_counter() - t_start) * 1000, 1
+                )
+                if self._is_running:
+                    self.finished.emit(visible_indices, search_matches)
+                return
+
             prefiltered = self._build_prefilters(logic_layers)
             if self.is_cancelled():
                 return
@@ -296,6 +318,86 @@ class PipelineWorker(CustomThread):
             )
         self.timing["search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return matches
+
+    def _requires_ordered_pipeline(self) -> bool:
+        """TRANSFORM 之后存在受支持的 native 过滤层时需要按序逐行执行。"""
+        seen_transform = False
+        ordered_native = False
+        for layer in self.layers:
+            if getattr(layer, "category", None) == LayerCategory.TRANSFORM:
+                seen_transform = True
+                continue
+            if not seen_transform or getattr(layer, "stage", None) != LayerStage.NATIVE:
+                continue
+            supports = getattr(layer, "supports_python_filter", None)
+            if not (callable(supports) and supports()):
+                # 插件 native 层无 Python 回退：保持旧快速路径，避免语义进一步不一致。
+                return False
+            ordered_native = True
+        return ordered_native
+
+    def _run_ordered_pipeline(self):
+        cmd_chain = self._build_cmd_chain([])
+        with RgProcessChain(
+            cmd_chain,
+            bounded_input=self.bounded_input,
+            stderr=(
+                subprocess.DEVNULL
+                if self.bounded_input is not None
+                else subprocess.PIPE
+            ),
+            bufsize=1024 * 1024,
+        ) as chain:
+            self._processes = chain.processes
+            visible_indices = self._consume_visible_ordered(chain)
+            chain.finish(
+                allow_sigpipe=True,
+                timeout=5,
+                cancelled=self.is_cancelled(),
+                context="Filter",
+            )
+        return visible_indices
+
+    def _consume_visible_ordered(self, chain):
+        for layer in self.layers:
+            layer.reset()
+            prepare_reader = getattr(layer, "prepare_reader", None)
+            if callable(prepare_reader):
+                prepare_reader(self.line_reader, cache=self.time_index_cache)
+        visible_indices = array.array("I")
+        if not chain.stdout:
+            return visible_indices
+        line_count = 0
+        for line_bytes in chain.stdout:
+            if self.is_cancelled():
+                break
+            line_str = line_bytes.decode("utf-8", errors="ignore")
+            parts = line_str.split(":", 1)
+            if len(parts) < 2:
+                continue
+            try:
+                physical_idx = int(parts[0]) - 1 + self.line_base
+                content = parts[1]
+            except ValueError:
+                continue
+            is_visible = True
+            for layer in self.layers:
+                if getattr(layer, "stage", None) == LayerStage.NATIVE:
+                    if not layer.filter_line(content, index=physical_idx):
+                        is_visible = False
+                        break
+                    continue
+                result = layer.process_line(content)
+                content = result.content if isinstance(result, ProcessedLine) else result
+                if not layer.filter_line(content, index=physical_idx):
+                    is_visible = False
+                    break
+            if is_visible:
+                visible_indices.append(physical_idx)
+            line_count += 1
+            if line_count % 10000 == 0:
+                self.progress.emit(0)
+        return visible_indices
 
     def _build_prefilters(self, logic_layers):
         prefiltered = {}

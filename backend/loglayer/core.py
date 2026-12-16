@@ -90,6 +90,10 @@ class NativeFilterLayer(FilterLayer):
     def get_rg_args(self) -> list:
         return []
 
+    def supports_python_filter(self) -> bool:
+        """是否提供与 get_rg_args 语义一致的 Python filter_line 回退。"""
+        return False
+
 # ============================================================
 # 2. 转换层 (Transformation Layer) - 修改内容
 # ============================================================
@@ -100,11 +104,20 @@ class TransformLayer(Component):
     职责：修改日志内容 (脱敏、格式化等)。
     """
     category = LayerCategory.TRANSFORM
+    stage = LayerStage.LOGIC
     icon = "replace"
 
     def process_line(self, content: str) -> ProcessedLine:
         """返回处理后的对象"""
         return ProcessedLine(content=content)
+
+    def filter_line(self, content: str, index: int = -1) -> bool:
+        """转换层不决定可见性，默认保留当前行。"""
+        return True
+
+    def reset(self):
+        """转换层默认无状态；有状态图层可覆盖。"""
+        pass
 
 # ============================================================
 # 3. 渲染层 (Rendering Layer) - 视觉装饰
