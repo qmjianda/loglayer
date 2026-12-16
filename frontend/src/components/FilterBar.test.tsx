@@ -125,6 +125,13 @@ describe('FilterBar', () => {
         enabled: true,
         config: { unit: 'hours', value: '3' },
       },
+      {
+        id: 'rel2',
+        name: '相对过滤-最新',
+        type: 'RELATIVE_TIME_FILTER' as LayerType,
+        enabled: true,
+        config: { unit: 'hours', value: '3', anchor: 'latest' },
+      },
     ];
     render(
       <FilterBar
@@ -140,6 +147,7 @@ describe('FilterBar', () => {
     expect(screen.getByText('JSON 过滤：ctx.id 存在')).toBeTruthy();
     expect(screen.getByText('时间范围过滤：2026-01-01T00:00:00 ~ 不限')).toBeTruthy();
     expect(screen.getByText('相对过滤：最近 3 小时')).toBeTruthy();
+    expect(screen.getByText('相对过滤-最新：最近 3 小时（最新日志）')).toBeTruthy();
   });
 
   it('自定义时间范围图层展示起止摘要，无边界时回退图层名', () => {

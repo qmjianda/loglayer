@@ -246,13 +246,22 @@ class RelativeTimeFilterLayer(FilterLayer):
             {"value": "days", "label": "天"},
         ], value="hours"),
         StrInput("value", "数值", value="1"),
+        DropdownInput("anchor", "时间基准", options=[
+            {"value": "now", "label": "当前时间"},
+            {"value": "latest", "label": "最新日志时间"},
+        ], value="now", info="历史归档日志建议选择最新日志时间"),
         BoolInput("exclude_older", "排除更早的日志", value=True),
     ]
+
+    _LATEST_CACHE_KEY = "__relative_latest__"
     
     def __init__(self, config=None):
         super().__init__(config)
         self.cutoff_time: Optional[datetime] = None
         self._active = False
+        self._delta: Optional[timedelta] = None
+        self._anchor_mode: Optional[str] = None
+        self.requires_full_recompute_on_append = False
         self._compiled_patterns: List[Tuple[re.Pattern, str]] = []
         self._compile_patterns()
         self._calculate_cutoff()
@@ -269,6 +278,13 @@ class RelativeTimeFilterLayer(FilterLayer):
         """计算截止时间；非法配置保持 no-op，不静默回退为 1 小时。"""
         self.cutoff_time = None
         self._active = False
+        self._delta = None
+        self._anchor_mode = None
+        self.requires_full_recompute_on_append = False
+        raw_anchor = getattr(self, "anchor", "now")
+        anchor = "now" if raw_anchor is None else raw_anchor
+        if anchor not in ("now", "latest"):
+            return
         raw_value = getattr(self, "value", 1)
         unit = getattr(self, "unit", "hours")
         if isinstance(raw_value, bool):
@@ -290,7 +306,63 @@ class RelativeTimeFilterLayer(FilterLayer):
                 delta = timedelta(days=value)
         except OverflowError:
             return
-        self.cutoff_time = datetime.now() - delta
+        self._delta = delta
+        self._anchor_mode = anchor
+        if anchor == "now":
+            self.cutoff_time = datetime.now() - delta
+            self._active = True
+        else:
+            # latest 等待 prepare_reader 基于文件最大时间戳计算 cutoff；
+            # watch 纯尾部追加会改变最新时间戳，需全量重算而非增量拼接。
+            self.requires_full_recompute_on_append = bool(
+                getattr(self, "exclude_older", True)
+            )
+
+    def _latest_timestamp(self, reader, cache=None) -> Optional[datetime]:
+        """扫描文件最大时间戳；可复用/增量扩展 session time_index_cache。"""
+        total = int(getattr(reader, "line_count", 0) or 0)
+        if total <= 0:
+            return None
+        cached_total = 0
+        latest: Optional[datetime] = None
+        if isinstance(cache, dict):
+            entry = cache.get(self._LATEST_CACHE_KEY)
+            if isinstance(entry, tuple) and len(entry) == 2:
+                old_total, old_latest = entry
+                if (
+                    isinstance(old_total, int)
+                    and 0 <= old_total <= total
+                ):
+                    cached_total = old_total
+                    latest = old_latest if isinstance(old_latest, datetime) else None
+        for index in range(cached_total, total):
+            try:
+                line = reader.read_line(index)
+            except Exception:
+                continue
+            timestamp = self._extract_timestamp(line)
+            if timestamp is not None and (latest is None or timestamp > latest):
+                latest = timestamp
+        if isinstance(cache, dict):
+            cache[self._LATEST_CACHE_KEY] = (total, latest)
+        return latest
+
+    def prepare_reader(self, reader, cache=None):
+        """按文件快照准备 latest 锚点 cutoff；非 latest/非法配置保持现状。"""
+        if self._anchor_mode != "latest" or self._delta is None:
+            return
+        if not bool(getattr(self, "exclude_older", True)):
+            return
+        if reader is None:
+            self.cutoff_time = None
+            self._active = False
+            return
+        latest = self._latest_timestamp(reader, cache=cache)
+        if latest is None:
+            self.cutoff_time = None
+            self._active = False
+            return
+        self.cutoff_time = latest - self._delta
         self._active = True
     
     def _extract_timestamp(self, line: str) -> Optional[datetime]:

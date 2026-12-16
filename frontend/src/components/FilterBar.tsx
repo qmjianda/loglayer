@@ -76,7 +76,8 @@ function relativeTimeDetail(config: Record<string, any>): string {
         ? rawValue.trim()
         : '';
   if (!value) return '';
-  return `最近 ${value} ${unitLabel}`;
+  const anchor = config.anchor === 'latest' ? '（最新日志）' : '';
+  return `最近 ${value} ${unitLabel}${anchor}`;
 }
 
 function layerLabel(layer: LogLayer): string {

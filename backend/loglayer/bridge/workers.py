@@ -391,6 +391,10 @@ class PipelineWorker(CustomThread):
     def _consume_visible(self, chain, logic_layers, prefiltered):
         for layer in logic_layers:
             layer.reset()
+            # 依赖文件快照的图层（如 latest 相对时间）在消费前准备 cutoff。
+            prepare_reader = getattr(layer, "prepare_reader", None)
+            if callable(prepare_reader):
+                prepare_reader(self.line_reader, cache=self.time_index_cache)
         visible_indices = array.array("I")
         line_count = 0
 

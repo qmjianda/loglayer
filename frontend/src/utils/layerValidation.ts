@@ -3,6 +3,7 @@ import { LayerType, type LayerConfig } from '../types';
 const JSON_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
 const NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const RELATIVE_UNITS = new Set(['minutes', 'hours', 'days']);
+const RELATIVE_ANCHORS = new Set(['now', 'latest']);
 const STRPTIME_DIRECTIVES = new Set('aAbBcdfHIjmMpSUwWxXyYzZGVu'.split(''));
 
 function invalidStrptimeFormat(format: string): boolean {
@@ -207,6 +208,8 @@ export function getLayerConfigIssues(
       }
       const unit = cfg.unit === undefined || cfg.unit === null ? 'hours' : String(cfg.unit);
       if (!RELATIVE_UNITS.has(unit)) issues.push('时间单位无效');
+      const anchor = cfg.anchor === undefined || cfg.anchor === null ? 'now' : String(cfg.anchor);
+      if (!RELATIVE_ANCHORS.has(anchor)) issues.push('时间基准无效');
       return issues;
     }
     case LayerType.RANGE: {

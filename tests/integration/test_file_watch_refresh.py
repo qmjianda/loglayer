@@ -414,3 +414,59 @@ def test_duplicate_sync_does_not_trigger_full_analysis(bridge, watched_file):
     version = session.analysis_version
     assert bridge.sync_layers("watch", layers, search)
     assert session.analysis_version == version, "相同配置重复同步不应触发全量分析"
+
+
+def test_relative_time_latest_anchor_full_recomputes_on_append(bridge, tmp_path):
+    """latest 锚点随追加日志推进 cutoff，旧行需全量重算而非增量保留。"""
+    path = tmp_path / "latest_watch.log"
+    path.write_text(
+        "2024-01-01T10:00:00Z INFO old\n2024-01-01T10:50:00Z INFO near\n",
+        encoding="utf-8",
+    )
+    loaded = threading.Event()
+    bridge.fileLoaded.connect(lambda *_: loaded.set())
+    assert bridge.open_file("latest_watch", str(path))
+    assert loaded.wait(5)
+    session = bridge._sessions["latest_watch"]
+    indexer = session.workers.get("indexing")
+    if indexer:
+        indexer.wait(5)
+    finished = threading.Event()
+
+    def on_finished(file_id, *_args):
+        if file_id == "latest_watch":
+            finished.set()
+
+    bridge.pipelineFinished.connect(on_finished)
+    layers = json.dumps(
+        [
+            {
+                "id": "latest",
+                "type": "RELATIVE_TIME_FILTER",
+                "enabled": True,
+                "config": {
+                    "unit": "hours",
+                    "value": "1",
+                    "anchor": "latest",
+                    "exclude_older": True,
+                },
+            }
+        ]
+    )
+    try:
+        assert bridge.sync_layers("latest_watch", layers, "")
+        assert finished.wait(10)
+        assert list(session.base_visible_indices) == [0, 1]
+
+        updated = threading.Event()
+        bridge.fileWatchUpdated.connect(lambda *_: updated.set())
+        with path.open("ab") as writer:
+            writer.write(b"2024-01-01T12:00:00Z INFO newest\n")
+        bridge.check_file_watch("latest_watch")
+        assert updated.wait(15)
+        if session.watch_task:
+            session.watch_task.result(10)
+        assert list(session.base_visible_indices) == [2]
+    finally:
+        bridge.pipelineFinished.disconnect(on_finished)
+        bridge.close_file("latest_watch")
