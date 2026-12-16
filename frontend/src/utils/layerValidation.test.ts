@@ -201,6 +201,20 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     expect(
       getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, { unit: 'weeks', value: '2' }),
     ).toEqual(['时间单位无效']);
+    expect(
+      getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, {
+        unit: 'hours',
+        value: '2',
+        anchor: 'latest',
+      }),
+    ).toEqual([]);
+    expect(
+      getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, {
+        unit: 'hours',
+        value: '2',
+        anchor: 'weeks',
+      }),
+    ).toEqual(['时间基准无效']);
   });
 
   it('RANGE 行号与倒置校验', () => {

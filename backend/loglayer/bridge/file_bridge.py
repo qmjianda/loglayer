@@ -1626,6 +1626,17 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 fast_append = False
             if fast_append and has_search and old_matches is None:
                 fast_append = False
+            # 依赖最新时间戳的图层在追加后旧行窗口边界会变化，必须全量重算。
+            if fast_append and any(
+                getattr(layer, "requires_full_recompute_on_append", False)
+                for layer in layers
+            ):
+                fast_append = False
+            if candidate.change in ("replace", "rewrite", "truncate") or (
+                candidate.change == "append" and candidate.delta.touched_last_line
+            ):
+                # 分析前失效时间索引/最新时间戳缓存，避免快照末尾行变化命中陈旧值。
+                session.time_index_cache.clear()
 
             if (candidate.change != "unchanged" or analysis_changed) and (
                 layers or has_search
