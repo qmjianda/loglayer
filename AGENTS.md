@@ -45,7 +45,7 @@ python3 -m pytest tests/unit/    # 单元测试
 npm run coverage                 # 全量覆盖率报告（coverage/lcov.info，2 workers）
 npm run coverage:changed         # 改动行覆盖率 >=70%（PR CI 同款，diff-cover）
 npm run e2e                      # 推荐：e2e 一键编排（默认 light：19 个文件 / 58 个用例，不含 1.3GB 大文件）
-npm run e2e -- --heavy           # 大文件专项（4 个，需 large_test.log，峰值内存高）
+npm run e2e -- --heavy           # 大文件专项（5 个，需 large_test.log，峰值内存高）
 npm run e2e -- --setup           # 首次初始化：装 playwright/浏览器/npm 依赖、生成大日志
 npm run e2e -- --reuse           # 复用已在跑的 backend(12345)+vite(3000)，跳过杀进程/重启
 npm run e2e:env                  # 仅环境自检（依赖/内存/端口）
@@ -74,7 +74,7 @@ ruff check backend tests   # ruff 检查（后端，error=0 门槛）
 - 前端别名 `@/*` → `frontend/src/*`（tsconfig 与 vite 同时配置）。
 - **lint 门槛策略**：error 级必须为 0；存量 warning/ignore 规则按模块渐进收敛，新改动不得引入 error。
 - **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行后端 pytest + ruff、前端 tsc + eslint + prettier + vitest + build、Windows/Linux 平台 wheel 构建与冒烟，以及 manylinux2014（CentOS 7 glibc）兼容性验证。本地全绿后再推送。
-- **版本同步**：`package.json`、`package-lock.json`、`backend/loglayer/__init__.py` 的 `__version__`、README badge 与 AGENTS 当前版本必须一致（当前 0.2.0）；用 `python tools/release.py --check` 校验，`python tools/release.py --version X.Y.Z` 一次同步（先加 `--dry-run` 可预览）；`pyproject.toml` 动态读取后端版本。
+- **版本同步**：`package.json`、`package-lock.json`、`backend/loglayer/__init__.py` 的 `__version__`、README badge 与 AGENTS 当前版本必须一致（当前 0.3.0）；用 `python tools/release.py --check` 校验，`python tools/release.py --version X.Y.Z` 一次同步（先加 `--dry-run` 可预览）；`pyproject.toml` 动态读取后端版本。
 - **发布节奏**：合并到 main 不触发发版；仅在里程碑（如 0.2.0）统一发版，日常改动先累积。发版前执行版本同步、`npm run changelog`（或 `changelog:unreleased`）、`python tools/build_release.py` 冒烟，并确认 CI/E2E 全绿后再打 tag `vX.Y.Z`。
 - **CHANGELOG**：`npm run changelog`（git-cliff 全量）/ `npm run changelog:unreleased`（仅未发布改动）；发布打 tag 后重新生成。
 - 打包/发布：`python tools/build_release.py` 按当前平台生成 wheel（Linux manylinux_2_17 / Windows win_amd64）并做安装+浏览器冒烟；`python tools/build_offline_bundle.py` 生成 CentOS 7 离线包；tag `v*` 触发 PyPI + GHCR 发布。

@@ -3,7 +3,7 @@
 #
 # 用法（在仓库根目录）:
 #   npm run e2e                # 默认轻量：19 个文件 / 58 个用例（不含 1.3GB 大文件）
-#   npm run e2e -- --heavy     # 大文件专项：4 个 heavy 测试（需大日志，峰值内存高）
+#   npm run e2e -- --heavy     # 大文件专项：5 个 heavy 测试（需大日志，峰值内存高）
 #   npm run e2e -- --setup     # 首次初始化：装 playwright/浏览器/npm 依赖、生成大日志
 #   npm run e2e -- --reuse     # 复用已在跑的 backend(12345)+vite(3000)，跳过杀进程/重启
 #   npm run e2e -- --all       # light + heavy 全部
@@ -65,7 +65,7 @@ MARK_EXPR="e2e"
 if [ "$ALL" -eq 1 ]; then
     echo "[e2e] 运行全部测试（light + heavy）"
 elif [ "$HEAVY" -eq 1 ]; then
-    echo "[e2e] 运行 heavy 大文件专项（4 个测试，峰值内存高，建议先调大 .wslconfig 内存）"
+    echo "[e2e] 运行 heavy 大文件专项（5 个测试，峰值内存高，建议先调大 .wslconfig 内存）"
     MARK_EXPR="e2e and heavy"
 else
     echo "[e2e] 运行 light 测试（19 个文件 / 58 个用例，不含大文件）"
