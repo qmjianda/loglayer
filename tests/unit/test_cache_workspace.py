@@ -45,6 +45,15 @@ def _wait_loaded(bridge, file_id, timeout=10):
     return False
 
 
+def _wait_cache_entries(bridge, expected, timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if len(bridge._cache.get_entries()) == expected:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def test_set_workspace_dir_uses_workspace_cache(clean_home_loglayer, tmp_path):
     """set_workspace_dir 后 cache.db 落在工作区 .loglayer/，而非全局目录。"""
     ws1 = str(tmp_path / "ws1")
@@ -77,8 +86,7 @@ def test_workspace_cache_isolated(clean_home_loglayer, tmp_path):
     bridge.open_file(fid1, p1)
     assert _wait_loaded(bridge, fid1)
     bridge.close_file(fid1)
-    time.sleep(0.1)
-    assert len(bridge._cache.get_entries()) == 1, "ws1 应有 1 条缓存"
+    assert _wait_cache_entries(bridge, 1), "ws1 应有 1 条缓存"
 
     # 切到 ws2：缓存隔离为空
     bridge.set_workspace_dir(ws2)
@@ -89,8 +97,7 @@ def test_workspace_cache_isolated(clean_home_loglayer, tmp_path):
     bridge.open_file(fid2, p2)
     assert _wait_loaded(bridge, fid2)
     bridge.close_file(fid2)
-    time.sleep(0.1)
-    assert len(bridge._cache.get_entries()) == 1
+    assert _wait_cache_entries(bridge, 1), "ws2 应有 1 条缓存"
 
     # 切回 ws1：数据保留
     bridge.set_workspace_dir(ws1)
@@ -134,3 +141,39 @@ def test_no_global_cache_created(clean_home_loglayer, tmp_path):
     assert not os.path.exists(os.path.join(global_dir, "cache.db")), (
         f"全局缓存不应存在: {os.path.join(global_dir, 'cache.db')}"
     )
+
+
+def test_delayed_cache_write_does_not_leak_to_switched_workspace(
+    clean_home_loglayer, tmp_path
+):
+    """后台写回延迟到切工作区之后执行：不得把旧工作区文件写入新工作区 cache。"""
+    ws1 = str(tmp_path / "ws1")
+    ws2 = str(tmp_path / "ws2")
+    os.makedirs(ws1, exist_ok=True)
+    os.makedirs(ws2, exist_ok=True)
+    p1 = _write_file(ws1)
+
+    bridge = FileBridge()
+    captured = []
+    original_write = bridge._write_cache
+
+    def capture_write(*args, **kwargs):
+        captured.append((args, kwargs))
+
+    bridge._write_cache = capture_write
+    try:
+        bridge.set_workspace_dir(ws1)
+        bridge.open_file("f1", p1)
+        assert _wait_loaded(bridge, "f1")
+        bridge.close_file("f1")
+        assert captured, "索引完成后应提交后台缓存写入"
+
+        # 工作区切到 ws2 后才执行延迟的后台写回
+        bridge.set_workspace_dir(ws2)
+        args, kwargs = captured[0]
+        original_write(*args, **kwargs)
+
+        assert bridge._cache.get_entries() == [], "不应向 ws2 缓存写入 ws1 文件"
+    finally:
+        bridge._write_cache = original_write
+        bridge.close_file("f1")
