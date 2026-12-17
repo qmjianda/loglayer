@@ -3,6 +3,7 @@ import { Braces, Clock3, Filter, Layers, ListFilter, Replace, Search, X } from '
 import type { LayerRegistryEntry, LogLayer, SearchConfig } from '../types';
 import { LayerType } from '../types';
 import { getQuickLevels, isFilteringLayer, isQuickLevelLayer } from '../utils/levelFilter';
+import { buildLayersById, isLayerEffectivelyEnabled } from '../utils/layerEnabled';
 
 interface FilterBarProps {
   layers: LogLayer[];
@@ -125,7 +126,10 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   onRemoveLayer,
   onClearSearchFilter,
 }) => {
-  const activeLayers = layers.filter((layer) => isFilteringLayer(layer, registry));
+  const layersById = buildLayersById(layers);
+  const activeLayers = layers.filter(
+    (layer) => isFilteringLayer(layer, registry) && isLayerEffectivelyEnabled(layer, layersById),
+  );
   const searchFiltering = searchConfig.mode === 'filter' && Boolean(searchQuery.trim());
   const isEmpty = activeLayers.length === 0 && !searchFiltering;
 

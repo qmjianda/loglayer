@@ -543,3 +543,83 @@ describe('等级图层默认名称术语统一', () => {
     }
   });
 });
+
+describe('嵌套文件夹启停递归级联', () => {
+  const nestedLayers = (): LogLayer[] => [
+    {
+      id: 'f1',
+      name: '外层',
+      type: LayerType.FOLDER,
+      enabled: true,
+      isCollapsed: false,
+      config: {},
+    },
+    {
+      id: 'f2',
+      name: '内层',
+      type: LayerType.FOLDER,
+      enabled: true,
+      groupId: 'f1',
+      isCollapsed: false,
+      config: {},
+    },
+    {
+      id: 'l1',
+      name: '孙过滤',
+      type: LayerType.FILTER,
+      enabled: true,
+      groupId: 'f2',
+      config: { query: 'ERROR' },
+    },
+    {
+      id: 'l2',
+      name: '顶层过滤',
+      type: LayerType.FILTER,
+      enabled: true,
+      config: { query: 'WARN' },
+    },
+  ];
+
+  it('关闭外层文件夹递归禁用所有后代，顶层图层不受影响', () => {
+    const file = makeFile(nestedLayers());
+    const props = baseProps(file);
+    const { result } = renderHook(() => useLayerManagement(props));
+
+    act(() => {
+      result.current.toggleLayer('f1');
+    });
+
+    const setFilesCall = props.setFiles.mock.calls[0][0];
+    let updated: LogLayer[] = [];
+    act(() => {
+      updated = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+    });
+    const byId = Object.fromEntries(updated.map((l) => [l.id, l]));
+    expect(byId.f1.enabled).toBe(false);
+    expect(byId.f2.enabled).toBe(false);
+    expect(byId.l1.enabled).toBe(false);
+    expect(byId.l2.enabled).toBe(true);
+  });
+
+  it('重新启用外层文件夹递归恢复所有后代', () => {
+    const disabled = nestedLayers().map((l) => (l.id === 'l2' ? l : { ...l, enabled: false }));
+    const file = makeFile(disabled);
+    const props = baseProps(file);
+    const { result } = renderHook(() => useLayerManagement(props));
+
+    act(() => {
+      result.current.toggleLayer('f1');
+    });
+
+    const setFilesCall = props.setFiles.mock.calls[0][0];
+    let updated: LogLayer[] = [];
+    act(() => {
+      updated = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+    });
+    const byId = Object.fromEntries(updated.map((l) => [l.id, l]));
+    expect(byId.f1.enabled).toBe(true);
+    expect(byId.f2.enabled).toBe(true);
+    expect(byId.l1.enabled).toBe(true);
+    expect(byId.l2.enabled).toBe(true);
+  });
+});
