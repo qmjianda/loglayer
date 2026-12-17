@@ -126,3 +126,22 @@ describe('SidebarView 布局组件（3.1）', () => {
     expect(panel.className).not.toContain('relative');
   });
 });
+
+describe('SidebarView 搜索视图', () => {
+  afterEach(cleanup);
+
+  it('渲染搜索视图并透传 pipelineRevision', async () => {
+    render(
+      <SidebarView
+        {...baseProps}
+        activeView="search"
+        panelView="search"
+        activeFileId="f1"
+        searchQuery="match"
+        searchMatchCount={0}
+        pipelineRevision={3}
+      />,
+    );
+    expect(await screen.findByText('无结果')).toBeTruthy();
+  });
+});

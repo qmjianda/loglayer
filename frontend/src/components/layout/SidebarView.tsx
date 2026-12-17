@@ -36,6 +36,8 @@ export interface SidebarViewProps {
   setSearchQuery: (q: string) => void;
   searchMatchCount: number;
   currentMatchNumber: number;
+  /** 后端处理结果更新版本号（管线完成/文件加载），用于刷新搜索结果 hidden/内容 */
+  pipelineRevision?: number;
   isWatching: boolean;
   hasNewContent: boolean;
   onToggleWatch: () => void;
@@ -72,6 +74,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
   setSearchQuery,
   searchMatchCount,
   currentMatchNumber,
+  pipelineRevision = 0,
   isWatching,
   hasNewContent,
   onToggleWatch,
@@ -187,6 +190,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
               matchCount={searchMatchCount}
               currentRank={currentMatchNumber - 1}
               searchConfig={searchConfig}
+              pipelineRevision={pipelineRevision}
               onJumpToLine={async (rank) => {
                 const physical = await onJumpToRank(rank);
                 if (physical !== -1) {

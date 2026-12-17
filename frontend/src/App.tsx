@@ -919,6 +919,7 @@ const AppContent: React.FC = () => {
           setSearchQuery={setSearchQuery}
           searchMatchCount={searchMatchCount}
           currentMatchNumber={currentMatchNumber}
+          pipelineRevision={bridgedUpdateTrigger}
           isWatching={isWatching}
           hasNewContent={false}
           onToggleWatch={handleToggleWatch}
