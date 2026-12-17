@@ -134,4 +134,21 @@ describe('SearchPanel 查询语义', () => {
     );
     expect(screen.getByText('搜索技巧')).toBeTruthy();
   });
+
+  it('Escape 清空本地搜索时不冒泡到全局 Escape 处理器', () => {
+    const globalEscape = vi.fn();
+    window.addEventListener('keydown', globalEscape);
+    try {
+      const onSearch = vi.fn();
+      render(<SearchPanel onSearch={onSearch} config={config} setConfig={noopSetConfig} />);
+      fireEvent.change(screen.getByPlaceholderText('搜索日志...'), {
+        target: { value: 'ERROR' },
+      });
+      fireEvent.keyDown(screen.getByPlaceholderText('搜索日志...'), { key: 'Escape' });
+      expect(onSearch).toHaveBeenLastCalledWith('');
+      expect(globalEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', globalEscape);
+    }
+  });
 });

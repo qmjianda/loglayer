@@ -50,6 +50,7 @@ export const EditorGoToLineWidget: React.FC<EditorGoToLineWidgetProps> = ({
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
     }
   };

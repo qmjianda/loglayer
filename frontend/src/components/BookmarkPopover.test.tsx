@@ -57,4 +57,19 @@ describe('BookmarkPopover 交互', () => {
     });
     rectSpy.mockRestore();
   });
+
+  it('Escape 关闭注释浮层时不冒泡到全局 Escape 处理器', () => {
+    const globalEscape = vi.fn();
+    window.addEventListener('keydown', globalEscape);
+    try {
+      const onClose = vi.fn();
+      render(<BookmarkPopover {...baseProps} onClose={onClose} />);
+      const textarea = screen.getByLabelText('书签注释内容');
+      fireEvent.keyDown(textarea, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalled();
+      expect(globalEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', globalEscape);
+    }
+  });
 });

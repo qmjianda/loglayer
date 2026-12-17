@@ -135,3 +135,20 @@ describe('useUIState 输入态快捷键让位', () => {
     expect(result.current.isGoToLineVisible).toBe(true);
   });
 });
+
+describe('useUIState 全局 Escape 已消费事件守卫', () => {
+  it('已被 preventDefault 的 Escape 不再执行全局清空搜索', () => {
+    const onClearSearch = vi.fn();
+    renderHook(() => useUIState({ ...baseProps(), searchQuery: 'ERROR', onClearSearch }));
+    const event = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    event.preventDefault();
+    act(() => {
+      window.dispatchEvent(event);
+    });
+    expect(onClearSearch).not.toHaveBeenCalled();
+  });
+});
