@@ -50,7 +50,7 @@ beforeEach(() => {
   for (const id of ['f1', 'f-closed', 'cli-1', 'missing']) {
     clearBridgedCount(id);
   }
-  vi.mocked(openFile).mockClear();
+  vi.mocked(openFile).mockReset().mockResolvedValue(true);
 });
 
 describe('mergeFileLoaded', () => {
@@ -401,5 +401,68 @@ describe('打开文件路径精确去重', () => {
     });
     expect(result.current.files).toHaveLength(2);
     expect(result.current.activeFileId).toBe(firstId);
+  });
+});
+
+describe('打开文件失败时 loading 状态清理', () => {
+  it('handleOpenFileByPath 请求抛出异常时清理 loading 状态', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.mocked(openFile).mockRejectedValueOnce(new Error('network down'));
+      const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+
+      await act(async () => {
+        result.current.handleOpenFileByPath('/tmp/fail.log', 'fail.log');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const id = result.current.files[0]?.id;
+      expect(id).toBeTruthy();
+      expect(result.current.loadingFileIds.has(id!)).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it('handleOpenFileByPath 后端返回 false 时清理 loading 状态', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.mocked(openFile).mockResolvedValueOnce(false);
+      const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+
+      await act(async () => {
+        result.current.handleOpenFileByPath('/tmp/missing.log', 'missing.log');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const id = result.current.files[0]?.id;
+      expect(id).toBeTruthy();
+      expect(result.current.loadingFileIds.has(id!)).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it('handleFileActivate 请求抛出异常时清理 loading 状态', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.mocked(openFile).mockRejectedValueOnce(new Error('backend down'));
+      const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+      act(() => {
+        result.current.setFiles([makeFile({ wasOpen: false })]);
+      });
+
+      await act(async () => {
+        result.current.handleFileActivate('f1');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(result.current.loadingFileIds.has('f1')).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });
