@@ -111,8 +111,9 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     }
   }, [fileId, query, matchCount]);
 
-  // 查询变化：清空并只加载第一页；后续页由 Virtuoso endReached 触发
-  useEffect(() => {
+  const searchConfigKey = `${!!config.regex}${!!config.caseSensitive}${!!config.wholeWord}${config.mode ?? 'highlight'}`;
+
+  const resetPagination = useCallback(() => {
     seqRef.current += 1;
     loadedCountRef.current = 0;
     loadingRef.current = false;
@@ -120,12 +121,28 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     setLoadedCount(0);
     setIsLoading(false);
     setError(null);
-  }, [fileId, query]);
+  }, []);
+
+  // 查询/文件/搜索配置变化：清空旧页并只加载第一页；后续页由 Virtuoso endReached 触发
+  useEffect(() => {
+    resetPagination();
+  }, [fileId, query, searchConfigKey, resetPagination]);
+
+  // 匹配总数收缩（例如过滤/搜索配置变化）：已加载 rank 可能越界或内容过期，重置重载
+  useEffect(() => {
+    if (matchCount < loadedCountRef.current) {
+      resetPagination();
+    }
+  }, [matchCount, resetPagination]);
 
   useEffect(() => {
     if (!fileId || !query || matchCount === 0) return;
-    void loadMore();
-  }, [fileId, query, matchCount, loadMore]);
+    // 仅在尚未加载任何页时自动加载第一页；matchCount 增大保留已加载页，
+    // 后续页由 Virtuoso endReached 触发，避免总数变化导致自动预取下一页。
+    if (loadedCountRef.current === 0) {
+      void loadMore();
+    }
+  }, [fileId, query, matchCount, searchConfigKey, loadMore]);
 
   // 当前匹配变化时滚动到可见位置（只滚动已加载的 rank）
   useEffect(() => {

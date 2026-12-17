@@ -116,3 +116,117 @@ describe('SearchResultsPanel 分页', () => {
     );
   });
 });
+
+describe('SearchResultsPanel 条件变化重置', () => {
+  afterEach(cleanup);
+
+  it('同查询修改 regex 且 matchCount 收缩时重置并重载第一页', async () => {
+    vi.mocked(getSearchResultsPage)
+      .mockReset()
+      .mockResolvedValueOnce(pageRows)
+      .mockResolvedValueOnce([
+        { rank: 0, visualIndex: 0, content: 'only new match', hidden: false },
+      ]);
+
+    const { rerender } = render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={500}
+        currentRank={-1}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('50 / 500')).toBeTruthy();
+
+    rerender(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={1}
+        currentRank={-1}
+        searchConfig={{ regex: true, caseSensitive: false, wholeWord: false }}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(2));
+    expect(getSearchResultsPage).toHaveBeenLastCalledWith('f1', 0, 50);
+    expect(screen.getByText('1 / 1')).toBeTruthy();
+    expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy();
+    expect(screen.queryByTitle(/match 3$/)).toBeNull();
+  });
+
+  it('同配置 matchCount 收缩时重置并重载第一页', async () => {
+    vi.mocked(getSearchResultsPage)
+      .mockReset()
+      .mockResolvedValueOnce(pageRows)
+      .mockResolvedValueOnce(
+        Array.from({ length: 5 }, (_, i) => ({
+          rank: i,
+          visualIndex: i,
+          content: `shrunk ${i}`,
+          hidden: false,
+        })),
+      );
+
+    const { rerender } = render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={500}
+        currentRank={-1}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={5}
+        currentRank={-1}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(2));
+    expect(getSearchResultsPage).toHaveBeenLastCalledWith('f1', 0, 50);
+    expect(screen.getByText('5 / 5')).toBeTruthy();
+    expect(screen.getByTitle(/^跳转到第 1 个匹配/).getAttribute('title')).toContain('shrunk 0');
+  });
+
+  it('matchCount 增加时保留已加载页不重置', async () => {
+    vi.mocked(getSearchResultsPage).mockReset().mockResolvedValue(pageRows);
+    const { rerender } = render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={100}
+        currentRank={-1}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={200}
+        currentRank={-1}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToLine={vi.fn()}
+      />,
+    );
+    await Promise.resolve();
+    expect(getSearchResultsPage).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('50 / 200')).toBeTruthy();
+  });
+});
