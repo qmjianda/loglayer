@@ -187,11 +187,11 @@ export function useUIState({
         return;
       }
 
-      if (isCmdOrCtrl && isZ) {
+      if (isCmdOrCtrl && isZ && !isInput) {
         e.preventDefault();
         if (isShift) redo();
         else undo();
-      } else if (isCmdOrCtrl && isY) {
+      } else if (isCmdOrCtrl && isY && !isInput) {
         e.preventDefault();
         redo();
       } else if (isCmdOrCtrl && isF) {
@@ -210,14 +210,14 @@ export function useUIState({
         if (activePanelId) {
           useSearchStore.getState().requestFocus(activePanelId);
         }
-      } else if (isCmdOrCtrl && isG) {
+      } else if (isCmdOrCtrl && isG && !isInput) {
         e.preventDefault();
         if (isGoToLineVisible) {
           setGoToLineFocusRequest((n) => n + 1);
         } else {
           setIsGoToLineVisible(true);
         }
-      } else if (e.key === 'F2') {
+      } else if (e.key === 'F2' && !isInput) {
         e.preventDefault();
         if (isShift) {
           onNavigateToPrevBookmark?.();
