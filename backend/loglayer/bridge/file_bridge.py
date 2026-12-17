@@ -43,6 +43,7 @@ from loglayer.vfs import LocalFileProvider
 from loglayer.metadata_cache import SqliteMetadataCache, CachedFileIndex
 from loglayer.workspace_store import WorkspaceStore
 from loglayer.cache_keys import compute_layers_hash, compute_query_hash
+from loglayer.layer_state import effectively_enabled_layer_configs
 from loglayer.compressed import is_gzip_path, materialize_gzip
 from loglayer.cache_store import CacheStore
 from loglayer.rg_command import build_command
@@ -927,18 +928,17 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.layer_instances = []
             session.rendering_instances = []
 
-            for l_conf in session.layers:
-                if l_conf.get("enabled"):
-                    inst = self._registry.create_layer_instance(
-                        l_conf["type"], l_conf["config"]
-                    )
-                    if inst:
-                        inst.id = l_conf.get("id")
-                        # 根据类别分类
-                        if self._registry.is_rendering_layer(l_conf["type"]):
-                            session.rendering_instances.append(inst)
-                        else:
-                            session.layer_instances.append(inst)
+            for l_conf in effectively_enabled_layer_configs(session.layers):
+                inst = self._registry.create_layer_instance(
+                    l_conf["type"], l_conf["config"]
+                )
+                if inst:
+                    inst.id = l_conf.get("id")
+                    # 根据类别分类
+                    if self._registry.is_rendering_layer(l_conf["type"]):
+                        session.rendering_instances.append(inst)
+                    else:
+                        session.layer_instances.append(inst)
 
             # 只传递处理层给 Pipeline
             self._start_pipeline(file_id, session.layer_instances)
@@ -982,10 +982,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
             # 只更新渲染层实例
             session.rendering_instances = []
-            for l_conf in session.layers:
-                if l_conf.get("enabled") and self._registry.is_rendering_layer(
-                    l_conf["type"]
-                ):
+            for l_conf in effectively_enabled_layer_configs(session.layers):
+                if self._registry.is_rendering_layer(l_conf["type"]):
                     inst = self._registry.create_layer_instance(
                         l_conf["type"], l_conf["config"]
                     )
@@ -1178,8 +1176,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             worker.start()
             timing("pipeline.worker_start", file_id, t0, "mode=compute")
         if any(
-            l.get("enabled") and l.get("type") in ["HIGHLIGHT", "FILTER", "LEVEL"]
-            for l in session.layers
+            l.get("type") in ["HIGHLIGHT", "FILTER", "LEVEL"]
+            for l in effectively_enabled_layer_configs(session.layers)
         ) or has_search:
             stat_worker = StatsWorker(
                 self._rg_path,
@@ -1681,8 +1679,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 # Create separate layer instances: pipeline reset/process may mutate them.
                 with session.read_lock:
                     analysis_layers = []
-                    for config in layer_configs:
-                        if not config.get("enabled") or self._registry.is_rendering_layer(config["type"]):
+                    for config in effectively_enabled_layer_configs(layer_configs):
+                        if self._registry.is_rendering_layer(config["type"]):
                             continue
                         layer = self._registry.create_layer_instance(config["type"], config["config"])
                         if layer is not None:

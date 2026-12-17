@@ -1,7 +1,8 @@
-import React, { useState, useCallback, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { LogLayer, LayerType } from '../types';
 import { useLayerRegistry } from '../hooks/useLayerRegistry';
 import { getLayerConfigIssues } from '../utils/layerValidation';
+import { buildLayersById, isLayerEffectivelyEnabled } from '../utils/layerEnabled';
 
 interface LayersPanelProps {
   layers: LogLayer[];
@@ -41,6 +42,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   const [editValue, setEditValue] = useState('');
 
   const { registry } = useLayerRegistry();
+  const layersById = useMemo(() => buildLayersById(layers), [layers]);
 
   const handleDragStart = (e: React.DragEvent, id: string) => {
     // Only allow dragging from a specific handle or if not clicking on controls
@@ -259,8 +261,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     const isDragOver = dragOverId === layer.id;
     const isFolder = layer.type === LayerType.FOLDER;
     const isEditing = editingId === layer.id;
-    const parent = layer.groupId ? layers.find((l) => l.id === layer.groupId) : null;
-    const effectivelyDisabled = !layer.enabled || (parent && !parent.enabled);
+    const effectivelyDisabled = !isLayerEffectivelyEnabled(layer, layersById);
     const layerCount = stats[layer.id]?.count || 0;
     const configColor = typeof layer.config?.color === 'string' ? layer.config.color : null;
     const matchPreview =

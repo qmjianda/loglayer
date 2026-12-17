@@ -69,6 +69,36 @@ describe('FilterBar', () => {
     expect(onRemoveLayer).toHaveBeenCalledWith('f1');
   });
 
+  it('祖先文件夹禁用时子过滤层不展示为过滤条件', () => {
+    const disabledFolder: LogLayer = {
+      id: 'folder-1',
+      name: '禁用分组',
+      type: LayerType.FOLDER,
+      enabled: false,
+      config: {},
+    };
+    const hiddenFilter: LogLayer = {
+      ...filterLayer,
+      id: 'hidden-child',
+      groupId: 'folder-1',
+    };
+    render(
+      <FilterBar
+        layers={[disabledFolder, hiddenFilter]}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+      />,
+    );
+
+    const bar = screen.getByTestId('filter-bar');
+    expect(bar.getAttribute('data-empty')).toBe('true');
+    expect(screen.getByText('无过滤条件')).toBeTruthy();
+    expect(screen.queryByText('过滤图层：ERROR')).toBeNull();
+  });
+
   it('仅启用 JSON 字段过滤时不显示空态，展示字段摘要并支持选中/移除', () => {
     const onSelectLayer = vi.fn();
     const onRemoveLayer = vi.fn();

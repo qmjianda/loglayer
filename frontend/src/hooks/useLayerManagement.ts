@@ -273,9 +273,19 @@ export function useLayerManagement({
       updateLayers((prev) => {
         const target = prev.find((l) => l.id === id);
         const nextEnabled = target ? !target.enabled : false;
-        return prev.map((l) =>
-          l.id === id || l.groupId === id ? { ...l, enabled: nextEnabled } : l,
-        );
+        // 递归收集任意深度后代（嵌套文件夹），避免只切换直接子层。
+        const affected = new Set<string>([id]);
+        let expanded = true;
+        while (expanded) {
+          expanded = false;
+          for (const layer of prev) {
+            if (layer.groupId && affected.has(layer.groupId) && !affected.has(layer.id)) {
+              affected.add(layer.id);
+              expanded = true;
+            }
+          }
+        }
+        return prev.map((l) => (affected.has(l.id) ? { ...l, enabled: nextEnabled } : l));
       });
     },
     [activeFileId, updateLayers],
