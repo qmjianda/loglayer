@@ -654,3 +654,58 @@ const InspectorPanelShell: React.FC<{
     onJumpToBookmark={vi.fn()}
   />
 );
+
+describe('InspectorPanel 折叠箭头与 Escape 作用域', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('折叠箭头方向与展开状态一致', () => {
+    renderPanel({});
+    const arrowFor = (title: string) => {
+      const header = screen.getAllByText(title)[0].parentElement as HTMLElement;
+      return header.querySelector('svg') as SVGElement;
+    };
+    expect(arrowFor('图层').getAttribute('class')).toContain('rotate-90');
+
+    fireEvent.click(screen.getAllByText('图层')[0]);
+    expect(arrowFor('图层').getAttribute('class')).not.toContain('rotate-90');
+
+    expect(arrowFor('书签').getAttribute('class')).not.toContain('rotate-90');
+
+    fireEvent.click(screen.getByText('书签'));
+    expect(arrowFor('书签').getAttribute('class')).toContain('rotate-90');
+  });
+
+  it('重命名输入框按 Escape 只取消编辑，不取消图层选中', async () => {
+    const { setSelectedLayerId } = renderPanel({ layers: [makeLayer()], selectedLayerId: 'l1' });
+    await waitFor(() => expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy());
+
+    fireEvent.doubleClick(screen.getByText('高亮层'));
+    const input = screen.getByLabelText('重命名图层');
+    fireEvent.keyDown(input, { key: 'Escape' });
+
+    expect(screen.queryByLabelText('重命名图层')).toBeNull();
+    expect(setSelectedLayerId).not.toHaveBeenCalled();
+  });
+
+  it('保存预设输入框按 Escape 只关闭浮层，不取消图层选中', async () => {
+    const { setSelectedLayerId } = renderPanel({ layers: [makeLayer()], selectedLayerId: 'l1' });
+    await waitFor(() => expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy());
+
+    fireEvent.click(screen.getByTitle('保存为预设'));
+    const input = screen.getByPlaceholderText('输入预设名称...');
+    fireEvent.keyDown(input, { key: 'Escape' });
+
+    expect(screen.queryByPlaceholderText('输入预设名称...')).toBeNull();
+    expect(setSelectedLayerId).not.toHaveBeenCalled();
+  });
+
+  it('配置表单输入框按 Escape 不取消选中', async () => {
+    const { setSelectedLayerId } = renderPanel({ layers: [makeLayer()], selectedLayerId: 'l1' });
+    await waitFor(() => expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy());
+
+    fireEvent.keyDown(screen.getByPlaceholderText('匹配文本'), { key: 'Escape' });
+    expect(setSelectedLayerId).not.toHaveBeenCalled();
+  });
+});

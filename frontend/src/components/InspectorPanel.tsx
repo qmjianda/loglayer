@@ -67,6 +67,13 @@ function normalizeConfigHeight(raw: unknown): number {
   return Math.round(Math.min(CONFIG_HEIGHT_MAX, Math.max(CONFIG_HEIGHT_MIN, raw)));
 }
 
+/** 判断事件目标是否处于可编辑控件内（输入态 Escape 不应触发取消选中图层）。 */
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+}
+
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   activeFile,
   layers,
@@ -170,7 +177,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       onClick={onToggle}
     >
       <svg
-        className={`w-3 h-3 mr-2 transition-transform ${expandedSections[section] ? '' : 'rotate-90'}`}
+        className={`w-3 h-3 mr-2 transition-transform ${expandedSections[section] ? 'rotate-90' : ''}`}
         fill="currentColor"
         viewBox="0 0 20 20"
       >
@@ -236,10 +243,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       ref={panelContainerRef}
       className="flex-1 flex flex-col overflow-hidden"
       onKeyDown={(e) => {
-        if (e.key === 'Escape' && selectedLayerId) {
-          e.stopPropagation();
-          setSelectedLayerId(null);
-        }
+        if (!selectedLayerId || e.key !== 'Escape') return;
+        if (e.defaultPrevented || isEditableTarget(e.target)) return;
+        e.stopPropagation();
+        setSelectedLayerId(null);
       }}
     >
       <InspectorFileHeader activeFile={activeFile} />
@@ -532,7 +539,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onClick={() => toggleSection('bookmarks')}
           >
             <svg
-              className={`w-3 h-3 mr-2 transition-transform ${expandedSections.bookmarks ? '' : 'rotate-90'}`}
+              className={`w-3 h-3 mr-2 transition-transform ${expandedSections.bookmarks ? 'rotate-90' : ''}`}
               fill="currentColor"
               viewBox="0 0 20 20"
             >
