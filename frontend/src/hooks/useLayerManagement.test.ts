@@ -503,3 +503,43 @@ describe('selectedLayerId 生命周期与当前文件一致性', () => {
     expect(result.current.selectedLayerId).toBeNull();
   });
 });
+
+describe('等级图层默认名称术语统一', () => {
+  it('addLayer(LEVEL) 默认名称为“等级”', () => {
+    mockRegistry.LEVEL = {
+      type: 'LEVEL',
+      display_name: '等级图层',
+      description: '按日志等级进行过滤',
+      icon: 'level',
+      is_builtin: true,
+      ui_schema: [
+        {
+          name: 'levels',
+          type: 'multiselect',
+          display_name: '选择等级',
+          value: ['INFO', 'ERROR'],
+          options: ['INFO', 'ERROR'],
+        },
+      ],
+    };
+    try {
+      const file = makeFile([]);
+      const props = baseProps(file);
+      const { result } = renderHook(() => useLayerManagement(props));
+
+      act(() => {
+        result.current.addLayer(LayerType.LEVEL);
+      });
+
+      const setFilesCall = props.setFiles.mock.calls[0][0];
+      let applied: LogLayer[] = [];
+      act(() => {
+        applied = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+      });
+      expect(applied).toHaveLength(1);
+      expect(applied[0].name).toBe('等级');
+    } finally {
+      delete mockRegistry.LEVEL;
+    }
+  });
+});

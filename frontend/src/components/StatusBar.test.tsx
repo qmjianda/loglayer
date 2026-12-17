@@ -100,6 +100,14 @@ describe('StatusBar', () => {
     expect(screen.queryByText(/已选/)).toBeNull();
   });
 
+  it('行数与文件大小使用中文标签，不混用英文', () => {
+    renderBar({ lines: 100, totalLines: 100, size: 1536 });
+    expect(screen.getByText('100 行')).toBeTruthy();
+    expect(screen.getByText('大小：1.5 KB')).toBeTruthy();
+    expect(screen.queryByText(/Lines/)).toBeNull();
+    expect(screen.queryByText(/Size:/)).toBeNull();
+  });
+
   it('搜索匹配计数使用中文文案', () => {
     renderBar({ searchMatchCount: 1234 });
     expect(screen.getByText('1,234 条匹配')).toBeTruthy();

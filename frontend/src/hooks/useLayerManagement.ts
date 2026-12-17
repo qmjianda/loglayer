@@ -67,7 +67,7 @@ const LAYER_SHORT_NAMES: Record<string, string> = {
   JSON_FIELD: 'JSON Lines 过滤',
   JSON_FIELD_HIGHLIGHT: 'JSON Lines 高亮',
   ROWTINT: '行着色',
-  LEVEL: '级别',
+  LEVEL: '等级',
   TIME_RANGE: '自定义时间',
   TIME_RANGE_FILTER: '时间过滤',
   RELATIVE_TIME_FILTER: '相对时间',

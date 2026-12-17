@@ -245,7 +245,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {hasActiveFile && (
           <div className="opacity-90 font-mono">
             {lines === totalLines ? (
-              <span>{(Number(totalLines) || 0).toLocaleString()} Lines</span>
+              <span>{(() => `${(Number(totalLines) || 0).toLocaleString()} 行`)()}</span>
             ) : (
               <>
                 <span>{(Number(lines) || 0).toLocaleString()}</span>
@@ -257,7 +257,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         )}
 
         {hasActiveFile && (
-          <div className="opacity-90 hidden sm:block">Size: {formatSize(size || 0)}</div>
+          <div className="opacity-90 hidden sm:block">{(() => `大小：${formatSize(size)}`)()}</div>
         )}
 
         {hasActiveFile && (
