@@ -305,8 +305,10 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             if (isReadOnly) return;
-            onSelect(selectedId === layer.id ? null : layer.id);
-            if (layer.isCollapsed) onUpdate(layer.id, { isCollapsed: false });
+            if (selectedId !== layer.id) {
+              onSelect(layer.id);
+              if (layer.isCollapsed) onUpdate(layer.id, { isCollapsed: false });
+            }
           } else if (e.key === 'F2' && !isReadOnly) {
             e.preventDefault();
             setEditingId(layer.id);
@@ -337,9 +339,6 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             if (selectedId !== layer.id) {
               onSelect(layer.id);
               if (layer.isCollapsed) onUpdate(layer.id, { isCollapsed: false });
-            } else {
-              // 再次单击已选中的图层：取消选中，属性区恢复文件摘要
-              onSelect(null);
             }
           }}
           onDoubleClick={() => {

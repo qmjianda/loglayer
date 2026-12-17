@@ -13,42 +13,6 @@ export function getQuickLevels(layers: LogLayer[]): string[] {
   return Array.isArray(layer.config?.levels) ? layer.config.levels : [];
 }
 
-export function toggleQuickLevel(layers: LogLayer[], level: string): LogLayer[] {
-  const layer = layers.find(isQuickLevelLayer);
-  if (!layer) {
-    return [
-      ...layers,
-      {
-        id: QUICK_LEVEL_LAYER_ID,
-        name: '等级快速过滤',
-        type: LayerType.LEVEL,
-        enabled: true,
-        isCollapsed: true,
-        config: { levels: [level], quickLevelFilter: true },
-      },
-    ];
-  }
-
-  const current =
-    layer.enabled && Array.isArray(layer.config?.levels) ? (layer.config.levels as string[]) : [];
-  const selected = current.includes(level)
-    ? current.filter((value) => value !== level)
-    : [...current, level];
-  if (selected.length === 0) {
-    return layers.filter((item) => item.id !== QUICK_LEVEL_LAYER_ID);
-  }
-  const ordered = QUICK_LEVEL_ORDER.filter((value) => selected.includes(value));
-  return layers.map((item) =>
-    item.id === QUICK_LEVEL_LAYER_ID
-      ? {
-          ...item,
-          enabled: true,
-          config: { ...item.config, levels: ordered, quickLevelFilter: true },
-        }
-      : item,
-  );
-}
-
 const BUILTIN_FILTER_TYPES = new Set<LayerType>([
   LayerType.FILTER,
   LayerType.JSON_FIELD,

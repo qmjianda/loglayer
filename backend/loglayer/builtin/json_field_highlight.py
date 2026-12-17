@@ -8,8 +8,8 @@ from loglayer.ui import BoolInput, ColorInput, DropdownInput, RangeInput, StrInp
 class JsonFieldHighlightLayer(RenderingLayer):
     """按嵌套字段/数值阈值等条件下给可见行添加背景色，保留上下文。"""
 
-    display_name = "JSON 字段高亮"
-    description = "按 JSON 字段条件给整行着色（如 status=500 或 duration_ms>1000）"
+    display_name = "JSON Lines 字段高亮"
+    description = "按 JSON 字段条件给 JSON Lines 行着色（如 status=500 或 duration_ms>1000；仅支持每行一个完整 JSON 对象，不支持多行格式化 JSON）"
     icon = "json"
 
     inputs = [

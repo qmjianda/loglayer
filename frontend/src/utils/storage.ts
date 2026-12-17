@@ -24,6 +24,8 @@ export const STORAGE_KEYS = {
   recentColors: 'loglayer.recentColors',
   /** 所有者：components/RemotePathPicker */
   remotePickerLastPath: 'loglayer_rpp_last_path',
+  /** 所有者：components/InspectorPanel */
+  inspectorConfigHeight: 'loglayer.inspectorConfigHeight',
 } as const;
 
 export type StorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS];

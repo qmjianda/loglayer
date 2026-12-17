@@ -40,6 +40,110 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
     );
   }
 
+  // Special compact layout for JSON field layers (handles many-ish fields without scrolling)
+  if (registryEntry.type === 'JSON_FIELD' || registryEntry.type === 'JSON_FIELD_HIGHLIGHT') {
+    const fieldField = fields.find((f) => f.name === 'field');
+    const operatorField = fields.find((f) => f.name === 'operator');
+    const valueField = fields.find((f) => f.name === 'value');
+    const ignoreCaseField = fields.find((f) => f.name === 'ignoreCase');
+    const colorField = fields.find((f) => f.name === 'color');
+    const opacityField = fields.find((f) => f.name === 'opacity');
+    const operatorValue = config['operator'] ?? operatorField?.value ?? 'equals';
+    const showValue = String(operatorValue) !== 'exists';
+
+    return (
+      <div className="space-y-2.5">
+        {fieldField && (
+          <div className="flex flex-col space-y-1">
+            <span className="text-[11px] text-theme-muted font-medium uppercase tracking-tight">
+              {fieldField.display_name}
+            </span>
+            <InputMapper
+              field={fieldField}
+              value={config[fieldField.name]}
+              onChange={(v) => onUpdate({ [fieldField.name]: v })}
+            />
+            {fieldField.info && (
+              <span className="text-[11px] text-theme-muted italic leading-tight">
+                {fieldField.info}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-end gap-2">
+          {operatorField && (
+            <div className="shrink-0 flex flex-col space-y-1">
+              <span className="text-[11px] text-theme-muted font-medium uppercase tracking-tight">
+                {operatorField.display_name}
+              </span>
+              <InputMapper
+                field={operatorField}
+                value={operatorValue}
+                onChange={(v) => onUpdate({ [operatorField.name]: v })}
+              />
+            </div>
+          )}
+          {showValue && valueField && (
+            <div className="flex-1 min-w-0 flex flex-col space-y-1">
+              <span className="text-[11px] text-theme-muted font-medium uppercase tracking-tight">
+                {valueField.display_name}
+              </span>
+              <InputMapper
+                field={valueField}
+                value={config[valueField.name]}
+                onChange={(v) => onUpdate({ [valueField.name]: v })}
+              />
+            </div>
+          )}
+        </div>
+
+        {showValue && valueField?.info && (
+          <span className="text-[11px] text-theme-muted italic leading-tight">
+            {valueField.info}
+          </span>
+        )}
+
+        {ignoreCaseField && (
+          <InputMapper
+            field={ignoreCaseField}
+            value={config[ignoreCaseField.name]}
+            onChange={(v) => onUpdate({ [ignoreCaseField.name]: v })}
+          />
+        )}
+
+        {(colorField || opacityField) && (
+          <div className="flex space-x-4 items-start">
+            {colorField && (
+              <div className="shrink-0 flex flex-col space-y-1">
+                <span className="text-[11px] text-theme-muted font-medium uppercase tracking-tight">
+                  {colorField.display_name}
+                </span>
+                <InputMapper
+                  field={colorField}
+                  value={config[colorField.name]}
+                  onChange={(v) => onUpdate({ [colorField.name]: v })}
+                />
+              </div>
+            )}
+            {opacityField && (
+              <div className="flex-1 flex flex-col space-y-1 pt-0.5">
+                <span className="text-[11px] text-theme-muted font-medium uppercase tracking-tight">
+                  {opacityField.display_name}
+                </span>
+                <InputMapper
+                  field={opacityField}
+                  value={config[opacityField.name]}
+                  onChange={(v) => onUpdate({ [opacityField.name]: v })}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   // Generic rendering for all layers
   // Special layout for HIGHLIGHT
   if (registryEntry.type === 'HIGHLIGHT') {

@@ -6,22 +6,18 @@
 
 ## Requirements
 
-### Requirement: 切 tab 后统计随激活文件切换
+### Requirement: 打开与切换文件不自动拉取级别统计
 
-系统 SHALL 在切换激活文件 tab 时，将右侧文件概要的统计切换为当前激活文件的统计。
+系统 SHALL NOT 在文件打开、加载完成、文件监视更新或切换激活 tab 时自动请求 `/api/log_level_stats`；前端级别统计自动拉取链路 MUST 被移除，避免对大文件产生额外的整文件 ripgrep 扫描。
 
-#### Scenario: 统计随 tab 切换
+#### Scenario: 打开文件不发起级别统计请求
 
-- **WHEN** 已打开两个文件 A（100 行 INFO）与 B（50 行 WARN），激活 tab 从 A 切到 B
-- **THEN** 右侧文件概要显示 B 的统计（WARN 50）
-- **AND** 再切回 A 时显示 A 的统计（INFO 100）
+- **WHEN** 用户打开一个日志文件并等待日志视图可见
+- **THEN** 前端不发起 `/api/log_level_stats` 请求
+- **AND** 右侧操作台不展示级别统计
 
-### Requirement: 首次打开时统计正常拉取
+#### Scenario: 切换 tab 不发起级别统计请求
 
-系统 SHALL 在打开新文件尚未加载完成时避免触发与索引并行的重复统计拉取，待文件加载完成后再正常显示统计。
-
-#### Scenario: 首次打开不重复拉取
-
-- **WHEN** 打开一个新文件（尚未加载完成）
-- **THEN** 不触发重复统计拉取（避免与索引并行）
-- **AND** 文件加载完成信号（fileLoaded）后统计正常显示
+- **WHEN** 用户在已打开文件之间切换激活 tab
+- **THEN** 前端不发起 `/api/log_level_stats` 请求
+- **AND** 文件栏随激活文件切换

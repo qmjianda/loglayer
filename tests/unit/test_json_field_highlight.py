@@ -13,7 +13,8 @@ def test_json_field_highlight_registered_as_rendering_layer():
     entries = {item["type"]: item for item in registry.get_all_types()}
     entry = entries["JSON_FIELD_HIGHLIGHT"]
 
-    assert entry["display_name"] == "JSON 字段高亮"
+    assert entry["display_name"] == "JSON Lines 字段高亮"
+    assert "JSON Lines" in entry["description"]
     assert entry["category"] == "rendering"
     assert entry["engine"] == "frontend"
     assert entry["icon"] == "json"

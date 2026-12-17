@@ -43,7 +43,6 @@ import { formatShortcut } from './constants/shortcuts';
 import { ToastContainer, showToast } from './components/common/Toast';
 import { exportVisibleContent } from './bridge_client';
 import { downloadTextFile } from './utils/download';
-import { getQuickLevels, toggleQuickLevel } from './utils/levelFilter';
 import { useRecentFiles } from './hooks/useRecentFiles';
 
 // 导入自定义 Hooks
@@ -68,7 +67,6 @@ import { useCommands } from './hooks/useCommands';
 import { useSettings, SettingsProvider } from './hooks/useSettings';
 import { useResponsive } from './hooks/useResponsive';
 import { useFileWatch } from './hooks/useFileWatch';
-import { useLogLevelStats } from './hooks/useLogLevelStats';
 import { FILE_LOADING_MESSAGE } from './constants/statusMessages';
 
 const AppContent: React.FC = () => {
@@ -220,20 +218,6 @@ const AppContent: React.FC = () => {
   const [isSettingsVisible, setIsSettingsVisible] = useState(false);
   const [isShortcutsVisible, setIsShortcutsVisible] = useState(false);
   const [isDebugVisible, setIsDebugVisible] = useState(false);
-  const {
-    stats: logLevelStats,
-    loading: statsLoading,
-    refresh: refreshLogLevelStats,
-  } = useLogLevelStats(activeFileId);
-
-  // 目标文件已加载完成（后端有 session）时补拉统计；索引中则等 onFileLoaded 触发。
-  // 切文件时 hook 内部清空旧值并使在途响应失效（log-level-stats 前端竞态约束）。
-  useEffect(() => {
-    if (activeFileId && getBridgedCount(activeFileId) !== undefined) {
-      refreshLogLevelStats(activeFileId);
-    }
-  }, [activeFileId, refreshLogLevelStats]);
-
   // Apply search settings from useSettings
   useEffect(() => {
     if (
@@ -333,7 +317,6 @@ const AppContent: React.FC = () => {
       if (activeFileId === fileId) {
         setIsSearching(false);
         setIsProcessing(false);
-        refreshLogLevelStats(fileId);
       }
     },
   );
@@ -434,8 +417,6 @@ const AppContent: React.FC = () => {
           }, 0);
         }
       }
-      // 文件加载完成后会话已建立：补拉级别统计（首次 fetch 可能早于 session 就绪）
-      refreshLogLevelStats(fileId);
       setIndexingFileIds((prev) => removeFromSet(prev, fileId));
     },
 
@@ -677,15 +658,6 @@ const AppContent: React.FC = () => {
     if (!path) return;
     void copyTextWithFeedback(path, '已复制文件路径', path);
   }, [activeFile?.path]);
-
-  const activeLevels = useMemo(() => getQuickLevels(layers), [layers]);
-
-  const handleToggleLevel = useCallback(
-    (level: string) => {
-      updateLayers((prev) => toggleQuickLevel(prev, level), true);
-    },
-    [updateLayers],
-  );
 
   const handleRemoveFilterLayer = useCallback(
     (id: string) => {
@@ -1028,7 +1000,7 @@ const AppContent: React.FC = () => {
           )}
         </div>
 
-        {/* 右侧操作台（当前文件：摘要/图层/预设/书签/统计） */}
+        {/* 右侧操作台（当前文件：文件栏/图层/书签） */}
         <InspectorDock
           activeFile={activeFile}
           layers={layers}
@@ -1044,10 +1016,6 @@ const AppContent: React.FC = () => {
           canUndo={canUndo}
           canRedo={canRedo}
           saveStatus={saveStatus}
-          logLevelStats={logLevelStats}
-          statsLoading={statsLoading}
-          activeLevels={activeLevels}
-          onToggleLevel={handleToggleLevel}
           onLayerRemove={(id) =>
             updateLayers((prev) => prev.filter((l) => l.id !== id && l.groupId !== id))
           }

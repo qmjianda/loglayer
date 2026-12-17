@@ -4,40 +4,22 @@ import {
   QUICK_LEVEL_LAYER_ID,
   getQuickLevels,
   isFilteringLayer,
-  toggleQuickLevel,
+  isQuickLevelLayer,
 } from './levelFilter';
 
-const base: LogLayer[] = [];
-
 describe('levelFilter', () => {
-  it('创建快速等级图层并清空后删除', () => {
-    let layers = toggleQuickLevel(base, 'ERROR');
-    expect(layers).toHaveLength(1);
-    expect(layers[0].id).toBe(QUICK_LEVEL_LAYER_ID);
-    expect(getQuickLevels(layers)).toEqual(['ERROR']);
-
-    layers = toggleQuickLevel(layers, 'WARN');
-    expect(getQuickLevels(layers)).toEqual(['ERROR', 'WARN']);
-
-    layers = toggleQuickLevel(layers, 'ERROR');
-    expect(getQuickLevels(layers)).toEqual(['WARN']);
-
-    layers = toggleQuickLevel(layers, 'WARN');
-    expect(layers).toHaveLength(0);
-  });
-
-  it('保留其他图层并稳定排序', () => {
-    const other: LogLayer = {
-      id: 'manual',
-      name: '手建',
-      type: LayerType.FILTER,
+  it('读取历史快速等级图层的启用等级，未启用时返回空', () => {
+    const quick: LogLayer = {
+      id: QUICK_LEVEL_LAYER_ID,
+      name: '等级快速过滤',
+      type: LayerType.LEVEL,
       enabled: true,
-      config: { query: 'x' },
+      config: { levels: ['ERROR', 'WARN'], quickLevelFilter: true },
     };
-    let layers = toggleQuickLevel([other], 'INFO');
-    layers = toggleQuickLevel(layers, 'FATAL');
-    expect(layers.find((layer) => layer.id === 'manual')).toBeTruthy();
-    expect(getQuickLevels(layers)).toEqual(['FATAL', 'INFO']);
+    expect(isQuickLevelLayer(quick)).toBe(true);
+    expect(getQuickLevels([quick])).toEqual(['ERROR', 'WARN']);
+    expect(getQuickLevels([{ ...quick, enabled: false }])).toEqual([]);
+    expect(getQuickLevels([quick])).not.toContain(undefined as unknown as string);
   });
 
   it('只把启用的数据层视为过滤条件', () => {

@@ -30,9 +30,15 @@ def test_backend_restart_recovers_open_file_and_layers(
     find_input.fill("failure")
     expect(view.locator('mark', has_text="failure").first).to_be_visible()
 
-    page.get_by_title("点击添加 ERROR 等级过滤").click()
+    # 通过“添加图层 → 等级图层”显式创建等级过滤（摘要快捷入口已移除）。
+    page.locator('button[title="添加图层"]').first.click()
+    page.locator('button:has-text("等级图层")').first.click()
+    pane = page.locator('[data-testid="inspector-config-pane"]')
+    expect(pane).to_be_visible()
+    for level in ("INFO", "WARN", "DEBUG", "TRACE", "FATAL"):
+        pane.get_by_role("button", name=level, exact=True).click()
     bar = page.get_by_test_id("filter-bar")
-    expect(bar.get_by_text("等级：ERROR")).to_be_visible()
+    expect(bar.get_by_text("级别：ERROR")).to_be_visible(timeout=10000)
     expect(view.get_by_text("ERROR failure")).to_be_visible()
     expect(view.get_by_text("INFO boot")).to_have_count(0)
 
@@ -43,7 +49,7 @@ def test_backend_restart_recovers_open_file_and_layers(
     expect(page.locator('.dv-tab:has-text("reconnect.log")')).to_be_visible()
     expect(view.get_by_text("ERROR failure")).to_be_visible(timeout=15000)
     expect(view.get_by_text("INFO boot")).to_have_count(0)
-    expect(bar.get_by_text("等级：ERROR")).to_be_visible()
+    expect(bar.get_by_text("级别：ERROR")).to_be_visible()
     expect(view.locator('mark', has_text="failure").first).to_be_visible(timeout=15000)
 
     # 重启窗口内 WebSocket 断开/HTTP 连接被拒属于预期网络错误，只拦截其它前端错误。

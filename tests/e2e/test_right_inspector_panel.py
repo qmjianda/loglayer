@@ -15,6 +15,7 @@ import os
 import tempfile
 
 import pytest
+from playwright.sync_api import expect
 
 from . import helpers
 
@@ -59,16 +60,17 @@ def test_inspector_empty_state(page):
 
 
 def test_inspector_summary_fields(page, two_log_files, frontend_errors):
-    """R2 摘要：路径/大小/行数/级别分布展示 + 复制路径反馈。"""
+    """R2 文件栏：路径显示 + 复制路径反馈；不显示级别统计，未选中显示配置空态。"""
     path = two_log_files["a"]
     _open(page, path)
 
-    # 文件名 + 完整路径（title=完整路径 的 span 仅在摘要区）
+    # 文件名 + 完整路径
     _summary_path_span(page, path).first.wait_for(timeout=15000)
-    # 总行数（摘要用中文"行"，StatusBar 用 "Lines"，不冲突）
-    _wait_text(page, "100 行")
-    # 级别分布 legend（INFO 应有计数）
-    _wait_text(page, "INFO 100")
+    inspector = page.locator('[class*="group/inspector"]')
+    expect(inspector.get_by_test_id("inspector-config-empty")).to_be_visible()
+    assert inspector.get_by_test_id("summary-stats").count() == 0
+    # 级别统计不再出现在文件栏
+    assert inspector.locator(":text-is('INFO 100')").count() == 0
 
     # 复制路径：headless chromium 的 OS 剪贴板受限，stub writeText 以验证反馈链路
     page.evaluate(
@@ -78,54 +80,67 @@ def test_inspector_summary_fields(page, two_log_files, frontend_errors):
     copy_btn.first.hover(timeout=5000)
     copy_btn.first.click(force=True)
     # 复制成功反馈：按钮自身变绿（text-theme-success 加在 button 上，非 svg）
-    page.wait_for_selector('button[title="复制完整路径"].text-theme-success', timeout=5000)
+    page.wait_for_selector('button[title="已复制完整路径"].text-theme-success', timeout=5000)
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
 
 def test_inspector_follows_tab_switch(page, two_log_files, frontend_errors):
-    """R1 切 tab：操作台摘要随激活文件切换。"""
+    """R1 切 tab：操作台文件栏随激活文件切换。"""
     pa, pb = two_log_files["a"], two_log_files["b"]
     _open(page, pa)
     _summary_path_span(page, pa).first.wait_for(timeout=15000)
-    _wait_text(page, "100 行")
 
     _open(page, pb)
     _summary_path_span(page, pb).first.wait_for(timeout=15000)
-    _wait_text(page, "50 行")
 
-    # 切回 alpha tab → 摘要回 alpha
+    # 切回 alpha tab → 文件栏回 alpha
     page.locator(f'.dv-tab:has-text("alpha.log")').first.click(timeout=10000)
     _summary_path_span(page, pa).first.wait_for(timeout=15000)
-    _wait_text(page, "100 行")
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
 
-def test_inspector_stats_follow_tab_switch(page, two_log_files, frontend_errors):
-    """issue #3 切 tab：级别统计（ERROR/INFO/WARN）随激活文件切换。
+@pytest.mark.usefixtures("frontend_errors")
+def test_inspector_layer_selection_and_empty_state(page, two_log_files, frontend_errors):
+    """图层选中：再次点击不取消选中；关闭配置后显示配置空态。"""
+    path = two_log_files["a"]
+    _open(page, path)
 
-    alpha.log = 100 行全 INFO；beta.log = 50 行全 WARN。
-    切到 beta 应显示 WARN 50，切回 alpha 应恢复 INFO 100。
-    """
+    # 添加一个图层（自动选中）
+    page.locator('button[title="添加图层"]').first.click()
+    page.wait_for_selector(':text-is("核心图层")', timeout=5000)
+    page.locator(':text-is("核心图层")').locator("xpath=following-sibling::button[1]").click(force=True)
+    pane = page.locator('[data-testid="inspector-config-pane"]')
+    expect(pane.get_by_text("图层配置", exact=False)).to_be_visible(timeout=5000)
+    expect(pane.get_by_test_id("inspector-config-empty")).to_have_count(0)
+
+    # 再次点击已选中的图层行：仍显示配置
+    row = page.locator('.layer-row').first
+    row.locator('div').first.click(force=True)
+    expect(pane.get_by_text("图层配置", exact=False)).to_be_visible()
+
+    # 关闭配置按钮 → 空态，不再出现文件摘要级别统计
+    pane.locator('button[title="关闭配置"]').click(force=True)
+    expect(pane.get_by_test_id("inspector-config-empty")).to_be_visible()
+    assert pane.get_by_test_id("summary-stats").count() == 0
+
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+def test_inspector_no_level_stats_after_tab_switch(page, two_log_files, frontend_errors):
+    """切换 tab 后文件栏跟随，但不再显示级别统计（旧行为已移除）。"""
     pa, pb = two_log_files["a"], two_log_files["b"]
     _open(page, pa)
     _summary_path_span(page, pa).first.wait_for(timeout=15000)
-    _wait_text(page, "INFO 100")
+    inspector = page.locator('[class*="group/inspector"]')
+    assert inspector.get_by_test_id("summary-stats").count() == 0
+    assert inspector.locator(":text-is('INFO 100')").count() == 0
 
     _open(page, pb)
     _summary_path_span(page, pb).first.wait_for(timeout=15000)
-    _wait_text(page, "WARN 50")
-
-    # 切回 alpha tab → 统计回 alpha（issue #3 修复点）
-    page.locator(f'.dv-tab:has-text("alpha.log")').first.click(timeout=10000)
-    _summary_path_span(page, pa).first.wait_for(timeout=15000)
-    _wait_text(page, "INFO 100")
-
-    # 再切到 beta → 统计又回 beta
-    page.locator(f'.dv-tab:has-text("beta.log")').first.click(timeout=10000)
-    _summary_path_span(page, pb).first.wait_for(timeout=15000)
-    _wait_text(page, "WARN 50")
+    assert inspector.get_by_test_id("summary-stats").count() == 0
+    assert inspector.locator(":text-is('WARN 50')").count() == 0
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
@@ -251,7 +266,7 @@ def test_inspector_bookmark_cache(page, two_log_files, frontend_errors):
 
 
 def test_inspector_collapse_restore(page, two_log_files, frontend_errors):
-    """R7 折叠：点顶栏按钮 → 操作台隐藏；再点 → 恢复显示摘要。"""
+    """R7 折叠：点顶栏按钮 → 操作台隐藏；再点 → 恢复显示文件栏。"""
     path = two_log_files["a"]
     _open(page, path)
     _summary_path_span(page, path).first.wait_for(timeout=15000)

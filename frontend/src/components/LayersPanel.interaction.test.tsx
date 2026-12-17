@@ -17,14 +17,14 @@ const layer: LogLayer = {
   config: { query: 'ERROR', color: '#ef4444' },
 };
 
-function renderPanel() {
+function renderPanel(selectedId: string | null = null) {
   const onSelect = vi.fn();
   const onUpdate = vi.fn();
   render(
     <LayersPanel
       layers={[layer]}
       stats={{}}
-      selectedId={null}
+      selectedId={selectedId}
       onSelect={onSelect}
       onUpdate={onUpdate}
       onRemove={vi.fn()}
@@ -57,5 +57,26 @@ describe('LayersPanel 键盘与可访问性', () => {
     expect(screen.getByRole('button', { name: '重命名' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '禁用' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '删除' })).toBeTruthy();
+  });
+});
+
+describe('LayersPanel 选中语义', () => {
+  it('再次点击已选中图层保持选中，不取消选中', () => {
+    const { onSelect } = renderPanel('l1');
+    const row = screen.getByTestId('layer-row-l1');
+    fireEvent.click(row.firstElementChild as HTMLElement);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('已选中图层按 Enter 保持选中', () => {
+    const { onSelect } = renderPanel('l1');
+    fireEvent.keyDown(screen.getByTestId('layer-row-l1'), { key: 'Enter' });
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('点击图层列表空白区域取消选中', () => {
+    const { onSelect } = renderPanel('l1');
+    fireEvent.click(screen.getByRole('tree', { name: '图层列表' }));
+    expect(onSelect).toHaveBeenCalledWith(null);
   });
 });

@@ -30,7 +30,6 @@ const baseProps: InspectorDockProps = {
   canUndo: false,
   canRedo: false,
   saveStatus: 'idle',
-  logLevelStats: { FATAL: 0, ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0, TRACE: 0 },
   onLayerRemove: vi.fn(),
   onLayerToggle: vi.fn(),
   onLayerUpdate: vi.fn(),

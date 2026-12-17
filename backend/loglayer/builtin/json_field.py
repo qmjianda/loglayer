@@ -22,8 +22,8 @@ _VALID_OPERATORS = {option["value"] for option in OPERATOR_OPTIONS}
 class JsonFieldLayer(FilterLayer):
     """按 JSON 字段路径过滤：非 JSON 行、缺失字段与类型不符均不匹配。"""
 
-    display_name = "JSON 字段过滤"
-    description = "按 JSON 字段路径与值过滤日志行"
+    display_name = "JSON Lines 字段过滤"
+    description = "按 JSON 字段路径与值过滤 JSON Lines 行（仅支持每行一个完整 JSON 对象，不支持多行格式化 JSON）"
     icon = "json"
 
     inputs = [

@@ -2,7 +2,7 @@
  * LayersPanel 选中与重命名语义验收测试（layer-interaction-redesign 阶段 1）
  *
  * 追溯 spec: layer-interaction → "图层选中与重命名语义"
- * - 单击选中，再次单击取消选中（恢复文件摘要）
+ * - 单击选中，再次单击保持选中（不取消选中）
  * - 双击与铅笔重命名：双击标题或悬停铅笔图标进入编辑，Enter 提交、Escape 取消
  * - 折叠仅走箭头：折叠/展开只由箭头按钮触发，单击图层项不改变折叠状态
  *
@@ -85,13 +85,13 @@ describe('LayersPanel 图层选中与重命名语义（图层选中与重命名�
     vi.clearAllMocks();
   });
 
-  it('再次单击已选中的图层取消选中（恢复文件摘要）', () => {
+  it('再次单击已选中的图层保持选中，不取消选中', () => {
     const layer = makeLayer({ isCollapsed: false });
     const { onUpdate, onSelect } = renderPanel([layer], 'l1');
 
     fireEvent.click(screen.getByText('高亮层'));
 
-    expect(onSelect).toHaveBeenCalledWith(null);
+    expect(onSelect).not.toHaveBeenCalled();
     expect(onUpdate).not.toHaveBeenCalled();
   });
 

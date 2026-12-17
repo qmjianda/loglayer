@@ -2,16 +2,18 @@
  * InspectorPanel 布局重构验收测试（layer-interaction-redesign 阶段 4）
  *
  * 追溯 spec: right-inspector-panel → "文件属性摘要" / "图层区完整交互" / "图层预设管理" / "移除独立统计视图"
- * - 未选中图层时属性区显示文件摘要；选中时切换为配置表单
+ * - 未选中图层时属性区显示配置空态；选中时切换为配置表单
  * - 图层列表在下、属性区在上；列表可滚动
  * - 独立"预设"折叠区移除，预设出现在"添加图层"下拉
  * - "统计"占位折叠区移除
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { InspectorPanel } from './InspectorPanel';
 import { LayerType } from '../types';
-import type { LogLayer, LayerPreset, LogLevelStats } from '../types';
+import type { LogLayer, LayerPreset } from '../types';
+import { STORAGE_KEYS } from '../utils/storage';
 
 vi.mock('../hooks/useLayerRegistry', () => ({
   useLayerRegistry: () => ({
@@ -25,6 +27,49 @@ vi.mock('../hooks/useLayerRegistry', () => ({
         ui_schema: [
           { name: 'query', type: 'search', display_name: '匹配文本' },
           { name: 'color', type: 'color', display_name: '图层颜色' },
+        ],
+      },
+      JSON_FIELD: {
+        type: 'JSON_FIELD',
+        display_name: 'JSON Lines 字段过滤',
+        description: '',
+        icon: 'json',
+        is_builtin: true,
+        ui_schema: [
+          { name: 'field', type: 'str', display_name: '字段路径', value: '' },
+          {
+            name: 'operator',
+            type: 'dropdown',
+            display_name: '运算符',
+            value: 'equals',
+            options: [
+              { label: '等于', value: 'equals' },
+              { label: '存在', value: 'exists' },
+            ],
+          },
+          { name: 'value', type: 'str', display_name: '匹配值', value: '' },
+          { name: 'ignoreCase', type: 'bool', display_name: '忽略大小写', value: false },
+        ],
+      },
+      JSON_FIELD_HIGHLIGHT: {
+        type: 'JSON_FIELD_HIGHLIGHT',
+        display_name: 'JSON Lines 字段高亮',
+        description: '',
+        icon: 'json',
+        is_builtin: true,
+        ui_schema: [
+          { name: 'field', type: 'str', display_name: '字段路径', value: '' },
+          {
+            name: 'operator',
+            type: 'dropdown',
+            display_name: '运算符',
+            value: 'equals',
+            options: [
+              { label: '等于', value: 'equals' },
+              { label: '存在', value: 'exists' },
+            ],
+          },
+          { name: 'value', type: 'str', display_name: '匹配值', value: '' },
         ],
       },
     },
@@ -44,15 +89,6 @@ const activeFile = {
   isBridged: true,
 };
 
-const zeroStats: LogLevelStats = {
-  FATAL: 0,
-  ERROR: 0,
-  WARN: 0,
-  INFO: 0,
-  DEBUG: 0,
-  TRACE: 0,
-};
-
 const makeLayer = (overrides: Partial<LogLayer> = {}): LogLayer => ({
   id: 'l1',
   name: '高亮层',
@@ -67,6 +103,7 @@ interface PanelHarness {
   onLayerUpdate: ReturnType<typeof vi.fn>;
   onPresetApply: ReturnType<typeof vi.fn>;
   onSavePresetWithName: ReturnType<typeof vi.fn>;
+  setSelectedLayerId: ReturnType<typeof vi.fn>;
 }
 
 const renderPanel = (opts: {
@@ -84,12 +121,13 @@ const renderPanel = (opts: {
   const onPresetApply = vi.fn();
   const onSavePresetWithName = vi.fn();
   const onAddLayer = opts.onAddLayer ?? vi.fn();
+  const setSelectedLayerId = vi.fn();
   render(
     <InspectorPanel
       activeFile={opts.activeFile ?? activeFile}
       layers={opts.layers ?? []}
       selectedLayerId={opts.selectedLayerId ?? null}
-      setSelectedLayerId={vi.fn()}
+      setSelectedLayerId={setSelectedLayerId}
       layerStats={{}}
       onLayerRemove={vi.fn()}
       onLayerToggle={vi.fn()}
@@ -111,23 +149,24 @@ const renderPanel = (opts: {
       onToggleBookmark={vi.fn()}
       onClearBookmarks={vi.fn()}
       onJumpToBookmark={vi.fn()}
-      logLevelStats={zeroStats}
-      statsLoading={false}
     />,
   );
-  return { onLayerUpdate, onPresetApply, onSavePresetWithName };
+  return { onLayerUpdate, onPresetApply, onSavePresetWithName, setSelectedLayerId };
 };
 
-describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整交互）', () => {
+describe('InspectorPanel 属性区（文件栏 / 图层配置 / 图层区完整交互）', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('未选中图层时属性区显示文件摘要', () => {
+  it('未选中图层时显示紧凑文件栏与配置空态，不显示级别统计', () => {
     renderPanel({});
+    expect(screen.getByTestId('inspector-file-header')).toBeTruthy();
     expect(screen.getByText('app.log')).toBeTruthy();
     expect(screen.getByText('/logs/app.log')).toBeTruthy();
-    expect(screen.getByTestId('summary-stats')).toBeTruthy();
+    expect(screen.getByTestId('inspector-config-empty')).toBeTruthy();
+    expect(screen.queryByTestId('summary-stats')).toBeNull();
+    expect(screen.queryByTestId('summary-skeleton')).toBeNull();
   });
 
   it('JSON Lines 文件点击字段生成预填 JSON_FIELD 图层', () => {
@@ -215,12 +254,13 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     expect(screen.queryByTestId('layer-config-issues')).toBeNull();
   });
 
-  it('选中图层时属性区显示配置表单（搜索输入框出现）', async () => {
+  it('选中图层时属性区显示配置表单（搜索输入框出现），文件栏保持可见', async () => {
     renderPanel({ layers: [makeLayer()], selectedLayerId: 'l1' });
     await waitFor(() => {
       expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy();
     });
-    expect(screen.queryByText('/logs/app.log')).toBeNull();
+    expect(screen.getByText('/logs/app.log')).toBeTruthy();
+    expect(screen.queryByTestId('inspector-config-empty')).toBeNull();
   });
 
   it('恢复的图层缺少 config 时配置表单回退为空对象，不崩溃', async () => {
@@ -240,7 +280,7 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     });
   });
 
-  it('点击图层列表空白处取消选中并恢复文件摘要', async () => {
+  it('点击图层列表空白处取消选中', async () => {
     const setSelectedLayerId = vi.fn();
     render(
       <InspectorPanel
@@ -269,8 +309,6 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
         onToggleBookmark={vi.fn()}
         onClearBookmarks={vi.fn()}
         onJumpToBookmark={vi.fn()}
-        logLevelStats={zeroStats}
-        statsLoading={false}
       />,
     );
     await waitFor(() => {
@@ -284,7 +322,7 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
     expect(setSelectedLayerId).toHaveBeenCalledWith(null);
   });
 
-  it('属性区关闭按钮取消选中（恢复文件摘要）', async () => {
+  it('属性区关闭按钮取消选中，恢复配置空态', async () => {
     const setSelectedLayerId = vi.fn();
     render(
       <InspectorPanel
@@ -313,16 +351,58 @@ describe('InspectorPanel 属性区两用（文件属性摘要 / 图层区完整�
         onToggleBookmark={vi.fn()}
         onClearBookmarks={vi.fn()}
         onJumpToBookmark={vi.fn()}
-        logLevelStats={zeroStats}
-        statsLoading={false}
       />,
     );
     await waitFor(() => {
       expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTitle('关闭配置，显示文件摘要'));
+    fireEvent.click(screen.getByTitle('关闭配置'));
     expect(setSelectedLayerId).toHaveBeenCalledWith(null);
+  });
+
+  it('在操作台内按 Escape 取消选中', async () => {
+    const setSelectedLayerId = vi.fn();
+    render(
+      <InspectorPanel
+        activeFile={activeFile}
+        layers={[makeLayer()]}
+        selectedLayerId="l1"
+        setSelectedLayerId={setSelectedLayerId}
+        layerStats={{}}
+        onLayerRemove={vi.fn()}
+        onLayerToggle={vi.fn()}
+        onLayerUpdate={vi.fn()}
+        onLayerDrop={vi.fn()}
+        onAddLayer={vi.fn()}
+        onJumpToLine={vi.fn()}
+        canUndo={false}
+        canRedo={false}
+        onUndo={vi.fn()}
+        onRedo={vi.fn()}
+        presets={[]}
+        onPresetApply={vi.fn()}
+        onPresetDelete={vi.fn()}
+        onSavePresetWithName={vi.fn()}
+        saveStatus="idle"
+        bookmarks={{}}
+        bookmarkPreviews={{}}
+        onToggleBookmark={vi.fn()}
+        onClearBookmarks={vi.fn()}
+        onJumpToBookmark={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy();
+    });
+    fireEvent.keyDown(screen.getByTestId('inspector-config-pane'), { key: 'Escape' });
+    expect(setSelectedLayerId).toHaveBeenCalledWith(null);
+  });
+
+  it('未选中图层时按 Escape 不触发取消选中回调', () => {
+    const { setSelectedLayerId } = renderPanel({});
+    fireEvent.keyDown(screen.getByTestId('inspector-config-pane'), { key: 'Escape' });
+    expect(setSelectedLayerId).not.toHaveBeenCalled();
   });
 });
 
@@ -395,3 +475,182 @@ describe('InspectorPanel 菜单与折叠区状态', () => {
     expect(screen.queryByPlaceholderText('输入预设名称...')).toBeNull();
   });
 });
+
+describe('InspectorPanel JSON Lines 警告与配置区高度', () => {
+  const jsonLayer = (type: LayerType = LayerType.JSON_FIELD): LogLayer =>
+    makeLayer({
+      id: 'j1',
+      name: 'JSON Lines 过滤',
+      type,
+      config: { field: 'name', operator: 'equals', value: 'loglayer' },
+    });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.removeItem(STORAGE_KEYS.inspectorConfigHeight);
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.removeItem(STORAGE_KEYS.inspectorConfigHeight);
+  });
+
+  it('非 JSON Lines 文件选中 JSON 字段过滤/高亮图层显示格式警告与转换示例', () => {
+    for (const type of [LayerType.JSON_FIELD, LayerType.JSON_FIELD_HIGHLIGHT]) {
+      renderPanel({
+        activeFile: { ...activeFile, jsonLines: false },
+        layers: [jsonLayer(type)],
+        selectedLayerId: 'j1',
+      });
+      const warning = screen.getByTestId('json-lines-format-warning');
+      expect(warning.textContent).toContain('当前文件不是 JSON Lines 格式');
+      expect(warning.textContent).toContain('多行格式化 JSON');
+      expect(warning.textContent).toContain('jq -c . input.json > output.jsonl');
+      cleanup();
+    }
+  });
+
+  it('纯文本（缺少 jsonLines 元数据）也显示警告', () => {
+    renderPanel({
+      activeFile,
+      layers: [jsonLayer()],
+      selectedLayerId: 'j1',
+    });
+    expect(screen.getByTestId('json-lines-format-warning')).toBeTruthy();
+  });
+
+  it('JSON Lines 文件不显示格式警告', () => {
+    renderPanel({
+      activeFile: { ...activeFile, jsonLines: true },
+      layers: [jsonLayer(LayerType.JSON_FIELD_HIGHLIGHT)],
+      selectedLayerId: 'j1',
+    });
+    expect(screen.queryByTestId('json-lines-format-warning')).toBeNull();
+  });
+
+  it('配置区分隔条具备 separator 语义，键盘调整高度并持久化', () => {
+    renderPanel({ layers: [jsonLayer()], selectedLayerId: 'j1' });
+    const separator = screen.getByRole('separator', { name: '调整图层配置区高度' });
+    expect(separator.getAttribute('aria-orientation')).toBe('horizontal');
+    expect(separator.getAttribute('aria-valuenow')).toBe('320');
+    expect(separator.getAttribute('aria-valuemin')).toBe('160');
+    expect(separator.getAttribute('aria-valuemax')).toBe('640');
+
+    fireEvent.keyDown(separator, { key: 'ArrowDown' });
+    expect(separator.getAttribute('aria-valuenow')).toBe('336');
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEYS.inspectorConfigHeight) ?? 'null')).toBe(
+      336,
+    );
+
+    fireEvent.keyDown(separator, { key: 'ArrowUp' });
+    expect(separator.getAttribute('aria-valuenow')).toBe('320');
+  });
+
+  it('高度 clamp 在最小/最大值范围内', () => {
+    renderPanel({ layers: [jsonLayer()], selectedLayerId: 'j1' });
+    const separator = screen.getByRole('separator', { name: '调整图层配置区高度' });
+    for (let i = 0; i < 30; i++) fireEvent.keyDown(separator, { key: 'ArrowUp' });
+    expect(separator.getAttribute('aria-valuenow')).toBe('160');
+    for (let i = 0; i < 80; i++) fireEvent.keyDown(separator, { key: 'ArrowDown' });
+    expect(separator.getAttribute('aria-valuenow')).toBe('640');
+  });
+
+  it('鼠标拖拽调整高度，双击复位', () => {
+    renderPanel({ layers: [jsonLayer()], selectedLayerId: 'j1' });
+    const separator = screen.getByRole('separator', { name: '调整图层配置区高度' });
+
+    fireEvent.mouseDown(separator, { clientY: 100 });
+    fireEvent.mouseMove(document, { clientY: 160 });
+    fireEvent.mouseUp(document);
+    expect(separator.getAttribute('aria-valuenow')).toBe('380');
+
+    fireEvent.doubleClick(separator);
+    expect(separator.getAttribute('aria-valuenow')).toBe('320');
+  });
+
+  it('切换选中图层/取消选中不改变配置区高度', () => {
+    const layerA = jsonLayer();
+    const layerB = makeLayer({ id: 'h1', name: '高亮层' });
+    const { rerender } = render(
+      <InspectorPanelShell
+        layers={[layerA, layerB]}
+        selectedLayerId="j1"
+        activeFile={{ ...activeFile, jsonLines: true }}
+      />,
+    );
+    const separator = screen.getByRole('separator', { name: '调整图层配置区高度' });
+    fireEvent.keyDown(separator, { key: 'ArrowDown' });
+    expect(separator.getAttribute('aria-valuenow')).toBe('336');
+
+    rerender(
+      <InspectorPanelShell
+        layers={[layerA, layerB]}
+        selectedLayerId="h1"
+        activeFile={{ ...activeFile, jsonLines: true }}
+      />,
+    );
+    expect(
+      screen.getByRole('separator', { name: '调整图层配置区高度' }).getAttribute('aria-valuenow'),
+    ).toBe('336');
+
+    rerender(
+      <InspectorPanelShell
+        layers={[layerA, layerB]}
+        selectedLayerId={null}
+        activeFile={{ ...activeFile, jsonLines: true }}
+      />,
+    );
+    expect(
+      screen.getByRole('separator', { name: '调整图层配置区高度' }).getAttribute('aria-valuenow'),
+    ).toBe('336');
+  });
+
+  it.each([
+    ['{not-json', '320'],
+    ['"336"', '320'],
+    ['null', '320'],
+    ['true', '320'],
+    ['9999', '640'],
+    ['-5', '160'],
+    ['{}', '320'],
+  ])('存储的脏数据 %s 回退/收敛到合法高度 %s', (raw, expected) => {
+    localStorage.setItem(STORAGE_KEYS.inspectorConfigHeight, raw);
+    renderPanel({ layers: [jsonLayer()], selectedLayerId: 'j1' });
+    const separator = screen.getByRole('separator', { name: '调整图层配置区高度' });
+    expect(separator.getAttribute('aria-valuenow')).toBe(expected);
+  });
+});
+
+const InspectorPanelShell: React.FC<{
+  layers: LogLayer[];
+  selectedLayerId: string | null;
+  activeFile: typeof activeFile & { jsonLines?: boolean };
+}> = ({ layers, selectedLayerId, activeFile: file }) => (
+  <InspectorPanel
+    activeFile={file}
+    layers={layers}
+    selectedLayerId={selectedLayerId}
+    setSelectedLayerId={vi.fn()}
+    layerStats={{}}
+    onLayerRemove={vi.fn()}
+    onLayerToggle={vi.fn()}
+    onLayerUpdate={vi.fn()}
+    onLayerDrop={vi.fn()}
+    onAddLayer={vi.fn()}
+    onJumpToLine={vi.fn()}
+    canUndo={false}
+    canRedo={false}
+    onUndo={vi.fn()}
+    onRedo={vi.fn()}
+    presets={[]}
+    onPresetApply={vi.fn()}
+    onPresetDelete={vi.fn()}
+    onSavePresetWithName={vi.fn()}
+    saveStatus="idle"
+    bookmarks={{}}
+    bookmarkPreviews={{}}
+    onToggleBookmark={vi.fn()}
+    onClearBookmarks={vi.fn()}
+    onJumpToBookmark={vi.fn()}
+  />
+);

@@ -131,6 +131,8 @@ def test_registry_exposes_json_field_layer():
     entries = {item["type"]: item for item in registry.get_all_types()}
     entry = entries["JSON_FIELD"]
 
+    assert entry["display_name"] == "JSON Lines 字段过滤"
+    assert "JSON Lines" in entry["description"]
     assert entry["category"] == "filtering"
     assert entry["engine"] == "logic"
     names = [field["name"] for field in entry["ui_schema"]]

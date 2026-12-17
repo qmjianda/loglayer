@@ -1,14 +1,14 @@
 /**
  * InspectorDock - 右侧操作台（refactor-app-orchestration）。
  *
- * 承载当前文件的检视面板：摘要/图层/预设/书签/统计 + 宽度拖拽 handle。
+ * 承载当前文件的检视面板：文件栏/图层/书签 + 宽度拖拽 handle。
  * 从 App.tsx 提取，通过 props 契约接收数据与回调。
  */
 import React from 'react';
 import { InspectorPanel } from '../InspectorPanel';
 import { PluginWidgetSlot } from '../PluginWidgetSlot';
 import type { FileData } from '../../hooks/useFileManagement';
-import type { LogLayer, LayerType, LayerPreset, LogLevelStats } from '../../types';
+import type { LogLayer, LayerType, LayerPreset } from '../../types';
 
 const INSPECTOR_MIN_WIDTH = 200;
 const INSPECTOR_MAX_WIDTH = 480;
@@ -29,10 +29,6 @@ export interface InspectorDockProps {
   canUndo: boolean;
   canRedo: boolean;
   saveStatus: 'idle' | 'saved';
-  logLevelStats: LogLevelStats;
-  activeLevels?: string[];
-  onToggleLevel?: (level: string) => void;
-  statsLoading?: boolean;
   onLayerRemove: (id: string) => void;
   onLayerToggle: (id: string) => void;
   onLayerUpdate: (id: string, update: Partial<LogLayer>) => void;
@@ -68,10 +64,6 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
   canUndo,
   canRedo,
   saveStatus,
-  logLevelStats,
-  activeLevels,
-  onToggleLevel,
-  statsLoading,
   onLayerRemove,
   onLayerToggle,
   onLayerUpdate,
@@ -163,10 +155,6 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
         onToggleBookmark={onToggleBookmark}
         onClearBookmarks={onClearBookmarks}
         onJumpToBookmark={onJumpToBookmark}
-        logLevelStats={logLevelStats}
-        activeLevels={activeLevels}
-        onToggleLevel={onToggleLevel}
-        statsLoading={statsLoading}
       />
 
       {/* 插件固定槽位：inspector（无插件时渲染 null） */}

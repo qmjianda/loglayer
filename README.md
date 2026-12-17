@@ -32,7 +32,7 @@ LogLayer is a local log viewer and analysis tool for developers, SREs, and opera
 - **Current-file search**: text, regular expression, case-sensitive, and whole-word search powered by `ripgrep`.
 - **Two search modes**: highlight matches or filter out non-matching rows.
 - **Layered analysis**: built-in filtering, level, range, time, relative-time, transform, highlight, row-background, and bookmark capabilities.
-- **JSON Lines analysis**: JSON object lines are detected automatically, highlighted by key/value in visible rows, and can be filtered with the JSON field filter layer (dot paths, literal dotted keys such as `k8s.pod`, array indices, equals/contains/regex/exists/gt/lt). Fields sampled from the file appear as one-click filter chips in the inspector, with an adjacent quick-highlight action that creates a prefilled JSON field highlight layer; each field also carries up to five sampled top values that expand into one-click `equals` filters. Scope is limited to single-line JSON objects; no JSONPath, field inverted index, or cross-file aggregation.
+- **JSON Lines analysis**: JSON object lines are detected automatically, highlighted by key/value in visible rows, and can be filtered with the JSON Lines field filter layer (dot paths, literal dotted keys such as `k8s.pod`, array indices, equals/contains/regex/exists/gt/lt). Fields sampled from the file appear as one-click filter chips in the inspector, with an adjacent quick-highlight action that creates a prefilled JSON Lines field highlight layer; each field also carries up to five sampled top values that expand into one-click `equals` filters. Scope is limited to single-line JSON objects; multi-line pretty-printed JSON does not match (convert with `jq -c . input.json > output.jsonl`); no JSONPath, field inverted index, or cross-file aggregation.
 - **Bookmarks and annotations**: mark rows, add comments, jump between bookmarks, and export bookmark JSON from the command palette.
 - **File watching**: polls the active file for changes and incrementally indexes appended content; truncation, replacement, or rotation triggers a rebuild. A follow toggle and new-content prompt keep you at the tail only when you choose.
 - **Workspace persistence**: restore files, open/closed state, layers, bookmarks, and editor layout for a workspace.
@@ -175,7 +175,7 @@ Layer availability can be extended by trusted plugins. See [docs/LAYER_DEV_GUIDE
 | `Ctrl/Cmd + Z`, `Ctrl/Cmd + Shift + Z` | Undo / redo layer operations |
 | `Alt + C / W / R` | Toggle case / whole-word / regex search options |
 
-The level summary is interactive: click ERROR/WARN/etc. to toggle a quick level filter, and use the filter bar above the editor to remove active filters. Recent files and tab watch/filter badges are available in the workspace sidebar. Export the filtered view as TXT/JSON/CSV from the command palette. Right-click a tab for split, copy-path, close, close-others, and close-all actions; right-click a log row to copy the selection, full line, or line with number, highlight, filter, expand JSON, or bookmark it. The file tree context menu can open, copy paths, refresh, close, or remove history entries. Clicking an existing bookmark opens its comment popover; search results paginate on demand and highlight matches.
+Use the filter bar above the editor to review and remove active filters; filter by level via adding a Level layer. Recent files and tab watch/filter badges are available in the workspace sidebar. Export the filtered view as TXT/JSON/CSV from the command palette. Right-click a tab for split, copy-path, close, close-others, and close-all actions; right-click a log row to copy the selection, full line, or line with number, highlight, filter, expand JSON, or bookmark it. The file tree context menu can open, copy paths, refresh, close, or remove history entries. Clicking an existing bookmark opens its comment popover; search results paginate on demand and highlight matches.
 
 ### Workspace data and settings
 
@@ -261,7 +261,7 @@ LogLayer 是一款运行在本机的浏览器日志查看与分析工具，面�
 - **当前文件搜索**：支持普通文本、正则、区分大小写和全字匹配，搜索引擎为 `ripgrep`。
 - **两种搜索模式**：高亮匹配项，或过滤掉不匹配行。
 - **图层分析**：内置过滤、等级、范围、时间、相对时间、替换、高亮、行背景和书签能力。
-- **JSON Lines 分析**：自动识别 JSON 对象行（采样前 200 个非空行，≥80% 为对象），在可见行按 key/value 着色，并提供“JSON 字段过滤”图层（点路径/字面点号键（如 `k8s.pod`）/数组下标 + 等于/包含/正则/存在/大于/小于）；右侧操作台列出采样字段，点击即可生成过滤图层，点击相邻高亮按钮可一键生成预填字段的“JSON 字段高亮”图层；每个字段还附带最多 5 个高频候选值，展开后点击即可生成等于过滤。非目标：完整 JSONPath、字段倒排索引、跨文件字段聚合。
+- **JSON Lines 分析**：自动识别 JSON 对象行（采样前 200 个非空行，≥80% 为对象），在可见行按 key/value 着色，并提供“JSON Lines 字段过滤”图层（点路径/字面点号键（如 `k8s.pod`）/数组下标 + 等于/包含/正则/存在/大于/小于）；右侧操作台列出采样字段，点击即可生成过滤图层，点击相邻高亮按钮可一键生成预填字段的“JSON Lines 字段高亮”图层；每个字段还附带最多 5 个高频候选值，展开后点击即可生成等于过滤。非目标：完整 JSONPath、字段倒排索引、跨文件字段聚合。多行格式化 JSON 文档不会被匹配，可先用 `jq -c . input.json > output.jsonl` 转为 JSON Lines 后再打开。
 - **书签与标注**：标记日志行、添加备注、在书签之间跳转，并通过命令面板导出 JSON。
 - **文件监视**：开启后增量读取本地日志。查看历史时保留阅读位置；开启“自动跟随”且停在末尾时，新可见行会自动进入视口。“回到末尾”只跳转一次，不改变跟随开关。
 - **工作区持久化**：恢复文件、打开状态、图层、书签和编辑器布局。
@@ -367,7 +367,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 | 分组 | 内置能力 | 行为 |
 | --- | --- | --- |
 | 处理 | 过滤图层 | 文本/正则过滤，可启用排除模式 |
-| 处理 | JSON 字段过滤 | 按 JSON 字段路径（如 `context.user.id`、`k8s.pod`、`items.0.id`）与值筛选行；非 JSON 行不匹配 |
+| 处理 | JSON Lines 字段过滤 | 按 JSON 字段路径（如 `context.user.id`、`k8s.pod`、`items.0.id`）与值筛选行；仅支持单行 JSON 对象，非 JSON 行不匹配 |
 | 处理 | 等级图层 | 过滤 `INFO`、`WARN`、`ERROR`、`DEBUG`、`TRACE`、`FATAL` |
 | 处理 | 范围图层 | 保留包含起止行号的范围 |
 | 处理 | 自定义时间范围 | 使用自定义时间正则和 strptime 格式筛选，起止留空不限 |
@@ -375,7 +375,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 | 处理 | 相对时间过滤 | 保留最近 N 分钟、小时或天的日志 |
 | 转换 | 替换图层 | 按字面量/正则、大小写与整词开关替换视图文本，支持 `$1` 捕获引用，源文件不变 |
 | 显示 | 高亮图层 | 为匹配文本着色 |
-| 显示 | JSON 字段高亮 | 按 JSON 字段条件（等于/包含/正则/存在/大于/小于）给整行着色，仅计算可见行 |
+| 显示 | JSON Lines 字段高亮 | 按 JSON 字段条件（等于/包含/正则/存在/大于/小于）给整行着色，仅计算可见行；仅支持单行 JSON 对象 |
 | 显示 | 行背景图层 | 为匹配行设置背景色 |
 | 系统 | 书签 | 标记和标注物理日志行 |
 
@@ -406,7 +406,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 | `Ctrl/Cmd + Z`、`Ctrl/Cmd + Shift + Z` | 撤销 / 重做图层操作 |
 | `Alt + C / W / R` | 查找框内切换大小写 / 全字 / 正则搜索选项 |
 
-级别统计可直接点击切换快速等级过滤，编辑器上方会汇总当前搜索/图层过滤条件并可逐项移除。侧栏提供最近文件，标签会显示监视/过滤状态；命令面板可导出当前过滤视图为 TXT/JSON/CSV。标签页右键提供向右/向下分屏、复制文件路径、关闭、关闭其他和关闭全部；日志行右键提供复制选中内容、复制整行、复制整行（含行号）、高亮、过滤、展开 JSON 和书签操作。文件树右键可打开、复制路径、刷新、关闭文件或从历史移除。点击已有书签会打开注释浮层；搜索结果按需分页并高亮命中文本。
+编辑器上方会汇总当前搜索/图层过滤条件并可逐项移除；按级别过滤可通过添加等级图层实现。侧栏提供最近文件，标签会显示监视/过滤状态；命令面板可导出当前过滤视图为 TXT/JSON/CSV。标签页右键提供向右/向下分屏、复制文件路径、关闭、关闭其他和关闭全部；日志行右键提供复制选中内容、复制整行、复制整行（含行号）、高亮、过滤、展开 JSON 和书签操作。文件树右键可打开、复制路径、刷新、关闭文件或从历史移除。点击已有书签会打开注释浮层；搜索结果按需分页并高亮命中文本。
 
 ### 工作区数据与设置
 
@@ -435,7 +435,7 @@ CentOS 7 / 内网 Linux 可运行 `python tools/build_offline_bundle.py` 生成 
 - 日志视图使用虚拟化渲染，但完整行偏移索引仍会按行数占用内存。
 - 搜索、过滤和后端管线依赖 `ripgrep`。源码运行请保留 `bin/`，或确保系统 `PATH` 中存在 `rg`。
 - 自动检测常见编码（UTF-8、UTF-16 LE/BE、GBK、GB18030、Big5、Shift_JIS、EUC-JP/KR、Windows-1252/1251）；可在状态栏编码控件中手动切换或恢复自动检测，读取、搜索、过滤、统计、时间索引、导出与文件监视均使用所选编码。
-- JSON Lines 仅支持单行 JSON 对象：JSON 字段过滤在后端按行解析（非 JSON 行、非法 JSON 行与缺失字段不匹配），结构化渲染只处理当前可见行；不支持完整 JSONPath、字段倒排索引或跨文件字段聚合。
+- JSON Lines 仅支持单行 JSON 对象：JSON Lines 字段过滤在后端按行解析（非 JSON 行、非法 JSON 行与缺失字段不匹配），多行格式化 JSON 文档不会被匹配，可先执行 `jq -c . input.json > output.jsonl` 转换；结构化渲染只处理当前可见行；不支持完整 JSONPath、字段倒排索引或跨文件字段聚合。
 - 文件监视每 1.2 秒轮询一次；追加内容会增量索引，轮转、截断或替换时重建行索引；文件暂不可读时保留可用的上次结果并重试。轮转后无法验证的旧书签不再标记或导航到新内容。
 - `.gz` 文件为只读快照：首次打开会解压到 `.loglayer/decompressed/`（工作区不可写时回退系统临时目录），源文件不变时复用缓存，变化后重新解压并清理旧缓存。压缩日志不支持实时监视，需重新打开以获取更新。
 - 大文件性能受磁盘、CPU、可用内存、编码以及正则/图层复杂度影响。

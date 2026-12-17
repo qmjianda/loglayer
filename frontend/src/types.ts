@@ -76,7 +76,7 @@ export interface LayerStats {
   distribution: number[];
 }
 
-// 日志级别统计（右侧操作台摘要 / 统计共用）
+// 日志级别统计（后端 /api/log_level_stats 响应类型，前端暂未展示）
 export interface LogLevelStats {
   FATAL: number;
   ERROR: number;

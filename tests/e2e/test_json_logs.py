@@ -69,3 +69,35 @@ def test_json_lines_structured_render_and_field_filter(page, json_log, frontend_
     expect(view.get_by_text("not a json line")).to_have_count(0, timeout=15000)
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_multiline_json_filter_shows_format_warning(page, tmp_path, frontend_errors):
+    """多行格式化 JSON：添加 JSON Lines 过滤图层时明确提示格式不支持与转换命令。"""
+    path = tmp_path / "package.json"
+    path.write_text(
+        '{\n  "name": "loglayer",\n  "private": true,\n  "version": "0.3.0"\n}\n',
+        encoding="utf-8",
+    )
+    helpers.open_file_via_picker(page, str(path))
+
+    page.locator('button[title="添加图层"]').first.click(timeout=10000)
+    page.get_by_text("核心图层", exact=True).wait_for(state="visible", timeout=5000)
+    page.locator('button:has-text("JSON Lines 字段过滤")').first.click(timeout=10000)
+
+    warning = page.get_by_test_id("json-lines-format-warning")
+    expect(warning).to_be_visible(timeout=15000)
+    expect(warning).to_contain_text("当前文件不是 JSON Lines 格式")
+    expect(warning).to_contain_text("多行格式化 JSON")
+    expect(warning).to_contain_text("jq -c . input.json > output.jsonl")
+
+    # 分隔条可键盘调整并更新 aria-valuenow
+    separator = page.get_by_role("separator", name="调整图层配置区高度")
+    before = int(separator.get_attribute("aria-valuenow") or "0")
+    separator.focus()
+    page.keyboard.press("ArrowDown")
+    expect(separator).to_have_attribute("aria-valuenow", str(before + 16))
+    page.keyboard.press("ArrowUp")
+    expect(separator).to_have_attribute("aria-valuenow", str(before))
+
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"

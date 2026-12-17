@@ -1,7 +1,8 @@
 import React, { useState, useRef } from 'react';
-import { LogLayer, LayerType, LayerPreset, LogLevelStats } from '../types';
+import { LogLayer, LayerType, LayerPreset } from '../types';
+import { STORAGE_KEYS, readJson, writeJson } from '../utils/storage';
 import { LayersPanel } from './LayersPanel';
-import { InspectorSummary } from './InspectorSummary';
+import { InspectorFileHeader } from './InspectorFileHeader';
 import { InspectorBookmarks } from './InspectorBookmarks';
 import { InspectorJsonFields } from './InspectorJsonFields';
 import { DynamicForm } from './DynamicUI/DynamicForm';
@@ -50,16 +51,21 @@ interface InspectorPanelProps {
   onToggleBookmark: (lineIndex: number) => void;
   onClearBookmarks: () => void;
   onJumpToBookmark: (idx: number) => void;
-
-  // 统计摘要
-  logLevelStats: LogLevelStats;
-  activeLevels?: string[];
-  onToggleLevel?: (level: string) => void;
-  /** [perf-deepening] 统计拉取中（驱动 InspectorSummary 骨架屏） */
-  statsLoading?: boolean;
 }
 
 type InspectorSection = 'layers' | 'bookmarks';
+
+const CONFIG_HEIGHT_DEFAULT = 320;
+const CONFIG_HEIGHT_MIN = 160;
+const CONFIG_HEIGHT_MAX = 640;
+const CONFIG_HEIGHT_STEP = 16;
+const CONFIG_MIN_REST_HEIGHT = 120;
+
+/** localStorage 外部输入：仅接受有限数字并收敛到合法范围，其余回退默认高度。 */
+function normalizeConfigHeight(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return CONFIG_HEIGHT_DEFAULT;
+  return Math.round(Math.min(CONFIG_HEIGHT_MAX, Math.max(CONFIG_HEIGHT_MIN, raw)));
+}
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   activeFile,
@@ -87,10 +93,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleBookmark,
   onClearBookmarks,
   onJumpToBookmark,
-  logLevelStats,
-  activeLevels,
-  onToggleLevel,
-  statsLoading,
 }) => {
   // 各折叠区状态（正向布尔：true=展开；默认图层展开、书签折叠）
   const [expandedSections, setExpandedSections] = useState<Record<InspectorSection, boolean>>({
@@ -109,6 +111,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   // 保存为预设命名浮层状态
   const [isSaveOpen, setIsSaveOpen] = useState(false);
 
+  // 配置区高度：默认稳定不跳动，用户可拖拽/键盘调整并持久化
+  const panelContainerRef = useRef<HTMLDivElement>(null);
+  const [configHeight, setConfigHeight] = useState(() =>
+    readJson(STORAGE_KEYS.inspectorConfigHeight, normalizeConfigHeight, CONFIG_HEIGHT_DEFAULT),
+  );
+
+  const maxConfigHeight = () => {
+    const containerHeight = panelContainerRef.current?.clientHeight ?? 0;
+    if (containerHeight <= 0) return CONFIG_HEIGHT_MAX;
+    return Math.min(
+      CONFIG_HEIGHT_MAX,
+      Math.max(CONFIG_HEIGHT_MIN, containerHeight - CONFIG_MIN_REST_HEIGHT),
+    );
+  };
+
+  const commitConfigHeight = (next: number) => {
+    const clamped = normalizeConfigHeight(Math.min(maxConfigHeight(), next));
+    setConfigHeight(clamped);
+    writeJson(STORAGE_KEYS.inspectorConfigHeight, clamped);
+  };
+
   const { registry } = useLayerRegistry();
 
   // 过滤系统托管图层
@@ -117,6 +140,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const selectedLayerIssues = selectedLayer
     ? getLayerConfigIssues(selectedLayer.type, selectedLayer.config)
     : [];
+  const isJsonFieldLayer =
+    selectedLayer?.type === LayerType.JSON_FIELD ||
+    selectedLayer?.type === LayerType.JSON_FIELD_HIGHLIGHT;
+  const showJsonLinesWarning = isJsonFieldLayer && activeFile?.jsonLines !== true;
 
   const toggleSection = (section: InspectorSection) => {
     setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }));
@@ -178,17 +205,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         <div>
           <p className="text-xs font-medium text-theme-secondary">未打开文件</p>
           <p className="text-[12px] text-theme-muted mt-1 leading-relaxed">
-            打开日志文件后，这里会显示摘要、图层、书签和级别统计。
+            打开日志文件后，这里会显示文件栏、图层和书签。
           </p>
         </div>
       </div>
     );
   }
 
+  const handleConfigResizeStart = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = configHeight;
+    let lastY = startY;
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      lastY = moveEvent.clientY;
+      const next = startHeight + (lastY - startY);
+      setConfigHeight(normalizeConfigHeight(Math.min(maxConfigHeight(), next)));
+    };
+    const handleMouseUp = () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+      commitConfigHeight(startHeight + (lastY - startY));
+    };
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+  };
+
   return (
-    <div className="flex-1 flex flex-col overflow-hidden">
-      {/* 1. 属性区（两用）：未选中图层→文件摘要；选中图层→配置表单。固定高度防切换跳动 */}
-      <div className="shrink-0 border-b border-theme-subtle overflow-y-auto custom-scrollbar h-56">
+    <div
+      ref={panelContainerRef}
+      className="flex-1 flex flex-col overflow-hidden"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && selectedLayerId) {
+          e.stopPropagation();
+          setSelectedLayerId(null);
+        }
+      }}
+    >
+      <InspectorFileHeader activeFile={activeFile} />
+      {/* 1. 属性区（仅图层配置）：未选中→空态提示；选中→配置表单。区域高度稳定不跳动，可拖拽调整 */}
+      <div
+        data-testid="inspector-config-pane"
+        className="shrink-0 overflow-y-auto custom-scrollbar"
+        style={{
+          height: `${configHeight}px`,
+          maxHeight: `calc(100% - ${CONFIG_MIN_REST_HEIGHT}px)`,
+        }}
+      >
         {selectedLayer && registry[selectedLayer.type] ? (
           <div className="px-3 py-2.5 space-y-2.5 bg-theme-elevated select-none">
             <div className="flex items-center justify-between gap-2">
@@ -198,7 +261,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <button
                 onClick={() => setSelectedLayerId(null)}
                 className="p-1 text-theme-muted hover:text-theme-primary hover:bg-theme-elevated rounded transition-colors shrink-0"
-                title="关闭配置，显示文件摘要"
+                title="关闭配置"
               >
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
@@ -210,6 +273,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </svg>
               </button>
             </div>
+            {showJsonLinesWarning && (
+              <div
+                role="note"
+                data-testid="json-lines-format-warning"
+                className="rounded border border-theme-warning/40 bg-theme-warning/10 px-2 py-1.5 text-[11px] leading-snug text-theme-warning space-y-1"
+              >
+                <div className="font-medium">当前文件不是 JSON Lines 格式</div>
+                <p>
+                  JSON 字段过滤只匹配每行一个完整 JSON 对象的行；多行格式化 JSON
+                  或纯文本行不会匹配。
+                </p>
+                <code className="block font-mono text-[11px] bg-theme-base/40 rounded px-1 py-0.5 break-all">
+                  jq -c . input.json &gt; output.jsonl
+                </code>
+              </div>
+            )}
             {selectedLayerIssues.length > 0 && (
               <div
                 role="status"
@@ -235,14 +314,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             />
           </div>
         ) : (
-          <InspectorSummary
-            activeFile={activeFile}
-            logLevelStats={logLevelStats}
-            activeLevels={activeLevels}
-            onToggleLevel={onToggleLevel}
-            loading={statsLoading}
-          />
+          <div
+            data-testid="inspector-config-empty"
+            className="h-full px-4 flex flex-col items-center justify-center gap-1.5 text-center select-none"
+          >
+            <span className="text-xs text-theme-secondary">未选中图层</span>
+            <span className="text-[11px] text-theme-muted leading-relaxed">
+              在上方图层列表中选择一个图层，查看或编辑其配置。
+            </span>
+          </div>
         )}
+      </div>
+
+      {/* 配置区高度分隔条（稳定边界 + 用户可调，避免切换图层时鼠标漂移） */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="调整图层配置区高度"
+        aria-valuenow={configHeight}
+        aria-valuemin={CONFIG_HEIGHT_MIN}
+        aria-valuemax={CONFIG_HEIGHT_MAX}
+        tabIndex={0}
+        title="拖拽调整配置区高度（双击复位）"
+        onMouseDown={handleConfigResizeStart}
+        onDoubleClick={() => commitConfigHeight(CONFIG_HEIGHT_DEFAULT)}
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+          e.preventDefault();
+          const delta = e.key === 'ArrowDown' ? CONFIG_HEIGHT_STEP : -CONFIG_HEIGHT_STEP;
+          commitConfigHeight(configHeight + delta);
+        }}
+        className="shrink-0 h-1.5 cursor-row-resize flex items-center justify-center bg-theme-surface hover:bg-theme-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors border-b border-theme-subtle"
+      >
+        <div className="w-8 h-0.5 rounded-full bg-theme-subtle" />
       </div>
 
       {/* 可滚动区域：JSON 字段 / 图层 / 书签 */}
