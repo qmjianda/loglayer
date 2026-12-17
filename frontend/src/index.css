@@ -222,6 +222,20 @@ html {
 }
 
 /* ============================================
+   Pointer Cursor (Interactive Consistency)
+   ============================================ */
+/* 可点击控件统一 pointer 光标，禁用态 not-allowed，避免各组件遗漏 cursor-pointer */
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]) {
+  cursor: pointer;
+}
+
+button:disabled,
+[role="button"][aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+/* ============================================
    Focus Styles (Accessibility)
    ============================================ */
 *:focus-visible {
