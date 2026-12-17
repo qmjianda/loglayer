@@ -1016,6 +1016,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.layers = next_layers
             session.rendering_instances = next_rendering_instances
 
+            # 退役旧统计 worker，避免连续同步时进程/线程累积与过期统计覆盖
+            self._retire_worker(session.workers.pop("stats", None))
+
             # 清除渲染缓存（轻量级操作，只影响视觉效果）
             session.rendering_cache.clear()
 
@@ -1056,10 +1059,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.watch_dirty = True
             self.check_file_watch(file_id)
             return
-        if "pipeline" in session.workers:
-            self._retire_worker(session.workers["pipeline"])
-        if "stats" in session.workers:
-            self._retire_worker(session.workers["stats"])
+        self._retire_worker(session.workers.pop("pipeline", None))
+        self._retire_worker(session.workers.pop("stats", None))
         timing("pipeline.start", file_id, t0)
 
         has_search = bool(session.search_config and session.search_config.get("query"))
