@@ -251,6 +251,12 @@ export function useFileManagement(): UseFileManagementReturn {
     setActiveFileIdState(fileId);
   }, []);
 
+  // 打开请求失败/异常的统一清理，避免 loading 骨架永久停留
+  const clearFileLoading = useCallback((fileId: string) => {
+    openingFileIdsRef.current.delete(fileId);
+    setLoadingFileIds((prev) => removeFromSet(prev, fileId));
+  }, []);
+
   // Activate file
   const handleFileActivate = useCallback(
     (fileId: string) => {
@@ -281,14 +287,16 @@ export function useFileManagement(): UseFileManagementReturn {
                 'useFileManagement',
                 `Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
               );
-              openingFileIdsRef.current.delete(fileId);
-              setLoadingFileIds((prev) => removeFromSet(prev, fileId));
+              clearFileLoading(fileId);
             }
           })
-          .catch(() => openingFileIdsRef.current.delete(fileId));
+          .catch((error) => {
+            logger.error('useFileManagement', `Error opening file: ${file.path}`, error);
+            clearFileLoading(fileId);
+          });
       }
     },
-    [activeFileId, files, setActiveFileId, loadingFileIds],
+    [activeFileId, files, setActiveFileId, loadingFileIds, clearFileLoading],
   );
 
   // Remove file（关闭）：不删除条目，仅置 wasOpen=false
@@ -372,10 +380,23 @@ export function useFileManagement(): UseFileManagementReturn {
         setActiveFileId(first.id);
         setLoadingFileIds((prev) => new Set(prev).add(first.id));
         timingLog('loading.start', first.id, 'add-new');
-        openFile(first.id, first.path!).catch(() => openingFileIdsRef.current.delete(first.id));
+        openFile(first.id, first.path!)
+          .then((ok) => {
+            if (!ok) {
+              logger.error(
+                'useFileManagement',
+                `Failed to open file: ${first.path} (可能路径已变更，请重新选择文件)`,
+              );
+              clearFileLoading(first.id);
+            }
+          })
+          .catch((error) => {
+            logger.error('useFileManagement', `Error opening file: ${first.path}`, error);
+            clearFileLoading(first.id);
+          });
       }
     },
-    [setActiveFileId],
+    [setActiveFileId, clearFileLoading],
   );
 
   // Open file by path (checks for duplicates)
