@@ -131,7 +131,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         {/* Copy */}
         <ContextMenuItem disabled={!hasSelection} onClick={() => onCopy?.(selectedText)}>
           <Copy size={14} />
-          <span>Copy</span>
+          <span>复制</span>
           <span className="ml-auto text-xs text-[var(--fg-muted)]">Ctrl+C</span>
         </ContextMenuItem>
 
@@ -140,13 +140,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         {/* Highlight */}
         <ContextMenuItem disabled={!hasSelection} onClick={() => onAddHighlight?.(selectedText)}>
           <Highlighter size={14} />
-          <span>Add Highlight</span>
+          <span>添加高亮</span>
         </ContextMenuItem>
 
         {/* Filter */}
         <ContextMenuItem disabled={!hasSelection} onClick={() => onAddFilter?.(selectedText)}>
           <Filter size={14} />
-          <span>Add Filter</span>
+          <span>添加过滤</span>
         </ContextMenuItem>
 
         <ContextMenuSeparator />
@@ -154,7 +154,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         {/* Bookmark */}
         <ContextMenuItem disabled={!hasLine} onClick={() => onToggleBookmark?.(lineIndex!)}>
           {isBookmarked ? <BookmarkCheck size={14} /> : <Bookmark size={14} />}
-          <span>{isBookmarked ? 'Remove Bookmark' : 'Add Bookmark'}</span>
+          <span>{isBookmarked ? '移除书签' : '添加书签'}</span>
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenuPrimitive.Root>

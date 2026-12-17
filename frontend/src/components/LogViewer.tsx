@@ -777,7 +777,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                 {SEARCHING_MESSAGE}... {totalLines.toLocaleString()} 行待处理
               </>
             ) : (
-              <>{isEmptyView ? '没有可见的日志行' : 'Loading lines...'}</>
+              <>{isEmptyView ? '没有可见的日志行' : '正在加载日志行...'}</>
             )}
           </div>
         )}

@@ -22,4 +22,24 @@ describe('ErrorBoundary 渲染错误隔离', () => {
       consoleError.mockRestore();
     }
   });
+
+  it('空错误消息显示中文兜底且重试按钮类型明确', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const EmptyBoom = (): never => {
+      throw new Error('');
+    };
+    try {
+      render(
+        <ErrorBoundary>
+          <EmptyBoom />
+        </ErrorBoundary>,
+      );
+      expect(screen.getByText('未知错误')).toBeTruthy();
+      const retry = screen.getByRole('button', { name: '重试' }) as HTMLButtonElement;
+      expect(retry.type).toBe('button');
+      expect(retry.className).toContain('cursor-pointer');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
 });

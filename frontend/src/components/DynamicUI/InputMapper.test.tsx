@@ -52,4 +52,14 @@ describe('InputMapper 交互与可访问性', () => {
     fireEvent.click(warn);
     expect(onChange).toHaveBeenCalledWith(['ERROR', 'WARN']);
   });
+
+  it('未知字段类型显示中文提示', () => {
+    const unknownField = {
+      name: 'x',
+      type: 'unknown',
+      display_name: '未知',
+    } as unknown as LayerUIField;
+    render(<InputMapper field={unknownField} value="" onChange={vi.fn()} />);
+    expect(screen.getByText('未知字段类型：unknown')).toBeTruthy();
+  });
 });
