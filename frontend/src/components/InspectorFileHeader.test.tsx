@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { InspectorFileHeader } from './InspectorFileHeader';
 import type { FileData } from '../hooks/useFileManagement';
 
@@ -47,5 +47,39 @@ describe('InspectorFileHeader', () => {
       );
     });
     await waitFor(() => expect(screen.getByTitle('已复制完整路径')).toBeTruthy());
+  });
+
+  it('连续复制时旧定时器不提前清除新的成功状态', async () => {
+    vi.useFakeTimers();
+    try {
+      copyTextWithFeedback.mockResolvedValue(true);
+      render(<InspectorFileHeader activeFile={activeFile} />);
+
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('复制完整路径'));
+        await Promise.resolve();
+      });
+      expect(screen.getByTitle('已复制完整路径')).toBeTruthy();
+
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('已复制完整路径'));
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      expect(screen.getByTitle('已复制完整路径')).toBeTruthy();
+
+      await act(async () => {
+        vi.advanceTimersByTime(700);
+      });
+      expect(screen.getByTitle('复制完整路径')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

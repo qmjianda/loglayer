@@ -10,7 +10,7 @@
  * - 应用不含 FOLDER 的预设后，子图层为顶层（groupId=undefined，可见）
  * - 合并语义保持：同 kind 同 name 图层启用而非重复添加
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useLayerManagement } from './useLayerManagement';
 import { LayerType } from '../types';
@@ -692,5 +692,43 @@ describe('删除嵌套文件夹递归清理', () => {
       updated = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
     });
     expect(updated.map((l) => l.id)).toEqual(['f1', 'f2', 'top']);
+  });
+});
+
+describe('预设保存状态定时器', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('连续保存时旧定时器不提前清除新的已保存状态', () => {
+    vi.useFakeTimers();
+    const file = makeFile([]);
+    const { result } = renderHook(() => useLayerManagement(baseProps(file)));
+
+    act(() => {
+      result.current.handleSavePresetWithName('预设 A');
+    });
+    expect(result.current.saveStatus).toBe('saved');
+
+    act(() => {
+      vi.advanceTimersByTime(800);
+    });
+    act(() => {
+      result.current.handleSavePresetWithName('预设 B');
+    });
+    expect(result.current.saveStatus).toBe('saved');
+
+    act(() => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(result.current.saveStatus).toBe('saved');
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(result.current.saveStatus).toBe('idle');
   });
 });

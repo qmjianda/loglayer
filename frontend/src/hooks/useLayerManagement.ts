@@ -145,6 +145,14 @@ export function useLayerManagement({
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
   const [presets, setPresets] = useState<LayerPreset[]>([]);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saved'>('idle');
+  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (saveStatusTimerRef.current !== null) clearTimeout(saveStatusTimerRef.current);
+    },
+    [],
+  );
 
   // 图层数据派生自当前激活的文件对象
   const layers = activeFile?.layers || [];
@@ -478,7 +486,11 @@ export function useLayerManagement({
       });
 
       setSaveStatus('saved');
-      setTimeout(() => setSaveStatus('idle'), 1000);
+      if (saveStatusTimerRef.current !== null) clearTimeout(saveStatusTimerRef.current);
+      saveStatusTimerRef.current = setTimeout(() => {
+        saveStatusTimerRef.current = null;
+        setSaveStatus('idle');
+      }, 1000);
     },
     [layers],
   );
