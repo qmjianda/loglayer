@@ -37,12 +37,22 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   // 记录当前请求对应的 fileId，防止旧文件的异步响应覆盖新文件状态
   const fileIdRef = useRef<string | null>(activeFileId);
   const generationRef = useRef(fileGeneration);
+  fileIdRef.current = activeFileId;
   generationRef.current = fileGeneration;
+  // 同一文件可能因 refreshTrigger 连续发起多次请求，用单调序号丢弃迟到响应。
+  const requestSeqRef = useRef(0);
 
   const fetchBookmarks = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
+    const isCurrent = () =>
+      requestSeqRef.current === seq &&
+      fileIdRef.current === activeFileId &&
+      generationRef.current === fileGeneration;
+
     if (!activeFileId) {
       setBookmarks({});
       setPreviews({});
+      setIsLoading(false);
       return;
     }
 
@@ -56,7 +66,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
     try {
       setIsLoading(true);
       const b = await getBookmarks(activeFileId);
-      if (fileIdRef.current !== activeFileId || generationRef.current !== fileGeneration) return;
+      if (!isCurrent()) return;
 
       setBookmarks(b);
       cache.set(activeFileId, { bookmarks: b, previews: {} });
@@ -79,13 +89,13 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
           });
         }
       }
-      if (fileIdRef.current !== activeFileId || generationRef.current !== fileGeneration) return;
+      if (!isCurrent()) return;
       setPreviews(newPreviews);
       cache.set(activeFileId, { bookmarks: b, previews: newPreviews });
     } catch (e) {
       logger.error('useBookmarks', 'Fetch error:', e);
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
   }, [activeFileId, fileGeneration]);
 
