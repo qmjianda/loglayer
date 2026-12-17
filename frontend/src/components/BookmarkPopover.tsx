@@ -100,6 +100,7 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
           }
           if (e.key === 'Escape') {
             e.preventDefault();
+            e.stopPropagation();
             onClose();
           }
         }}

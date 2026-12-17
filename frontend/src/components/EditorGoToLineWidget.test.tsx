@@ -41,4 +41,19 @@ describe('EditorGoToLineWidget', () => {
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(onClose).toHaveBeenCalled();
   });
+
+  it('Escape 关闭跳转浮层时不冒泡到全局 Escape 处理器', () => {
+    const globalEscape = vi.fn();
+    window.addEventListener('keydown', globalEscape);
+    try {
+      const onClose = vi.fn();
+      render(<EditorGoToLineWidget totalLines={100} onGo={vi.fn()} onClose={onClose} />);
+      const input = screen.getByRole('textbox', { name: '跳转到行' });
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalled();
+      expect(globalEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', globalEscape);
+    }
+  });
 });

@@ -124,6 +124,8 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
         onNavigate?.('next');
       }
     } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
       setInputValue('');
       setShowHistory(false);
       onSearch('');

@@ -146,6 +146,8 @@ export function useUIState({
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // 已被局部处理器消费的事件（preventDefault）不再触发全局快捷键
+      if (e.defaultPrevented) return;
       const isInput = isEditableEventTarget(e.target);
 
       const isZ = e.key.toLowerCase() === 'z';
