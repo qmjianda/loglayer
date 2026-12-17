@@ -7,6 +7,7 @@ import {
   clearBridgedCount,
   getBridgedCount,
   mergeFileLoaded,
+  findExistingFileByPath,
   setBridgedCount,
   useFileManagement,
   type FileData,
@@ -359,5 +360,46 @@ describe('useFileManagement.reopenFileForRecovery', () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+});
+
+describe('打开文件路径精确去重', () => {
+  it('相同 basename 不同目录不误判为已打开文件', () => {
+    const prev = [makeFile({ id: 'a', name: 'app.log', path: '/tmp/a/app.log' })];
+    expect(findExistingFileByPath(prev, '/tmp/b/app.log', 'app.log')).toBeUndefined();
+    expect(findExistingFileByPath(prev, '/tmp/a/app.log', 'app.log')?.id).toBe('a');
+  });
+
+  it('路径后缀重叠不误匹配（绝对路径）', () => {
+    const prev = [makeFile({ id: 'other', name: 'app.log', path: '/other/logs/app.log' })];
+    expect(findExistingFileByPath(prev, '/logs/app.log', 'app.log')).toBeUndefined();
+  });
+
+  it('遗留非绝对路径条目保持 basename 兼容匹配；裸文件名 target 仍可匹配', () => {
+    const legacy = [makeFile({ id: 'legacy', name: 'app.log', path: 'app.log' })];
+    expect(findExistingFileByPath(legacy, '/logs/app.log', 'app.log')?.id).toBe('legacy');
+
+    const absolute = [makeFile({ id: 'abs', name: 'app.log', path: '/logs/app.log' })];
+    expect(findExistingFileByPath(absolute, 'app.log', 'app.log')?.id).toBe('abs');
+    expect(findExistingFileByPath(absolute, 'logs/app.log', 'app.log')?.id).toBe('abs');
+  });
+
+  it('handleOpenFileByPath 对同名不同目录打开新文件而非激活旧文件', () => {
+    const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+    act(() => {
+      result.current.setFiles([makeFile({ id: 'a', name: 'app.log', path: '/tmp/a/app.log' })]);
+    });
+    act(() => {
+      result.current.handleOpenFileByPath('/tmp/b/app.log', 'app.log');
+    });
+    expect(result.current.files.map((f) => f.path)).toEqual(['/tmp/a/app.log', '/tmp/b/app.log']);
+    expect(result.current.activeFileId).toBe(result.current.files[1].id);
+
+    const firstId = result.current.files[0].id;
+    act(() => {
+      result.current.handleOpenFileByPath('/tmp/a/app.log', 'app.log');
+    });
+    expect(result.current.files).toHaveLength(2);
+    expect(result.current.activeFileId).toBe(firstId);
   });
 });
