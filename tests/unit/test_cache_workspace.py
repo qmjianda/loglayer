@@ -180,3 +180,29 @@ def test_delayed_cache_write_does_not_leak_to_switched_workspace(
     finally:
         bridge._write_cache = original_write
         bridge.close_file("f1")
+
+
+def test_close_inside_file_loaded_callback_still_writes_cache(
+    clean_home_loglayer, tmp_path
+):
+    """fileLoaded 回调内同步 close 不应导致索引快照/缓存写回丢失。"""
+    ws = str(tmp_path / "ws")
+    os.makedirs(ws, exist_ok=True)
+    path = _write_file(ws)
+
+    bridge = FileBridge()
+    bridge.set_workspace_dir(ws)
+    closed = threading.Event()
+
+    def close_on_loaded(*_args):
+        bridge.close_file("race")
+        closed.set()
+
+    bridge.fileLoaded.connect(close_on_loaded)
+    try:
+        assert bridge.open_file("race", path)
+        assert closed.wait(10), "fileLoaded 回调未触发"
+        assert _wait_cache_entries(bridge, 1), "关闭竞态后仍应写入索引缓存"
+    finally:
+        bridge.fileLoaded.disconnect(close_on_loaded)
+        bridge.close_file("race")
