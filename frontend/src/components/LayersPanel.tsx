@@ -404,6 +404,8 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') saveName();
                   if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     setEditingId(null);
                     setIsInputActive(false);
                   }

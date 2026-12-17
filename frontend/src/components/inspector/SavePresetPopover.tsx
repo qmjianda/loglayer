@@ -32,7 +32,11 @@ export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm,
         onChange={(e) => setName(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') confirm();
-          if (e.key === 'Escape') onClose();
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
         }}
         placeholder="输入预设名称..."
         aria-label="预设名称"
