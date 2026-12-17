@@ -1,6 +1,7 @@
 import { logger } from '../utils/logger';
 import { useEffect, useRef } from 'react';
 import { getNearestBookmarkIndex } from '../bridge_client';
+import { isEditableEventTarget } from '../utils/keyboard';
 
 interface UseBookmarkLogicProps {
   activeFileId: string | null;
@@ -21,6 +22,8 @@ export const useBookmarkLogic = ({
   useEffect(() => {
     const handleF2 = async (e: KeyboardEvent) => {
       if (e.key !== 'F2') return;
+      // 文本输入/可编辑控件与已被其他处理器消费的 F2 让位，避免重命名等操作误触书签导航
+      if (e.defaultPrevented || isEditableEventTarget(e.target)) return;
       e.preventDefault();
 
       if (!activeFileId) return;

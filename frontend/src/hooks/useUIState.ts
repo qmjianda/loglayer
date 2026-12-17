@@ -14,6 +14,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { useSearchStore } from '../store/searchStore';
+import { isEditableEventTarget } from '../utils/keyboard';
 
 export type SidebarView = 'main' | 'search' | 'workspace';
 export type ActiveView = SidebarView | 'help';
@@ -145,9 +146,7 @@ export function useUIState({
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      const isInput =
-        target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+      const isInput = isEditableEventTarget(e.target);
 
       const isZ = e.key.toLowerCase() === 'z';
       const isY = e.key.toLowerCase() === 'y';
