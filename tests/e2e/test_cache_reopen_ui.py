@@ -2,7 +2,7 @@
 缓存/工作区回归测试（e2e）：验证 VFS-SQLite 缓存变更引入的 UI 行为。
 
 覆盖问题：
-1. Bug1：关闭文件后二次打开卡在 "Loading lines..."（bridgedCounts 未清除
+1. Bug1：关闭文件后二次打开卡在 "加载中..."（bridgedCounts 未清除
    导致跳过后端 openFile）。应能正常显示行数。
 2. Bug3：dockview tab 关闭文件 → 移入"历史文件"栏，点击可重新打开。
 3. 相对路径工作区配置解析 + 重复条目去重（large_test.log 曾报 File not found）。
@@ -52,7 +52,7 @@ def test_close_and_reopen_shows_lines(page, small_log_path, frontend_errors):
     """回归 Bug1：关闭文件后二次打开能正常显示行数，不卡 loading。
 
     操作：UI 打开 small.log → dockview tab 出现 → 点 tab X 关闭（移入历史文件栏）
-    → 点击历史文件栏重新打开 → 应显示 100 Lines（而非一直 Loading lines）。
+    → 点击历史文件栏重新打开 → 应显示 100 行（而非一直 加载中）。
     """
     _open_via_picker(page, small_log_path)
     # 已打开栏出现文件名
@@ -68,8 +68,8 @@ def test_close_and_reopen_shows_lines(page, small_log_path, frontend_errors):
         f'div[title="点击重新打开"]:has(span:text-is("{os.path.basename(small_log_path)}"))'
     ).first.click(timeout=10000, force=True)
 
-    # 应显示 100 Lines（而非 0 / Loading）
-    _wait_text(page, "100 Lines", timeout=15000)
+    # 应显示 100 行（而非 0 / Loading）
+    _wait_text(page, "100 行", timeout=15000)
     helpers.wait_for_total_lines(page, 100, timeout=15000)
     state = helpers.collect_canvas_state(page)
     total, _ = helpers.parse_aria_label(state["ariaLabel"])
