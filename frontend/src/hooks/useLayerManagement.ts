@@ -9,6 +9,7 @@
  */
 
 import { logger } from '../utils/logger';
+import { collectLayerSubtreeIds } from '../utils/layerTree';
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { LogLayer, LayerType, LayerPreset, LayerRegistryEntry } from '../types';
 import { syncAll, getLayerRegistry } from '../bridge_client';
@@ -114,6 +115,8 @@ export interface UseLayerManagementReturn {
   ) => void;
   /** 启停图层：文件夹级联到子图层（数据级同步，后端 sync 按 enabled 过滤自然正确） */
   toggleLayer: (id: string) => void;
+  /** 删除图层：文件夹递归删除所有后代，避免孤儿图层 */
+  removeLayer: (id: string) => void;
 
   // 历史记录
   undo: () => void;
@@ -274,18 +277,19 @@ export function useLayerManagement({
         const target = prev.find((l) => l.id === id);
         const nextEnabled = target ? !target.enabled : false;
         // 递归收集任意深度后代（嵌套文件夹），避免只切换直接子层。
-        const affected = new Set<string>([id]);
-        let expanded = true;
-        while (expanded) {
-          expanded = false;
-          for (const layer of prev) {
-            if (layer.groupId && affected.has(layer.groupId) && !affected.has(layer.id)) {
-              affected.add(layer.id);
-              expanded = true;
-            }
-          }
-        }
+        const affected = collectLayerSubtreeIds(prev, id);
         return prev.map((l) => (affected.has(l.id) ? { ...l, enabled: nextEnabled } : l));
+      });
+    },
+    [activeFileId, updateLayers],
+  );
+
+  const removeLayer = useCallback(
+    (id: string) => {
+      if (!activeFileId) return;
+      updateLayers((prev) => {
+        const removed = collectLayerSubtreeIds(prev, id);
+        return prev.filter((layer) => !removed.has(layer.id));
       });
     },
     [activeFileId, updateLayers],
@@ -587,6 +591,7 @@ export function useLayerManagement({
     addLayer,
     handleDrop,
     toggleLayer,
+    removeLayer,
     undo,
     redo,
     canUndo: past.length > 0,
