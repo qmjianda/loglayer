@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { FileData } from '../hooks/useFileManagement';
 import { copyTextWithFeedback } from '../utils/clipboard';
 
@@ -9,13 +9,25 @@ interface InspectorFileHeaderProps {
 /** 检视台顶部紧凑文件栏：文件名 + 完整路径（可复制），不展示级别统计。 */
 export const InspectorFileHeader: React.FC<InspectorFileHeaderProps> = ({ activeFile }) => {
   const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+    },
+    [],
+  );
 
   const handleCopyPath = async () => {
     if (!activeFile.path) return;
     const ok = await copyTextWithFeedback(activeFile.path, '已复制完整路径', activeFile.path);
     if (!ok) return;
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
   };
 
   return (
