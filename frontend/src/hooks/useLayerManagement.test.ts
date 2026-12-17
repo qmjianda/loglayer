@@ -623,3 +623,74 @@ describe('嵌套文件夹启停递归级联', () => {
     expect(byId.l2.enabled).toBe(true);
   });
 });
+
+describe('删除嵌套文件夹递归清理', () => {
+  const makeNested = (): LogLayer[] => [
+    {
+      id: 'f1',
+      name: '外层',
+      type: LayerType.FOLDER,
+      enabled: true,
+      isCollapsed: false,
+      config: {},
+    },
+    {
+      id: 'f2',
+      name: '内层',
+      type: LayerType.FOLDER,
+      enabled: true,
+      groupId: 'f1',
+      isCollapsed: false,
+      config: {},
+    },
+    {
+      id: 'l1',
+      name: '孙过滤',
+      type: LayerType.FILTER,
+      enabled: true,
+      groupId: 'f2',
+      config: { query: 'ERROR' },
+    },
+    {
+      id: 'top',
+      name: '顶层',
+      type: LayerType.HIGHLIGHT,
+      enabled: true,
+      config: { query: 'WARN' },
+    },
+  ];
+
+  it('删除外层文件夹同时移除所有嵌套后代并保留顶层', () => {
+    const file = makeFile(makeNested());
+    const props = baseProps(file);
+    const { result } = renderHook(() => useLayerManagement(props));
+
+    act(() => {
+      result.current.removeLayer('f1');
+    });
+
+    const setFilesCall = props.setFiles.mock.calls[0][0];
+    let updated: LogLayer[] = [];
+    act(() => {
+      updated = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+    });
+    expect(updated.map((l) => l.id)).toEqual(['top']);
+  });
+
+  it('删除孙图层只移除自身，父/外层文件夹保留', () => {
+    const file = makeFile(makeNested());
+    const props = baseProps(file);
+    const { result } = renderHook(() => useLayerManagement(props));
+
+    act(() => {
+      result.current.removeLayer('l1');
+    });
+
+    const setFilesCall = props.setFiles.mock.calls[0][0];
+    let updated: LogLayer[] = [];
+    act(() => {
+      updated = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+    });
+    expect(updated.map((l) => l.id)).toEqual(['f1', 'f2', 'top']);
+  });
+});

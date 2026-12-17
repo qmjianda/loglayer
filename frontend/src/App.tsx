@@ -148,6 +148,7 @@ const AppContent: React.FC = () => {
     addLayer,
     handleDrop,
     toggleLayer,
+    removeLayer,
     undo,
     redo,
     canUndo,
@@ -1016,9 +1017,7 @@ const AppContent: React.FC = () => {
           canUndo={canUndo}
           canRedo={canRedo}
           saveStatus={saveStatus}
-          onLayerRemove={(id) =>
-            updateLayers((prev) => prev.filter((l) => l.id !== id && l.groupId !== id))
-          }
+          onLayerRemove={removeLayer}
           onLayerToggle={(id) => toggleLayer(id)}
           onLayerUpdate={(id, update) =>
             updateLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...update } : l)))
