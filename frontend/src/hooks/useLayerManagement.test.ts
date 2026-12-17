@@ -461,3 +461,45 @@ describe('toggleLayer 文件夹启停级联（图层选中与重命名语义）'
     });
   });
 });
+
+describe('selectedLayerId 生命周期与当前文件一致性', () => {
+  const layer: LogLayer = {
+    id: 'l1',
+    name: '高亮层',
+    type: LayerType.HIGHLIGHT,
+    enabled: true,
+    config: { query: 'ERROR' },
+  };
+
+  it('切换激活文件时清空选中，即使新文件存在同 id 图层', () => {
+    const fileA = makeFile([layer]);
+    const fileB: FileData = { ...makeFile([layer]), id: 'f2', name: 'b.log', path: '/logs/b.log' };
+    const { result, rerender } = renderHook(({ file }) => useLayerManagement(baseProps(file)), {
+      initialProps: { file: fileA },
+    });
+
+    act(() => {
+      result.current.setSelectedLayerId('l1');
+    });
+    expect(result.current.selectedLayerId).toBe('l1');
+
+    rerender({ file: fileB });
+    expect(result.current.selectedLayerId).toBeNull();
+  });
+
+  it('选中图层从当前文件消失后自动清空', () => {
+    const file = makeFile([layer]);
+    const { result, rerender } = renderHook(
+      ({ current }) => useLayerManagement(baseProps(current)),
+      { initialProps: { current: file } },
+    );
+
+    act(() => {
+      result.current.setSelectedLayerId('l1');
+    });
+    expect(result.current.selectedLayerId).toBe('l1');
+
+    rerender({ current: { ...file, layers: [] } });
+    expect(result.current.selectedLayerId).toBeNull();
+  });
+});
