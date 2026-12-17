@@ -19,6 +19,8 @@ interface SearchResultsPanelProps {
   matchCount: number;
   currentRank: number;
   searchConfig?: SearchConfig;
+  /** 后端处理结果更新版本号；可见行集/内容变化时递增以刷新 hidden 与预览 */
+  pipelineRevision?: number;
   onJumpToLine: (visualIndex: number) => void;
 }
 
@@ -43,6 +45,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
   matchCount,
   currentRank,
   searchConfig,
+  pipelineRevision = 0,
   onJumpToLine,
 }) => {
   const [results, setResults] = useState<ResultRow[]>([]);
@@ -123,10 +126,10 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     setError(null);
   }, []);
 
-  // 查询/文件/搜索配置变化：清空旧页并只加载第一页；后续页由 Virtuoso endReached 触发
+  // 查询/文件/搜索配置/管线结果变化：清空旧页并只加载第一页；后续页由 Virtuoso endReached 触发
   useEffect(() => {
     resetPagination();
-  }, [fileId, query, searchConfigKey, resetPagination]);
+  }, [fileId, query, searchConfigKey, pipelineRevision, resetPagination]);
 
   // 匹配总数收缩（例如过滤/搜索配置变化）：已加载 rank 可能越界或内容过期，重置重载
   useEffect(() => {
@@ -142,7 +145,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     if (loadedCountRef.current === 0) {
       void loadMore();
     }
-  }, [fileId, query, matchCount, searchConfigKey, loadMore]);
+  }, [fileId, query, matchCount, searchConfigKey, pipelineRevision, loadMore]);
 
   // 当前匹配变化时滚动到可见位置（只滚动已加载的 rank）
   useEffect(() => {

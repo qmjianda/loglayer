@@ -230,3 +230,43 @@ describe('SearchResultsPanel 条件变化重置', () => {
     expect(screen.getByText('50 / 200')).toBeTruthy();
   });
 });
+
+describe('SearchResultsPanel 管线刷新', () => {
+  afterEach(cleanup);
+
+  it('pipelineRevision 变化时重载结果并刷新隐藏状态', async () => {
+    vi.mocked(getSearchResultsPage)
+      .mockReset()
+      .mockResolvedValueOnce([{ rank: 0, visualIndex: 0, content: 'MATCH', hidden: false }])
+      .mockResolvedValueOnce([{ rank: 0, visualIndex: -1, content: 'MATCH', hidden: true }]);
+
+    const onJump = vi.fn();
+    const { rerender } = render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="MATCH"
+        matchCount={1}
+        currentRank={-1}
+        pipelineRevision={0}
+        onJumpToLine={onJump}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
+
+    rerender(
+      <SearchResultsPanel
+        fileId="f1"
+        query="MATCH"
+        matchCount={1}
+        currentRank={-1}
+        pipelineRevision={1}
+        onJumpToLine={onJump}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTitle(/^该匹配被当前过滤层隐藏/)).toBeTruthy());
+    expect(getSearchResultsPage).toHaveBeenCalledTimes(2);
+    const hidden = screen.getByTitle(/^该匹配被当前过滤层隐藏/) as HTMLButtonElement;
+    expect(hidden.disabled).toBe(true);
+  });
+});
