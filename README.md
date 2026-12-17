@@ -62,9 +62,10 @@ pipx install loglayer
 loglayer
 ```
 
-`loglayer` starts the local service, opens the browser, and accepts `--port`, `--host`, `--no-browser`, and optional file/folder paths:
+`loglayer` starts the local service, opens the browser, and accepts `--port`, `--host`, `--no-browser`, and optional file/folder paths. Multiple files are all opened; folders select the workspace. If a LogLayer instance is already running on the target port, the paths are forwarded to it instead of being ignored:
 
 ```bash
+loglayer path/to/app.log path/to/other.log
 loglayer path/to/log-directory
 loglayer --no-browser --port 12345
 ```
@@ -104,14 +105,14 @@ Terminal 2:
 npm run dev
 ```
 
-Open <http://127.0.0.1:3000>. The backend also accepts one file or folder path:
+Open <http://127.0.0.1:3000>. The backend also accepts one or more file/folder paths:
 
 ```bash
-loglayer path/to/app.log
+loglayer path/to/app.log path/to/other.log
 loglayer path/to/log-directory
 ```
 
-Opening a file makes its parent directory the workspace; opening a folder selects the workspace without loading every file.
+Opening files makes their parent directory the workspace; opening a folder selects the workspace without loading every file. When an instance is already running, paths are forwarded to it and applied when the frontend is ready.
 
 #### Option 4: Build a wheel locally
 
@@ -291,9 +292,10 @@ pipx install loglayer
 loglayer
 ```
 
-`loglayer` 会启动本地服务并自动打开浏览器，支持 `--port`、`--host`、`--no-browser` 以及可选的文件/文件夹路径：
+`loglayer` 会启动本地服务并自动打开浏览器，支持 `--port`、`--host`、`--no-browser` 以及可选的文件/文件夹路径。多个文件会全部打开，文件夹会切换工作区；若目标端口已有 LogLayer 实例在运行，路径会转发给该实例生效而不是被忽略：
 
 ```bash
+loglayer path/to/app.log path/to/other.log
 loglayer path/to/log-directory
 loglayer --no-browser --port 12345
 ```
@@ -333,14 +335,14 @@ loglayer --no-browser
 npm run dev
 ```
 
-打开 <http://127.0.0.1:3000>。后端也支持传入一个文件或文件夹：
+打开 <http://127.0.0.1:3000>。后端也支持传入一个或多个文件/文件夹：
 
 ```bash
-loglayer path/to/app.log
+loglayer path/to/app.log path/to/other.log
 loglayer path/to/log-directory
 ```
 
-传入文件时，其父目录会成为工作区；传入文件夹时只选择工作区，不会自动打开全部文件。
+传入文件时，其父目录会成为工作区；传入文件夹时只选择工作区，不会自动打开全部文件；已有实例运行时路径会转发给该实例并在前端就绪后生效。
 
 #### 方式四：本地构建 wheel
 
