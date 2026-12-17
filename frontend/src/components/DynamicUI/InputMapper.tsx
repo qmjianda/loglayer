@@ -198,6 +198,6 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         </div>
       );
     default:
-      return <div className="text-theme-danger text-[11px]">Unknown field type: {field.type}</div>;
+      return <div className="text-theme-danger text-[11px]">未知字段类型：{field.type}</div>;
   }
 };

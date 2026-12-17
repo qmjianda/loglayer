@@ -66,13 +66,14 @@ export class ErrorBoundary extends Component<Props, State> {
 
             <div className="bg-theme-base rounded p-3 mb-4 max-h-32 overflow-auto">
               <pre className="text-xs text-theme-danger font-mono whitespace-pre-wrap">
-                {this.state.error?.message || 'Unknown error'}
+                {this.state.error?.message || '未知错误'}
               </pre>
             </div>
 
             <button
+              type="button"
               onClick={() => this.setState({ hasError: false, error: null })}
-              className="w-full py-2 px-4 bg-theme-accent-strong hover:brightness-90 text-white rounded text-sm font-medium transition-colors"
+              className="w-full py-2 px-4 bg-theme-accent-strong hover:brightness-90 text-white rounded text-sm font-medium transition-colors cursor-pointer"
             >
               重试
             </button>

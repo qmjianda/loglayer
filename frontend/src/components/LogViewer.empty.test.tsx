@@ -18,6 +18,19 @@ describe('LogViewer 空视图', () => {
     expect(screen.getByText('没有可见的日志行')).toBeTruthy();
     expect(screen.queryByText(/Loading lines/)).toBeNull();
   });
+  it('非空文件尚未测量完成时显示中文加载文案', () => {
+    render(
+      <LogViewer
+        totalLines={10}
+        fileId="f1"
+        searchQuery=""
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onAddLayer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('正在加载日志行...')).toBeTruthy();
+    expect(screen.queryByText(/Loading lines/)).toBeNull();
+  });
   it('非激活面板不显示监视浮层', () => {
     render(
       <LogViewer
