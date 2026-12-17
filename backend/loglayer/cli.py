@@ -8,6 +8,7 @@ import threading
 import time
 import webbrowser
 import urllib.request
+import urllib.error
 import uvicorn
 import argparse
 
@@ -38,6 +39,10 @@ bridge = FileBridge()
 # Event loop reference for thread-safe broadcasting
 main_loop = None
 
+# 待前端就绪后应用的 CLI 路径（文件/文件夹），一次性消费。
+_cli_paths_lock = threading.Lock()
+_pending_cli_paths: list[str] = []
+
 
 def cli_file_id(abs_path: str) -> str:
     """CLI 预加载文件的稳定 file_id（跨进程确定，避免路径去重失效）。
@@ -48,6 +53,112 @@ def cli_file_id(abs_path: str) -> str:
     st = os.stat(abs_path)
     digest = hashlib.md5(os.path.abspath(abs_path).encode("utf-8")).hexdigest()[:12]
     return f"cli-{int(st.st_mtime)}-{st.st_size}-{digest}"
+
+
+def normalize_cli_paths(raw_paths: list[str]) -> list[str]:
+    """将 CLI 传入路径按调用进程 cwd 归一化、去重，跳过不存在路径并提示。"""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        abs_path = os.path.abspath(os.path.expanduser(raw))
+        key = os.path.normcase(abs_path)
+        if key in seen:
+            continue
+        if not os.path.exists(abs_path):
+            print(f"[CLI] Path not found: {raw}")
+            continue
+        seen.add(key)
+        normalized.append(abs_path)
+    return normalized
+
+
+def queue_cli_paths(paths: list[str]) -> None:
+    if not paths:
+        return
+    with _cli_paths_lock:
+        _pending_cli_paths.extend(paths)
+
+
+def _take_pending_cli_paths() -> list[str]:
+    with _cli_paths_lock:
+        paths = list(_pending_cli_paths)
+        _pending_cli_paths.clear()
+    return paths
+
+
+def apply_cli_paths(paths: list[str]) -> list[dict]:
+    """应用 CLI 路径：文件打开为会话，目录切换工作区并广播。"""
+    policy = getattr(app.state, "access_policy", AccessPolicy.from_env())
+    results: list[dict] = []
+    for raw in paths or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        abs_path = os.path.abspath(os.path.expanduser(raw))
+        if not policy.path_allowed(abs_path):
+            print(f"[Access] Path is outside allowed roots: {abs_path}")
+            results.append(
+                {"path": abs_path, "ok": False, "error": "outside_allowed_roots"}
+            )
+            continue
+        if os.path.isdir(abs_path):
+            try:
+                bridge.set_workspace_dir(abs_path)
+                bridge.workspaceOpened.emit(abs_path)
+                results.append({"path": abs_path, "kind": "folder", "ok": True})
+            except Exception as e:
+                print(f"[CLI] Failed to set workspace {abs_path}: {e}")
+                results.append({"path": abs_path, "kind": "folder", "ok": False, "error": str(e)})
+            continue
+        if os.path.isfile(abs_path):
+            try:
+                bridge.set_workspace_dir(os.path.dirname(abs_path))
+                ok = bool(bridge.open_file(cli_file_id(abs_path), abs_path))
+                if not ok:
+                    print(f"[CLI] Failed to open file: {abs_path}")
+                results.append({"path": abs_path, "kind": "file", "ok": ok})
+            except Exception as e:
+                print(f"[CLI] Failed to open file {abs_path}: {e}")
+                results.append({"path": abs_path, "kind": "file", "ok": False, "error": str(e)})
+            continue
+        print(f"[CLI] Path not found: {abs_path}")
+        results.append({"path": abs_path, "ok": False, "error": "not_found"})
+    return results
+
+
+def forward_cli_paths(
+    port: int,
+    paths: list[str],
+    token: str | None = None,
+    host: str = "127.0.0.1",
+    timeout: float = 10.0,
+) -> dict:
+    """向已运行的 LogLayer 实例转发 CLI 路径；失败时打印提示并返回错误结果。"""
+    url = f"http://{host}:{port}/api/cli/open_paths"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"paths": list(paths)}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            print(
+                "[CLI] Running LogLayer instance requires a token (HTTP 401); "
+                "pass --token <token> or set LOGLAYER_TOKEN."
+            )
+        else:
+            print(f"[CLI] Failed to forward paths to running instance (HTTP {e.code})")
+        return {"ok": False, "error": f"http_{e.code}"}
+    except Exception as e:
+        print(f"[CLI] Failed to forward paths to running instance: {e}")
+        return {"ok": False, "error": "connection_failed"}
 
 
 @asynccontextmanager
@@ -209,6 +320,10 @@ class OpenFileRequest(BaseModel):
     encoding: str | None = None
 
 
+class CliOpenPathsRequest(BaseModel):
+    paths: List[str] = Field(default_factory=list)
+
+
 class SetFileEncodingRequest(BaseModel):
     file_id: str
     encoding: str = "auto"
@@ -351,6 +466,19 @@ def open_file(data: OpenFileRequest):
     return bridge.open_file(data.file_id, data.file_path, data.encoding)
 
 
+@app.post("/api/cli/open_paths")
+def cli_open_paths(data: CliOpenPathsRequest):
+    """接收 CLI 路径：前端已连接则立即应用，否则排队等待 /api/ready。"""
+    paths = [p.strip() for p in data.paths if isinstance(p, str) and p.strip()]
+    if not paths:
+        return {"ok": True, "dispatched": False, "results": []}
+    if manager.active_connections:
+        results = apply_cli_paths(paths)
+        return {"ok": all(item.get("ok") for item in results), "dispatched": True, "results": results}
+    queue_cli_paths(paths)
+    return {"ok": True, "dispatched": False, "results": []}
+
+
 @app.get("/api/open_files")
 def get_open_files():
     """当前后端会话的 file_id 列表，用于前端重连对账恢复。"""
@@ -452,6 +580,9 @@ def reload_plugins():
 @app.post("/api/ready")
 def ready():
     bridge.ready()
+    pending = _take_pending_cli_paths()
+    if pending:
+        apply_cli_paths(pending)
     return True
 
 
@@ -835,16 +966,6 @@ def main():
     host = args.host
     port = args.port
 
-    if _port_in_use(port):
-        if _is_loglayer_running(port):
-            url = _browser_url(host, port)
-            print(f"LogLayer is already running at {url}")
-            if not args.no_browser:
-                webbrowser.open(url)
-            return
-        port = _pick_free_port()
-        print(f"[Main] Port {args.port} is busy; using {port}")
-
     policy = AccessPolicy.resolve(
         host,
         token=args.token,
@@ -852,6 +973,40 @@ def main():
         allowed_roots=args.allowed_root,
     )
     app.state.access_policy = policy
+    cli_paths = normalize_cli_paths(args.paths)
+
+    if _port_in_use(port):
+        if _is_loglayer_running(port):
+            url = _browser_url(host, port)
+            print(f"LogLayer is already running at {url}")
+            if cli_paths:
+                result = forward_cli_paths(port, cli_paths, token=policy.token)
+                if result.get("dispatched"):
+                    failed = [
+                        item.get("path", "")
+                        for item in result.get("results", [])
+                        if not item.get("ok")
+                    ]
+                    if failed:
+                        print(
+                            f"[CLI] Forwarded {len(cli_paths)} path(s); "
+                            f"failed: {', '.join(failed)}"
+                        )
+                    else:
+                        print(f"[CLI] Forwarded {len(cli_paths)} path(s) to running instance.")
+                elif result.get("ok"):
+                    print(
+                        f"[CLI] Queued {len(cli_paths)} path(s) until the frontend is ready."
+                    )
+            access_url = url_with_token(url, policy.token)
+            if not args.no_browser:
+                webbrowser.open(access_url)
+            return
+        port = _pick_free_port()
+        print(f"[Main] Port {args.port} is busy; using {port}")
+
+    # 新实例：CLI 路径进入待处理队列，由前端 /api/ready 一次性消费，避免信号早于 WS 连接丢失。
+    queue_cli_paths(cli_paths)
 
     server = threading.Thread(target=run_server, args=(host, port), daemon=True)
     server.start()
@@ -877,31 +1032,6 @@ def main():
         print(f"LogLayer running at {access_url}")
         if not args.no_browser and host in ("127.0.0.1", "localhost", "0.0.0.0"):
             webbrowser.open(access_url)
-
-    # Handle CLI paths
-    def on_ready():
-        if args.paths and len(args.paths) > 0:
-            path = args.paths[0]
-            abs_path = os.path.abspath(path)
-            if not policy.path_allowed(abs_path):
-                print(f"[Access] Path is outside allowed roots: {abs_path}")
-                return
-
-            if os.path.isdir(abs_path):
-                # Only set workspace, don't open all files (as requested)
-                bridge.set_workspace_dir(abs_path)
-                bridge.workspaceOpened.emit(abs_path)
-            elif os.path.isfile(abs_path):
-                # 单文件场景：工作区取其所在目录（缓存存到该目录 .loglayer/）
-                bridge.set_workspace_dir(os.path.dirname(abs_path))
-                # Just open the single file
-                try:
-                    bridge.open_file(cli_file_id(abs_path), abs_path)
-                except Exception as e:
-                    print(f"[Main] CLI open_file error: {e}")
-
-    # Subscribe to frontendReady to load CLI paths
-    bridge.frontendReady.connect(on_ready)
 
     try:
         while True:

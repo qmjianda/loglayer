@@ -98,6 +98,8 @@ class WebBridge implements FileBridgeAPI {
   frontendReady = new Signal();
 
   private ws: WebSocket | null = null;
+  private wsOpenPromise: Promise<void>;
+  private resolveWsOpen: (() => void) | null = null;
 
   // Connection state
   private connectionState: ConnectionState = 'disconnected';
@@ -111,6 +113,9 @@ class WebBridge implements FileBridgeAPI {
   private hasConnectedOnce = false;
 
   constructor() {
+    this.wsOpenPromise = new Promise<void>((resolve) => {
+      this.resolveWsOpen = resolve;
+    });
     this.initWebSocket();
   }
 
@@ -123,6 +128,8 @@ class WebBridge implements FileBridgeAPI {
       this.hasConnectedOnce = true;
       this.setConnectionState('connected');
       this.retryCount = 0; // Reset on success
+      this.resolveWsOpen?.();
+      this.resolveWsOpen = null;
       // 仅重连成功触发对账恢复；首次连接由 App 初始打开流程处理。
       if (isReconnect) this.reconnected.emit();
     };
@@ -252,6 +259,18 @@ class WebBridge implements FileBridgeAPI {
     return this.post('workspace/files/remove', { folder_path: folderPath, path });
   }
   async ready() {
+    // 等待 WebSocket 建立后再通知就绪，避免后端随后广播的 fileLoaded/workspaceOpened 丢失。
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, 5000);
+      this.wsOpenPromise.then(finish);
+    });
     return this.post('ready');
   }
   async sync_layers(fileId: string, json: string) {
