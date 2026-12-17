@@ -81,21 +81,28 @@ export const usePluginWidgets = (role: WidgetSlot) => {
   }, [role]);
 
   useEffect(() => {
+    let cancelled = false;
     const timers: number[] = [];
 
     widgets.forEach((widget) => {
-      if (widget.refresh_interval <= 0) return;
+      if (!Number.isFinite(widget.refresh_interval) || widget.refresh_interval <= 0) return;
+      let requestSeq = 0;
 
       const fetchOnce = async () => {
+        const seq = ++requestSeq;
         try {
           const res = await apiFetch(
             `${BACKEND_URL}/api/get_widget_data?type_id=${encodeURIComponent(widget.type)}`,
           );
           if (!res.ok) return;
           const raw: Record<string, unknown> = await res.json();
+          // 忽略卸载/组件切换后及乱序返回的旧响应
+          if (cancelled || seq !== requestSeq) return;
           setWidgetData((prev) => ({ ...prev, [widget.type]: normalizeWidgetData(raw) }));
         } catch (e) {
-          logger.error('PluginWidgets', `Failed to fetch data for ${widget.type}:`, e);
+          if (!cancelled) {
+            logger.error('PluginWidgets', `Failed to fetch data for ${widget.type}:`, e);
+          }
         }
       };
 
@@ -104,7 +111,10 @@ export const usePluginWidgets = (role: WidgetSlot) => {
       timers.push(timer);
     });
 
-    return () => timers.forEach((t) => clearInterval(t));
+    return () => {
+      cancelled = true;
+      timers.forEach((t) => clearInterval(t));
+    };
   }, [widgets]);
 
   return { widgets, widgetData };
@@ -123,7 +133,12 @@ function normalizeWidgetInfo(raw: Record<string, unknown>): UIWidgetInfo | null 
     renderer_id: asString(raw.renderer_id) ?? '',
     config: asRecord(raw.config),
     role: isKnownSlot(roleStr) ? roleStr : slotStr,
-    refresh_interval: typeof raw.refresh_interval === 'number' ? raw.refresh_interval : 0,
+    refresh_interval:
+      typeof raw.refresh_interval === 'number' &&
+      Number.isFinite(raw.refresh_interval) &&
+      raw.refresh_interval > 0
+        ? raw.refresh_interval
+        : 0,
   };
 }
 
