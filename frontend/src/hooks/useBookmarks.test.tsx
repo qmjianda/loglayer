@@ -1,0 +1,133 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+
+vi.mock('../bridge_client', () => ({
+  getBookmarks: vi.fn(),
+  toggleBookmark: vi.fn(),
+  updateBookmarkComment: vi.fn(),
+  clearBookmarks: vi.fn(),
+  getLinesByIndices: vi.fn(),
+  physicalToVisualIndex: vi.fn(),
+}));
+
+import { getBookmarks, getLinesByIndices } from '../bridge_client';
+import { invalidateBookmarkCache, useBookmarks } from './useBookmarks';
+
+const getBookmarksMock = getBookmarks as ReturnType<typeof vi.fn>;
+const getLinesMock = getLinesByIndices as ReturnType<typeof vi.fn>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+afterEach(() => {
+  invalidateBookmarkCache('A');
+  invalidateBookmarkCache('B');
+  getBookmarksMock.mockReset();
+  getLinesMock.mockReset();
+  getLinesMock.mockResolvedValue([]);
+});
+
+describe('useBookmarks 请求竞态', () => {
+  it('同一文件重复刷新乱序返回时旧响应不覆盖新结果', async () => {
+    const first = deferred<Record<number, string>>();
+    const second = deferred<Record<number, string>>();
+    getBookmarksMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const { result } = renderHook(() => useBookmarks('A'));
+    await waitFor(() => expect(getBookmarksMock).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.refresh();
+    });
+    await waitFor(() => expect(getBookmarksMock).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      second.resolve({ 2: 'new' });
+    });
+    await waitFor(() => expect(result.current.bookmarks).toEqual({ 2: 'new' }));
+
+    await act(async () => {
+      first.resolve({ 1: 'old' });
+    });
+    expect(result.current.bookmarks).toEqual({ 2: 'new' });
+  });
+
+  it('切换文件后旧请求 finally 不提前关闭新文件加载态', async () => {
+    const a = deferred<Record<number, string>>();
+    const b = deferred<Record<number, string>>();
+    getBookmarksMock.mockImplementation((fileId: string) =>
+      fileId === 'A' ? a.promise : b.promise,
+    );
+
+    const { result, rerender } = renderHook(({ id }) => useBookmarks(id), {
+      initialProps: { id: 'A' as string | null },
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(true));
+
+    rerender({ id: 'B' });
+    await waitFor(() => expect(getBookmarksMock).toHaveBeenCalledWith('B'));
+
+    await act(async () => {
+      a.resolve({ 1: 'from-a' });
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.bookmarks).toEqual({});
+
+    await act(async () => {
+      b.resolve({ 2: 'from-b' });
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.bookmarks).toEqual({ 2: 'from-b' });
+  });
+
+  it('切换到 null 文件清空状态并关闭加载态，旧请求迟到不写入', async () => {
+    const a = deferred<Record<number, string>>();
+    getBookmarksMock.mockReturnValueOnce(a.promise);
+
+    const { result, rerender } = renderHook(({ id }) => useBookmarks(id), {
+      initialProps: { id: 'A' as string | null },
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(true));
+
+    rerender({ id: null });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.bookmarks).toEqual({});
+
+    await act(async () => {
+      a.resolve({ 1: 'late' });
+    });
+    expect(result.current.bookmarks).toEqual({});
+    expect(result.current.isLoading).toBe(false);
+  });
+
+  it('旧文件迟到响应不覆盖新文件书签', async () => {
+    const a = deferred<Record<number, string>>();
+    const b = deferred<Record<number, string>>();
+    getBookmarksMock.mockImplementation((fileId: string) =>
+      fileId === 'A' ? a.promise : b.promise,
+    );
+
+    const { result, rerender } = renderHook(({ id }) => useBookmarks(id), {
+      initialProps: { id: 'A' as string | null },
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(true));
+
+    rerender({ id: 'B' });
+    await act(async () => {
+      b.resolve({ 2: 'from-b' });
+    });
+    await waitFor(() => expect(result.current.bookmarks).toEqual({ 2: 'from-b' }));
+
+    await act(async () => {
+      a.resolve({ 1: 'from-a' });
+    });
+    expect(result.current.bookmarks).toEqual({ 2: 'from-b' });
+  });
+});
