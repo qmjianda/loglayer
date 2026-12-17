@@ -165,6 +165,9 @@ def test_delayed_cache_write_does_not_leak_to_switched_workspace(
         bridge.set_workspace_dir(ws1)
         bridge.open_file("f1", p1)
         assert _wait_loaded(bridge, "f1")
+        deadline = time.time() + 5
+        while time.time() < deadline and not captured:
+            time.sleep(0.01)
         bridge.close_file("f1")
         assert captured, "索引完成后应提交后台缓存写入"
 
