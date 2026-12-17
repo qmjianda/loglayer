@@ -154,6 +154,18 @@ export function useLayerManagement({
     layersRef.current = layers;
   }, [layers]);
 
+  // 切换文件时清空选中，避免旧 id 残留或跨文件同 id 误选。
+  useEffect(() => {
+    setSelectedLayerId(null);
+  }, [activeFileId]);
+
+  // 选中图层已不存在（删除/分组连带删除/撤销重做/恢复缺失）时自动清空。
+  useEffect(() => {
+    if (selectedLayerId && !layers.some((layer) => layer.id === selectedLayerId)) {
+      setSelectedLayerId(null);
+    }
+  }, [layers, selectedLayerId]);
+
   /**
    * 计算功能哈希。
    * 只有当图层的核心属性（ID, 启用状态, 类型, 配置, 父节点）发生变化时，哈希才会变。

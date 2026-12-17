@@ -101,6 +101,8 @@ const makeLayer = (overrides: Partial<LogLayer> = {}): LogLayer => ({
 
 interface PanelHarness {
   onLayerUpdate: ReturnType<typeof vi.fn>;
+  onLayerToggle: ReturnType<typeof vi.fn>;
+  onAddLayer: ReturnType<typeof vi.fn>;
   onPresetApply: ReturnType<typeof vi.fn>;
   onSavePresetWithName: ReturnType<typeof vi.fn>;
   setSelectedLayerId: ReturnType<typeof vi.fn>;
@@ -118,6 +120,7 @@ const renderPanel = (opts: {
   onAddLayer?: ReturnType<typeof vi.fn>;
 }): PanelHarness => {
   const onLayerUpdate = vi.fn();
+  const onLayerToggle = vi.fn();
   const onPresetApply = vi.fn();
   const onSavePresetWithName = vi.fn();
   const onAddLayer = opts.onAddLayer ?? vi.fn();
@@ -130,7 +133,7 @@ const renderPanel = (opts: {
       setSelectedLayerId={setSelectedLayerId}
       layerStats={{}}
       onLayerRemove={vi.fn()}
-      onLayerToggle={vi.fn()}
+      onLayerToggle={onLayerToggle}
       onLayerUpdate={onLayerUpdate}
       onLayerDrop={vi.fn()}
       onAddLayer={onAddLayer}
@@ -151,7 +154,14 @@ const renderPanel = (opts: {
       onJumpToBookmark={vi.fn()}
     />,
   );
-  return { onLayerUpdate, onPresetApply, onSavePresetWithName, setSelectedLayerId };
+  return {
+    onLayerUpdate,
+    onLayerToggle,
+    onAddLayer,
+    onPresetApply,
+    onSavePresetWithName,
+    setSelectedLayerId,
+  };
 };
 
 describe('InspectorPanel 属性区（文件栏 / 图层配置 / 图层区完整交互）', () => {
@@ -707,5 +717,89 @@ describe('InspectorPanel 折叠箭头与 Escape 作用域', () => {
 
     fireEvent.keyDown(screen.getByPlaceholderText('匹配文本'), { key: 'Escape' });
     expect(setSelectedLayerId).not.toHaveBeenCalled();
+  });
+});
+
+describe('InspectorPanel JSON 字段入口去重', () => {
+  const jsonFieldsFile = {
+    ...activeFile,
+    jsonLines: true,
+    jsonFieldPaths: ['level', 'user.name'],
+    jsonFieldValues: { level: ['ERROR', 'INFO'] },
+  };
+  const jsonFilter = (overrides: Partial<LogLayer> = {}): LogLayer =>
+    makeLayer({
+      id: 'j1',
+      name: 'JSON Lines 过滤',
+      type: LayerType.JSON_FIELD,
+      config: { field: 'level', operator: 'exists' },
+      ...overrides,
+    });
+
+  it('已存在等价 JSON_FIELD 图层时点击字段选中已有层，不新增重复层', () => {
+    const harness = renderPanel({
+      activeFile: jsonFieldsFile,
+      layers: [jsonFilter()],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '按字段 level 过滤' }));
+
+    expect(harness.onAddLayer).not.toHaveBeenCalled();
+    expect(harness.setSelectedLayerId).toHaveBeenCalledWith('j1');
+    expect(harness.onLayerUpdate).not.toHaveBeenCalled();
+  });
+
+  it('已有层或父分组被禁用时点击字段会启用并选中', () => {
+    const folder = makeLayer({
+      id: 'folder-1',
+      name: '分组',
+      type: LayerType.FOLDER,
+      enabled: false,
+      config: {},
+    });
+    const existing = jsonFilter({ enabled: false, groupId: 'folder-1' });
+    const harness = renderPanel({
+      activeFile: jsonFieldsFile,
+      layers: [folder, existing],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '按字段 level 过滤' }));
+
+    expect(harness.onAddLayer).not.toHaveBeenCalled();
+    expect(harness.setSelectedLayerId).toHaveBeenCalledWith('j1');
+    expect(harness.onLayerUpdate).toHaveBeenCalledWith('j1', { enabled: true });
+    expect(harness.onLayerUpdate).toHaveBeenCalledWith('folder-1', { enabled: true });
+  });
+
+  it('不同字段仍正常创建新图层', () => {
+    const harness = renderPanel({
+      activeFile: jsonFieldsFile,
+      layers: [jsonFilter()],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '按字段 user.name 过滤' }));
+
+    expect(harness.onAddLayer).toHaveBeenCalledWith(LayerType.JSON_FIELD, {
+      field: 'user.name',
+      operator: 'exists',
+    });
+    expect(harness.setSelectedLayerId).not.toHaveBeenCalledWith('j1');
+  });
+
+  it('候选值 equals 命中已有等价层时去重选中', () => {
+    const existing = jsonFilter({
+      id: 'j-eq',
+      config: { field: 'level', operator: 'equals', value: 'ERROR' },
+    });
+    const harness = renderPanel({
+      activeFile: jsonFieldsFile,
+      layers: [existing],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '显示字段 level 的候选值' }));
+    fireEvent.click(screen.getByRole('button', { name: '按字段 level 等于 ERROR 过滤' }));
+
+    expect(harness.onAddLayer).not.toHaveBeenCalled();
+    expect(harness.setSelectedLayerId).toHaveBeenCalledWith('j-eq');
   });
 });

@@ -67,6 +67,16 @@ function normalizeConfigHeight(raw: unknown): number {
   return Math.round(Math.min(CONFIG_HEIGHT_MAX, Math.max(CONFIG_HEIGHT_MIN, raw)));
 }
 
+/** JSON 字段过滤/高亮条件归一化 key，用于重复点击时复用等价图层。 */
+function jsonConditionKey(type: LayerType, config?: Record<string, unknown>): string {
+  const field = typeof config?.field === 'string' ? config.field.trim() : '';
+  const operator =
+    typeof config?.operator === 'string' && config.operator ? config.operator : 'equals';
+  const value = operator === 'exists' || config?.value == null ? '' : String(config.value);
+  const ignoreCase = Boolean(config?.ignoreCase);
+  return JSON.stringify([type, field, operator, value, ignoreCase]);
+}
+
 /** 判断事件目标是否处于可编辑控件内（输入态 Escape 不应触发取消选中图层）。 */
 function isEditableTarget(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -151,6 +161,31 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     selectedLayer?.type === LayerType.JSON_FIELD ||
     selectedLayer?.type === LayerType.JSON_FIELD_HIGHLIGHT;
   const showJsonLinesWarning = isJsonFieldLayer && activeFile?.jsonLines !== true;
+
+  // JSON 字段/候选值入口去重：已有等价层则选中并启用，避免重复点击堆叠同配置图层。
+  const handleAddJsonLayer = (type: LayerType, config: Record<string, unknown>) => {
+    const key = jsonConditionKey(type, config);
+    const existing = layers.find(
+      (layer) =>
+        !layer.isSystemManaged &&
+        layer.type === type &&
+        jsonConditionKey(layer.type, layer.config) === key,
+    );
+    if (!existing) {
+      onAddLayer(type, config);
+      return;
+    }
+    if (!existing.enabled) {
+      onLayerUpdate(existing.id, { enabled: true });
+    }
+    if (existing.groupId) {
+      const parent = layers.find((layer) => layer.id === existing.groupId);
+      if (parent && !parent.enabled) {
+        onLayerUpdate(parent.id, { enabled: true });
+      }
+    }
+    setSelectedLayerId(existing.id);
+  };
 
   const toggleSection = (section: InspectorSection) => {
     setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }));
@@ -365,13 +400,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               fieldPaths={activeFile.jsonFieldPaths}
               fieldValues={activeFile.jsonFieldValues}
               onSelectField={(path) =>
-                onAddLayer(LayerType.JSON_FIELD, { field: path, operator: 'exists' })
+                handleAddJsonLayer(LayerType.JSON_FIELD, { field: path, operator: 'exists' })
               }
               onHighlightField={(path) =>
-                onAddLayer(LayerType.JSON_FIELD_HIGHLIGHT, { field: path, operator: 'exists' })
+                handleAddJsonLayer(LayerType.JSON_FIELD_HIGHLIGHT, {
+                  field: path,
+                  operator: 'exists',
+                })
               }
               onSelectFieldValue={(path, value) =>
-                onAddLayer(LayerType.JSON_FIELD, {
+                handleAddJsonLayer(LayerType.JSON_FIELD, {
                   field: path,
                   operator: 'equals',
                   value,
