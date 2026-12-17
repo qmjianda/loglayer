@@ -318,8 +318,10 @@ class SqliteMetadataCache:
             return offsets
 
     def put(self, file_path: str, index: CachedFileIndex) -> None:
-        """写入缓存条目（覆盖旧条目）。"""
+        """写入缓存条目（覆盖旧条目）；连接已关闭时安全忽略。"""
         with self._lock:
+            if self._conn is None:
+                return
             # 写库后内存热缓存失效（下次 get 重新反序列化新 BLOB）
             self._drop_mem_for_path(file_path)
             offset_bytes = len(index.offsets_blob)
@@ -610,6 +612,8 @@ class SqliteMetadataCache:
     def _all_entries(self) -> list:
         """全部三张表的 LRU 条目：(table, key1, key2, data_bytes, last_access)。"""
         with self._lock:
+            if self._conn is None:
+                return []
             entries = []
             for r in self._conn.execute(
                 "SELECT file_path, offset_bytes, last_access FROM file_index_cache"
@@ -659,6 +663,9 @@ class SqliteMetadataCache:
         """
         if self._cache_size_bytes is None:
             return
+        with self._lock:
+            if self._conn is None:
+                return
         protected = protected or set()
         entries = self._all_entries()
         if not entries:

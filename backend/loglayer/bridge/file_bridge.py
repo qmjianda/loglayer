@@ -786,8 +786,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             path = session.path
             offsets_snapshot = session.line_offsets
             file_hash = self._snapshot_file_hash(session)
-            if file_hash is not None:
-                self._cache.cache_offsets_memory(
+            cache = self._cache
+            if file_hash is not None and cache is not None:
+                cache.cache_offsets_memory(
                     path,
                     offsets_snapshot[:],
                     session.encoding,
@@ -796,7 +797,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 threading.Thread(
                     target=self._write_cache,
                     args=(path, offsets_snapshot, session.encoding),
-                    kwargs={"file_hash": file_hash, "file_size": session.size},
+                    kwargs={
+                        "file_hash": file_hash,
+                        "file_size": session.size,
+                        "cache": cache,
+                    },
                     daemon=True,
                 ).start()
 
@@ -826,12 +831,20 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         *,
         file_hash: str | None = None,
         file_size: int | None = None,
+        cache=None,
     ) -> None:
         """将行偏移索引分块压缩后写入 SQLite 缓存，并触发 LRU 淘汰。
 
         file_hash/file_size 为索引快照元数据；若当前文件已变化则跳过写入，
         避免把旧偏移打上新文件的哈希。
+        cache 为发起写回时捕获的工作区 cache 实例；若执行时工作区已切换
+        （当前 self._cache 已替换），丢弃写回，避免把旧工作区索引写入新工作区。
         """
+        target_cache = cache if cache is not None else self._cache
+        if target_cache is None:
+            return
+        if cache is not None and target_cache is not self._cache:
+            return
         try:
             if file_hash is None or file_size is None:
                 file_hash = SqliteMetadataCache.compute_file_hash(file_path)
@@ -849,10 +862,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 file_size=file_size,
                 encoding=encoding,
             )
-            self._cache.put(file_path, index)
+            target_cache.put(file_path, index)
             # 当前编辑中的文件豁免淘汰
             protected = {s.path for s in self._sessions.values()}
-            self._cache.enforce_limit(protected=protected)
+            target_cache.enforce_limit(protected=protected)
         except Exception as e:
             print(f"[Cache] Write error: {e}")
 
