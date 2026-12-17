@@ -881,12 +881,28 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def _merge_system_layers(self, session, new_layers: list) -> list:
         """保持 session 中既有的系统托管图层（如书签）不被前端同步覆盖"""
-        system_layers = [l for l in session.layers if l.get("isSystemManaged")]
+        system_layers = [
+            l for l in session.layers if isinstance(l, dict) and l.get("isSystemManaged")
+        ]
         incoming_ids = {l.get("id") for l in new_layers}
         for sl in system_layers:
             if sl.get("id") not in incoming_ids:
                 new_layers.append(sl)
         return new_layers
+
+    @staticmethod
+    def _parse_incoming_layers(layers_json: str) -> list:
+        """校验前端图层 payload：必须是对象数组，且每项含非空 type。"""
+        incoming = json.loads(layers_json)
+        if not isinstance(incoming, list):
+            raise ValueError("layers_json must be a JSON array")
+        for l_conf in incoming:
+            if not isinstance(l_conf, dict):
+                raise ValueError("layer entry must be an object")
+            layer_type = l_conf.get("type")
+            if not isinstance(layer_type, str) or not layer_type:
+                raise ValueError("layer entry missing type")
+        return incoming
 
     def sync_layers(self, file_id: str, layers_json: str, search_json: str) -> bool:
         session = self._sessions.get(file_id)
@@ -904,7 +920,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             return False
         session = self._sessions[file_id]
         try:
-            incoming = json.loads(layers_json)
+            incoming = self._parse_incoming_layers(layers_json)
             next_layers = self._merge_system_layers(session, incoming)
             next_search = json.loads(search_json) if search_json else None
 
@@ -926,14 +942,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             ):
                 return True
 
-            session.layers = next_layers
-            session.search_config = next_search
-
-            # 分离处理层和渲染层实例
-            session.layer_instances = []
-            session.rendering_instances = []
-
-            for l_conf in effectively_enabled_layer_configs(session.layers):
+            # 先构建全部实例再提交状态：任一图层配置异常时不破坏现有会话
+            next_layer_instances = []
+            next_rendering_instances = []
+            for l_conf in effectively_enabled_layer_configs(next_layers):
                 inst = self._registry.create_layer_instance(
                     l_conf["type"], l_conf["config"]
                 )
@@ -941,9 +953,14 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     inst.id = l_conf.get("id")
                     # 根据类别分类
                     if self._registry.is_rendering_layer(l_conf["type"]):
-                        session.rendering_instances.append(inst)
+                        next_rendering_instances.append(inst)
                     else:
-                        session.layer_instances.append(inst)
+                        next_layer_instances.append(inst)
+
+            session.layers = next_layers
+            session.search_config = next_search
+            session.layer_instances = next_layer_instances
+            session.rendering_instances = next_rendering_instances
 
             # 只传递处理层给 Pipeline
             self._start_pipeline(file_id, session.layer_instances)
@@ -982,19 +999,22 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             return False
         session = self._sessions[file_id]
         try:
-            incoming = json.loads(layers_json)
-            session.layers = self._merge_system_layers(session, incoming)
+            incoming = self._parse_incoming_layers(layers_json)
+            next_layers = self._merge_system_layers(session, incoming)
 
-            # 只更新渲染层实例
-            session.rendering_instances = []
-            for l_conf in effectively_enabled_layer_configs(session.layers):
+            # 先构建新的渲染层实例，成功后再提交，避免异常 payload 破坏现有状态
+            next_rendering_instances = []
+            for l_conf in effectively_enabled_layer_configs(next_layers):
                 if self._registry.is_rendering_layer(l_conf["type"]):
                     inst = self._registry.create_layer_instance(
                         l_conf["type"], l_conf["config"]
                     )
                     if inst:
                         inst.id = l_conf.get("id")
-                        session.rendering_instances.append(inst)
+                        next_rendering_instances.append(inst)
+
+            session.layers = next_layers
+            session.rendering_instances = next_rendering_instances
 
             # 清除渲染缓存（轻量级操作，只影响视觉效果）
             session.rendering_cache.clear()
