@@ -167,6 +167,50 @@ export function mergeFileLoaded(
   return next;
 }
 
+function normalizeOpenPath(p: string | null | undefined): string {
+  if (!p) return '';
+  return p.replace(/\\/g, '/').toLowerCase();
+}
+
+function isAbsoluteOpenPath(p: string): boolean {
+  return p.startsWith('/') || /^[a-z]:\//.test(p);
+}
+
+/**
+ * 按路径查找已打开的同一文件：
+ * - 绝对路径只做规范化后的精确匹配，避免同名不同目录/后缀重叠误激活旧文件；
+ * - 仅对历史遗留的非绝对路径条目（如 CLI 裸文件名）保留 basename 兼容回退；
+ * - 传入裸文件名/相对路径时保留相对匹配语义。
+ */
+export function findExistingFileByPath(
+  files: FileData[],
+  path: string,
+  name?: string,
+): FileData | undefined {
+  const target = normalizeOpenPath(path);
+  if (!target) return undefined;
+  const targetBase = normalizeOpenPath(basename(path || name || ''));
+  const targetIsAbsolute = isAbsoluteOpenPath(target);
+
+  return files.find((file) => {
+    const fp = normalizeOpenPath(file.path);
+    const fn = normalizeOpenPath(file.name);
+
+    if (targetIsAbsolute) {
+      if (fp && fp === target) return true;
+      // 遗留 CLI 条目 path 可能只是裸文件名（非绝对路径）
+      if (fp && !isAbsoluteOpenPath(fp) && fp === targetBase) return true;
+      if (!fp && fn && fn === targetBase) return true;
+      return false;
+    }
+
+    if (fp === target || fn === target) return true;
+    if (fp.endsWith('/' + target)) return true;
+    if (fn === targetBase) return true;
+    return false;
+  });
+}
+
 export function useFileManagement(): UseFileManagementReturn {
   // File state
   const [files, setFiles] = useState<FileData[]>([]);
@@ -337,25 +381,7 @@ export function useFileManagement(): UseFileManagementReturn {
   // Open file by path (checks for duplicates)
   const handleOpenFileByPath = useCallback(
     (path: string, name: string) => {
-      const normalizePath = (p: string | null | undefined) => {
-        if (!p) return '';
-        return p.replace(/\\/g, '/').toLowerCase();
-      };
-      const target = normalizePath(path);
-      const targetBase = normalizePath(basename(path));
-      const existing = files.find((f) => {
-        const fp = normalizePath(f.path);
-        const fn = normalizePath(f.name);
-        // 绝对路径精确匹配，或相对/文件名匹配（CLI 文件 path 可能只是文件名）
-        return (
-          fp === target ||
-          fn === target ||
-          fp === targetBase ||
-          fn === targetBase ||
-          fp.endsWith(target) ||
-          fn.endsWith(target)
-        );
-      });
+      const existing = findExistingFileByPath(files, path, name);
       if (existing) {
         handleFileActivate(existing.id);
         return;
