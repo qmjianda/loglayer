@@ -253,4 +253,11 @@ describe('设计系统基础契约', () => {
   it('index.html 声明中文语言', () => {
     expect(html).toMatch(/<html[^>]*\blang=["']zh-CN["']/);
   });
+
+  it('全局可点击按钮与 role=button 使用 pointer 光标，禁用态为 not-allowed', () => {
+    const pointerRule = css.match(/button:not\(:disabled\)[^{]*\{[^}]*cursor\s*:\s*pointer\s*;/s);
+    const disabledRule = css.match(/button:disabled[^{]*\{[^}]*cursor\s*:\s*not-allowed\s*;/s);
+    expect(pointerRule, '缺少可点击按钮 pointer 光标基础规则').toBeTruthy();
+    expect(disabledRule, '缺少禁用按钮 not-allowed 光标基础规则').toBeTruthy();
+  });
 });

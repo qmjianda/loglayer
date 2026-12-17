@@ -141,3 +141,17 @@ def test_light_theme_command_palette_contrast(page, frontend_errors):
     assert settings.evaluate("(el) => getComputedStyle(el).backgroundColor") == "rgb(255, 255, 255)"
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_clickable_buttons_pointer_cursor(page, frontend_errors):
+    """可点击按钮默认使用 pointer 光标，避免桌面端出现不可点击的箭头光标。"""
+    page.wait_for_selector('button[aria-label="搜索"]', timeout=30000)
+    cursors = page.evaluate(
+        """() => ['搜索', '工作区', '设置'].map((label) => {
+            const el = document.querySelector(`button[aria-label="${label}"]`);
+            return [label, el ? getComputedStyle(el).cursor : null];
+        })"""
+    )
+    assert all(cursor == 'pointer' for _, cursor in cursors), cursors
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
