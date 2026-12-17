@@ -1,0 +1,102 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { useBookmarkLogic } from './useBookmarkLogic';
+import { getNearestBookmarkIndex } from '../bridge_client';
+
+vi.mock('../bridge_client', () => ({
+  getNearestBookmarkIndex: vi.fn(),
+}));
+
+const baseProps = () => ({
+  activeFileId: 'f1',
+  highlightedIndex: 2,
+  setHighlightedIndex: vi.fn(),
+  setScrollToIndex: vi.fn(),
+});
+
+function dispatchF2(target: EventTarget, shiftKey = false): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    key: 'F2',
+    shiftKey,
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    target.dispatchEvent(event);
+  });
+  return event;
+}
+
+describe('useBookmarkLogic F2 快捷键守卫', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(getNearestBookmarkIndex).mockReset();
+  });
+
+  it.each([
+    ['input', () => document.createElement('input')],
+    ['textarea', () => document.createElement('textarea')],
+    ['select', () => document.createElement('select')],
+  ])('可编辑控件 %s 聚焦时按 F2 不触发书签导航且不 preventDefault', (_name, create) => {
+    vi.mocked(getNearestBookmarkIndex).mockResolvedValue(5);
+    const props = baseProps();
+    renderHook(() => useBookmarkLogic(props));
+    const el = create();
+    document.body.appendChild(el);
+    try {
+      const event = dispatchF2(el);
+      expect(getNearestBookmarkIndex).not.toHaveBeenCalled();
+      expect(props.setScrollToIndex).not.toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(false);
+    } finally {
+      el.remove();
+    }
+  });
+
+  it('contentEditable 元素内按 F2 不触发书签导航', () => {
+    vi.mocked(getNearestBookmarkIndex).mockResolvedValue(5);
+    const props = baseProps();
+    renderHook(() => useBookmarkLogic(props));
+    const el = document.createElement('div');
+    el.contentEditable = 'true';
+    Object.defineProperty(el, 'isContentEditable', { value: true });
+    document.body.appendChild(el);
+    try {
+      dispatchF2(el);
+      expect(getNearestBookmarkIndex).not.toHaveBeenCalled();
+    } finally {
+      el.remove();
+    }
+  });
+
+  it('已被其他处理器 preventDefault 的 F2 不重复触发全局书签导航', () => {
+    vi.mocked(getNearestBookmarkIndex).mockResolvedValue(5);
+    const props = baseProps();
+    renderHook(() => useBookmarkLogic(props));
+    const event = new KeyboardEvent('keydown', {
+      key: 'F2',
+      bubbles: true,
+      cancelable: true,
+    });
+    event.preventDefault();
+    act(() => {
+      window.dispatchEvent(event);
+    });
+    expect(getNearestBookmarkIndex).not.toHaveBeenCalled();
+  });
+
+  it('普通区域按 F2 仍跳转下一个/上一个书签', async () => {
+    vi.mocked(getNearestBookmarkIndex).mockResolvedValue(5);
+    const props = baseProps();
+    const { unmount } = renderHook(() => useBookmarkLogic(props));
+    const event = dispatchF2(document.body);
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(props.setScrollToIndex).toHaveBeenCalledWith(5));
+    expect(props.setHighlightedIndex).toHaveBeenCalledWith(5);
+    expect(getNearestBookmarkIndex).toHaveBeenCalledWith('f1', 2, 'next');
+
+    dispatchF2(document.body, true);
+    await waitFor(() => expect(getNearestBookmarkIndex).toHaveBeenLastCalledWith('f1', 2, 'prev'));
+    unmount();
+  });
+});

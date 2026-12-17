@@ -10,6 +10,7 @@ import { useSearchStore } from '../store/searchStore';
 import { LayerType } from '../types';
 import { getRecentColors, RECOMMENDED_COLORS } from '../constants/colors';
 import { formatShortcut, matchesShortcut } from '../constants/shortcuts';
+import { isEditableEventTarget } from '../utils/keyboard';
 import type { FileData } from './useFileManagement';
 
 type SplitDirection = 'right' | 'below';
@@ -299,9 +300,7 @@ export const useCommands = ({
   // 命令面板与全局快捷键监听
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      const isInputTarget =
-        target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+      const isInputTarget = isEditableEventTarget(e.target);
       // 命令面板是全局导航入口，输入框聚焦时也允许打开；
       // 其它快捷键（包括单键 ?）仍让位给文本输入。
       if (isInputTarget && !matchesShortcut(e, 'F1') && !matchesShortcut(e, 'Mod+Shift+P')) {
