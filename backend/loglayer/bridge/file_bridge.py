@@ -761,13 +761,30 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             else Path(source_path).name
         )
 
+        # 在 emit fileLoaded 之前完成所有依赖 session mmap/file_obj 的快照工作：
+        # 订阅者/并发 close_file 可能在回调中关闭会话并清空 mmap，导致快照失败。
+        from_cache = getattr(session, "from_cache", False)
+        path = session.path
+        offsets_snapshot = session.line_offsets
+        source_encoding = session.encoding
+        source_size = session.size
+        cache = self._cache
+        file_hash = None if from_cache else self._snapshot_file_hash(session)
+        if not from_cache and file_hash is not None and cache is not None:
+            cache.cache_offsets_memory(
+                path,
+                offsets_snapshot[:],
+                source_encoding,
+                file_hash=file_hash,
+            )
+
         # Emit fileLoaded with line count info（先通知前端，缓存写回放后台，避免阻塞打开）
         self.fileLoaded.emit(
             file_id,
             json.dumps(
                 {
                     "name": name,
-                    "size": session.size,
+                    "size": source_size,
                     "lineCount": line_count,
                     "path": source_path,
                     **self._file_metadata_fields(session),
@@ -780,31 +797,19 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         )
         timing("indexing.notify", file_id, t0)
 
-        # 未命中缓存：索引完成后先注入内存热缓存（同进程二次打开立即命中），
-        # 再后台写回 SQLite（序列化+压缩耗时，不阻塞 fileLoaded）。
-        # 缓存必须绑定本次索引快照的 hash/size，不能用后台线程执行时的文件状态。
-        if not getattr(session, "from_cache", False):
-            path = session.path
-            offsets_snapshot = session.line_offsets
-            file_hash = self._snapshot_file_hash(session)
-            cache = self._cache
-            if file_hash is not None and cache is not None:
-                cache.cache_offsets_memory(
-                    path,
-                    offsets_snapshot[:],
-                    session.encoding,
-                    file_hash=file_hash,
-                )
-                threading.Thread(
-                    target=self._write_cache,
-                    args=(path, offsets_snapshot, session.encoding),
-                    kwargs={
-                        "file_hash": file_hash,
-                        "file_size": session.size,
-                        "cache": cache,
-                    },
-                    daemon=True,
-                ).start()
+        # 未命中缓存：后台写回 SQLite（序列化+压缩耗时，不阻塞 fileLoaded）。
+        # 全部使用 emit 前捕获的快照值，不再访问可能已关闭的 session。
+        if not from_cache and file_hash is not None and cache is not None:
+            threading.Thread(
+                target=self._write_cache,
+                args=(path, offsets_snapshot, source_encoding),
+                kwargs={
+                    "file_hash": file_hash,
+                    "file_size": source_size,
+                    "cache": cache,
+                },
+                daemon=True,
+            ).start()
 
     @staticmethod
     def _snapshot_file_hash(session) -> str | None:
