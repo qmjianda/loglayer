@@ -194,7 +194,10 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   const jumpTo = useCallback(
     async (lineIndex: number, onJump: (visualIdx: number) => void) => {
       if (!activeFileId) return;
-      const visualIdx = await physicalToVisualIndex(activeFileId, lineIndex);
+      const requestedFileId = activeFileId;
+      const visualIdx = await physicalToVisualIndex(requestedFileId, lineIndex);
+      // 等待期间已切换文件：丢弃旧文件跳转结果，避免滚动到新文件错误行
+      if (fileIdRef.current !== requestedFileId) return;
       onJump(visualIdx);
     },
     [activeFileId],
