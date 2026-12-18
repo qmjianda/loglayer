@@ -71,6 +71,11 @@ export function useSearch({
   const setConfig = useSearchStore((s) => s.setConfig);
   const setCurrentMatch = useSearchStore((s) => s.setCurrentMatch);
   const setIsSearchingStore = useSearchStore((s) => s.setIsSearching);
+  // 最新文件/面板引用：异步导航响应返回后校验是否已切换，丢弃过期结果
+  const activeFileIdRef = useRef(activeFileId);
+  activeFileIdRef.current = activeFileId;
+  const activePanelIdRef = useRef(activePanelId);
+  activePanelIdRef.current = activePanelId;
   const setFindVisible = useSearchStore((s) => s.setFindVisible);
   const clearSearchStore = useSearchStore((s) => s.clearSearch);
   const bumpSearchSeq = useSearchStore((s) => s.bumpSearchSeq);
@@ -179,6 +184,10 @@ export function useSearch({
       // [MODIFIED] Robust check - searchQuery, activeFileId, activePanelId are mandatory.
       // searchMatchCount might be 0 in current render but we still want to try backend jump if fromIndex is provided.
       if (!searchQuery || !activeFileId || !activePanelId) return -1;
+      const requestFileId = activeFileId;
+      const requestPanelId = activePanelId;
+      const isStale = () =>
+        activeFileIdRef.current !== requestFileId || activePanelIdRef.current !== requestPanelId;
 
       let nextRank: number;
 
@@ -188,7 +197,8 @@ export function useSearch({
 
       if (effectiveCurrentIndex !== -1) {
         // Use backend to find nearest match rank from current line
-        nextRank = await getNearestSearchRank(activeFileId, effectiveCurrentIndex, direction);
+        nextRank = await getNearestSearchRank(requestFileId, effectiveCurrentIndex, direction);
+        if (isStale()) return -1;
       } else {
         // Sequential navigation. Even if searchMatchCount is stale/0, a
         // new search should still ask the backend for rank 0 (first match)
@@ -210,8 +220,9 @@ export function useSearch({
 
       // Final safety check for rank validity
       if (nextRank !== -1) {
-        const index = await getSearchMatchIndex(activeFileId, nextRank);
-        setCurrentMatch(activePanelId, nextRank, index);
+        const index = await getSearchMatchIndex(requestFileId, nextRank);
+        if (isStale()) return -1;
+        setCurrentMatch(requestPanelId, nextRank, index);
         return index;
       }
 
@@ -233,9 +244,18 @@ export function useSearch({
   const jumpToRank = useCallback(
     async (rank: number): Promise<number> => {
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
-      const index = await getSearchMatchIndex(activeFileId, rank);
+      const requestFileId = activeFileId;
+      const requestPanelId = activePanelId;
+      const index = await getSearchMatchIndex(requestFileId, rank);
       if (index === -1) return -1;
-      setCurrentMatch(activePanelId, rank, index);
+      // 等待期间切换文件/面板：丢弃过期跳转，避免滚动到新文件错误行
+      if (
+        activeFileIdRef.current !== requestFileId ||
+        activePanelIdRef.current !== requestPanelId
+      ) {
+        return -1;
+      }
+      setCurrentMatch(requestPanelId, rank, index);
       return index;
     },
     [searchQuery, activeFileId, activePanelId, setCurrentMatch],
