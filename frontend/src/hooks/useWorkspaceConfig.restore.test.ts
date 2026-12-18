@@ -1,7 +1,12 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getWorkspaceState, loadWorkspaceConfig, openFile } from '../bridge_client';
+import {
+  getWorkspaceState,
+  loadWorkspaceConfig,
+  openFile,
+  saveWorkspaceConfig,
+} from '../bridge_client';
 import type { WorkspaceConfig } from '../bridge_client';
 import { showToast } from '../components/common/Toast';
 import type { FileData } from './useFileManagement';
@@ -369,6 +374,78 @@ describe('useWorkspaceConfig 工作区恢复生命周期（fix-workspace-restore
     expect(result.current.files.map((f) => f.path)).toEqual(['/user/b.log']);
     expect(result.current.activeFileId).toBe('user-b');
     expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it('切换工作区后重置保存哈希，同样会话内容仍会写入新工作区', async () => {
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockImplementation(async (path: string) => {
+      if (path === '/project') {
+        return {
+          version: 2,
+          lastModified: '2026-08-18T00:00:00.000Z',
+          files: [
+            {
+              path: 'sub/app.log',
+              name: 'app.log',
+              size: 12,
+              layers: [],
+              wasOpen: true,
+            },
+          ],
+          activeFilePath: '/project/sub/app.log',
+        };
+      }
+      return null;
+    });
+    vi.mocked(openFile).mockResolvedValue(true);
+    vi.mocked(saveWorkspaceConfig).mockResolvedValue(true);
+
+    const useSwitchingSaveHarness = () => {
+      const [root, setRoot] = useState({ path: '/project', name: 'project' });
+      const [files, setFiles] = useState<FileData[]>([]);
+      const [activeFileId, setActiveFileId] = useState<string | null>(null);
+      const activeFilePath = files.find((file) => file.id === activeFileId)?.path;
+      const workspace = useWorkspaceConfig({
+        workspaceRoot: root,
+        files,
+        setFiles,
+        activeFileId,
+        setActiveFileId,
+        activeFilePath,
+        handleFileActivate: vi.fn(),
+      });
+      return {
+        ...workspace,
+        files,
+        setFiles,
+        setActiveFileId,
+        switchToSub: () => setRoot({ path: '/project/sub', name: 'sub' }),
+      };
+    };
+
+    const { result } = renderHook(() => useSwitchingSaveHarness());
+    await waitFor(() => expect(result.current.files).toHaveLength(1));
+    expect(result.current.files[0].path).toBe('/project/sub/app.log');
+
+    act(() => {
+      result.current.switchToSub();
+    });
+    await waitFor(() => expect(Reflect.get(result.current, 'restoreState')).toBe('empty'));
+
+    act(() => {
+      result.current.setFiles([userFile('/project/sub/app.log', 'user-sub')]);
+      result.current.setActiveFileId('user-sub');
+    });
+    let saved = false;
+    await act(async () => {
+      saved = await result.current.saveConfig();
+    });
+
+    expect(saved).toBe(true);
+    expect(saveWorkspaceConfig).toHaveBeenCalledWith(
+      '/project/sub',
+      expect.objectContaining({ activeFilePath: '/project/sub/app.log' }),
+    );
   });
 
   it('布局读取未返回时用户已打开文件，迟到布局结果不覆盖用户状态', async () => {
