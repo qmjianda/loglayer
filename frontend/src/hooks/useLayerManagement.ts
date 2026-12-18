@@ -524,6 +524,8 @@ export function useLayerManagement({
       const newLayers: LogLayer[] = [];
       // 预设中 FOLDER id → 应用后实际 FOLDER id 的映射，保证子图层挂在真实父节点下
       const folderIdMap = new Map<string, string>();
+      // 延后解析新建图层/嵌套 FOLDER 的父节点：预设数组顺序不保证父在前
+      const pendingGroups: Array<{ layer: LogLayer; oldFolderId: string | undefined }> = [];
       const presetLayers = Array.isArray(preset.layers) ? preset.layers : [];
       const registryReady = Object.keys(registry).length > 0;
 
@@ -542,9 +544,11 @@ export function useLayerManagement({
               ...l,
               id: Math.random().toString(36).substr(2, 9),
               enabled: true,
+              groupId: undefined,
               config: JSON.parse(JSON.stringify(l.config || {})),
             };
             folderIdMap.set(l.id, newFolder.id);
+            pendingGroups.push({ layer: newFolder, oldFolderId: l.groupId });
             newLayers.push(newFolder);
             added++;
           }
@@ -563,16 +567,21 @@ export function useLayerManagement({
           }
           enabled++;
         } else {
-          const parentId = l.groupId ? folderIdMap.get(l.groupId) : undefined;
-          newLayers.push({
+          const newLayer: LogLayer = {
             ...l,
             id: Math.random().toString(36).substr(2, 9),
             enabled: true,
-            groupId: parentId,
+            groupId: undefined,
             config: JSON.parse(JSON.stringify(l.config || {})),
-          });
+          };
+          pendingGroups.push({ layer: newLayer, oldFolderId: l.groupId });
+          newLayers.push(newLayer);
           added++;
         }
+      });
+
+      pendingGroups.forEach(({ layer, oldFolderId }) => {
+        layer.groupId = oldFolderId ? folderIdMap.get(oldFolderId) : undefined;
       });
 
       if (newLayers.length > 0) {

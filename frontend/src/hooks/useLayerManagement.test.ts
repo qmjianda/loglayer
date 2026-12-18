@@ -156,6 +156,116 @@ const validPresetLayer = (id = 'p-layer-1'): LogLayer => ({
   config: { query: 'ERROR' },
 });
 
+describe('applyPreset 嵌套文件夹映射（fix-preset-nested-folder-group）', () => {
+  it('应用含嵌套 FOLDER 的预设：内层文件夹重新映射 groupId，不产生不可见孤儿', () => {
+    const nestedPreset: LayerPreset = {
+      id: 'nested',
+      name: '嵌套预设',
+      layers: [
+        {
+          id: 'outer-old',
+          name: '外层',
+          type: LayerType.FOLDER,
+          enabled: true,
+          isCollapsed: false,
+          config: {},
+        },
+        {
+          id: 'inner-old',
+          name: '内层',
+          type: LayerType.FOLDER,
+          enabled: true,
+          isCollapsed: false,
+          groupId: 'outer-old',
+          config: {},
+        },
+        {
+          id: 'child-old',
+          name: '错误高亮',
+          type: LayerType.HIGHLIGHT,
+          enabled: true,
+          groupId: 'inner-old',
+          config: { query: 'ERROR' },
+        },
+      ],
+    };
+    const file = makeFile([]);
+    const props = baseProps(file);
+    const { result } = renderHook(() => useLayerManagement(props));
+
+    act(() => {
+      result.current.applyPreset(nestedPreset);
+    });
+
+    const setFilesCall = props.setFiles.mock.calls[0][0];
+    let applied: LogLayer[] = [];
+    act(() => {
+      applied = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+    });
+
+    const outer = applied.find((l) => l.name === '外层');
+    const inner = applied.find((l) => l.name === '内层');
+    const child = applied.find((l) => l.name === '错误高亮');
+    expect(outer).toBeTruthy();
+    expect(inner).toBeTruthy();
+    expect(child).toBeTruthy();
+    expect(inner?.groupId).toBe(outer?.id);
+    expect(child?.groupId).toBe(inner?.id);
+    // 所有 groupId 必须指向存在的 FOLDER，确保 LayersPanel 递归渲染可见
+    const folderIds = new Set(applied.filter((l) => l.type === LayerType.FOLDER).map((l) => l.id));
+    applied.forEach((l) => {
+      if (l.groupId !== undefined) {
+        expect(folderIds.has(l.groupId)).toBe(true);
+      }
+    });
+  });
+});
+
+describe('applyPreset 预设数组乱序容错', () => {
+  it('子图层先于父 FOLDER 出现时仍映射到实际父节点', () => {
+    const reversedPreset: LayerPreset = {
+      id: 'reversed',
+      name: '乱序预设',
+      layers: [
+        {
+          id: 'child-old',
+          name: '错误高亮',
+          type: LayerType.HIGHLIGHT,
+          enabled: true,
+          groupId: 'folder-old',
+          config: { query: 'ERROR' },
+        },
+        {
+          id: 'folder-old',
+          name: '分组',
+          type: LayerType.FOLDER,
+          enabled: true,
+          isCollapsed: false,
+          config: {},
+        },
+      ],
+    };
+    const file = makeFile([]);
+    const props = baseProps(file);
+    const { result } = renderHook(() => useLayerManagement(props));
+
+    act(() => {
+      result.current.applyPreset(reversedPreset);
+    });
+
+    const setFilesCall = props.setFiles.mock.calls[0][0];
+    let applied: LogLayer[] = [];
+    act(() => {
+      applied = setFilesCall([file]).find((f: FileData) => f.id === 'f1').layers;
+    });
+
+    const folder = applied.find((l) => l.name === '分组');
+    const child = applied.find((l) => l.name === '错误高亮');
+    expect(folder).toBeTruthy();
+    expect(child?.groupId).toBe(folder?.id);
+  });
+});
+
 describe('系统托管图层防护', () => {
   it('addLayer 拒绝添加系统托管图层且不修改文件图层', () => {
     mockRegistry.BOOKMARK = {
