@@ -32,7 +32,7 @@ class HighlightLayer(RenderingLayer):
                     
                 self.pattern_re = re.compile(pat, flags)
         except Exception as e:
-            print(f"HighlightLayer Regex Error: {e}")
+            print(f"[HighlightLayer] Regex error: {e}")
 
     def highlight_line(self, content: str):
         if not self.pattern_re:

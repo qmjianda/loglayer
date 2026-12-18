@@ -190,24 +190,24 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             if not os.path.isdir(loglayer_dir):
                 return
             self._remove_legacy_file(
-                os.path.join(loglayer_dir, "config.json"), "Removed legacy config.json: {}"
+                os.path.join(loglayer_dir, "config.json"), "legacy config.json"
             )
             if not os.path.exists(os.path.join(loglayer_dir, "workspace.db")):
                 self._remove_legacy_file(
                     os.path.join(loglayer_dir, "cache.db"),
-                    "Removed legacy cache.db (first migration): {}",
+                    "legacy cache.db (first migration)",
                 )
         except Exception as e:
             print(f"[Workspace] Legacy cleanup error: {e}")
 
     @staticmethod
-    def _remove_legacy_file(path: str, log_template: str) -> None:
+    def _remove_legacy_file(path: str, label: str) -> None:
         """删除一个旧持久化文件；不存在或删除失败时静默返回。"""
         if not os.path.exists(path):
             return
         try:
             os.remove(path)
-            print(log_template.format(path))
+            print(f"[Workspace] Removed {label}: {path}")
         except Exception as e:
             print(f"[Workspace] Failed to remove legacy file {path}: {e}")
 
@@ -716,7 +716,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             worker.start()
             return True
         except Exception as e:
-            print(f"Error opening file: {e}")
+            print(f"[Bridge] Error opening file: {e}")
             return False
 
     def _on_indexing_finished(self, file_id, result, *, expected_session=None, watch_baseline=None):
@@ -966,7 +966,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             self._start_pipeline(file_id, session.layer_instances)
             return True
         except Exception as e:
-            print(f"Sync layers error: {file_id}: {e}")
+            print(f"[Bridge] Sync layers error: {file_id}: {e}")
             self.operationError.emit(file_id, "sync", str(e))
             self.operationStatusChanged.emit(file_id, "ready", 100)
             return False
@@ -1046,7 +1046,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
             return True
         except Exception as e:
-            print(f"Sync decorations error: {file_id}: {e}")
+            print(f"[Bridge] Sync decorations error: {file_id}: {e}")
             return False
 
     def _start_pipeline(self, file_id, layer_instances):
@@ -2012,7 +2012,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             timing("read_lines", file_id, t0, f"rows={len(results)} skipped={skipped}")
             return json.dumps(results)
         except (ValueError, RuntimeError) as e:
-            print(f"Session error for {file_id}: {e}")
+            print(f"[Bridge] Session error for {file_id}: {e}")
             return "[]"
 
     def list_directory(self, folder_path: str) -> str:
@@ -2150,7 +2150,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 results.append({"index": idx, "text": content})
             return json.dumps(results)
         except (ValueError, RuntimeError) as e:
-            print(f"get_lines_by_indices error for {session.id}: {e}")
+            print(f"[Bridge] get_lines_by_indices error for {session.id}: {e}")
             return "[]"
 
     def ready(self):
