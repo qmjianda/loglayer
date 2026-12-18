@@ -1050,9 +1050,17 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         只刷新渲染缓存，不重新计算可见行。
         这是一个轻量级操作，用于快速响应高亮/行背景等变更。
         """
-        if file_id not in self._sessions:
+        session = self._sessions.get(file_id)
+        if session is None:
             return False
-        session = self._sessions[file_id]
+        # 与 close_file/sync_layers/读取路径共用会话读锁：避免关闭后继续提交状态或启动统计 worker。
+        with session.read_lock:
+            if session.closed or self._sessions.get(file_id) is not session:
+                return False
+            return self._sync_decorations_locked(session, layers_json)
+
+    def _sync_decorations_locked(self, session, layers_json: str) -> bool:
+        file_id = session.id
         try:
             incoming = self._parse_incoming_layers(layers_json)
             next_layers = self._merge_system_layers(session, incoming)
