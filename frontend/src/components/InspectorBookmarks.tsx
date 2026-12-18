@@ -30,7 +30,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
             return (
               <div
                 key={idx}
-                className="group flex flex-col px-3 py-1.5 hover:bg-white/5 cursor-pointer border-l-2 border-transparent hover:border-theme-warning transition-all"
+                className="group flex flex-col px-3 py-1.5 hover:bg-theme-hover cursor-pointer border-l-2 border-transparent hover:border-theme-warning transition-all"
                 onClick={(e) => {
                   e.stopPropagation();
                   onJumpToBookmark(idx);
