@@ -475,7 +475,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 {/* 添加图层下拉 */}
                 <div className="relative" ref={addButtonRef}>
                   <button
-                    onMouseDown={(e) => {
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
                       e.stopPropagation();
                       toggleAddMenu();
                     }}
@@ -506,10 +508,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                 {/* 新建分组 */}
                 <button
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    onAddLayer(LayerType.FOLDER);
-                  }}
+                  type="button"
+                  onClick={() => onAddLayer(LayerType.FOLDER)}
                   className="w-6 h-6 flex items-center justify-center rounded text-theme-primary hover:bg-theme-elevated transition-colors"
                   title="新建分组"
                 >

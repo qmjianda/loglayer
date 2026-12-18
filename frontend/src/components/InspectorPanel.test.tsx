@@ -439,10 +439,10 @@ describe('InspectorPanel 预设与统计区（图层预设管理 / 移除独立�
       presets: [{ id: 'p1', name: '我的预设', layers: [makeLayer()] }],
     });
 
-    fireEvent.mouseDown(screen.getByTitle('添加图层'));
+    fireEvent.click(screen.getByTitle('添加图层'));
     expect(await screen.findByText('我的预设')).toBeTruthy();
 
-    fireEvent.mouseDown(screen.getByText('我的预设'));
+    fireEvent.click(screen.getByText('我的预设'));
     expect(onPresetApply).toHaveBeenCalledWith(expect.objectContaining({ name: '我的预设' }));
   });
 });
@@ -463,10 +463,24 @@ describe('InspectorPanel 菜单与折叠区状态', () => {
     expect(screen.getByTitle('添加图层')).toBeTruthy();
   });
 
+  it('添加图层与新建分组按钮通过 click 触发（支持键盘激活）', async () => {
+    const { onAddLayer } = renderPanel({});
+
+    const addButton = screen.getByTitle('添加图层') as HTMLButtonElement;
+    expect(addButton.type).toBe('button');
+    fireEvent.click(addButton);
+    expect(await screen.findByText('核心图层')).toBeTruthy();
+
+    const folderButton = screen.getByTitle('新建分组') as HTMLButtonElement;
+    expect(folderButton.type).toBe('button');
+    fireEvent.click(folderButton);
+    expect(onAddLayer).toHaveBeenCalledWith(LayerType.FOLDER);
+  });
+
   it('添加图层菜单点击外部关闭', async () => {
     renderPanel({});
 
-    fireEvent.mouseDown(screen.getByTitle('添加图层'));
+    fireEvent.click(screen.getByTitle('添加图层'));
     expect(screen.getByText('核心图层')).toBeTruthy();
 
     fireEvent.mouseDown(document.body);
