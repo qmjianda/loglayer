@@ -84,6 +84,17 @@ function normalizeSearchHistory(raw: unknown): SearchHistoryItem[] {
 
 export function useSearchHistory() {
   const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>([]);
+  const historyLimit = getHistoryLimit();
+
+  useEffect(() => {
+    // 会话内设置面板修改历史上限后立即收敛当前列表并写回
+    setSearchHistory((prev) => {
+      if (prev.length <= historyLimit) return prev;
+      const limited = prev.slice(0, historyLimit);
+      persistHistory(limited);
+      return limited;
+    });
+  }, [historyLimit]);
 
   useEffect(() => {
     const items = readJson(STORAGE_KEYS.searchHistory, normalizeSearchHistory, []);
