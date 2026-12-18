@@ -94,4 +94,45 @@ describe('useSearchHistory 持久化兼容', () => {
     await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
     expect(result.current.searchHistory[0].query).toBe('ERROR');
   });
+
+  it('加载历史时按设置上限截断并回写存储', async () => {
+    localStorage.setItem('loglayer_settings', JSON.stringify({ searchHistoryLimit: 3 }));
+    const stored = Array.from({ length: 8 }, (_, i) => ({
+      query: `q${i}`,
+      timestamp: 1700000000000 + i,
+      config: { regex: false, caseSensitive: false, wholeWord: false },
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+
+    const { result } = renderHook(() => useSearchHistory());
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(3));
+    expect(result.current.searchHistory.map((item) => item.query)).toEqual(['q0', 'q1', 'q2']);
+    expect((readStored() as unknown[]).length).toBe(3);
+  });
+
+  it('修改设置上限后下一次新增立即按新上限截断', async () => {
+    localStorage.setItem('loglayer_settings', JSON.stringify({ searchHistoryLimit: 50 }));
+    const stored = Array.from({ length: 20 }, (_, i) => ({
+      query: `old${i}`,
+      timestamp: 1700000000000 + i,
+      config: { regex: false, caseSensitive: false, wholeWord: false },
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+
+    const { result } = renderHook(() => useSearchHistory());
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(20));
+
+    localStorage.setItem('loglayer_settings', JSON.stringify({ searchHistoryLimit: 5 }));
+    act(() => {
+      result.current.addToHistory('NEW', {
+        regex: false,
+        caseSensitive: false,
+        wholeWord: false,
+      });
+    });
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(5));
+    expect(result.current.searchHistory[0].query).toBe('NEW');
+  });
 });
