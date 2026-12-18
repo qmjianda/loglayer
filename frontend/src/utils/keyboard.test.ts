@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { isEditableEventTarget } from './keyboard';
+import { describe, expect, it, vi } from 'vitest';
+import { handleActivationKey, isEditableEventTarget } from './keyboard';
 
 describe('isEditableEventTarget', () => {
   it('识别输入、文本域、下拉与 contentEditable 目标', () => {
@@ -26,5 +26,40 @@ describe('isEditableEventTarget', () => {
   it('普通元素与空目标不视为可编辑', () => {
     expect(isEditableEventTarget(document.createElement('div'))).toBe(false);
     expect(isEditableEventTarget(null)).toBe(false);
+  });
+});
+
+describe('handleActivationKey', () => {
+  const event = (key: string, nested = false) => {
+    const target = document.createElement('span');
+    const currentTarget = document.createElement('div');
+    return {
+      key,
+      target: nested ? target : currentTarget,
+      currentTarget,
+      preventDefault: vi.fn(),
+    };
+  };
+
+  it('Enter/Space 触发动作并阻止默认行为', () => {
+    for (const key of ['Enter', ' ']) {
+      const action = vi.fn();
+      const e = event(key);
+      handleActivationKey(e, action);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(e.preventDefault).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('其它按键与嵌套子元素冒泡不触发动作', () => {
+    const action = vi.fn();
+    const otherKey = event('Escape');
+    handleActivationKey(otherKey, action);
+    expect(otherKey.preventDefault).not.toHaveBeenCalled();
+
+    const nested = event('Enter', true);
+    handleActivationKey(nested, action);
+    expect(action).not.toHaveBeenCalled();
+    expect(nested.preventDefault).not.toHaveBeenCalled();
   });
 });

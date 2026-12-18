@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchHistory, SearchHistoryItem } from '../hooks/useSearchHistory';
+import { handleActivationKey } from '../utils/keyboard';
 
 interface SearchPanelProps {
   onSearch: (query: string) => void;
@@ -352,8 +353,11 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               {searchHistory.map((item, index) => (
                 <div
                   key={index}
+                  role="button"
+                  tabIndex={0}
                   className="flex items-center justify-between px-3 py-2 hover:bg-theme-input cursor-pointer group"
                   onClick={() => handleHistoryClick(item)}
+                  onKeyDown={(e) => handleActivationKey(e, () => handleHistoryClick(item))}
                 >
                   <div className="flex items-center gap-2 flex-1 min-w-0">
                     <span className="text-[11px] text-theme-secondary truncate font-mono">

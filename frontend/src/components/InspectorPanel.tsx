@@ -12,6 +12,7 @@ import { AddLayerMenu } from './inspector/AddLayerMenu';
 import { SavePresetPopover } from './inspector/SavePresetPopover';
 import { FileData } from '../hooks/useFileManagement';
 import { getLayerConfigIssues } from '../utils/layerValidation';
+import { handleActivationKey } from '../utils/keyboard';
 
 interface InspectorPanelProps {
   // 文件
@@ -84,6 +85,42 @@ function isEditableTarget(target: EventTarget | null): boolean {
   if (!el || typeof el.closest !== 'function') return false;
   return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
 }
+
+/** 折叠分区标题；定义为模块级组件，避免每次渲染重建类型导致 DOM 重挂载与焦点丢失。 */
+const SectionHeader: React.FC<{
+  title: string;
+  count?: number;
+  expanded: boolean;
+  onToggle: () => void;
+}> = ({ title, count, expanded, onToggle }) => (
+  <div
+    role="button"
+    tabIndex={0}
+    aria-expanded={expanded}
+    className="flex items-center px-3 py-2 bg-header border-b border-theme-subtle cursor-pointer hover:bg-theme-elevated select-none shrink-0"
+    onClick={onToggle}
+    onKeyDown={(e) => handleActivationKey(e, onToggle)}
+  >
+    <svg
+      className={`w-3 h-3 mr-2 transition-transform ${expanded ? 'rotate-90' : ''}`}
+      fill="currentColor"
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+    >
+      <path
+        fillRule="evenodd"
+        d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
+        clipRule="evenodd"
+      />
+    </svg>
+    <span className="text-[11px] uppercase font-black tracking-wider opacity-60">{title}</span>
+    {count !== undefined && (
+      <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
+        {count}
+      </span>
+    )}
+  </div>
+);
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   activeFile,
@@ -203,36 +240,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     if (!rect) return;
     setAddMenuRect({ top: rect.top, bottom: rect.bottom, right: rect.right });
   };
-
-  const SectionHeader: React.FC<{
-    title: string;
-    count?: number;
-    section: InspectorSection;
-    onToggle: () => void;
-  }> = ({ title, count, section, onToggle }) => (
-    <div
-      className="flex items-center px-3 py-2 bg-header border-b border-theme-subtle cursor-pointer hover:bg-theme-elevated select-none shrink-0"
-      onClick={onToggle}
-    >
-      <svg
-        className={`w-3 h-3 mr-2 transition-transform ${expandedSections[section] ? 'rotate-90' : ''}`}
-        fill="currentColor"
-        viewBox="0 0 20 20"
-      >
-        <path
-          fillRule="evenodd"
-          d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
-          clipRule="evenodd"
-        />
-      </svg>
-      <span className="text-[11px] uppercase font-black tracking-wider opacity-60">{title}</span>
-      {count !== undefined && (
-        <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
-          {count}
-        </span>
-      )}
-    </div>
-  );
 
   if (!activeFile) {
     return (
@@ -423,7 +430,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <SectionHeader
             title="图层"
             count={visibleLayers.length}
-            section="layers"
+            expanded={expandedSections.layers}
             onToggle={() => toggleSection('layers')}
           />
           {expandedSections.layers && (
@@ -572,31 +579,38 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {/* 3. 书签区（默认折叠） */}
         <div className="border-b border-theme-subtle">
-          <div
-            className="flex items-center px-3 py-2 bg-header border-b border-theme-subtle cursor-pointer hover:bg-theme-elevated select-none shrink-0"
-            onClick={() => toggleSection('bookmarks')}
-          >
-            <svg
-              className={`w-3 h-3 mr-2 transition-transform ${expandedSections.bookmarks ? 'rotate-90' : ''}`}
-              fill="currentColor"
-              viewBox="0 0 20 20"
+          <div className="flex items-center px-3 py-2 bg-header hover:bg-theme-elevated select-none shrink-0">
+            <div
+              role="button"
+              tabIndex={0}
+              aria-expanded={expandedSections.bookmarks}
+              className="flex items-center flex-1 min-w-0 cursor-pointer"
+              onClick={() => toggleSection('bookmarks')}
+              onKeyDown={(e) => handleActivationKey(e, () => toggleSection('bookmarks'))}
             >
-              <path
-                fillRule="evenodd"
-                d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
-                clipRule="evenodd"
-              />
-            </svg>
-            <span className="text-[11px] uppercase font-black tracking-wider opacity-60">书签</span>
-            <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
-              {Object.keys(bookmarks).length}
-            </span>
+              <svg
+                className={`w-3 h-3 mr-2 transition-transform ${expandedSections.bookmarks ? 'rotate-90' : ''}`}
+                fill="currentColor"
+                viewBox="0 0 20 20"
+                aria-hidden="true"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
+                  clipRule="evenodd"
+                />
+              </svg>
+              <span className="text-[11px] uppercase font-black tracking-wider opacity-60">
+                书签
+              </span>
+              <span className="ml-2 text-[11px] bg-theme-elevated px-1.5 py-0.5 rounded text-theme-muted font-mono border border-theme-subtle">
+                {Object.keys(bookmarks).length}
+              </span>
+            </div>
             {Object.keys(bookmarks).length > 0 && (
               <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onClearBookmarks();
-                }}
+                type="button"
+                onClick={onClearBookmarks}
                 className="ml-auto text-[11px] text-theme-muted hover:text-theme-danger transition-colors"
               >
                 清除全部
