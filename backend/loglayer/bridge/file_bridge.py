@@ -109,6 +109,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         self._workspace_dir = None
         self._cache = None
         self._cache_store = None  # 统一缓存层（内存 LRU + SQLite），随 _cache 惰性构建
+        # 保护工作区切换与缓存生命周期：避免并发请求关闭正在使用的 SQLite 缓存
+        self._workspace_lock = threading.RLock()
         self._cache_size_mb = 2048
         # 文件级级别统计缓存（log-level-stats）：服务持有 cache/latest/inflight/lock
         self._level_stats = LevelStatsService(self._scan_stats_compat)
@@ -132,14 +134,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def _ensure_cache(self) -> None:
         """确保缓存实例存在（惰性初始化 / 工作区已设置）。"""
-        if self._cache is not None and self._cache.db_path:
-            return
-        db_path = self._cache_db_path()
-        if not db_path:
-            # 尚未设置工作区：缓存暂不落地（等 open_file 自动设置后构建）
-            return
-        self._cache = SqliteMetadataCache(db_path)
-        self._cache.set_cache_size(self._cache_size_mb * 1024 * 1024)
+        with self._workspace_lock:
+            if self._cache is not None and self._cache.db_path:
+                return
+            db_path = self._cache_db_path()
+            if not db_path:
+                # 尚未设置工作区：缓存暂不落地（等 open_file 自动设置后构建）
+                return
+            self._cache = SqliteMetadataCache(db_path)
+            self._cache.set_cache_size(self._cache_size_mb * 1024 * 1024)
 
     def _build_cache(self):
         """按当前工作区构建缓存实例。"""
@@ -152,32 +155,33 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         工作区统一存储（`.loglayer/workspace.db`）随工作区一起切换。
         """
         folder_path = os.path.abspath(folder_path) if folder_path else None
-        if folder_path == self._workspace_dir:
-            return
-        self._workspace_dir = folder_path
-        try:
+        with self._workspace_lock:
+            if folder_path == self._workspace_dir:
+                return
+            self._workspace_dir = folder_path
+            try:
+                if self._cache is not None:
+                    self._cache.close()
+            except Exception:
+                pass
+            self._cache = None
+            self._cache_store = None  # 统一缓存层随 SQLite 缓存一起重建
+            # 废弃旧持久化文件（config.json / 首次迁移的 cache.db）
+            if folder_path:
+                self._cleanup_legacy_files(folder_path)
+            self._ensure_cache()
             if self._cache is not None:
-                self._cache.close()
-        except Exception:
-            pass
-        self._cache = None
-        self._cache_store = None  # 统一缓存层随 SQLite 缓存一起重建
-        # 废弃旧持久化文件（config.json / 首次迁移的 cache.db）
-        if folder_path:
-            self._cleanup_legacy_files(folder_path)
-        self._ensure_cache()
-        if self._cache is not None:
-            print(f"[Cache] Workspace cache switched to: {self._cache.db_path}")
-        # 工作区统一存储切换
-        try:
-            if self._workspace_store is not None:
-                self._workspace_store.close()
-        except Exception:
-            pass
-        self._workspace_store = None
-        if folder_path:
-            self._get_workspace_store(folder_path)
-            print(f"[Workspace] Workspace store switched to: {folder_path}")
+                print(f"[Cache] Workspace cache switched to: {self._cache.db_path}")
+            # 工作区统一存储切换
+            try:
+                if self._workspace_store is not None:
+                    self._workspace_store.close()
+            except Exception:
+                pass
+            self._workspace_store = None
+            if folder_path:
+                self._get_workspace_store(folder_path)
+                print(f"[Workspace] Workspace store switched to: {folder_path}")
 
     def _cleanup_legacy_files(self, folder_path: str) -> None:
         """废弃旧持久化文件：`.loglayer/config.json` 一律删除；`cache.db` 仅首次迁移删除。
@@ -646,15 +650,22 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.encoding_source = detection.source
             session.encoding_override = detection.source == "user"
 
-            # 仅在文件成功打开且编码有效后切换工作区/缓存，失败路径不留持久化副作用
-            if not self._workspace_dir:
-                self.set_workspace_dir(os.path.dirname(resolved_path))
-            self._ensure_cache()
-            self._update_json_metadata(session)
+            # 仅在文件成功打开且编码有效后切换工作区/缓存，失败路径不留持久化副作用。
+            # 锁内完成工作区初始化与缓存查询：防止并发自动保存切换工作区关闭本请求的缓存连接。
+            with self._workspace_lock:
+                if not self._workspace_dir:
+                    self.set_workspace_dir(os.path.dirname(resolved_path))
+                self._ensure_cache()
+                self._update_json_metadata(session)
 
-            # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
-            t0_lookup = timing_start()
-            offsets = self._cache.get_offsets(read_path, session.encoding)
+                # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
+                t0_lookup = timing_start()
+                cache = self._cache
+                offsets = (
+                    cache.get_offsets(read_path, session.encoding)
+                    if cache is not None
+                    else None
+                )
             timing("open_file.cache_lookup", file_id, t0_lookup, f"hit={offsets is not None}")
             if offsets is not None:
                 t0_hit = timing_start()
