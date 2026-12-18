@@ -1,0 +1,42 @@
+"""open_file 失败路径副作用验收测试：非法目标不得切换工作区或创建 .loglayer。"""
+
+import os
+import threading
+
+from loglayer.bridge import FileBridge
+
+
+def test_open_directory_does_not_switch_workspace_or_create_logdir(tmp_path):
+    target = tmp_path / "dir_target"
+    target.mkdir()
+    bridge = FileBridge()
+    try:
+        assert bridge.open_file("dir", str(target)) is False
+        assert bridge._workspace_dir is None
+        assert not (tmp_path / ".loglayer").exists()
+    finally:
+        bridge.close_file("dir")
+
+
+def test_open_empty_path_in_cwd_is_directory_and_side_effect_free(tmp_path, monkeypatch):
+    tmp_path.mkdir(exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    bridge = FileBridge()
+    try:
+        assert bridge.open_file("empty", "") is False
+        assert bridge._workspace_dir is None
+        assert not (tmp_path.parent / ".loglayer").exists()
+    finally:
+        bridge.close_file("empty")
+
+
+def test_open_file_invalid_encoding_does_not_switch_workspace(tmp_path):
+    path = tmp_path / "valid.log"
+    path.write_text("hello\n", encoding="utf-8")
+    bridge = FileBridge()
+    try:
+        assert bridge.open_file("bad-encoding", str(path), encoding="definitely-invalid") is False
+        assert bridge._workspace_dir is None
+        assert not (tmp_path / ".loglayer").exists()
+    finally:
+        bridge.close_file("bad-encoding")
