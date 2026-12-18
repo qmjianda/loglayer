@@ -10,7 +10,7 @@ const layerGroups = [
         'JSON Lines 字段过滤',
         '按 JSON 字段路径和值筛选行（等于/包含/正则/存在/大于/小于）。仅支持每行一个完整 JSON 对象的 JSON Lines 文件，不支持多行格式化 JSON。',
       ],
-      ['等级图层', '按 INFO、WARN、ERROR、DEBUG、FATAL 等级过滤。'],
+      ['等级图层', '按 INFO、WARN、ERROR、DEBUG、TRACE、FATAL 等级过滤。'],
       ['范围图层', '只保留指定的起止行号。'],
       ['自定义时间范围', '按自定义时间正则与 strptime 格式筛选日志（起止留空表示不限）。'],
       ['时间范围过滤', '自动识别或按指定格式（ISO/标准/Unix）解析时间戳并筛选（起止留空不限）。'],
@@ -185,7 +185,7 @@ export const HelpPanel: React.FC = () => {
                 → 缓存”中调整上限或清空。清空缓存不会删除工作区配置。
               </p>
               <p>
-                设置面板可调整主题、字体、行高、行号、虚拟行号、标尺、换行、空白字符、搜索默认选项、搜索历史上限、缓存大小和调试模式。
+                设置面板可调整主题、字体、行高、行号、虚拟行号、标尺、空白字符、搜索默认选项、搜索历史上限、缓存大小和调试模式；虚拟滚动下自动换行暂不可用。
               </p>
             </div>
           </section>
@@ -233,7 +233,10 @@ export const HelpPanel: React.FC = () => {
               </p>
               <p className="text-theme-warning/80">
                 默认服务只监听本机。使用 <code className="mx-1">--host 0.0.0.0</code>{' '}
-                前请确认网络可信；当前版本没有用户认证。
+                前请确认网络可信；可通过 <code className="mx-1">--token</code> 启用令牌鉴权、
+                <code className="mx-1">--read-only</code> 进入只读模式、{' '}
+                <code className="mx-1">--allowed-root</code>{' '}
+                限制允许访问的目录（非回环监听未配置令牌时会自动生成访问令牌）。
               </p>
             </div>
           </section>
