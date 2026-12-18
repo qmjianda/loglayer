@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useState } from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { useBookmarkLogic } from './useBookmarkLogic';
 import { getNearestBookmarkIndex } from '../bridge_client';
@@ -98,6 +99,28 @@ describe('useBookmarkLogic F2 快捷键守卫', () => {
     dispatchF2(document.body, true);
     await waitFor(() => expect(getNearestBookmarkIndex).toHaveBeenLastCalledWith('f1', 2, 'prev'));
     unmount();
+  });
+
+  it('F2 导航更新高亮后仍按 150ms 清除滚动信号，允许重复跳转同一书签', async () => {
+    vi.mocked(getNearestBookmarkIndex).mockResolvedValue(5);
+    const { result } = renderHook(() => {
+      const [highlightedIndex, setHighlightedIndex] = useState<number | null>(2);
+      const [scrollToIndex, setScrollToIndex] = useState<number | null>(null);
+      useBookmarkLogic({
+        activeFileId: 'f1',
+        highlightedIndex,
+        setHighlightedIndex,
+        setScrollToIndex,
+      });
+      return { highlightedIndex, scrollToIndex };
+    });
+
+    const event = dispatchF2(document.body);
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(result.current.highlightedIndex).toBe(5));
+    expect(result.current.scrollToIndex).toBe(5);
+
+    await waitFor(() => expect(result.current.scrollToIndex).toBeNull(), { timeout: 600 });
   });
 
   it('切换文件后旧文件 F2 书签导航结果不落到新文件', async () => {
