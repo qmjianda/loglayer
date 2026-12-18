@@ -22,6 +22,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const { captureReturnFocus, handleCloseAutoFocus } = useDialogFocusReturn();
 
   const filteredCommands = useMemo(() => {
@@ -68,6 +69,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
       return filteredCommands[bounded]?.enabled === false ? selectableIndexes[0] : bounded;
     });
   }, [filteredCommands, selectableIndexes]);
+
+  // 键盘导航/过滤后确保选中项滚动到可见区域（长命令列表选中项不因超出视口而不可见）
+  useEffect(() => {
+    if (!isOpen) return;
+    const node = itemRefs.current[selectedIndex];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [isOpen, selectedIndex, filteredCommands]);
 
   const moveSelection = (delta: number) => {
     if (selectableIndexes.length === 0) return;
@@ -154,6 +164,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
                   return (
                     <button
                       key={cmd.id}
+                      ref={(node) => {
+                        itemRefs.current[idx] = node;
+                      }}
                       disabled={isDisabled}
                       onMouseEnter={() => {
                         if (!isDisabled) setSelectedIndex(idx);
