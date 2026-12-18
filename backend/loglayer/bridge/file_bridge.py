@@ -918,6 +918,25 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 raise ValueError("layer entry missing type")
         return incoming
 
+    @staticmethod
+    def _parse_incoming_search(search_json: str | None) -> dict | None:
+        """校验前端搜索 payload：空/null/对象；字段类型必须匹配搜索配置。"""
+        if not search_json:
+            return None
+        incoming = json.loads(search_json)
+        if incoming is None:
+            return None
+        if not isinstance(incoming, dict):
+            raise ValueError("search_json must be a JSON object or null")
+        if "query" in incoming and not isinstance(incoming["query"], str):
+            raise ValueError("search query must be a string")
+        for field in ("regex", "caseSensitive", "wholeWord"):
+            if field in incoming and not isinstance(incoming[field], bool):
+                raise ValueError(f"search {field} must be a boolean")
+        if "mode" in incoming and incoming["mode"] not in ("highlight", "filter"):
+            raise ValueError("search mode must be highlight or filter")
+        return incoming
+
     def sync_layers(self, file_id: str, layers_json: str, search_json: str) -> bool:
         session = self._sessions.get(file_id)
         if session is None:
@@ -936,7 +955,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         try:
             incoming = self._parse_incoming_layers(layers_json)
             next_layers = self._merge_system_layers(session, incoming)
-            next_search = json.loads(search_json) if search_json else None
+            next_search = self._parse_incoming_search(search_json)
 
             # 相同配置的重复同步（例如 watch 更新 lineCount 后 useSearch 再次
             # syncAll）不应递增 analysis_version 或触发全量重算。
