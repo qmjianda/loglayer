@@ -47,6 +47,8 @@ export const SearchInput: React.FC<SearchInputProps> = ({
       />
       <div className="absolute right-1 flex items-center space-x-0.5 pointer-events-auto">
         <button
+          type="button"
+          aria-pressed={Boolean(config.caseSensitive)}
           onClick={(e) => {
             e.stopPropagation();
             onConfigChange({ ...config, caseSensitive: !config.caseSensitive });
@@ -58,6 +60,8 @@ export const SearchInput: React.FC<SearchInputProps> = ({
           Aa
         </button>
         <button
+          type="button"
+          aria-pressed={Boolean(config.wholeWord)}
           onClick={(e) => {
             e.stopPropagation();
             onConfigChange({ ...config, wholeWord: !config.wholeWord });
@@ -66,11 +70,19 @@ export const SearchInput: React.FC<SearchInputProps> = ({
           title="全字匹配 (Alt+W)"
           aria-label="全字匹配"
         >
-          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg
+            className="w-3 h-3"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
             <path strokeWidth="2.5" d="M3 12h18M3 6h18M3 18h18" />
           </svg>
         </button>
         <button
+          type="button"
+          aria-pressed={Boolean(config.regex)}
           onClick={(e) => {
             e.stopPropagation();
             onConfigChange({ ...config, regex: !config.regex });
