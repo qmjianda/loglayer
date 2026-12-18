@@ -152,3 +152,34 @@ describe('useUIState 全局 Escape 已消费事件守卫', () => {
     expect(onClearSearch).not.toHaveBeenCalled();
   });
 });
+
+describe('useUIState 跳转滚动重置定时器清理', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('跳转后组件卸载时清理未触发的滚动重置定时器', () => {
+    vi.useFakeTimers();
+    const { result, unmount } = renderHook(() => useUIState(baseProps()));
+    act(() => {
+      result.current.handleJumpToLine(3, 10);
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('定时器仍会在 150ms 后清除滚动信号', () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useUIState(baseProps()));
+    act(() => {
+      result.current.handleJumpToLine(3, 10);
+    });
+    expect(result.current.scrollToIndex).toBe(3);
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(result.current.scrollToIndex).toBeNull();
+  });
+});
