@@ -223,3 +223,48 @@ def test_main_without_paths_still_opens_running_instance(monkeypatch):
     main.main()
 
     assert opened_urls == []
+
+
+def test_cli_open_corrupt_gzip_failure_has_no_workspace_side_effects(isolated_cli, tmp_path):
+    """CLI 打开损坏 gzip 失败时不得提前切换工作区或创建 .loglayer。"""
+    bridge = isolated_cli
+    bad = tmp_path / "bad.log.gz"
+    bad.write_bytes(b"not a gzip payload")
+
+    results = main.apply_cli_paths([str(bad)])
+
+    assert results == [{"path": str(bad), "kind": "file", "ok": False}]
+    assert bridge._sessions == {}
+    assert bridge._workspace_dir is None
+    assert not (tmp_path / ".loglayer").exists()
+
+
+def test_cli_open_valid_file_initializes_workspace_on_success(isolated_cli, tmp_path):
+    """CLI 打开合法文件成功后才以其目录初始化工作区。"""
+    bridge = isolated_cli
+    good = tmp_path / "good.log"
+    good.write_text("hello\n", encoding="utf-8")
+
+    results = main.apply_cli_paths([str(good)])
+
+    assert results == [{"path": str(good), "kind": "file", "ok": True}]
+    assert cli_file_id(str(good)) in bridge._sessions
+    assert bridge._workspace_dir == str(tmp_path)
+
+
+def test_cli_open_file_keeps_existing_workspace(isolated_cli, tmp_path):
+    """已有工作区时，CLI 打开其他目录文件不擅自切换当前工作区。"""
+    bridge = isolated_cli
+    ws = tmp_path / "ws"
+    other = tmp_path / "other"
+    ws.mkdir()
+    other.mkdir()
+    log = other / "a.log"
+    log.write_text("hi\n", encoding="utf-8")
+    bridge.set_workspace_dir(str(ws))
+
+    results = main.apply_cli_paths([str(log)])
+
+    assert results == [{"path": str(log), "kind": "file", "ok": True}]
+    assert bridge._workspace_dir == str(ws)
+    assert cli_file_id(str(log)) in bridge._sessions
