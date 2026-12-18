@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import * as ContextMenuPrimitive from '@radix-ui/react-context-menu';
 import { Copy, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { listDirectory } from '../bridge_client';
@@ -99,22 +99,37 @@ const TreeNode: React.FC<TreeNodeProps> = ({
   const [children, setChildren] = useState<FileTreeItem[] | null>(null);
   const [isLoading, setIsLoading] = useState(false);
 
+  // 目录请求序号：刷新/路径切换/卸载后忽略旧请求的迟到响应
+  const requestSeqRef = useRef(0);
+
   // Reset state if item path changes (though key should handle this, secondary safety)
   useEffect(() => {
+    requestSeqRef.current += 1;
     setChildren(null);
+    setIsLoading(false);
     setIsExpanded(Boolean(isRoot));
   }, [item.path, isRoot]);
+
+  useEffect(
+    () => () => {
+      requestSeqRef.current += 1;
+    },
+    [],
+  );
 
   // Auto-load content when expanded
   useEffect(() => {
     if (isExpanded && isExpandable && children === null && !isLoading) {
+      const seq = ++requestSeqRef.current;
       setIsLoading(true);
       listDirectory(item.path)
         .then((contents) => {
+          if (requestSeqRef.current !== seq) return;
           setChildren(contents);
           setIsLoading(false);
         })
         .catch(() => {
+          if (requestSeqRef.current !== seq) return;
           setChildren([]);
           setIsLoading(false);
         });
