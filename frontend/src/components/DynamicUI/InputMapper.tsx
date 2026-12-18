@@ -87,21 +87,28 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         />
       );
 
-    case 'range':
+    case 'range': {
+      const min = typeof field.min === 'number' ? field.min : 0;
+      const max = typeof field.max === 'number' ? field.max : 100;
+      const fallback =
+        typeof field.value === 'number' && Number.isFinite(field.value) ? field.value : 100;
+      const raw = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+      const rangeValue = Math.min(max, Math.max(min, raw));
       return (
         <div className="flex items-center space-x-2 w-full">
           <input
             type="range"
             className="w-full h-1 bg-theme-default rounded appearance-none accent-primary-color cursor-pointer"
-            value={value || 100}
-            min={field.min}
-            max={field.max}
+            value={rangeValue}
+            min={min}
+            max={max}
             aria-label={field.display_name}
             onChange={(e) => onChange(parseInt(e.target.value, 10))}
           />
-          <span className="text-[11px] text-info font-mono w-8 text-right">{value}%</span>
+          <span className="text-[11px] text-info font-mono w-8 text-right">{rangeValue}%</span>
         </div>
       );
+    }
 
     case 'bool':
       return (
