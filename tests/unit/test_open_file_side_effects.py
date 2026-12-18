@@ -79,3 +79,18 @@ def test_open_valid_gzip_switches_workspace_and_loads(tmp_path):
     finally:
         bridge.fileLoaded.disconnect(on_loaded)
         bridge.close_file("gz")
+
+
+def test_open_valid_gzip_invalid_encoding_leaves_no_logdir(tmp_path):
+    import gzip
+
+    path = tmp_path / "valid.log.gz"
+    with gzip.open(path, "wb") as handle:
+        handle.write(b"hello\n")
+    bridge = FileBridge()
+    try:
+        assert bridge.open_file("gz-bad-enc", str(path), encoding="definitely-invalid") is False
+        assert bridge._workspace_dir is None
+        assert not (tmp_path / ".loglayer").exists()
+    finally:
+        bridge.close_file("gz-bad-enc")
