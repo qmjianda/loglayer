@@ -12,6 +12,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import zlib
 from pathlib import Path
 
 GZIP_SUFFIX = ".gz"
@@ -84,16 +85,47 @@ def _prepare_in_dir(
     return target
 
 
+def _cleanup_empty_dirs(cache_dir: Path) -> None:
+    """解压失败时清理本次新建的空缓存目录（及空的 .loglayer 父目录）。"""
+    try:
+        cache_dir.rmdir()
+    except OSError:
+        return
+    if cache_dir.parent.name == ".loglayer":
+        try:
+            cache_dir.parent.rmdir()
+        except OSError:
+            pass
+
+
+def _cleanup_failed_primary(primary_dir: Path, dir_existed: bool, parent_existed: bool) -> None:
+    if dir_existed:
+        return
+    _cleanup_empty_dirs(primary_dir)
+    if not parent_existed:
+        try:
+            primary_dir.parent.rmdir()
+        except OSError:
+            pass
+
+
 def materialize_gzip(source_path: str, workspace_dir: str | None) -> str:
     """返回源 .gz 对应解压缓存文件路径（存在则复用）。"""
     source_id, snapshot = _snapshot_ids(source_path)
     primary_dir = _cache_dir(workspace_dir)
+    dir_existed = primary_dir.exists()
+    parent_existed = primary_dir.parent.exists()
     try:
         target = _prepare_in_dir(
             source_path, primary_dir, source_id, snapshot, keep=True
         )
+    except (gzip.BadGzipFile, EOFError, zlib.error):
+        # 损坏/截断 gzip 属确定性失败：不做临时目录重试，并清理本次新建空目录
+        _cleanup_failed_primary(primary_dir, dir_existed, parent_existed)
+        raise
     except OSError:
-        # 工作区缓存不可写时回退系统临时目录；损坏 gzip 在此仍会失败并向上抛出。
+        _cleanup_failed_primary(primary_dir, dir_existed, parent_existed)
+        # 工作区缓存不可写时回退系统临时目录
         fallback_dir = _cache_dir(None)
         target = _prepare_in_dir(
             source_path, fallback_dir, source_id, snapshot, keep=True

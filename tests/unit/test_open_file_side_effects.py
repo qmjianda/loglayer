@@ -40,3 +40,42 @@ def test_open_file_invalid_encoding_does_not_switch_workspace(tmp_path):
         assert not (tmp_path / ".loglayer").exists()
     finally:
         bridge.close_file("bad-encoding")
+
+
+def test_open_corrupt_gzip_does_not_switch_workspace_or_create_logdir(tmp_path):
+    bad = tmp_path / "bad.log.gz"
+    bad.write_bytes(b"not a gzip payload")
+    bridge = FileBridge()
+    try:
+        assert bridge.open_file("bad-gz", str(bad)) is False
+        assert bridge._workspace_dir is None
+        assert not (tmp_path / ".loglayer").exists()
+    finally:
+        bridge.close_file("bad-gz")
+
+
+def test_open_valid_gzip_switches_workspace_and_loads(tmp_path):
+    import gzip
+    import json
+
+    path = tmp_path / "valid.log.gz"
+    with gzip.open(path, "wb") as handle:
+        handle.write(b"alpha\nbeta\n")
+    bridge = FileBridge()
+    loaded = threading.Event()
+    payloads = {}
+
+    def on_loaded(fid, payload):
+        if fid == "gz":
+            payloads["info"] = json.loads(payload)
+            loaded.set()
+
+    bridge.fileLoaded.connect(on_loaded)
+    try:
+        assert bridge.open_file("gz", str(path)) is True
+        assert loaded.wait(10)
+        assert payloads["info"]["lineCount"] == 2
+        assert bridge._workspace_dir == str(tmp_path)
+    finally:
+        bridge.fileLoaded.disconnect(on_loaded)
+        bridge.close_file("gz")
