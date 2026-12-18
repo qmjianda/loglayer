@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { AddLayerMenu } from './AddLayerMenu';
 import type { LayerPreset, LayerRegistryEntry } from '../../types';
 
@@ -74,7 +74,7 @@ describe('AddLayerMenu', () => {
     const p = props();
     render(<AddLayerMenu {...p} />);
 
-    fireEvent.mouseDown(screen.getByText('高亮'));
+    fireEvent.click(screen.getByText('高亮'));
 
     expect(p.onAddLayer).toHaveBeenCalledWith('HIGHLIGHT');
     expect(p.onClose).toHaveBeenCalled();
@@ -84,12 +84,40 @@ describe('AddLayerMenu', () => {
     const p = props();
     render(<AddLayerMenu {...p} />);
 
-    fireEvent.mouseDown(screen.getByText('我的预设'));
+    fireEvent.click(screen.getByText('我的预设'));
     expect(p.onApplyPreset).toHaveBeenCalledWith(preset);
     expect(p.onClose).toHaveBeenCalled();
 
-    fireEvent.mouseDown(screen.getByTitle('删除预设'));
+    fireEvent.click(screen.getByTitle('删除预设'));
     expect(p.onDeletePreset).toHaveBeenCalledWith('p1');
+  });
+
+  it('菜单项通过 click 激活（支持键盘 Enter/Space 合成的 click）且按钮非 submit', () => {
+    const p = props();
+    render(<AddLayerMenu {...p} />);
+
+    const item = screen.getByText('高亮').closest('button') as HTMLButtonElement;
+    expect(item.type).toBe('button');
+    fireEvent.click(item);
+    expect(p.onAddLayer).toHaveBeenCalledWith('HIGHLIGHT');
+    expect(p.onClose).toHaveBeenCalled();
+  });
+
+  it('打开后聚焦首个菜单项，Escape 关闭并阻止冒泡', () => {
+    const p = props();
+    render(<AddLayerMenu {...p} />);
+
+    return waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByText('高亮').closest('button'));
+      const event = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      expect(p.onClose).toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(true);
+    });
   });
 
   it('点击外部关闭', () => {

@@ -145,6 +145,22 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [onClose]);
 
+  // 键盘可操作：打开即聚焦首个菜单项，Escape 关闭并拦截全局冒泡
+  useEffect(() => {
+    menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [onClose]);
+
   const entries = Object.values(registry).filter((entry) => !entry.is_system_managed);
   const builtins = entries.filter((entry) => entry.is_builtin);
   const plugins = entries.filter((entry) => !entry.is_builtin);
@@ -167,8 +183,9 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
       {builtins.map((entry) => (
         <button
           key={entry.type}
+          type="button"
           title={entry.description || entry.display_name}
-          onMouseDown={(e) => {
+          onClick={(e) => {
             e.stopPropagation();
             onAddLayer(entry.type as LayerType);
             onClose();
@@ -190,8 +207,9 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
           {plugins.map((entry) => (
             <button
               key={entry.type}
+              type="button"
               title={entry.description || entry.display_name}
-              onMouseDown={(e) => {
+              onClick={(e) => {
                 e.stopPropagation();
                 onAddLayer(entry.type as LayerType);
                 onClose();
@@ -225,7 +243,8 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
           {presets.slice(0, 8).map((preset) => (
             <div key={preset.id} className="relative group/preset">
               <button
-                onMouseDown={(e) => {
+                type="button"
+                onClick={(e) => {
                   e.stopPropagation();
                   onApplyPreset(preset);
                   onClose();
@@ -257,7 +276,8 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
                 <span className="truncate text-left">{preset.name}</span>
               </button>
               <button
-                onMouseDown={(e) => {
+                type="button"
+                onClick={(e) => {
                   e.stopPropagation();
                   onDeletePreset(preset.id);
                 }}
