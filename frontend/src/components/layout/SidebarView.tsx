@@ -5,6 +5,7 @@
  * 从 App.tsx 提取，通过 props 契约接收数据与回调。
  */
 import React from 'react';
+import { useGlobalDrag } from '../../hooks/useGlobalDrag';
 import { Sidebar } from '../Sidebar';
 import { UnifiedPanel } from '../UnifiedPanel';
 import { SearchPanel } from '../SearchPanel';
@@ -93,6 +94,7 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
   onRemoveRecent,
   onClearRecent,
 }) => {
+  const { startDrag } = useGlobalDrag();
   return (
     <>
       {/* 左侧侧边栏按钮（Explorer, Search, Help） */}
@@ -128,19 +130,13 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
             e.preventDefault();
             const startX = e.clientX;
             const startWidth = sidebarWidth;
-            const handleMouseMove = (moveEvent: MouseEvent) => {
+            startDrag(document, (moveEvent) => {
               const newWidth = Math.max(
                 SIDEBAR_MIN_WIDTH,
                 Math.min(SIDEBAR_MAX_WIDTH, startWidth + (moveEvent.clientX - startX)),
               );
               setSidebarWidth(newWidth);
-            };
-            const handleMouseUp = () => {
-              document.removeEventListener('mousemove', handleMouseMove);
-              document.removeEventListener('mouseup', handleMouseUp);
-            };
-            document.addEventListener('mousemove', handleMouseMove);
-            document.addEventListener('mouseup', handleMouseUp);
+            });
           }}
           onKeyDown={(e) => {
             if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;

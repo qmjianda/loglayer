@@ -144,4 +144,25 @@ describe('SidebarView 搜索视图', () => {
     );
     expect(await screen.findByText('无结果')).toBeTruthy();
   });
+
+  it('拖拽调整宽度过程中卸载移除 document 监听，且拖拽期间正常更新宽度', () => {
+    const setSidebarWidth = vi.fn();
+    const removeSpy = vi.spyOn(document, 'removeEventListener');
+    try {
+      const { unmount } = render(
+        <SidebarView {...baseProps} sidebarWidth={288} setSidebarWidth={setSidebarWidth} />,
+      );
+      const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
+      fireEvent.mouseDown(handle, { clientX: 288 });
+      fireEvent.mouseMove(document, { clientX: 320 });
+      expect(setSidebarWidth).toHaveBeenCalledWith(320);
+
+      removeSpy.mockClear();
+      unmount();
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mousemove')).toBe(true);
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mouseup')).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+    }
+  });
 });

@@ -1,4 +1,5 @@
 import React, { useState, useRef } from 'react';
+import { useGlobalDrag } from '../hooks/useGlobalDrag';
 import { LogLayer, LayerType, LayerPreset } from '../types';
 import { STORAGE_KEYS, readJson, writeJson } from '../utils/storage';
 import { LayersPanel } from './LayersPanel';
@@ -111,6 +112,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onClearBookmarks,
   onJumpToBookmark,
 }) => {
+  const { startDrag } = useGlobalDrag();
+
   // 各折叠区状态（正向布尔：true=展开；默认图层展开、书签折叠）
   const [expandedSections, setExpandedSections] = useState<Record<InspectorSection, boolean>>({
     layers: true,
@@ -259,18 +262,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const startY = e.clientY;
     const startHeight = configHeight;
     let lastY = startY;
-    const handleMouseMove = (moveEvent: MouseEvent) => {
-      lastY = moveEvent.clientY;
-      const next = startHeight + (lastY - startY);
-      setConfigHeight(normalizeConfigHeight(Math.min(maxConfigHeight(), next)));
-    };
-    const handleMouseUp = () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-      commitConfigHeight(startHeight + (lastY - startY));
-    };
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
+    startDrag(
+      document,
+      (moveEvent) => {
+        lastY = moveEvent.clientY;
+        const next = startHeight + (lastY - startY);
+        setConfigHeight(normalizeConfigHeight(Math.min(maxConfigHeight(), next)));
+      },
+      () => commitConfigHeight(startHeight + (lastY - startY)),
+    );
   };
 
   return (

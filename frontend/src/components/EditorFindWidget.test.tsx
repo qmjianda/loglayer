@@ -5,7 +5,7 @@
  * 1.4：focusRequest 变化时输入框 focus+select；非激活面板（isActive=false）容器带非交互 class
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent } from '@testing-library/react';
 import { EditorFindWidget } from './EditorFindWidget';
 import { useSearchStore } from '../store/searchStore';
 
@@ -138,5 +138,27 @@ describe('EditorFindWidget 交互（1.4）', () => {
     const { container } = render(<EditorFindWidget {...baseProps} isActive={true} />);
     const widgetEl = container.firstElementChild as HTMLElement;
     expect(widgetEl.className).not.toContain('pointer-events-none');
+  });
+});
+
+describe('EditorFindWidget 宽度拖拽', () => {
+  it('拖拽中卸载移除 window 监听，拖拽期间正常调整宽度', () => {
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    try {
+      const { container, unmount } = render(<EditorFindWidget {...baseProps} />);
+      const handle = container.querySelector('[title^="拖动调整宽度"]') as HTMLElement;
+      expect(handle).toBeTruthy();
+      fireEvent.mouseDown(handle, { clientX: 500 });
+      fireEvent.mouseMove(window, { clientX: 450 });
+      const root = container.querySelector('[data-find-widget-panel]') as HTMLElement;
+      expect(root.style.width).toBe('469px');
+
+      removeSpy.mockClear();
+      unmount();
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mousemove')).toBe(true);
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mouseup')).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+    }
   });
 });
