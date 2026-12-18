@@ -20,6 +20,17 @@ export const useBookmarkLogic = ({
   // 导航请求序号：快速连续 F2/Shift+F2 时只应用最新请求结果
   const navSeqRef = useRef(0);
 
+  // 滚动信号重置定时器只在卸载时清理：列表重建（highlightedIndex 变化）不得清除刚设置的 150ms 定时器
+  useEffect(
+    () => () => {
+      if (scrollTimeoutRef.current) {
+        clearTimeout(scrollTimeoutRef.current);
+        scrollTimeoutRef.current = null;
+      }
+    },
+    [],
+  );
+
   // F2/Shift+F2 快捷键跳转到上/下一个书签
   useEffect(() => {
     let cancelled = false;
@@ -54,9 +65,6 @@ export const useBookmarkLogic = ({
     return () => {
       cancelled = true;
       window.removeEventListener('keydown', handleF2);
-      if (scrollTimeoutRef.current) {
-        clearTimeout(scrollTimeoutRef.current);
-      }
     };
   }, [activeFileId, highlightedIndex, setScrollToIndex, setHighlightedIndex]);
 };
