@@ -127,7 +127,7 @@ describe('EditorFindWidget 交互（1.4）', () => {
   });
 
   it('选项开关、搜索模式与导航按钮暴露按钮语义、状态与可访问名称', () => {
-    render(
+    const { rerender } = render(
       <EditorFindWidget
         {...baseProps}
         config={{ regex: true, caseSensitive: false, wholeWord: true }}
@@ -140,7 +140,7 @@ describe('EditorFindWidget 交互（1.4）', () => {
       ['区分大小写', 'false'],
       ['全字匹配', 'true'],
       ['使用正则表达式', 'true'],
-      ['切换到仅高亮模式', 'true'],
+      ['过滤', 'true'],
     ] as const) {
       const button = screen.getByRole('button', { name });
       expect(button.getAttribute('type')).toBe('button');
@@ -150,6 +150,19 @@ describe('EditorFindWidget 交互（1.4）', () => {
     for (const name of ['上一个匹配项', '下一个匹配项', '关闭查找']) {
       expect(screen.getByRole('button', { name }).getAttribute('type')).toBe('button');
     }
+
+    // 搜索模式按钮保留可见文字作为可访问名称（高亮/过滤），状态由 aria-pressed 表达
+    rerender(
+      <EditorFindWidget
+        {...baseProps}
+        config={{ regex: true, caseSensitive: false, wholeWord: true }}
+        searchMode="highlight"
+        onSearchModeChange={vi.fn()}
+      />,
+    );
+    const highlightMode = screen.getByRole('button', { name: '高亮' });
+    expect(highlightMode.getAttribute('type')).toBe('button');
+    expect(highlightMode.getAttribute('aria-pressed')).toBe('false');
   });
 
   it('非激活面板（isActive=false）时容器带非交互且隐藏 class', () => {

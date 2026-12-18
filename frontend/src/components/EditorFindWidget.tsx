@@ -181,7 +181,6 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
         <button
           type="button"
           aria-pressed={searchMode === 'filter'}
-          aria-label={searchMode === 'filter' ? '切换到仅高亮模式' : '切换到过滤模式'}
           onClick={toggleSearchMode}
           className={`ml-1 px-2 py-1 rounded text-[11px] font-medium tracking-wide transition-all shrink-0 ${
             searchMode === 'filter'
