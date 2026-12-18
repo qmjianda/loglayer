@@ -144,6 +144,23 @@ describe('RemotePathPicker', () => {
     }
   });
 
+  it('错误态与关闭按钮使用 SVG 图标而非 emoji/字符', async () => {
+    const { container } = render(
+      <RemotePathPicker
+        open
+        onOpenChange={vi.fn()}
+        onSelect={vi.fn()}
+        listDirectory={vi.fn().mockRejectedValue(new Error('目录加载失败'))}
+        mode="both"
+      />,
+    );
+    expect(await screen.findByText('目录加载失败')).toBeTruthy();
+    expect(container.textContent).not.toContain('⚠️');
+    const closeButton = screen.getByRole('button', { name: '关闭' });
+    expect(closeButton.querySelector('svg')).toBeTruthy();
+    expect(closeButton.textContent?.trim()).toBe('');
+  });
+
   it('成功选择文件后不把焦点强制拉回触发元素', async () => {
     const trigger = document.createElement('button');
     trigger.textContent = '浏览并打开';

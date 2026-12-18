@@ -11,6 +11,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Command } from 'cmdk';
+import { AlertCircle, X } from 'lucide-react';
 import { usePlatformInfo } from '../hooks/usePlatformInfo';
 import { STORAGE_KEYS, readString, writeString } from '../utils/storage';
 import './RemotePathPicker.css';
@@ -446,11 +447,12 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
                 <RefreshIcon />
               </button>
               <button
+                type="button"
                 className="rpp-close-btn"
                 onClick={() => onOpenChange(false)}
                 aria-label="关闭"
               >
-                ✕
+                <X size={16} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -495,7 +497,10 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
 
             {error && (
               <div className="rpp-error">
-                <span>⚠️ {error}</span>
+                <span className="flex items-center gap-1">
+                  <AlertCircle size={14} aria-hidden="true" />
+                  {error}
+                </span>
               </div>
             )}
 
