@@ -590,9 +590,13 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     visibleRows,
   ]);
 
-  // === 原生选择：向父组件报告选中文本 ===
+  // === 原生选择：仅激活面板向父组件报告选中文本，失活/卸载时清空 ===
   useEffect(() => {
     if (!onSelectedTextChange) return;
+    if (!isActive) {
+      onSelectedTextChange('');
+      return;
+    }
     const handleSelection = () => {
       const sel = window.getSelection();
       const text = sel ? sel.toString() : '';
@@ -603,8 +607,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     return () => {
       document.removeEventListener('selectionchange', handleSelection);
       window.removeEventListener('mouseup', handleSelection);
+      onSelectedTextChange('');
     };
-  }, [onSelectedTextChange]);
+  }, [isActive, onSelectedTextChange]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
