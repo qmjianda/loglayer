@@ -320,6 +320,7 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
       } else {
         // 选择文件
         if (mode === 'file' || mode === 'both') {
+          selectedRef.current = true;
           onSelect(item.path, false);
           onOpenChange(false);
         }
@@ -331,6 +332,7 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
   // 处理确认选择当前目录
   const handleConfirmCurrentPath = useCallback(() => {
     if (mode === 'folder' || mode === 'both') {
+      selectedRef.current = true;
       onSelect(currentPath, true);
       onOpenChange(false);
     }
@@ -397,6 +399,24 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
 
     return crumbs;
   }, [currentPath]);
+
+  // 打开时记录触发元素，关闭/卸载后还回焦点（键盘可访问性）。
+  // 需在渲染阶段捕获：输入框 autoFocus 会在提交阶段先夺走焦点。
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const selectedRef = useRef(false);
+  if (open && !wasOpenRef.current && typeof document !== 'undefined') {
+    previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
+    selectedRef.current = false;
+  }
+  wasOpenRef.current = open;
+  useEffect(() => {
+    if (!open) return;
+    return () => {
+      // 仅取消/关闭时还把焦点交回触发元素；成功选择后让焦点留给新打开的内容
+      if (!selectedRef.current) previouslyFocusedRef.current?.focus?.();
+    };
+  }, [open]);
 
   if (!open) return null;
 
