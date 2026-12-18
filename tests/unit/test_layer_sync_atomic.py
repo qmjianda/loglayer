@@ -97,3 +97,52 @@ def test_sync_decorations_rejects_invalid_payload_atomically(bridge, tmp_path, b
         assert [inst.id for inst in session.rendering_instances] == old_instances
     finally:
         bridge.close_file("atomic")
+
+
+@pytest.mark.parametrize(
+    "bad_search",
+    [
+        '"abc"',
+        "[]",
+        "[1]",
+        "123",
+        "true",
+        '{"query": 123}',
+        '{"query": ["x"]}',
+        '{"query": "ERROR", "regex": "yes"}',
+        '{"query": "ERROR", "caseSensitive": 1}',
+        '{"query": "ERROR", "wholeWord": "no"}',
+        '{"query": "ERROR", "mode": "bogus"}',
+        "{bad",
+    ],
+)
+def test_sync_layers_rejects_invalid_search_payload_atomically(
+    bridge, tmp_path, bad_search
+):
+    path = tmp_path / "search_atomic.log"
+    path.write_text("ERROR one\nINFO two\n", encoding="utf-8")
+    session = _open_and_wait(bridge, path, file_id="search-atomic")
+    try:
+        good_layers = [_layer("l1", "FILTER", config={"query": "ERROR"})]
+        good_search = json.dumps(
+            {
+                "query": "ERROR",
+                "regex": False,
+                "caseSensitive": True,
+                "wholeWord": False,
+                "mode": "highlight",
+            }
+        )
+        assert bridge.sync_layers("search-atomic", json.dumps(good_layers), good_search)
+        _wait_pipeline(session)
+        old_layers = list(session.layers)
+        old_search = dict(session.search_config)
+        old_instances = [inst.id for inst in session.layer_instances]
+
+        assert bridge.sync_layers("search-atomic", json.dumps([]), bad_search) is False
+
+        assert session.layers == old_layers
+        assert session.search_config == old_search
+        assert [inst.id for inst in session.layer_instances] == old_instances
+    finally:
+        bridge.close_file("search-atomic")
