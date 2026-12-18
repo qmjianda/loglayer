@@ -106,8 +106,15 @@ export function renderLayers(
   configs: unknown[],
   configSignature?: string,
 ): RenderResult {
-  // 计划已预计算签名时直接复用，避免每行 JSON.stringify(configs)
-  const key = content + '\u0000' + (configSignature ?? JSON.stringify(configs));
+  // 计划已预计算签名时直接复用，避免每行 JSON.stringify(configs)。
+  // 缓存 key 必须同时包含渲染器类型：不同图层类型可能拥有相同的配置与计划签名，
+  // 只按内容+配置缓存会让先渲染的类型污染后渲染的类型（segments/rowStyle 串用）。
+  const key =
+    types.join('\u0000') +
+    '\u0000' +
+    content +
+    '\u0000' +
+    (configSignature ?? JSON.stringify(configs));
   const cached = renderCache.get(key);
   if (cached) return cached;
   const segments: HighlightSegment[] = [];
