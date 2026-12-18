@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { CommandPalette, type Command } from './CommandPalette';
 
 const commands: Command[] = [
@@ -49,6 +49,31 @@ describe('CommandPalette', () => {
     fireEvent.click(screen.getByText('向右分屏'));
     expect(commands[0].action).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('首个匹配命令被禁用时默认选中首个可用命令并支持直接 Enter 执行', async () => {
+    const disabledAction = vi.fn();
+    const enabledAction = vi.fn();
+    const mixed: Command[] = [
+      {
+        id: 'disabled.first',
+        label: '面板禁用项',
+        category: '面板',
+        action: disabledAction,
+        enabled: false,
+      },
+      { id: 'enabled.second', label: '面板可用项', category: '面板', action: enabledAction },
+    ];
+    render(<CommandPalette commands={mixed} isOpen onClose={() => undefined} />);
+    const input = screen.getByPlaceholderText('搜索命令…');
+    fireEvent.change(input, { target: { value: '面板' } });
+
+    const enabledButton = screen.getByText('面板可用项').closest('button') as HTMLButtonElement;
+    await waitFor(() => expect(enabledButton.getAttribute('aria-selected')).toBe('true'));
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(disabledAction).not.toHaveBeenCalled();
+    expect(enabledAction).toHaveBeenCalledTimes(1);
   });
 
   it('禁用命令不可执行', () => {

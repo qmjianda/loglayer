@@ -51,13 +51,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
     }
   }, [isOpen]);
 
-  useEffect(() => {
-    setSelectedIndex((prev) => {
-      if (filteredCommands.length === 0) return 0;
-      return Math.min(prev, filteredCommands.length - 1);
-    });
-  }, [filteredCommands.length]);
-
   const selectableIndexes = useMemo(
     () =>
       filteredCommands
@@ -65,6 +58,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, isOpen
         .filter((index) => index >= 0),
     [filteredCommands],
   );
+
+  // 过滤结果变化后保持选中项有效：当前项被禁用时落到首个可用命令，避免默认高亮禁用项
+  useEffect(() => {
+    setSelectedIndex((prev) => {
+      if (filteredCommands.length === 0) return 0;
+      const bounded = Math.min(prev, filteredCommands.length - 1);
+      if (selectableIndexes.length === 0) return bounded;
+      return filteredCommands[bounded]?.enabled === false ? selectableIndexes[0] : bounded;
+    });
+  }, [filteredCommands, selectableIndexes]);
 
   const moveSelection = (delta: number) => {
     if (selectableIndexes.length === 0) return;
