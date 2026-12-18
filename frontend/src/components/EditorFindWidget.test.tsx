@@ -161,4 +161,34 @@ describe('EditorFindWidget 宽度拖拽', () => {
       removeSpy.mockRestore();
     }
   });
+
+  it('Alt+C / Alt+W / Alt+R 切换大小写、全字与正则选项并阻止默认输入', () => {
+    const onConfigChange = vi.fn();
+    render(<EditorFindWidget {...baseProps} onConfigChange={onConfigChange} />);
+    const input = screen.getByPlaceholderText('查找');
+    const initial = { regex: false, caseSensitive: false, wholeWord: false };
+
+    const caseEvent = fireEvent.keyDown(input, {
+      key: 'ç',
+      code: 'KeyC',
+      altKey: true,
+    });
+    expect(caseEvent).toBe(false);
+    expect((onConfigChange.mock.calls[0][0] as any)(initial)).toEqual({
+      ...initial,
+      caseSensitive: true,
+    });
+
+    fireEvent.keyDown(input, { key: '∑', code: 'KeyW', altKey: true });
+    expect((onConfigChange.mock.calls[1][0] as any)(initial)).toEqual({
+      ...initial,
+      wholeWord: true,
+    });
+
+    fireEvent.keyDown(input, { key: '®', code: 'KeyR', altKey: true });
+    expect((onConfigChange.mock.calls[2][0] as any)(initial)).toEqual({
+      ...initial,
+      regex: true,
+    });
+  });
 });

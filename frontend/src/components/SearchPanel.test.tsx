@@ -151,4 +151,21 @@ describe('SearchPanel 查询语义', () => {
       window.removeEventListener('keydown', globalEscape);
     }
   });
+
+  it('Alt+C / Alt+W / Alt+R 切换选项并阻止默认输入', () => {
+    const setConfig = vi.fn();
+    render(<SearchPanel onSearch={vi.fn()} config={config} setConfig={setConfig} />);
+    const input = screen.getByPlaceholderText('搜索日志...');
+    const initial = { regex: false, caseSensitive: false, wholeWord: false };
+
+    expect(fireEvent.keyDown(input, { key: 'ç', code: 'KeyC', altKey: true })).toBe(false);
+    expect((setConfig.mock.calls[0][0] as any)(initial)).toEqual({
+      ...initial,
+      caseSensitive: true,
+    });
+    fireEvent.keyDown(input, { key: '∑', code: 'KeyW', altKey: true });
+    expect((setConfig.mock.calls[1][0] as any)(initial)).toEqual({ ...initial, wholeWord: true });
+    fireEvent.keyDown(input, { key: '®', code: 'KeyR', altKey: true });
+    expect((setConfig.mock.calls[2][0] as any)(initial)).toEqual({ ...initial, regex: true });
+  });
 });

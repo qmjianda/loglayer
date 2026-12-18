@@ -75,6 +75,25 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
   }, [focusRequest, isActive]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.altKey) {
+      // 与查找框按钮提示一致：Alt+C/W/R 切换大小写、全字、正则（macOS Option 键改变 key，用 code 兜底）
+      const code = e.code || '';
+      if (code === 'KeyC' || e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        onConfigChange((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }));
+        return;
+      }
+      if (code === 'KeyW' || e.key.toLowerCase() === 'w') {
+        e.preventDefault();
+        onConfigChange((prev) => ({ ...prev, wholeWord: !prev.wholeWord }));
+        return;
+      }
+      if (code === 'KeyR' || e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        onConfigChange((prev) => ({ ...prev, regex: !prev.regex }));
+        return;
+      }
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       onNavigate(e.shiftKey ? 'prev' : 'next');
