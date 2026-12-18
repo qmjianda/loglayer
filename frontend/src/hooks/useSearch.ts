@@ -95,6 +95,19 @@ export function useSearch({
       },
     [tab?.config],
   );
+  const searchConfigKey = `${!!searchConfig.regex}${!!searchConfig.caseSensitive}${!!searchConfig.wholeWord}${searchConfig.mode ?? 'highlight'}`;
+  // 最新搜索上下文引用与导航请求序号：查询/配置变化或新导航请求后丢弃迟到响应
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const searchConfigKeyRef = useRef(searchConfigKey);
+  searchConfigKeyRef.current = searchConfigKey;
+  const searchNavSeqRef = useRef(0);
+  useEffect(
+    () => () => {
+      searchNavSeqRef.current += 1;
+    },
+    [],
+  );
   const currentMatchRank = tab?.currentMatchRank ?? -1;
   const currentMatchIndex = tab?.currentMatchIndex ?? -1;
   const isSearching = tab?.isSearching ?? false;
@@ -186,8 +199,15 @@ export function useSearch({
       if (!searchQuery || !activeFileId || !activePanelId) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
+      const requestQuery = searchQuery;
+      const requestConfigKey = searchConfigKey;
+      const seq = ++searchNavSeqRef.current;
       const isStale = () =>
-        activeFileIdRef.current !== requestFileId || activePanelIdRef.current !== requestPanelId;
+        activeFileIdRef.current !== requestFileId ||
+        activePanelIdRef.current !== requestPanelId ||
+        searchQueryRef.current !== requestQuery ||
+        searchConfigKeyRef.current !== requestConfigKey ||
+        searchNavSeqRef.current !== seq;
 
       let nextRank: number;
 
@@ -228,7 +248,15 @@ export function useSearch({
 
       return -1;
     },
-    [searchQuery, searchMatchCount, currentMatchRank, activeFileId, activePanelId, setCurrentMatch],
+    [
+      searchQuery,
+      searchConfigKey,
+      searchMatchCount,
+      currentMatchRank,
+      activeFileId,
+      activePanelId,
+      setCurrentMatch,
+    ],
   );
 
   // 提交搜索词：per-tab 状态由 searchStore 管理，搜索历史由 useSearchHistory 独占
@@ -246,19 +274,25 @@ export function useSearch({
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
+      const requestQuery = searchQuery;
+      const requestConfigKey = searchConfigKey;
+      const seq = ++searchNavSeqRef.current;
       const index = await getSearchMatchIndex(requestFileId, rank);
       if (index === -1) return -1;
-      // 等待期间切换文件/面板：丢弃过期跳转，避免滚动到新文件错误行
+      // 等待期间切换文件/面板、查询/配置变化或有更新导航请求：丢弃过期跳转
       if (
         activeFileIdRef.current !== requestFileId ||
-        activePanelIdRef.current !== requestPanelId
+        activePanelIdRef.current !== requestPanelId ||
+        searchQueryRef.current !== requestQuery ||
+        searchConfigKeyRef.current !== requestConfigKey ||
+        searchNavSeqRef.current !== seq
       ) {
         return -1;
       }
       setCurrentMatch(requestPanelId, rank, index);
       return index;
     },
-    [searchQuery, activeFileId, activePanelId, setCurrentMatch],
+    [searchQuery, searchConfigKey, activeFileId, activePanelId, setCurrentMatch],
   );
 
   // Clear search

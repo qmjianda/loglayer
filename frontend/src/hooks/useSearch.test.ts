@@ -240,3 +240,83 @@ describe('useSearch 异步导航跨文件隔离', () => {
     expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
   });
 });
+
+describe('useSearch 连续导航乱序与查询变更隔离', () => {
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  beforeEach(() => {
+    useSearchStore.setState({ tabs: {}, activePanelId: null });
+    useSearchStore.getState().ensureTab('p1');
+    useSearchStore.getState().setQuery('p1', 'ERROR');
+    mockGetNearestSearchRank.mockReset();
+    mockGetSearchMatchIndex.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('连续搜索导航乱序返回时仅应用最新请求结果', async () => {
+    const first = deferred<number>();
+    const second = deferred<number>();
+    mockGetNearestSearchRank.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    mockGetSearchMatchIndex.mockImplementation((_fileId: string, rank: number) =>
+      Promise.resolve(rank * 10),
+    );
+    const { result } = renderHook((p) => useSearch(p), { initialProps: baseProps() });
+
+    let firstPromise: Promise<number> = Promise.resolve(-1);
+    let secondPromise: Promise<number> = Promise.resolve(-1);
+    act(() => {
+      firstPromise = result.current.findNextSearchMatch('next', 5);
+      secondPromise = result.current.findNextSearchMatch('next', 5);
+    });
+
+    let secondResult = 0;
+    await act(async () => {
+      second.resolve(2);
+      secondResult = await secondPromise;
+    });
+    expect(secondResult).toBe(20);
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(2);
+
+    let firstResult = 0;
+    await act(async () => {
+      first.resolve(5);
+      firstResult = await firstPromise;
+    });
+    expect(firstResult).toBe(-1);
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(2);
+    expect(useSearchStore.getState().tabs.p1.currentMatchIndex).toBe(20);
+  });
+
+  it('等待期间输入新查询词后丢弃旧查询导航结果', async () => {
+    const nearest = deferred<number>();
+    mockGetNearestSearchRank.mockReturnValueOnce(nearest.promise);
+    mockGetSearchMatchIndex.mockResolvedValue(70);
+    const { result } = renderHook((p) => useSearch(p), { initialProps: baseProps() });
+
+    let pending: Promise<number> = Promise.resolve(-1);
+    act(() => {
+      pending = result.current.findNextSearchMatch('next', 5);
+    });
+    act(() => {
+      useSearchStore.getState().setQuery('p1', 'WARN');
+    });
+
+    let returned = 0;
+    await act(async () => {
+      nearest.resolve(3);
+      returned = await pending;
+    });
+    expect(returned).toBe(-1);
+    expect(mockGetSearchMatchIndex).not.toHaveBeenCalled();
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
+  });
+});
