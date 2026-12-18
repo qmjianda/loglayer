@@ -609,6 +609,14 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 print(f"[Bridge] Not a file: {resolved_path}")
                 return False
 
+            # 显式编码提前校验：无效编码必须在任何解压/缓存副作用之前失败
+            if encoding not in (None, "", "auto"):
+                try:
+                    get_encoding_info(encoding)
+                except ValueError as error:
+                    print(f"[Bridge] Invalid encoding: {error}")
+                    return False
+
             source_path = resolved_path
             read_path = source_path
             if is_gzip_path(source_path):
