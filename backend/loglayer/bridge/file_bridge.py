@@ -604,15 +604,18 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 # 历史路径失效：非静默失败，不自动递归扫描工作区找同名文件
                 print(f"[Bridge] File not found: {resolved_path}")
                 return False
-
-            # 未设置工作区时，以文件所在目录作为工作区（缓存存到该目录 .loglayer/）
-            if not self._workspace_dir:
-                self.set_workspace_dir(os.path.dirname(resolved_path))
-            self._ensure_cache()
+            if not os.path.isfile(resolved_path):
+                # 目录/特殊文件不是日志文件：拒绝打开且不产生工作区副作用
+                print(f"[Bridge] Not a file: {resolved_path}")
+                return False
 
             source_path = resolved_path
             read_path = source_path
             if is_gzip_path(source_path):
+                # 解压需要工作区临时目录；常规文件在成功打开并解析编码后才切换工作区
+                if not self._workspace_dir:
+                    self.set_workspace_dir(os.path.dirname(resolved_path))
+                self._ensure_cache()
                 try:
                     read_path = materialize_gzip(source_path, self._workspace_dir)
                 except Exception as error:
@@ -636,6 +639,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.encoding = detection.encoding
             session.encoding_source = detection.source
             session.encoding_override = detection.source == "user"
+
+            # 仅在文件成功打开且编码有效后切换工作区/缓存，失败路径不留持久化副作用
+            if not self._workspace_dir:
+                self.set_workspace_dir(os.path.dirname(resolved_path))
+            self._ensure_cache()
             self._update_json_metadata(session)
 
             # 缓存查找：命中 → 直接取已反序列化偏移（内存/磁盘两级），跳过重新扫描
