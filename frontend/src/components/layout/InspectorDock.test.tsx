@@ -82,4 +82,25 @@ describe('InspectorDock 响应式定位', () => {
     expect(dock.className).toContain('relative');
     expect(dock.className).not.toContain('absolute');
   });
+
+  it('拖拽调整宽度过程中卸载移除 document 监听，且拖拽期间正常更新宽度', () => {
+    const setInspectorWidth = vi.fn();
+    const removeSpy = vi.spyOn(document, 'removeEventListener');
+    try {
+      const { unmount } = render(
+        <InspectorDock {...baseProps} inspectorWidth={300} setInspectorWidth={setInspectorWidth} />,
+      );
+      const handle = screen.getByRole('separator', { name: '调整检视台宽度' });
+      fireEvent.mouseDown(handle, { clientX: 300 });
+      fireEvent.mouseMove(document, { clientX: 250 });
+      expect(setInspectorWidth).toHaveBeenCalledWith(350);
+
+      removeSpy.mockClear();
+      unmount();
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mousemove')).toBe(true);
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mouseup')).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+    }
+  });
 });

@@ -5,6 +5,7 @@
  * 从 App.tsx 提取，通过 props 契约接收数据与回调。
  */
 import React from 'react';
+import { useGlobalDrag } from '../../hooks/useGlobalDrag';
 import { InspectorPanel } from '../InspectorPanel';
 import { PluginWidgetSlot } from '../PluginWidgetSlot';
 import type { FileData } from '../../hooks/useFileManagement';
@@ -79,6 +80,7 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
   onClearBookmarks,
   onJumpToBookmark,
 }) => {
+  const { startDrag } = useGlobalDrag();
   return (
     <div
       className={`bg-secondary border-l border-subtle flex flex-col shrink-0 shadow-lg group/inspector
@@ -102,19 +104,13 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
           e.preventDefault();
           const startX = e.clientX;
           const startWidth = inspectorWidth;
-          const handleMouseMove = (moveEvent: MouseEvent) => {
+          startDrag(document, (moveEvent) => {
             const newWidth = Math.max(
               INSPECTOR_MIN_WIDTH,
               Math.min(INSPECTOR_MAX_WIDTH, startWidth + (startX - moveEvent.clientX)),
             );
             setInspectorWidth(newWidth);
-          };
-          const handleMouseUp = () => {
-            document.removeEventListener('mousemove', handleMouseMove);
-            document.removeEventListener('mouseup', handleMouseUp);
-          };
-          document.addEventListener('mousemove', handleMouseMove);
-          document.addEventListener('mouseup', handleMouseUp);
+          });
         }}
         onKeyDown={(e) => {
           if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;

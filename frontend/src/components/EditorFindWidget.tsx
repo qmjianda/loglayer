@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { useSearchStore } from '../store/searchStore';
+import { useGlobalDrag } from '../hooks/useGlobalDrag';
 import { SEARCHING_MESSAGE } from '../constants/statusMessages';
 
 export type SearchMode = 'highlight' | 'filter';
@@ -44,6 +45,7 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
   onSearchModeChange,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
+  const { startDrag } = useGlobalDrag();
   const [width, setWidth] = useState(INITIAL_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
@@ -92,22 +94,17 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
       const startX = e.clientX;
       const startWidth = width;
 
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        const delta = startX - moveEvent.clientX;
-        const newWidth = Math.max(MIN_WIDTH, startWidth + delta);
-        setWidth(newWidth);
-      };
-
-      const onMouseUp = () => {
-        setIsResizing(false);
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
-      };
-
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
+      startDrag(
+        window,
+        (moveEvent) => {
+          const delta = startX - moveEvent.clientX;
+          const newWidth = Math.max(MIN_WIDTH, startWidth + delta);
+          setWidth(newWidth);
+        },
+        () => setIsResizing(false),
+      );
     },
-    [width],
+    [width, startDrag],
   );
 
   // 双击把手：最大化至面板可用宽度

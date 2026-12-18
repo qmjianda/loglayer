@@ -125,7 +125,7 @@ const renderPanel = (opts: {
   const onSavePresetWithName = vi.fn();
   const onAddLayer = opts.onAddLayer ?? vi.fn();
   const setSelectedLayerId = vi.fn();
-  render(
+  const view = render(
     <InspectorPanel
       activeFile={opts.activeFile ?? activeFile}
       layers={opts.layers ?? []}
@@ -161,6 +161,7 @@ const renderPanel = (opts: {
     onPresetApply,
     onSavePresetWithName,
     setSelectedLayerId,
+    unmount: view.unmount,
   };
 };
 
@@ -563,6 +564,23 @@ describe('InspectorPanel JSON Lines 警告与配置区高度', () => {
     expect(separator.getAttribute('aria-valuenow')).toBe('160');
     for (let i = 0; i < 80; i++) fireEvent.keyDown(separator, { key: 'ArrowDown' });
     expect(separator.getAttribute('aria-valuenow')).toBe('640');
+  });
+
+  it('拖拽调整配置区高度过程中卸载移除 document 监听', () => {
+    const removeSpy = vi.spyOn(document, 'removeEventListener');
+    try {
+      const { unmount } = renderPanel({ layers: [jsonLayer()], selectedLayerId: 'j1' });
+      const separator = screen.getByRole('separator', { name: '调整图层配置区高度' });
+      fireEvent.mouseDown(separator, { clientY: 100 });
+      fireEvent.mouseMove(document, { clientY: 140 });
+
+      removeSpy.mockClear();
+      unmount();
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mousemove')).toBe(true);
+      expect(removeSpy.mock.calls.some(([type]) => type === 'mouseup')).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+    }
   });
 
   it('鼠标拖拽调整高度，双击复位', () => {
