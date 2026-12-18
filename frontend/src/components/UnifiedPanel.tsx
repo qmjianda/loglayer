@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { FileTree } from './FileTree';
 import { FileData } from '../hooks/useFileManagement';
 import type { RecentFile } from '../hooks/useRecentFiles';
+import { handleActivationKey } from '../utils/keyboard';
 
 interface UnifiedPanelProps {
   // Workspace
@@ -23,14 +24,6 @@ interface UnifiedPanelProps {
 
 // 简化后的 Section ID（左侧回归纯导航）
 type SectionId = 'explorer' | 'recent' | 'history';
-
-/** 键盘激活：仅响应 Enter/Space，并忽略嵌套可交互子元素冒泡的按键。 */
-function handleActivationKey(e: React.KeyboardEvent, action: () => void): void {
-  if (e.target !== e.currentTarget) return;
-  if (e.key !== 'Enter' && e.key !== ' ') return;
-  e.preventDefault();
-  action();
-}
 
 export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
   workspaceRoot,

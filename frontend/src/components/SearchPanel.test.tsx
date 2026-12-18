@@ -117,6 +117,50 @@ describe('SearchPanel 查询语义', () => {
     expect(screen.getByText('WARN')).toBeTruthy();
   });
 
+  it('搜索历史条目支持键盘选择且具备按钮语义', () => {
+    localStorage.setItem(
+      'loglayer_search_history',
+      JSON.stringify([
+        {
+          query: 'ERROR',
+          timestamp: Date.now(),
+          config: { regex: false, caseSensitive: false, wholeWord: false },
+        },
+      ]),
+    );
+    const onSearch = vi.fn();
+    render(<SearchPanel onSearch={onSearch} config={config} setConfig={noopSetConfig} />);
+    fireEvent.focus(screen.getByPlaceholderText('搜索日志...'));
+
+    const item = screen.getByRole('button', { name: /ERROR/ });
+    expect(item.tabIndex).toBe(0);
+    fireEvent.keyDown(item, { key: 'Enter' });
+    expect(onSearch).toHaveBeenCalledWith('ERROR');
+  });
+
+  it('搜索历史删除按钮点击移除条目且不触发搜索', () => {
+    localStorage.setItem(
+      'loglayer_search_history',
+      JSON.stringify([
+        {
+          query: 'ERROR',
+          timestamp: Date.now(),
+          config: { regex: false, caseSensitive: false, wholeWord: false },
+        },
+      ]),
+    );
+    const onSearch = vi.fn();
+    render(<SearchPanel onSearch={onSearch} config={config} setConfig={noopSetConfig} />);
+    fireEvent.focus(screen.getByPlaceholderText('搜索日志...'));
+    onSearch.mockClear();
+
+    const remove = screen.getByRole('button', { name: '删除该搜索历史' });
+    expect(remove.getAttribute('type')).toBe('button');
+    fireEvent.click(remove);
+    expect(onSearch).not.toHaveBeenCalled();
+    expect(screen.queryByText('ERROR')).toBeNull();
+  });
+
   it('有匹配时隐藏搜索技巧，清空后恢复', () => {
     const { rerender } = render(
       <SearchPanel

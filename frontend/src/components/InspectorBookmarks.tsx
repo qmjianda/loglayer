@@ -1,4 +1,5 @@
 import React from 'react';
+import { handleActivationKey } from '../utils/keyboard';
 
 interface InspectorBookmarksProps {
   bookmarks: Record<number, string>;
@@ -30,11 +31,14 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
             return (
               <div
                 key={idx}
+                role="button"
+                tabIndex={0}
                 className="group flex flex-col px-3 py-1.5 hover:bg-theme-hover cursor-pointer border-l-2 border-transparent hover:border-theme-warning transition-all"
                 onClick={(e) => {
                   e.stopPropagation();
                   onJumpToBookmark(idx);
                 }}
+                onKeyDown={(e) => handleActivationKey(e, () => onJumpToBookmark(idx))}
               >
                 <div className="flex items-center justify-between mb-0.5">
                   <div className="flex items-center gap-2">
@@ -48,6 +52,8 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                     )}
                   </div>
                   <button
+                    type="button"
+                    aria-label="删除书签"
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleBookmark(idx);
@@ -55,7 +61,13 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                     className="opacity-0 group-hover:opacity-100 text-theme-muted hover:text-theme-danger transition-all p-1"
                     title="删除书签"
                   >
-                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <svg
+                      className="w-3 h-3"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                      aria-hidden="true"
+                    >
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"

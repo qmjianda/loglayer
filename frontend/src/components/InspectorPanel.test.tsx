@@ -719,6 +719,30 @@ describe('InspectorPanel 折叠箭头与 Escape 作用域', () => {
     expect(arrowFor('书签').getAttribute('class')).toContain('rotate-90');
   });
 
+  it('折叠分区标题支持键盘切换并暴露 aria-expanded 状态', () => {
+    renderPanel({});
+
+    const layers = screen.getByRole('button', { name: /^图层/ });
+    expect(layers.getAttribute('aria-expanded')).toBe('true');
+    expect(layers.tabIndex).toBe(0);
+    layers.focus();
+    fireEvent.keyDown(layers, { key: 'Enter' });
+    const layersAfter = screen.getByRole('button', { name: /^图层/ });
+    expect(layersAfter).toBe(layers);
+    expect(document.activeElement).toBe(layersAfter);
+    expect(layersAfter.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTitle('添加图层')).toBeNull();
+    fireEvent.keyDown(layersAfter, { key: ' ' });
+    expect(layersAfter.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByTitle('添加图层')).toBeTruthy();
+
+    const bookmarks = screen.getByRole('button', { name: /^书签/ });
+    expect(bookmarks.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.keyDown(bookmarks, { key: 'Enter' });
+    expect(bookmarks.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText(/暂无书签/)).toBeTruthy();
+  });
+
   it('重命名输入框按 Escape 只取消编辑，不取消图层选中', async () => {
     const { setSelectedLayerId } = renderPanel({ layers: [makeLayer()], selectedLayerId: 'l1' });
     await waitFor(() => expect(screen.getByPlaceholderText('匹配文本')).toBeTruthy());
