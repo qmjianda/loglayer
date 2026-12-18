@@ -221,19 +221,20 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         `folder_path` 为空时使用当前工作区目录；不同工作区则切换连接。
         旧持久化文件清理由 `set_workspace_dir` 负责，此处不做（避免二次删除）。
         """
-        root = folder_path or self._workspace_dir
-        if not root:
-            return None
-        root = os.path.abspath(root)
-        if self._workspace_store is not None and str(self._workspace_store.root) == root:
+        with self._workspace_lock:
+            root = folder_path or self._workspace_dir
+            if not root:
+                return None
+            root = os.path.abspath(root)
+            if self._workspace_store is not None and str(self._workspace_store.root) == root:
+                return self._workspace_store
+            if self._workspace_store is not None:
+                try:
+                    self._workspace_store.close()
+                except Exception:
+                    pass
+            self._workspace_store = WorkspaceStore(root)
             return self._workspace_store
-        if self._workspace_store is not None:
-            try:
-                self._workspace_store.close()
-            except Exception:
-                pass
-        self._workspace_store = WorkspaceStore(root)
-        return self._workspace_store
 
     def _get_cache_store(self):
         """获取统一缓存层实例（惰性构建，复用当前 SQLite 缓存）。
@@ -246,10 +247,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         return self._cache_store
 
     def _current_workspace_store(self, folder_path: Optional[str] = None):
-        """切换到指定工作区（可选）并返回其统一存储实例。"""
-        if folder_path:
-            self.set_workspace_dir(folder_path)
-        return self._get_workspace_store()
+        """切换到指定工作区（可选）并返回其统一存储实例。调用方需持有 workspace_lock。"""
+        with self._workspace_lock:
+            if folder_path:
+                self.set_workspace_dir(folder_path)
+            return self._get_workspace_store()
 
     @staticmethod
     def _to_stored_path(root: Optional[str], abs_path: str) -> str:
@@ -277,43 +279,47 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def get_workspace_state(self, key: str, folder_path: Optional[str] = None) -> str:
         """读取一个工作区 KV 状态；不存在返回空字符串。"""
-        store = self._current_workspace_store(folder_path)
-        if store is None:
-            return ""
-        return store.get(key) or ""
+        with self._workspace_lock:
+            store = self._current_workspace_store(folder_path)
+            if store is None:
+                return ""
+            return store.get(key) or ""
 
     def set_workspace_state(self, folder_path: Optional[str], key: str, value: str) -> bool:
         """原子写一个工作区 KV 状态。"""
         try:
-            store = self._current_workspace_store(folder_path)
-            if store is None:
-                return False
-            return store.put(key, value)
+            with self._workspace_lock:
+                store = self._current_workspace_store(folder_path)
+                if store is None:
+                    return False
+                return store.put(key, value)
         except Exception as e:
             print(f"[Workspace] Error setting state: {e}")
             return False
 
     def get_workspace_files(self, folder_path: Optional[str] = None) -> list:
         """读取工作区文件历史列表。"""
-        store = self._current_workspace_store(folder_path)
-        if store is None:
-            return []
-        return store.get_files()
+        with self._workspace_lock:
+            store = self._current_workspace_store(folder_path)
+            if store is None:
+                return []
+            return store.get_files()
 
     def set_workspace_files(self, folder_path: Optional[str], files: list) -> bool:
         """事务写工作区文件历史（写入前将路径相对化存储）。"""
         try:
-            store = self._current_workspace_store(folder_path)
-            if store is None:
-                return False
-            stored_files = []
-            for entry in files:
-                stored = dict(entry)
-                stored["path"] = self._to_stored_path(
-                    folder_path, stored.get("path") or ""
-                )
-                stored_files.append(stored)
-            return store.set_files(stored_files)
+            with self._workspace_lock:
+                store = self._current_workspace_store(folder_path)
+                if store is None:
+                    return False
+                stored_files = []
+                for entry in files:
+                    stored = dict(entry)
+                    stored["path"] = self._to_stored_path(
+                        folder_path, stored.get("path") or ""
+                    )
+                    stored_files.append(stored)
+                return store.set_files(stored_files)
         except Exception as e:
             print(f"[Workspace] Error setting files: {e}")
             return False
@@ -325,14 +331,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         调用方传绝对或相对均可命中：先按传入 path 删，再按相对化结果删一次。
         """
         try:
-            store = self._current_workspace_store(folder_path)
-            if store is None:
-                return False
-            store.delete_file(path)
-            stored = self._to_stored_path(folder_path, path)
-            if stored != path:
-                store.delete_file(stored)
-            return True
+            with self._workspace_lock:
+                store = self._current_workspace_store(folder_path)
+                if store is None:
+                    return False
+                store.delete_file(path)
+                stored = self._to_stored_path(folder_path, path)
+                if stored != path:
+                    store.delete_file(stored)
+                return True
         except Exception as e:
             print(f"[Workspace] Error removing file: {e}")
             return False
@@ -1964,14 +1971,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         layer = self._get_bookmark_layer(session)
         if layer is None or not layer.bookmarks:
             return
-        _, store = self._session_and_store(session.id)
-        if store is not None:
-            key = self._to_stored_path(str(store.root), session.source_path)
-            archive_key = f"bookmarks.invalidated.{key}.{session.instance_id}.{session.watch_status['generation']}"
-            try:
-                store.put(archive_key, json.dumps(layer.bookmarks))
-            except Exception as error:
-                print(f"[Bookmark] Archive error: {error}")
+        with self._workspace_lock:
+            _, store = self._session_and_store(session.id)
+            if store is not None:
+                key = self._to_stored_path(str(store.root), session.source_path)
+                archive_key = f"bookmarks.invalidated.{key}.{session.instance_id}.{session.watch_status['generation']}"
+                try:
+                    store.put(archive_key, json.dumps(layer.bookmarks))
+                except Exception as error:
+                    print(f"[Bookmark] Archive error: {error}")
         layer.clear_all()
         for config in session.layers:
             if config.get("id") == layer.id:
@@ -2075,26 +2083,27 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         转为相对工作区根的存储形式（工作区外/跨盘条目兜底存绝对路径）。
         """
         try:
-            store = self._current_workspace_store(folder_path)
-            if store is None:
-                return False
-            config = json.loads(config_json)
-            files = config.get("files") or []
-            if files:
-                stored_files = []
-                for entry in files:
-                    stored = dict(entry)
-                    stored["path"] = self._to_stored_path(
-                        folder_path, stored.get("path") or ""
-                    )
-                    stored_files.append(stored)
-                store.set_files(stored_files)
-            active = config.get("activeFilePath") or ""
-            store.put(
-                "activeFilePath",
-                self._to_stored_path(folder_path, active) if active else "",
-            )
-            return True
+            with self._workspace_lock:
+                store = self._current_workspace_store(folder_path)
+                if store is None:
+                    return False
+                config = json.loads(config_json)
+                files = config.get("files") or []
+                if files:
+                    stored_files = []
+                    for entry in files:
+                        stored = dict(entry)
+                        stored["path"] = self._to_stored_path(
+                            folder_path, stored.get("path") or ""
+                        )
+                        stored_files.append(stored)
+                    store.set_files(stored_files)
+                active = config.get("activeFilePath") or ""
+                store.put(
+                    "activeFilePath",
+                    self._to_stored_path(folder_path, active) if active else "",
+                )
+                return True
         except Exception as e:
             print(f"[Workspace] Error saving config: {e}")
             return False
@@ -2105,20 +2114,21 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         `WorkspaceConfig.files[]` 的 schema 与读写由统一底座接管。
         """
         try:
-            store = self._current_workspace_store(folder_path)
-            if store is None:
-                return ""
-            files = store.get_files()
-            if not files:
-                return ""
-            active = store.get("activeFilePath") or ""
-            config = {
-                "version": 2,
-                "lastModified": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "files": files,
-                "activeFilePath": active or None,
-            }
-            return json.dumps(config, ensure_ascii=False)
+            with self._workspace_lock:
+                store = self._current_workspace_store(folder_path)
+                if store is None:
+                    return ""
+                files = store.get_files()
+                if not files:
+                    return ""
+                active = store.get("activeFilePath") or ""
+                config = {
+                    "version": 2,
+                    "lastModified": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "files": files,
+                    "activeFilePath": active or None,
+                }
+                return json.dumps(config, ensure_ascii=False)
         except Exception as e:
             print(f"[Workspace] Error loading config: {e}")
             return ""
