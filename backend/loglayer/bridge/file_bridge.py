@@ -1271,15 +1271,20 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         stats = cache_store.get_stats() if cache_store is not None else {}
         stats_cache = self._level_stats.snapshot()
         sessions_info = {}
-        for fid, session in self._sessions.items():
-            worker = session.workers.get("pipeline")
-            timing = getattr(worker, "timing", None) if worker else None
-            sessions_info[fid] = {
-                "path": getattr(session, "path", ""),
-                "timing": timing or {},
-                "matches": len(session.search_matches) if session.search_matches is not None else 0,
-                "visible": len(session.visible_indices) if session.visible_indices is not None else None,
-            }
+        # 先复制会话表条目，避免并发 open/close 修改 _sessions 时遍历抛 RuntimeError
+        for fid, session in list(self._sessions.items()):
+            # 锁内一次性读取属性到局部变量，避免管线提交在 is not None 与 len 之间置空
+            with session.read_lock:
+                worker = session.workers.get("pipeline")
+                timing = getattr(worker, "timing", None) if worker else None
+                matches = session.search_matches
+                visible = session.visible_indices
+                sessions_info[fid] = {
+                    "path": getattr(session, "path", ""),
+                    "timing": dict(timing) if timing else {},
+                    "matches": len(matches) if matches is not None else 0,
+                    "visible": len(visible) if visible is not None else None,
+                }
         return json.dumps(
             {
                 "cache_stats": stats,
