@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { STORAGE_KEYS, readJson, writeJson, removeKey } from '../utils/storage';
 
 export interface SearchHistoryItem {
@@ -84,25 +84,24 @@ function normalizeSearchHistory(raw: unknown): SearchHistoryItem[] {
 
 export function useSearchHistory() {
   const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>([]);
-  const limitRef = useRef(getHistoryLimit());
 
   useEffect(() => {
     const items = readJson(STORAGE_KEYS.searchHistory, normalizeSearchHistory, []);
-    setSearchHistory(items);
-    // 迁移/修正后的结果写回，后续读取保持单一对象格式
-    if (items.length > 0) {
-      persistHistory(items);
+    // 加载即按当前设置上限收敛，避免展示超过“搜索历史记录数”的旧数据
+    const limited = items.slice(0, getHistoryLimit());
+    setSearchHistory(limited);
+    // 迁移/修正/截断后的结果写回，后续读取保持单一对象格式
+    if (limited.length > 0) {
+      persistHistory(limited);
     } else {
       removeKey(STORAGE_KEYS.searchHistory);
     }
   }, []);
 
-  useEffect(() => {
-    limitRef.current = getHistoryLimit();
-  }, [searchHistory]);
-
   const addToHistory = useCallback((query: string, config: SearchHistoryItem['config']) => {
     if (!query.trim()) return;
+    // 每次新增实时读取设置，确保设置面板修改上限后立即生效
+    const limit = getHistoryLimit();
 
     setSearchHistory((prev) => {
       const filtered = prev.filter((item) => item.query !== query);
@@ -111,7 +110,7 @@ export function useSearchHistory() {
         timestamp: Date.now(),
         config: normalizeConfig(config),
       };
-      const limited = [newItem, ...filtered].slice(0, limitRef.current);
+      const limited = [newItem, ...filtered].slice(0, limit);
       persistHistory(limited);
       return limited;
     });
