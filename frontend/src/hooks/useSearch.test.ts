@@ -296,6 +296,59 @@ describe('useSearch 连续导航乱序与查询变更隔离', () => {
     expect(useSearchStore.getState().tabs.p1.currentMatchIndex).toBe(20);
   });
 
+  it('切回已有面板保留当前匹配 rank 且不误入搜索中状态', () => {
+    vi.useFakeTimers();
+    try {
+      useSearchStore.setState({ tabs: {}, activePanelId: null });
+      useSearchStore.getState().ensureTab('p1');
+      useSearchStore.getState().ensureTab('p2');
+      useSearchStore.getState().setQuery('p1', 'alpha');
+      useSearchStore.getState().setQuery('p2', 'beta');
+      mockSyncAll.mockClear();
+
+      const panelProps = (activePanelId: string, activeFileId: string) => ({
+        ...baseProps(),
+        activePanelId,
+        activeFileId,
+      });
+      const { rerender } = renderHook((p) => useSearch(p), {
+        initialProps: panelProps('p2', 'f2'),
+      });
+      act(() => {
+        vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS + LAYER_SYNC_DEBOUNCE_MS);
+      });
+      act(() => {
+        useSearchStore.getState().setCurrentMatch('p2', 1, 20);
+        useSearchStore.getState().setIsSearching('p2', false);
+      });
+
+      rerender(panelProps('p1', 'f1'));
+      act(() => {
+        vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS + LAYER_SYNC_DEBOUNCE_MS);
+      });
+      mockSyncAll.mockClear();
+
+      rerender(panelProps('p2', 'f2'));
+      const p2 = useSearchStore.getState().tabs.p2;
+      expect(p2.currentMatchRank).toBe(1);
+      expect(p2.currentMatchIndex).toBe(20);
+      expect(p2.isSearching).toBe(false);
+
+      act(() => {
+        vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS + LAYER_SYNC_DEBOUNCE_MS);
+      });
+      expect(mockSyncAll).toHaveBeenCalledWith(
+        'f2',
+        [],
+        expect.objectContaining({ query: 'beta' }),
+        expect.any(AbortSignal),
+      );
+      expect(useSearchStore.getState().tabs.p2.currentMatchRank).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('等待期间输入新查询词后丢弃旧查询导航结果', async () => {
     const nearest = deferred<number>();
     mockGetNearestSearchRank.mockReturnValueOnce(nearest.promise);

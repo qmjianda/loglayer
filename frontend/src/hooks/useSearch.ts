@@ -114,9 +114,10 @@ export function useSearch({
 
   // Sync with backend when layers or search changes
   // 统一单层防抖（D5）：searchQuery 经 250ms 防抖后驱动同步，所有搜索入口延迟一致。
+  // 以 per-tab 面板 id 作为防抖 resetKey：切 tab 立即采用新面板查询，不携带旧面板防抖值。
   // 仅当该面板自身 query 相对其上次值变化（新搜索）才重置 rank；
   // 切 tab（activePanelId 变化）不重置，保留各面板导航位置。
-  const debouncedQuery = useDebouncedValue(searchQuery, SEARCH_DEBOUNCE_MS);
+  const debouncedQuery = useDebouncedValue(searchQuery, SEARCH_DEBOUNCE_MS, activePanelId);
   const lastQueryByPanelRef = useRef<Record<string, string>>({});
   useEffect(() => {
     if (!activeFileId) return;
