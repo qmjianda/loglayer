@@ -123,4 +123,41 @@ describe('useBookmarkLogic F2 快捷键守卫', () => {
     expect(props.setScrollToIndex).not.toHaveBeenCalled();
     expect(props.setHighlightedIndex).not.toHaveBeenCalled();
   });
+
+  it('快速连续 F2/Shift+F2 乱序返回时仅应用最新请求结果', async () => {
+    const deferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const first = deferred<number>();
+    const second = deferred<number>();
+    vi.mocked(getNearestBookmarkIndex)
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const props = baseProps();
+    renderHook(() => useBookmarkLogic(props));
+
+    dispatchF2(document.body);
+    dispatchF2(document.body, true);
+
+    await act(async () => {
+      second.resolve(2);
+      await Promise.resolve();
+    });
+    expect(props.setScrollToIndex).toHaveBeenLastCalledWith(2);
+    expect(props.setHighlightedIndex).toHaveBeenLastCalledWith(2);
+
+    (props.setScrollToIndex as any).mockClear();
+    (props.setHighlightedIndex as any).mockClear();
+    await act(async () => {
+      first.resolve(5);
+      await Promise.resolve();
+    });
+    expect(props.setScrollToIndex).not.toHaveBeenCalled();
+    expect(props.setHighlightedIndex).not.toHaveBeenCalled();
+  });
 });

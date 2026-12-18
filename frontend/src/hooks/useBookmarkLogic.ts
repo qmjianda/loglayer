@@ -17,6 +17,8 @@ export const useBookmarkLogic = ({
   setScrollToIndex,
 }: UseBookmarkLogicProps) => {
   const scrollTimeoutRef = useRef<number | null>(null);
+  // 导航请求序号：快速连续 F2/Shift+F2 时只应用最新请求结果
+  const navSeqRef = useRef(0);
 
   // F2/Shift+F2 快捷键跳转到上/下一个书签
   useEffect(() => {
@@ -31,10 +33,11 @@ export const useBookmarkLogic = ({
       const currentIdx = highlightedIndex ?? 0;
       const direction = e.shiftKey ? 'prev' : 'next';
 
+      const seq = ++navSeqRef.current;
       try {
         const targetIdx = await getNearestBookmarkIndex(activeFileId, currentIdx, direction);
-        // 等待期间文件切换/组件卸载/监听重建：丢弃过期结果，避免跳转到新文件错误行
-        if (cancelled || targetIdx < 0) return;
+        // 等待期间文件切换/组件卸载/监听重建或有更新导航请求：丢弃过期结果
+        if (cancelled || seq !== navSeqRef.current || targetIdx < 0) return;
         // 清除之前的 timeout，防止快速连续按键时的竞态条件
         if (scrollTimeoutRef.current) {
           clearTimeout(scrollTimeoutRef.current);
