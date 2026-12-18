@@ -2,9 +2,6 @@ import React from 'react';
 import { Keyboard, Settings } from 'lucide-react';
 import { usePluginWidgets, type WidgetRenderInput } from '../hooks/usePluginWidgets';
 import { renderWidgetWithIsolation } from '../rendering/registry';
-import { useSettings } from '../hooks/useSettings';
-import { PerformanceIndicator } from './PerformanceIndicator';
-import { PerformanceMetrics } from '../hooks/useVirtualScroll';
 import { formatShortcut } from '../constants/shortcuts';
 import {
   FILE_LOADING_MESSAGE,
@@ -36,7 +33,6 @@ interface StatusBarProps {
   selectionStats?: SelectionStats | null;
   hasActiveFile?: boolean;
   pendingCliFiles?: number;
-  performanceMetrics?: PerformanceMetrics;
   isWatching?: boolean;
   hasNewContent?: boolean;
   watchState?: 'ready' | 'updating' | 'unavailable';
@@ -63,7 +59,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   selectionStats,
   hasActiveFile = false,
   pendingCliFiles,
-  performanceMetrics,
   isWatching,
   hasNewContent,
   watchState,
@@ -77,8 +72,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onOpenShortcuts,
 }) => {
   const { widgets, widgetData } = usePluginWidgets('statusbar');
-  const { settings } = useSettings();
-  const showPerformance = settings.debugMode && performanceMetrics;
 
   const isManualEncoding = encodingSource === 'user' && Boolean(encoding);
   const encodingSelectValue = isManualEncoding && encoding ? encoding : AUTO_ENCODING_VALUE;

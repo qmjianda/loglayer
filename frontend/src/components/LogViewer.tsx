@@ -206,7 +206,13 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   // 采集结果仅在本组件内以 PerformanceIndicator 呈现（App 层不传 performanceMetrics 给
   // StatusBar，此处直接渲染最小侵入，避免改动 App.tsx）。
   const debugMode = settings?.debugMode ?? false;
-  const { metrics } = useVirtualScroll({ debugMode, enabled: true });
+  const { metrics, updateCacheStats } = useVirtualScroll({ debugMode, enabled: true });
+
+  // 调试模式性能指示器的缓存计数反映当前已桥接行缓存大小（关闭时零开销不更新）
+  useEffect(() => {
+    if (!debugMode) return;
+    updateCacheStats(bridgedLines.size);
+  }, [bridgedLines.size, debugMode, updateCacheStats]);
 
   const fontFamily =
     '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
