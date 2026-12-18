@@ -22,14 +22,14 @@ def timing(stage: str, file_id: str = "", t0: Optional[float] = None, extra: str
     if not TIMING_ENABLED:
         return
     wall = int(time.time() * 1000)
-    parts = [f"[Timing] {stage}", f"wall={wall}"]
+    parts = [stage, f"wall={wall}"]
     if file_id:
         parts.append(f"file={file_id}")
     if t0 is not None:
         parts.append(f"{(time.perf_counter() - t0) * 1000:.1f}ms")
     if extra:
         parts.append(extra)
-    print(" ".join(parts))
+    print(f"[Timing] {' '.join(parts)}")
 
 
 def resolve_file_path(file_path: str) -> str:
@@ -109,7 +109,7 @@ def get_log_files_recursive(folder_path):
                     except (OSError, PermissionError):
                         continue
     except Exception as e:
-        print(f"Error walking directory {folder_path}: {e}")
+        print(f"[Utils] Error walking directory {folder_path}: {e}")
     return log_files
 
 
@@ -135,5 +135,5 @@ def get_directory_contents(folder_path):
                 continue
         items.sort(key=lambda x: (not x["isDir"], x["name"].lower()))
     except Exception as e:
-        print(f"Error listing directory {folder_path}: {e}")
+        print(f"[Utils] Error listing directory {folder_path}: {e}")
     return items

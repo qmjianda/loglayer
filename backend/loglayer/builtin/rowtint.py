@@ -34,7 +34,7 @@ class RowTintLayer(RenderingLayer):
                     
                 self.pattern_re = re.compile(pat, flags)
         except Exception as e:
-            print(f"RowTintLayer Regex Error: {e}")
+            print(f"[RowTintLayer] Regex error: {e}")
 
     def get_row_style(self, content: str) -> dict:
         """如果行匹配模式，返回背景色样式"""

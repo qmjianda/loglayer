@@ -678,7 +678,7 @@ class StatsWorker(CustomThread):
                     if lid and res:
                         results[lid] = res
                 except Exception as e:
-                    print(f"Stats task error: {e}")
+                    print(f"[Stats] Task error: {e}")
         return results
 
     def _run_layer_stats(self, l_id, q_conf, parent_filters):

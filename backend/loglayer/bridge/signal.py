@@ -29,4 +29,4 @@ class Signal:
             try:
                 callback(*args)
             except Exception as e:
-                print(f"Error in signal callback: {e}")
+                print(f"[Signal] Error in signal callback: {e}")
