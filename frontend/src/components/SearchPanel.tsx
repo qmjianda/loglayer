@@ -93,6 +93,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
     // 处理快捷键
     if (e.altKey) {
       // macOS 上 Option + 字母会改变 event.key，优先用物理键 code 判断
+      e.preventDefault();
       const code = e.code || '';
       if (code === 'KeyC' || e.key === 'c' || e.key === 'C') {
         setConfig((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }));
