@@ -176,11 +176,19 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             </span>
             <div className="flex ml-2 border-l border-theme-subtle pl-2">
               <button
+                type="button"
+                aria-label="上一个匹配项"
                 onClick={() => onNavigate?.('prev')}
                 className="p-1 hover:bg-theme-input rounded text-theme-secondary hover:text-theme-primary transition-colors cursor-pointer"
                 title="上一个匹配项 (Shift+Enter)"
               >
-                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg
+                  className="w-3 h-3"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
                   <path
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -190,11 +198,19 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                 </svg>
               </button>
               <button
+                type="button"
+                aria-label="下一个匹配项"
                 onClick={() => onNavigate?.('next')}
                 className="p-1 hover:bg-theme-input rounded text-theme-secondary hover:text-theme-primary transition-colors cursor-pointer"
                 title="下一个匹配项 (Enter)"
               >
-                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg
+                  className="w-3 h-3"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
                   <path
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -233,22 +249,39 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
           <div className="absolute right-1 flex items-center space-x-0.5">
             {inputValue && (
               <button
+                type="button"
+                aria-label="清除搜索"
                 onClick={clearSearch}
                 className="w-5 h-5 flex items-center justify-center text-theme-muted hover:text-theme-primary cursor-pointer"
                 title="清除"
               >
-                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg
+                  className="w-3 h-3"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
                   <path strokeWidth="3" d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </button>
             )}
             {searchHistory.length > 0 && (
               <button
+                type="button"
+                aria-label="搜索历史"
+                aria-expanded={showHistory}
                 onClick={() => setShowHistory(!showHistory)}
                 className={`w-5 h-5 flex items-center justify-center rounded text-theme-secondary hover:text-theme-primary cursor-pointer transition-colors ${showHistory ? 'text-theme-accent-text' : ''}`}
                 title="搜索历史"
               >
-                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg
+                  className="w-3.5 h-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
                   <path
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -259,6 +292,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               </button>
             )}
             <button
+              type="button"
+              aria-label="区分大小写"
+              aria-pressed={Boolean(config.caseSensitive)}
               onClick={() => setConfig((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))}
               className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.caseSensitive ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="区分大小写 (Alt+C)"
@@ -266,15 +302,27 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               Aa
             </button>
             <button
+              type="button"
+              aria-label="全字匹配"
+              aria-pressed={Boolean(config.wholeWord)}
               onClick={() => setConfig((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))}
               className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.wholeWord ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="全字匹配 (Alt+W)"
             >
-              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg
+                className="w-3.5 h-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
                 <path strokeWidth="2.5" d="M3 12h18M3 6h18M3 18h18" />
               </svg>
             </button>
             <button
+              type="button"
+              aria-label="使用正则表达式"
+              aria-pressed={Boolean(config.regex)}
               onClick={() => setConfig((prev) => ({ ...prev, regex: !prev.regex }))}
               className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.regex ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
               title="使用正则表达式 (Alt+R)"
@@ -293,6 +341,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             <div className="flex items-center justify-between px-3 py-2 border-b border-theme-subtle">
               <span className="text-[11px] text-theme-muted uppercase font-bold">搜索历史</span>
               <button
+                type="button"
                 onClick={() => clearHistory()}
                 className="text-[11px] text-theme-muted hover:text-theme-danger cursor-pointer transition-colors"
               >
@@ -328,6 +377,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                       {formatTimestamp(item.timestamp)}
                     </span>
                     <button
+                      type="button"
+                      aria-label="删除该搜索历史"
+                      title="删除该搜索历史"
                       onClick={(e) => {
                         e.stopPropagation();
                         removeFromHistory(index);
@@ -339,6 +391,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                         fill="none"
                         stroke="currentColor"
                         viewBox="0 0 24 24"
+                        aria-hidden="true"
                       >
                         <path
                           strokeLinecap="round"

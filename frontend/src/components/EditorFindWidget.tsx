@@ -179,6 +179,8 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
       {/* Search Mode Toggle */}
       {onSearchModeChange && (
         <button
+          type="button"
+          aria-pressed={searchMode === 'filter'}
           onClick={toggleSearchMode}
           className={`ml-1 px-2 py-1 rounded text-[11px] font-medium tracking-wide transition-all shrink-0 ${
             searchMode === 'filter'
@@ -219,6 +221,9 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
 
         <div className="flex items-center pr-1 bg-theme-input shrink-0">
           <button
+            type="button"
+            aria-label="区分大小写"
+            aria-pressed={Boolean(config.caseSensitive)}
             onClick={() =>
               onConfigChange((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))
             }
@@ -232,6 +237,9 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
             Aa
           </button>
           <button
+            type="button"
+            aria-label="全字匹配"
+            aria-pressed={Boolean(config.wholeWord)}
             onClick={() => onConfigChange((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))}
             className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[11px] transition-colors ${
               config.wholeWord
@@ -240,11 +248,20 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
             }`}
             title="全字匹配 (Alt+W)"
           >
-            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg
+              className="w-3 h-3"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
               <path strokeWidth="2.5" d="M3 12h18M3 6h18M3 18h18" />
             </svg>
           </button>
           <button
+            type="button"
+            aria-label="使用正则表达式"
+            aria-pressed={Boolean(config.regex)}
             onClick={() => onConfigChange((prev) => ({ ...prev, regex: !prev.regex }))}
             className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[11px] transition-colors ${
               config.regex
@@ -277,11 +294,19 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
 
       <div className="flex items-center shrink-0 select-none">
         <button
+          type="button"
+          aria-label="上一个匹配项"
           onClick={() => onNavigate('prev')}
           className="w-[22px] h-[22px] flex items-center justify-center text-theme-secondary hover:text-theme-primary hover:bg-theme-hover rounded transition-colors"
           title="上一个匹配项 (Shift+Enter)"
         >
-          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg
+            className="w-4 h-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
             <path
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -291,11 +316,19 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
           </svg>
         </button>
         <button
+          type="button"
+          aria-label="下一个匹配项"
           onClick={() => onNavigate('next')}
           className="w-[22px] h-[22px] flex items-center justify-center text-theme-secondary hover:text-theme-primary hover:bg-theme-hover rounded transition-colors"
           title="下一个匹配项 (Enter)"
         >
-          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg
+            className="w-4 h-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
             <path
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -305,11 +338,19 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
           </svg>
         </button>
         <button
+          type="button"
+          aria-label="关闭查找"
           onClick={onClose}
           className="w-[22px] h-[22px] flex items-center justify-center text-theme-secondary hover:text-theme-primary hover:bg-theme-hover rounded transition-colors ml-1"
           title="关闭 (Escape)"
         >
-          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg
+            className="w-4 h-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
             <path strokeWidth="3" d="M6 18L18 6M6 6l12 12" />
           </svg>
         </button>
