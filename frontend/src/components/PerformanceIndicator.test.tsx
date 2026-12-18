@@ -22,4 +22,15 @@ describe('PerformanceIndicator 主题对比度', () => {
     expect(screen.getByText('42 MB')).toBeTruthy();
     expect(screen.getByText('10/100')).toBeTruthy();
   });
+
+  it('低帧率与高内存使用语义危险色', () => {
+    render(
+      <PerformanceIndicator
+        metrics={{ ...metrics, fps: 12, memoryMB: 900, isLowFps: true, isHighMemory: true }}
+        visible
+      />,
+    );
+    expect(screen.getByText('12 FPS').className).toContain('text-theme-danger');
+    expect(screen.getByText('900 MB').className).toContain('text-theme-danger');
+  });
 });
