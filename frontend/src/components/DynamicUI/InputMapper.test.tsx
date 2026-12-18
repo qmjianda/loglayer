@@ -53,6 +53,42 @@ describe('InputMapper 交互与可访问性', () => {
     expect(onChange).toHaveBeenCalledWith(['ERROR', 'WARN']);
   });
 
+  it('范围字段配置值为 0 时滑块与读数保持 0，而不是回退到 100', () => {
+    const rangeField: LayerUIField = {
+      name: 'opacity',
+      type: 'range',
+      display_name: '不透明度',
+      min: 0,
+      max: 100,
+      value: 100,
+    };
+    render(<InputMapper field={rangeField} value={0} onChange={vi.fn()} />);
+    const slider = screen.getByRole('slider', { name: '不透明度' }) as HTMLInputElement;
+    expect(slider.value).toBe('0');
+    expect(screen.getByText('0%')).toBeTruthy();
+  });
+
+  it('范围字段缺值时采用图层默认值而非固定 100，并夹取到 min/max', () => {
+    const rangeField: LayerUIField = {
+      name: 'opacity',
+      type: 'range',
+      display_name: '行背景不透明度',
+      min: 5,
+      max: 50,
+      value: 20,
+    };
+    const { rerender } = render(
+      <InputMapper field={rangeField} value={undefined} onChange={vi.fn()} />,
+    );
+    const slider = screen.getByRole('slider', { name: '行背景不透明度' }) as HTMLInputElement;
+    expect(slider.value).toBe('20');
+    expect(screen.getByText('20%')).toBeTruthy();
+
+    rerender(<InputMapper field={rangeField} value={999} onChange={vi.fn()} />);
+    expect(slider.value).toBe('50');
+    expect(screen.getByText('50%')).toBeTruthy();
+  });
+
   it('未知字段类型显示中文提示', () => {
     const unknownField = {
       name: 'x',
