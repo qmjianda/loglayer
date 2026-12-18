@@ -172,38 +172,40 @@ class BookmarkPipeline:
         随工作区持久化；跨平台或工作区移动后重开仍可恢复。
         """
         try:
-            session, store = self._session_and_store(file_id)
-            if session is None:
-                return
-            layer = self._get_bookmark_layer(session)
-            bookmarks = layer.bookmarks if layer else {}
-            key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.source_path)}"
-            store.put(key, json.dumps(bookmarks))
+            with self._workspace_lock:
+                session, store = self._session_and_store(file_id)
+                if session is None:
+                    return
+                layer = self._get_bookmark_layer(session)
+                bookmarks = layer.bookmarks if layer else {}
+                key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.source_path)}"
+                store.put(key, json.dumps(bookmarks))
         except Exception as e:
             print(f"[Bookmark] Persist error for {file_id}: {e}")
 
     def restore_bookmarks(self, file_id: str) -> None:
         """打开文件时从统一存储恢复书签到 BookmarkLayer（无则忽略）。"""
         try:
-            session, store = self._session_and_store(file_id)
-            if session is None:
-                return
-            key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.source_path)}"
-            raw = store.get(key)
-            if not raw:
-                return
-            bookmarks = json.loads(raw)
-            if not bookmarks or not isinstance(bookmarks, dict):
-                return
-            layer = self._ensure_bookmark_layer(session, file_id)
-            if layer is None:
-                return
-            layer.bookmarks = {int(k): v for k, v in bookmarks.items()}
-            # 同步到 session.layers 配置，供渲染与 sync_decorations 重建
-            for l_conf in session.layers:
-                if l_conf.get("id") == layer.id:
-                    l_conf["config"]["bookmarks"] = layer.bookmarks
-                    break
+            with self._workspace_lock:
+                session, store = self._session_and_store(file_id)
+                if session is None:
+                    return
+                key = f"{BOOKMARK_KV_PREFIX}{self._to_stored_path(str(store.root), session.source_path)}"
+                raw = store.get(key)
+                if not raw:
+                    return
+                bookmarks = json.loads(raw)
+                if not bookmarks or not isinstance(bookmarks, dict):
+                    return
+                layer = self._ensure_bookmark_layer(session, file_id)
+                if layer is None:
+                    return
+                layer.bookmarks = {int(k): v for k, v in bookmarks.items()}
+                # 同步到 session.layers 配置，供渲染与 sync_decorations 重建
+                for l_conf in session.layers:
+                    if l_conf.get("id") == layer.id:
+                        l_conf["config"]["bookmarks"] = layer.bookmarks
+                        break
         except Exception as e:
             print(f"[Bookmark] Restore error for {file_id}: {e}")
 
