@@ -130,4 +130,25 @@ describe('useBookmarks 请求竞态', () => {
     });
     expect(result.current.bookmarks).toEqual({ 2: 'from-b' });
   });
+
+  it('从已加载文件切到未缓存文件时立即清空旧书签，避免跨文件书签标记泄漏', async () => {
+    getBookmarksMock.mockResolvedValueOnce({ 1: 'from-a' });
+    const b = deferred<Record<number, string>>();
+    getBookmarksMock.mockImplementationOnce(() => b.promise);
+
+    const { result, rerender } = renderHook(({ id }) => useBookmarks(id), {
+      initialProps: { id: 'A' as string | null },
+    });
+    await waitFor(() => expect(result.current.bookmarks).toEqual({ 1: 'from-a' }));
+
+    rerender({ id: 'B' });
+    await waitFor(() => expect(getBookmarksMock).toHaveBeenCalledWith('B'));
+    expect(result.current.bookmarks).toEqual({});
+    expect(result.current.previews).toEqual({});
+
+    await act(async () => {
+      b.resolve({ 4: 'b-comment' });
+    });
+    await waitFor(() => expect(result.current.bookmarks).toEqual({ 4: 'b-comment' }));
+  });
 });

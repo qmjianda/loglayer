@@ -56,11 +56,15 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
       return;
     }
 
-    // 命中缓存：先同步渲染缓存值（立即显示），再后台 fetch 刷新
+    // 命中缓存：先同步渲染缓存值（立即显示），再后台 fetch 刷新；
+    // 未命中缓存时必须清空旧文件状态，避免跨文件书签标记/预览短暂泄漏
     const cached = cache.get(activeFileId);
     if (cached) {
       setBookmarks(cached.bookmarks);
       setPreviews(cached.previews);
+    } else {
+      setBookmarks({});
+      setPreviews({});
     }
 
     try {
