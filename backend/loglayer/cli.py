@@ -113,7 +113,7 @@ def apply_cli_paths(paths: list[str]) -> list[dict]:
             continue
         if os.path.isfile(abs_path):
             try:
-                bridge.set_workspace_dir(os.path.dirname(abs_path))
+                # 工作区切换交给 open_file 在编码解析成功后执行，失败路径不留磁盘副作用
                 ok = bool(bridge.open_file(cli_file_id(abs_path), abs_path))
                 if not ok:
                     print(f"[CLI] Failed to open file: {abs_path}")
