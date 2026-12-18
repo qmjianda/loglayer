@@ -612,12 +612,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             source_path = resolved_path
             read_path = source_path
             if is_gzip_path(source_path):
-                # 解压需要工作区临时目录；常规文件在成功打开并解析编码后才切换工作区
-                if not self._workspace_dir:
-                    self.set_workspace_dir(os.path.dirname(resolved_path))
-                self._ensure_cache()
+                # 解压缓存写到目标工作区目录但不提前切换工作区状态，失败不留持久化副作用
+                target_workspace = self._workspace_dir or os.path.dirname(resolved_path)
                 try:
-                    read_path = materialize_gzip(source_path, self._workspace_dir)
+                    read_path = materialize_gzip(source_path, target_workspace)
                 except Exception as error:
                     print(f"[Compressed] Failed to decompress {source_path}: {error}")
                     return False
