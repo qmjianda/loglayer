@@ -100,4 +100,85 @@ describe('RemotePathPicker', () => {
     );
     expect(screen.getByRole('dialog', { name: '选择路径' })).toBeTruthy();
   });
+
+  it('关闭选择器后焦点返回打开前的触发元素', () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = '浏览并打开';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    try {
+      const listDirectory = vi.fn().mockResolvedValue([]);
+      const { rerender, unmount } = render(
+        <RemotePathPicker
+          open
+          onOpenChange={vi.fn()}
+          onSelect={vi.fn()}
+          listDirectory={listDirectory}
+          mode="both"
+        />,
+      );
+      rerender(
+        <RemotePathPicker
+          open={false}
+          onOpenChange={vi.fn()}
+          onSelect={vi.fn()}
+          listDirectory={listDirectory}
+          mode="both"
+        />,
+      );
+      expect(document.activeElement).toBe(trigger);
+      // 再次打开后卸载也应恢复焦点
+      rerender(
+        <RemotePathPicker
+          open
+          onOpenChange={vi.fn()}
+          onSelect={vi.fn()}
+          listDirectory={listDirectory}
+          mode="both"
+        />,
+      );
+      unmount();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
+
+  it('成功选择文件后不把焦点强制拉回触发元素', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = '浏览并打开';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    try {
+      const onSelect = vi.fn();
+      const listDirectory = vi
+        .fn()
+        .mockResolvedValue([{ name: 'pick.log', path: '/tmp/pick.log', isDir: false, size: 10 }]);
+      const { rerender } = render(
+        <RemotePathPicker
+          open
+          initialPath="/tmp/"
+          onOpenChange={vi.fn()}
+          onSelect={onSelect}
+          listDirectory={listDirectory}
+          mode="both"
+        />,
+      );
+      fireEvent.click(await screen.findByText('pick.log'));
+      expect(onSelect).toHaveBeenCalledWith('/tmp/pick.log', false);
+
+      rerender(
+        <RemotePathPicker
+          open={false}
+          onOpenChange={vi.fn()}
+          onSelect={onSelect}
+          listDirectory={listDirectory}
+          mode="both"
+        />,
+      );
+      expect(document.activeElement).not.toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
 });
