@@ -135,4 +135,24 @@ describe('useSearchHistory 持久化兼容', () => {
     await waitFor(() => expect(result.current.searchHistory).toHaveLength(5));
     expect(result.current.searchHistory[0].query).toBe('NEW');
   });
+
+  it('会话内降低上限后立即截断当前历史并写回存储', async () => {
+    localStorage.setItem('loglayer_settings', JSON.stringify({ searchHistoryLimit: 50 }));
+    const stored = Array.from({ length: 8 }, (_, i) => ({
+      query: `h${i}`,
+      timestamp: 1700000000000 + i,
+      config: { regex: false, caseSensitive: false, wholeWord: false },
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+
+    const { result, rerender } = renderHook(() => useSearchHistory());
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(8));
+
+    localStorage.setItem('loglayer_settings', JSON.stringify({ searchHistoryLimit: 3 }));
+    rerender();
+
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(3));
+    expect(result.current.searchHistory.map((item) => item.query)).toEqual(['h0', 'h1', 'h2']);
+    expect((readStored() as unknown[]).length).toBe(3);
+  });
 });
