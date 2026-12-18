@@ -10,11 +10,12 @@ vi.mock('../bridge_client', () => ({
   physicalToVisualIndex: vi.fn(),
 }));
 
-import { getBookmarks, getLinesByIndices } from '../bridge_client';
+import { getBookmarks, getLinesByIndices, physicalToVisualIndex } from '../bridge_client';
 import { invalidateBookmarkCache, useBookmarks } from './useBookmarks';
 
 const getBookmarksMock = getBookmarks as ReturnType<typeof vi.fn>;
 const getLinesMock = getLinesByIndices as ReturnType<typeof vi.fn>;
+const physicalToVisualMock = physicalToVisualIndex as ReturnType<typeof vi.fn>;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -32,6 +33,7 @@ afterEach(() => {
   getBookmarksMock.mockReset();
   getLinesMock.mockReset();
   getLinesMock.mockResolvedValue([]);
+  physicalToVisualMock.mockReset();
 });
 
 describe('useBookmarks 请求竞态', () => {
@@ -150,5 +152,28 @@ describe('useBookmarks 请求竞态', () => {
       b.resolve({ 4: 'b-comment' });
     });
     await waitFor(() => expect(result.current.bookmarks).toEqual({ 4: 'b-comment' }));
+  });
+
+  it('切换文件后旧文件书签跳转请求迟到不触发新文件滚动', async () => {
+    getBookmarksMock.mockResolvedValue({});
+    const jump = deferred<number>();
+    physicalToVisualMock.mockReturnValueOnce(jump.promise);
+
+    const { result, rerender } = renderHook(({ id }) => useBookmarks(id), {
+      initialProps: { id: 'A' as string | null },
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    const onJump = vi.fn();
+    let promise: Promise<void> = Promise.resolve();
+    act(() => {
+      promise = result.current.jumpTo(1, onJump);
+    });
+
+    rerender({ id: 'B' });
+    await act(async () => {
+      jump.resolve(5);
+      await promise;
+    });
+    expect(onJump).not.toHaveBeenCalled();
   });
 });

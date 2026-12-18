@@ -99,4 +99,28 @@ describe('useBookmarkLogic F2 快捷键守卫', () => {
     await waitFor(() => expect(getNearestBookmarkIndex).toHaveBeenLastCalledWith('f1', 2, 'prev'));
     unmount();
   });
+
+  it('切换文件后旧文件 F2 书签导航结果不落到新文件', async () => {
+    let resolveTarget: (value: number) => void = () => undefined;
+    vi.mocked(getNearestBookmarkIndex)
+      .mockReset()
+      .mockReturnValueOnce(
+        new Promise<number>((resolve) => {
+          resolveTarget = resolve;
+        }),
+      );
+    const props = baseProps();
+    const { rerender } = renderHook(
+      ({ fileId }) => useBookmarkLogic({ ...props, activeFileId: fileId }),
+      { initialProps: { fileId: 'f1' as string | null } },
+    );
+    dispatchF2(document.body);
+    rerender({ fileId: 'f2' });
+    await act(async () => {
+      resolveTarget(5);
+      await Promise.resolve();
+    });
+    expect(props.setScrollToIndex).not.toHaveBeenCalled();
+    expect(props.setHighlightedIndex).not.toHaveBeenCalled();
+  });
 });
