@@ -317,6 +317,9 @@ export function useWorkspaceConfig({
 
   // Auto-load when workspace changes
   useEffect(() => {
+    // 切换工作区时清空上一工作区的已保存哈希：否则新工作区打开相同文件/图层会话
+    // 会因哈希碰撞跳过 saveConfig，导致新工作区配置永远不落盘。
+    lastSavedHashRef.current = '';
     if (workspaceRoot?.path) {
       const requestId = restoreRequestRef.current + 1;
       restoreRequestRef.current = requestId;
