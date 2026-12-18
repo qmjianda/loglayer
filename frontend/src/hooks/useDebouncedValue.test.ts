@@ -57,4 +57,20 @@ describe('useDebouncedValue（统一单层搜索防抖）', () => {
     });
     expect(result.current).toBe('timeout');
   });
+
+  it('resetKey 变化时立即采用新值，不沿用旧面板防抖值', () => {
+    const { result, rerender } = renderHook(({ v, key }) => useDebouncedValue(v, DEBOUNCE, key), {
+      initialProps: { v: 'alpha', key: 'p1' },
+    });
+
+    rerender({ v: 'beta', key: 'p2' });
+    expect(result.current).toBe('beta');
+
+    rerender({ v: 'gamma', key: 'p2' });
+    expect(result.current).toBe('beta');
+    act(() => {
+      vi.advanceTimersByTime(DEBOUNCE);
+    });
+    expect(result.current).toBe('gamma');
+  });
 });
