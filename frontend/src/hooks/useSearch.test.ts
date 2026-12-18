@@ -171,3 +171,72 @@ describe('useSearch 数据层配置防抖（配置生效策略）', () => {
     expect(saved).toEqual(stored);
   });
 });
+
+describe('useSearch 异步导航跨文件隔离', () => {
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  beforeEach(() => {
+    useSearchStore.setState({ tabs: {}, activePanelId: null });
+    useSearchStore.getState().ensureTab('p1');
+    useSearchStore.getState().ensureTab('p2');
+    useSearchStore.getState().setQuery('p1', 'ERROR');
+    mockGetNearestSearchRank.mockReset();
+    mockGetSearchMatchIndex.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('findNextSearchMatch 等待期间切换文件/面板时丢弃迟到结果', async () => {
+    const nearest = deferred<number>();
+    mockGetNearestSearchRank.mockReturnValueOnce(nearest.promise);
+    mockGetSearchMatchIndex.mockResolvedValue(7);
+    const { result, rerender } = renderHook((p) => useSearch(p), {
+      initialProps: baseProps(),
+    });
+
+    let pending: Promise<number> = Promise.resolve(-1);
+    act(() => {
+      pending = result.current.findNextSearchMatch('next', 5);
+    });
+    rerender({ ...baseProps(), activeFileId: 'f2', activePanelId: 'p2' });
+
+    let returned = 0;
+    await act(async () => {
+      nearest.resolve(3);
+      returned = await pending;
+    });
+    expect(returned).toBe(-1);
+    expect(mockGetSearchMatchIndex).not.toHaveBeenCalled();
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
+  });
+
+  it('jumpToRank 等待期间切换文件时丢弃迟到结果且不更新面板 rank', async () => {
+    const matchIdx = deferred<number>();
+    mockGetSearchMatchIndex.mockReturnValueOnce(matchIdx.promise);
+    const { result, rerender } = renderHook((p) => useSearch(p), {
+      initialProps: baseProps(),
+    });
+
+    let pending: Promise<number> = Promise.resolve(-1);
+    act(() => {
+      pending = result.current.jumpToRank(2);
+    });
+    rerender({ ...baseProps(), activeFileId: 'f2', activePanelId: 'p2' });
+
+    let returned = 0;
+    await act(async () => {
+      matchIdx.resolve(10);
+      returned = await pending;
+    });
+    expect(returned).toBe(-1);
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
+  });
+});
