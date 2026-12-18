@@ -260,6 +260,15 @@ export function useUIState({
 
   // Jump to line
   const scrollResetTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (scrollResetTimerRef.current !== null) {
+        clearTimeout(scrollResetTimerRef.current);
+        scrollResetTimerRef.current = null;
+      }
+    },
+    [],
+  );
   const handleJumpToLine = useCallback((index: number, totalLines: number) => {
     if (totalLines === 0) return;
 
