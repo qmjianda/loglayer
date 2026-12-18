@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FileTree } from './FileTree';
 import { listDirectory } from '../bridge_client';
 
@@ -93,6 +93,38 @@ describe('FileTree 交互', () => {
     fireEvent.contextMenu(name);
     fireEvent.click(await screen.findByText('从历史中移除'));
     expect(onFileRemoveFromHistory).toHaveBeenCalledWith('f1');
+  });
+
+  it('刷新目录期间忽略较早请求的迟到响应，避免旧目录覆盖新内容', async () => {
+    type Item = { name: string; path: string; isDir: boolean; size: number };
+    let resolveFirst: (items: Item[]) => void = () => undefined;
+    let resolveSecond: (items: Item[]) => void = () => undefined;
+    const first = new Promise<Item[]>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const second = new Promise<Item[]>((resolve) => {
+      resolveSecond = resolve;
+    });
+    vi.mocked(listDirectory)
+      .mockImplementationOnce(() => first as never)
+      .mockImplementationOnce(() => second as never);
+
+    render(<FileTree rootPath="/tmp/ws" rootName="ws" onFileClick={vi.fn()} openedFiles={[]} />);
+    const rootName = await screen.findByText('ws');
+    fireEvent.contextMenu(rootName);
+    fireEvent.click(await screen.findByText('刷新'));
+    await waitFor(() => expect(listDirectory).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      resolveSecond([{ name: 'new.log', path: '/tmp/ws/new.log', isDir: false, size: 1 }]);
+    });
+    expect(await screen.findByText('new.log')).toBeTruthy();
+
+    await act(async () => {
+      resolveFirst([{ name: 'stale.log', path: '/tmp/ws/stale.log', isDir: false, size: 1 }]);
+    });
+    expect(screen.queryByText('stale.log')).toBeNull();
+    expect(screen.getByText('new.log')).toBeTruthy();
   });
 
   it('空目录显示中文空态', async () => {
