@@ -268,20 +268,27 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
     }
   }, [open, initialPath, loadDirectory, quickAccessItems]);
 
-  // 监听键盘快捷键 (Ctrl+R 刷新)
+  // 监听键盘快捷键 (Ctrl+R 刷新，Esc 取消/关闭)
   useEffect(() => {
     if (!open) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        // 捕获阶段拦截：关闭选择器并让位全局 Escape（不收起查找条/清空搜索）
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenChange(false);
+        return;
+      }
       if (e.ctrlKey && e.key === 'r') {
         e.preventDefault();
         handleRefresh();
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, handleRefresh]);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [open, handleRefresh, onOpenChange]);
 
   // 处理输入变化（带防抖的路径自动补全）
   const handleInputChange = useCallback(
@@ -395,7 +402,13 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
 
   return (
     <div className="remote-path-picker-overlay" onClick={() => onOpenChange(false)}>
-      <div className="remote-path-picker-container" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="remote-path-picker-container"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(e) => e.stopPropagation()}
+      >
         <Command className="remote-path-picker-command" shouldFilter={false} loop>
           {/* 头部标题 */}
           <div className="rpp-header">
