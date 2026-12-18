@@ -242,9 +242,10 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         过滤/搜索计算结果缓存：热数据在内存 LRU、冷数据落 SQLite，
         与 `_cache` 生命周期一致（工作区切换时由 `set_workspace_dir` 重建）。
         """
-        if self._cache_store is None and self._cache is not None:
-            self._cache_store = CacheStore(self._cache)
-        return self._cache_store
+        with self._workspace_lock:
+            if self._cache_store is None and self._cache is not None:
+                self._cache_store = CacheStore(self._cache)
+            return self._cache_store
 
     def _current_workspace_store(self, folder_path: Optional[str] = None):
         """切换到指定工作区（可选）并返回其统一存储实例。调用方需持有 workspace_lock。"""
@@ -346,14 +347,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def get_cache_config(self) -> dict:
         """返回缓存配置与占用情况。"""
-        self._ensure_cache()
-        if self._cache is None:
-            return {"cacheSizeMB": self._cache_size_mb, "totalBytes": 0, "fileCount": 0}
-        return {
-            "cacheSizeMB": self._cache_size_mb,
-            "totalBytes": self._cache.total_bytes(),
-            "fileCount": len(self._cache.get_entries()),
-        }
+        with self._workspace_lock:
+            self._ensure_cache()
+            if self._cache is None:
+                return {"cacheSizeMB": self._cache_size_mb, "totalBytes": 0, "fileCount": 0}
+            return {
+                "cacheSizeMB": self._cache_size_mb,
+                "totalBytes": self._cache.total_bytes(),
+                "fileCount": len(self._cache.get_entries()),
+            }
 
     def set_cache_size_mb(self, cache_size_mb: int) -> bool:
         """更新缓存大小（MB）并触发 LRU 淘汰。
@@ -362,13 +364,14 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         CacheStore 过滤/搜索内存层（按百分比派生，默认 1%）。
         """
         try:
-            self._cache_size_mb = max(1, int(cache_size_mb))
-            self._ensure_cache()
-            if self._cache is not None:
-                self._cache.set_cache_size(self._cache_size_mb * 1024 * 1024)
-            if self._cache_store is not None:
-                mem_bytes = max(1 * 1024 * 1024, self._cache_size_mb * 1024 * 1024 // 100)
-                self._cache_store.set_memory_budget(mem_bytes)
+            with self._workspace_lock:
+                self._cache_size_mb = max(1, int(cache_size_mb))
+                self._ensure_cache()
+                if self._cache is not None:
+                    self._cache.set_cache_size(self._cache_size_mb * 1024 * 1024)
+                if self._cache_store is not None:
+                    mem_bytes = max(1 * 1024 * 1024, self._cache_size_mb * 1024 * 1024 // 100)
+                    self._cache_store.set_memory_budget(mem_bytes)
             return True
         except Exception as e:
             print(f"[Cache] set_cache_size error: {e}")
@@ -378,13 +381,14 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         """清空缓存（当前编辑文件除外）。"""
         try:
             self._clear_stats_cache()
-            self._ensure_cache()
-            if self._cache is None:
-                return True
-            protected = {s.path for s in self._sessions.values()}
-            for entry in self._cache.get_entries():
-                if entry[0] not in protected:
-                    self._cache.invalidate(entry[0])
+            with self._workspace_lock:
+                self._ensure_cache()
+                if self._cache is None:
+                    return True
+                protected = {s.path for s in self._sessions.values()}
+                for entry in self._cache.get_entries():
+                    if entry[0] not in protected:
+                        self._cache.invalidate(entry[0])
             return True
         except Exception as e:
             print(f"[Cache] clear error: {e}")
@@ -1119,7 +1123,6 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session.pipeline_file_hash = self._snapshot_file_hash(session)
 
         # 过滤/搜索缓存：同文件同配置命中则跳过对应计算
-        cache_store = self._get_cache_store()
         cache_hit = False
         cached_visible = None
         search_hit = False
@@ -1127,22 +1130,24 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session._pipeline_from_cache = False
         session._search_from_cache = False
         t0_cache = timing_start()
-        if cache_store is not None and layer_instances:
-            session.layers_hash = compute_layers_hash(session.layers, session.encoding)
-            cache_hit, cached_visible = cache_store.get_pipeline(
-                session.path, session.layers_hash
-            )
-        else:
-            session.layers_hash = None
-        if cache_store is not None and has_search:
-            session.query_hash = compute_query_hash(
-                session.search_config, session.encoding
-            )
-            search_hit, cached_matches = cache_store.get_search(
-                session.path, session.query_hash
-            )
-        else:
-            session.query_hash = None
+        with self._workspace_lock:
+            cache_store = self._get_cache_store()
+            if cache_store is not None and layer_instances:
+                session.layers_hash = compute_layers_hash(session.layers, session.encoding)
+                cache_hit, cached_visible = cache_store.get_pipeline(
+                    session.path, session.layers_hash
+                )
+            else:
+                session.layers_hash = None
+            if cache_store is not None and has_search:
+                session.query_hash = compute_query_hash(
+                    session.search_config, session.encoding
+                )
+                search_hit, cached_matches = cache_store.get_search(
+                    session.path, session.query_hash
+                )
+            else:
+                session.query_hash = None
         timing(
             "pipeline.cache_lookup", file_id, t0_cache,
             f"filter_hit={cache_hit} search_hit={search_hit}",
@@ -1285,8 +1290,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     def get_diagnostics(self) -> str:
         """诊断接口（可观测，3.4）：缓存命中统计 + 各文件最近管线阶段耗时。"""
-        cache_store = self._get_cache_store()
-        stats = cache_store.get_stats() if cache_store is not None else {}
+        with self._workspace_lock:
+            cache_store = self._get_cache_store()
+            stats = cache_store.get_stats() if cache_store is not None else {}
         stats_cache = self._level_stats.snapshot()
         sessions_info = {}
         # 先复制会话表条目，避免并发 open/close 修改 _sessions 时遍历抛 RuntimeError
@@ -1632,26 +1638,27 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         session.search_matches = search_matches
         session.processing_cache.clear()
         session.rendering_cache.clear()
-        # 过滤结果写回缓存（仅真实管线计算后；缓存命中路径跳过，避免污染统计）
-        if session.layers_hash and not session._pipeline_from_cache:
-            cache_store = self._get_cache_store()
-            if cache_store is not None:
-                cache_store.put_pipeline(
-                    session.path,
-                    session.layers_hash,
-                    session.base_visible_indices,
-                    file_hash=getattr(session, "pipeline_file_hash", None),
-                )
-        # 搜索匹配写回缓存（仅真实计算路径；搜索缓存命中路径跳过）
-        if session.query_hash and not session._search_from_cache:
-            cache_store = self._get_cache_store()
-            if cache_store is not None and search_matches is not None:
-                cache_store.put_search(
-                    session.path,
-                    session.query_hash,
-                    search_matches,
-                    file_hash=getattr(session, "pipeline_file_hash", None),
-                )
+        with self._workspace_lock:
+            # 过滤结果写回缓存（仅真实管线计算后；缓存命中路径跳过，避免污染统计）
+            if session.layers_hash and not session._pipeline_from_cache:
+                cache_store = self._get_cache_store()
+                if cache_store is not None:
+                    cache_store.put_pipeline(
+                        session.path,
+                        session.layers_hash,
+                        session.base_visible_indices,
+                        file_hash=getattr(session, "pipeline_file_hash", None),
+                    )
+            # 搜索匹配写回缓存（仅真实计算路径；搜索缓存命中路径跳过）
+            if session.query_hash and not session._search_from_cache:
+                cache_store = self._get_cache_store()
+                if cache_store is not None and search_matches is not None:
+                    cache_store.put_search(
+                        session.path,
+                        session.query_hash,
+                        search_matches,
+                        file_hash=getattr(session, "pipeline_file_hash", None),
+                    )
         self._apply_search_filter(session)
         indices_len = (
             len(session.visible_indices)
