@@ -76,6 +76,32 @@ describe('CommandPalette', () => {
     expect(enabledAction).toHaveBeenCalledTimes(1);
   });
 
+  it('键盘移动选中项时自动滚动到可见区域', () => {
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      const many: Command[] = Array.from({ length: 20 }, (_, i) => ({
+        id: `cmd-${i}`,
+        label: `命令${i}`,
+        category: i < 10 ? '组一' : '组二',
+        action: vi.fn(),
+      }));
+      render(<CommandPalette commands={many} isOpen onClose={() => undefined} />);
+      const input = screen.getByPlaceholderText('搜索命令…');
+      const second = screen.getByText('命令1').closest('button') as HTMLElement;
+      const targetScroll = vi.fn();
+      second.scrollIntoView = targetScroll;
+
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+
+      expect(second.getAttribute('aria-selected')).toBe('true');
+      expect(targetScroll).toHaveBeenCalledWith({ block: 'nearest' });
+    } finally {
+      if (original) HTMLElement.prototype.scrollIntoView = original;
+      else delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
   it('禁用命令不可执行', () => {
     const action = vi.fn();
     const withDisabled: Command[] = [
