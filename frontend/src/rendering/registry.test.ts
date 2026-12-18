@@ -257,6 +257,26 @@ describe('renderLayers 组合', () => {
     expect(r.segments).toEqual([]);
     expect(r.rowStyle).toBeUndefined();
   });
+
+  it('不同图层类型即使配置与计划签名相同也不串用缓存', () => {
+    const content = 'CACHE_TYPE_COLLISION_ERROR hit';
+    const config = { query: 'ERROR', color: '#00ff00' };
+    const signature = JSON.stringify([config]);
+    const start = content.indexOf('ERROR');
+
+    const tint = renderLayers(['ROWTINT'], content, [config], signature);
+    expect(tint.rowStyle).toEqual({ backgroundColor: 'rgba(0, 255, 0, 0.2)' });
+    expect(tint.segments).toEqual([]);
+
+    const highlight = renderLayers(['HIGHLIGHT'], content, [config], signature);
+    expect(highlight.segments).toHaveLength(1);
+    expect(highlight.segments[0]).toMatchObject({
+      start,
+      end: start + 'ERROR'.length,
+      color: '#00ff00',
+    });
+    expect(highlight.rowStyle).toBeUndefined();
+  });
 });
 
 describe('插件静态边界（无动态代码加载）', () => {

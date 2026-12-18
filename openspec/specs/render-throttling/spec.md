@@ -2,7 +2,9 @@
 
 ## Purpose
 定义前端渲染热路径的节流与缓存能力：滚动位置在面板切换/重挂载时保持（dockview always 渲染策略，失活面板内容常驻 DOM，scrollTop 原生保持）、渲染依赖 props 引用稳定（React.memo 生效）、重复内容行的渲染结果跨行复用（有界 LRU）、以及调试模式下的前端帧率/内存可观测。
+
 ## Requirements
+
 ### Requirement: 滚动位置保持
 
 系统 SHALL 在 dockview 面板切换（激活/失活）时保持日志视图的滚动位置，不因面板失活/激活导致滚动容器 scrollTop 归零；通过 dockview `always` 渲染策略使失活面板内容常驻 DOM（以 visibility:hidden 隐藏），scrollTop 原生保持，无需逐帧检测与拉回。
@@ -98,3 +100,12 @@
 - **THEN** 滚动容器的 `scrollHeight` 仅由内容（spacer）决定
 - **AND** ruler 的存在不改变 `scrollHeight`（当内容高度小于视口高度时，`scrollHeight` 等于视口高度）
 
+### Requirement: 渲染缓存 key 区分图层类型
+
+`renderLayers` 的全局渲染结果缓存 key SHALL 同时包含渲染器类型序列、行内容与配置签名；在收到预计算计划签名时 MUST 继续复用该签名而不得重复序列化 configs。相同内容、相同配置/签名但不同类型（或不同类型顺序）的调用 MUST NOT 互相命中缓存结果。
+
+#### Scenario: 不同类型同配置不串用缓存
+
+- **WHEN** 先以 `ROWTINT` 与配置 `{ query: 'ERROR', color: '#00ff00' }` 渲染某行，再以相同内容、相同配置与相同计划签名但类型 `HIGHLIGHT` 调用 `renderLayers`
+- **THEN** 第二次调用返回 `HIGHLIGHT` 产出的 segments 且 `rowStyle` 为空
+- **AND** 不返回第一次 `ROWTINT` 缓存的空 segments/整行背景
