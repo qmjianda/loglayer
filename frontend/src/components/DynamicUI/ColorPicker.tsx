@@ -61,7 +61,10 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
     }
   };
 
-  const displayHex = hexDraft ?? selectedColor.toUpperCase();
+  // 持久化配置属于外部输入：非字符串/空值回退默认色，避免渲染期调用字符串方法崩溃。
+  const safeSelectedColor =
+    typeof selectedColor === 'string' && selectedColor.trim() ? selectedColor.trim() : '#3b82f6';
+  const displayHex = hexDraft ?? safeSelectedColor.toUpperCase();
   const hexInvalid = hexDraft !== null && hexDraft.trim() !== '' && !HEX_RE.test(hexDraft);
 
   return (
@@ -73,10 +76,10 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
             type="button"
             title={c}
             aria-label={c}
-            aria-pressed={selectedColor.toLowerCase() === c}
+            aria-pressed={safeSelectedColor.toLowerCase() === c}
             onClick={() => handleSwatch(c)}
             className={`w-5 h-5 rounded border border-black/30 hover:scale-110 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-              selectedColor.toLowerCase() === c ? 'ring-2 ring-theme-accent ring-offset-1' : ''
+              safeSelectedColor.toLowerCase() === c ? 'ring-2 ring-theme-accent ring-offset-1' : ''
             }`}
             style={{ backgroundColor: c }}
           />
@@ -109,7 +112,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
           aria-label="选择颜色"
           title="选择颜色"
           className="w-6 h-6 rounded border border-theme-default cursor-pointer relative overflow-hidden group shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-          style={{ backgroundColor: selectedColor }}
+          style={{ backgroundColor: safeSelectedColor }}
         >
           <span className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors" />
         </button>
@@ -117,7 +120,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
         <input
           ref={inputRef}
           type="color"
-          value={selectedColor}
+          value={safeSelectedColor}
           aria-label="打开系统颜色选择器"
           onChange={(e) => {
             handleSwatch(e.target.value);

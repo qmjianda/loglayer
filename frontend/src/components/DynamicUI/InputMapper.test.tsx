@@ -89,6 +89,30 @@ describe('InputMapper 交互与可访问性', () => {
     expect(screen.getByText('50%')).toBeTruthy();
   });
 
+  it('颜色字段缺省使用 schema 默认色，脏值不崩溃', () => {
+    const colorField: LayerUIField = {
+      name: 'color',
+      type: 'color',
+      display_name: '背景颜色',
+      value: '#ef4444',
+    };
+    const { rerender } = render(
+      <InputMapper field={colorField} value={undefined} onChange={vi.fn()} />,
+    );
+    expect(screen.getByDisplayValue('#EF4444')).toBeTruthy();
+
+    expect(() =>
+      rerender(
+        <InputMapper
+          field={colorField}
+          value={{ broken: true } as unknown as string}
+          onChange={vi.fn()}
+        />,
+      ),
+    ).not.toThrow();
+    expect(screen.getByDisplayValue('#EF4444')).toBeTruthy();
+  });
+
   it('未知字段类型显示中文提示', () => {
     const unknownField = {
       name: 'x',

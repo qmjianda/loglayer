@@ -161,16 +161,20 @@ export const InputMapper: React.FC<InputMapperProps> = ({
         </select>
       );
 
-    case 'color':
+    case 'color': {
+      const fallbackColor =
+        typeof field.value === 'string' && field.value.trim() ? field.value.trim() : '#3b82f6';
+      const colorValue = typeof value === 'string' && value.trim() ? value.trim() : fallbackColor;
       return (
         <div className="flex items-center space-x-2">
           <ColorPicker
-            selectedColor={value || '#3b82f6'}
+            selectedColor={colorValue}
             onColorChange={onChange}
             setDragDisabled={() => {}} // We might want to pass this up if needed
           />
         </div>
       );
+    }
 
     case 'multiselect':
       // For multi-select (e.g., Log Levels), we use the signature button style

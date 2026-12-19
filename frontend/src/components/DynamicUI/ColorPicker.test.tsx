@@ -77,6 +77,16 @@ describe('ColorPicker 升级（颜色选择器能力）', () => {
     );
   });
 
+  it('非字符串脏颜色值回退默认色而不崩溃', () => {
+    expect(() =>
+      render(<ColorPicker selectedColor={null as unknown as string} onColorChange={() => {}} />),
+    ).not.toThrow();
+    expect(screen.getByDisplayValue('#3B82F6')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '#3b82f6' }).getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+  });
+
   it('非法 HEX 显示错误提示并设置 aria-invalid', () => {
     render(<ColorPicker selectedColor="#3b82f6" onColorChange={() => {}} />);
     const hex = screen.getByLabelText('颜色 HEX 值');
