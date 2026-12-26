@@ -232,14 +232,27 @@ impl AccessPolicy {
     }
 }
 
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 pub fn url_with_token(url: &str, token: Option<&str>) -> String {
     let Some(token) = token else {
         return url.to_string();
     };
+    let encoded = encode_query_component(token);
     if url.contains('?') {
-        format!("{url}&token={token}")
+        format!("{url}&token={encoded}")
     } else {
-        format!("{url}?token={token}")
+        format!("{url}?token={encoded}")
     }
 }
 
@@ -349,5 +362,18 @@ mod tests {
             "http://127.0.0.1:12345/?x=1&token=abc"
         );
         assert_eq!(url_with_token("http://x", None), "http://x");
+    }
+
+    #[test]
+    fn url_token_percent_encodes_reserved_characters() {
+        let token = "a b&c=d#e+f/g?h%i中";
+        assert_eq!(
+            url_with_token("http://127.0.0.1:12345", Some(token)),
+            "http://127.0.0.1:12345?token=a%20b%26c%3Dd%23e%2Bf%2Fg%3Fh%25i%E4%B8%AD"
+        );
+        assert_eq!(
+            url_with_token("http://127.0.0.1:12345/?x=1", Some("x&y")),
+            "http://127.0.0.1:12345/?x=1&token=x%26y"
+        );
     }
 }
