@@ -982,6 +982,8 @@ mod provider_tests {
         assert!(SourceFile::from_provider(&missing, None, 3).is_err());
     }
 
+    // Windows 上已映射文件不能被截断改写（ERROR_USER_MAPPED_FILE），该路径仅 Unix 可复现。
+    #[cfg(unix)]
     #[test]
     fn incremental_open_rejects_in_place_rewritten_prefix() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
