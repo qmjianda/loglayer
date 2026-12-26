@@ -67,3 +67,74 @@ describe('LogRow 空白展开与高亮对齐', () => {
     expect(styled).toBeTruthy();
   });
 });
+
+describe('LogRow 重叠高亮段合并', () => {
+  it('搜索高亮与图层高亮重叠时字符只渲染一次且搜索优先', () => {
+    const line: LogLine = {
+      index: 0,
+      content: 'ERROR failure',
+      segments: [{ start: 0, end: 5, styleToken: 'highlight|#ef4444|100|0' }],
+    };
+    const { container } = render(
+      <LogRow {...baseProps} line={line} searchQuery="ERR" searchConfig={searchConfig} />,
+    );
+    const content = container.querySelector('.log-row-content');
+    expect(content?.textContent).toBe('ERROR failure');
+    const mark = content?.querySelector('mark');
+    expect(mark?.textContent).toBe('ERR');
+    const remainder = Array.from(content?.querySelectorAll('span') ?? []).find(
+      (el) => el.textContent === 'OR',
+    );
+    expect(remainder).toBeTruthy();
+  });
+
+  it('搜索高亮位于更长图层段内时仍可见且两侧图层样式保留', () => {
+    const line: LogLine = {
+      index: 0,
+      content: 'ERROR',
+      segments: [{ start: 0, end: 5, styleToken: 'highlight|#ef4444|100|0' }],
+    };
+    const { container } = render(
+      <LogRow {...baseProps} line={line} searchQuery="RR" searchConfig={searchConfig} />,
+    );
+    const content = container.querySelector('.log-row-content');
+    expect(content?.textContent).toBe('ERROR');
+    expect(content?.querySelector('mark')?.textContent).toBe('RR');
+    const spans = Array.from(content?.querySelectorAll('span') ?? []);
+    expect(spans.map((el) => el.textContent)).toEqual(['E', 'OR']);
+  });
+
+  it('部分重叠的图层段按后段优先切分且不重复文本', () => {
+    const line: LogLine = {
+      index: 0,
+      content: 'abcdef',
+      segments: [
+        { start: 0, end: 4, styleToken: 'highlight|#ef4444|100|0' },
+        { start: 2, end: 6, styleToken: 'highlight|#3b82f6|100|0' },
+      ],
+    };
+    const { container } = render(<LogRow {...baseProps} line={line} />);
+    const content = container.querySelector('.log-row-content');
+    expect(content?.textContent).toBe('abcdef');
+    const spans = Array.from(content?.querySelectorAll('span') ?? []);
+    expect(spans.map((el) => el.textContent)).toEqual(['ab', 'cdef']);
+  });
+
+  it('同区间重叠高亮保留后段的颜色', () => {
+    const line: LogLine = {
+      index: 0,
+      content: 'ERROR',
+      segments: [
+        { start: 0, end: 5, styleToken: 'highlight|#ef4444|100|0' },
+        { start: 0, end: 5, styleToken: 'highlight|#3b82f6|100|0' },
+      ],
+    };
+    const { container } = render(<LogRow {...baseProps} line={line} />);
+    const content = container.querySelector('.log-row-content');
+    expect(content?.textContent).toBe('ERROR');
+    const spans = Array.from(content?.querySelectorAll('span') ?? []);
+    expect(spans).toHaveLength(1);
+    expect(spans[0].textContent).toBe('ERROR');
+    expect(spans[0].style.color).toBe('rgb(59, 130, 246)');
+  });
+});
