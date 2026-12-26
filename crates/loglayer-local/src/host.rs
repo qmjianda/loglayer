@@ -2362,7 +2362,17 @@ async fn search_workspace_impl(
                 break;
             }
             generation += 1;
-            let Ok(source) = SourceFile::open(&path, &path, is_gzip_path(&path), None, generation)
+            // .gz 必须先解压到受管缓存再按解压内容搜索；结果仍报告原始 .gz 路径。
+            let (open_path, compressed) = if is_gzip_path(&path) {
+                match loglayer_core::compressed::materialize_gzip(&path, Some(Path::new(&root))) {
+                    Ok(materialized) => (materialized, true),
+                    Err(_) => continue,
+                }
+            } else {
+                (path.clone(), false)
+            };
+            let Ok(source) =
+                SourceFile::open(&open_path, &path, compressed, None, generation)
             else {
                 continue;
             };
@@ -3816,6 +3826,139 @@ mod tests {
             (1, 3),
             "ClearCache 必须清空级别统计缓存"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_search_and_folder_listing_do_not_follow_symlinks_outside_allowed_root() {
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("secret.log"),
+            "TOP SECRET outside content\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.log"),
+            workspace.join("leak-file.log"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("leak-dir")).unwrap();
+        let workspace_canonical = std::fs::canonicalize(&workspace).unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut policy = crate::access::AccessPolicy::default();
+        policy.allowed_roots = vec![workspace_canonical];
+        state.set_access_policy(policy);
+        let host = WorkspaceHost::spawn(state);
+
+        let (_, result) = host
+            .execute(
+                "ws-search-symlink",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: workspace.to_string_lossy().to_string(),
+                    query: "SECRET".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    max_results: 100,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(
+                    result.total, 0,
+                    "allowed-root 内符号链接不得泄漏外部文件内容: {:?}",
+                    result.files
+                );
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+
+        let (_, listed) = host
+            .execute(
+                "list-logs-symlink",
+                None,
+                RpcCommand::ListLogsInFolder {
+                    path: workspace.to_string_lossy().to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(
+            !serialized.contains("secret.log"),
+            "目录递归列表不得跟随符号链接逃逸到白名单外: {serialized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_search_matches_decompressed_gzip_log_content() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(b"alpha line\nneedle in gzip log\nomega line\n")
+            .unwrap();
+        let compressed = encoder.finish().unwrap();
+        let gz_path = dir.path().join("app.log.gz");
+        std::fs::write(&gz_path, compressed).unwrap();
+        // 损坏 .gz 应被跳过，普通日志仍正常命中
+        std::fs::write(dir.path().join("bad.log.gz"), b"not a gzip file").unwrap();
+        std::fs::write(dir.path().join("plain.log"), b"needle in plain log\n").unwrap();
+
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, result) = host
+            .execute(
+                "ws-search-gz",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "needle".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    max_results: 100,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(
+                    result.total, 2,
+                    "gzip 与普通日志各命中 1 条，损坏 gzip 跳过: {:?}",
+                    result.files
+                );
+                let gz_file = result
+                    .files
+                    .iter()
+                    .find(|f| f.name == "app.log.gz")
+                    .expect("结果应包含 app.log.gz");
+                assert!(gz_file.path.ends_with("app.log.gz"), "结果路径应为原始 .gz: {}", gz_file.path);
+                assert_eq!(gz_file.matches[0].line, 2);
+                assert!(gz_file.matches[0].content.contains("needle in gzip log"));
+                let plain = result
+                    .files
+                    .iter()
+                    .find(|f| f.name == "plain.log")
+                    .expect("结果应包含 plain.log");
+                assert_eq!(plain.matches[0].line, 1);
+                assert!(result.files.iter().all(|f| f.name != "bad.log.gz"));
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
     }
 
     #[test]

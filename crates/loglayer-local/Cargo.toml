@@ -25,4 +25,5 @@ getrandom.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+flate2.workspace = true
 tokio-tungstenite = "0.28"
