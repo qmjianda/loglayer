@@ -234,6 +234,9 @@ impl WorkspaceHost {
     }
 }
 
+/// 执行路由分类：返回 true 的命令直接走无锁读路径，其余进入单写者 actor。
+/// 注意：该分类包含若干“非写入但需串行化”的命令（如 `Ready`/`GetSnapshot`/`OpenFile`/`Search`），
+/// 不可用于只读模式门禁；只读模式见 `command_blocked_in_read_only`。
 pub(crate) fn command_is_read_only(command: &RpcCommand) -> bool {
     !matches!(
         command,
@@ -260,6 +263,26 @@ pub(crate) fn command_is_read_only(command: &RpcCommand) -> bool {
             | RpcCommand::SetWorkerConfig { .. }
             | RpcCommand::ConvertInvalidLog { .. }
             | RpcCommand::CancelInvalidLogConversion { .. }
+    )
+}
+
+/// 只读模式（`--read-only`）必须拒绝的显式写入类命令；读取/计算/会话内视图命令保持可用。
+pub(crate) fn command_blocked_in_read_only(command: &RpcCommand) -> bool {
+    matches!(
+        command,
+        RpcCommand::ExportLogs { .. }
+            | RpcCommand::ConvertInvalidLog { .. }
+            | RpcCommand::CancelInvalidLogConversion { .. }
+            | RpcCommand::PutWorkspaceState { .. }
+            | RpcCommand::PutWorkspaceFiles { .. }
+            | RpcCommand::RemoveWorkspaceFile { .. }
+            | RpcCommand::SaveWorkspaceConfig { .. }
+            | RpcCommand::ToggleBookmark { .. }
+            | RpcCommand::ClearBookmarks { .. }
+            | RpcCommand::UpdateBookmarkComment { .. }
+            | RpcCommand::SetCacheConfig { .. }
+            | RpcCommand::ClearCache
+            | RpcCommand::SetWorkerConfig { .. }
     )
 }
 
@@ -3796,30 +3819,128 @@ mod tests {
     }
 
     #[test]
-    fn read_only_classifies_invalid_log_commands() {
-        assert!(command_is_read_only(&RpcCommand::InspectTextFile {
+    fn read_only_blocks_only_explicit_write_commands() {
+        let snapshot = loglayer_protocol::TextInspectionSnapshotDto {
             path: "/tmp/a.log".into(),
-            encoding: None,
-        }));
-        assert!(command_is_read_only(&RpcCommand::GetInvalidLogConversion {
-            operation_id: "conv-1".into(),
-        }));
-        assert!(!command_is_read_only(&RpcCommand::ConvertInvalidLog {
-            path: "/tmp/a.log".into(),
-            encoding: None,
-            policy_id: "replace-invalid-nul-v1".into(),
-            snapshot: loglayer_protocol::TextInspectionSnapshotDto {
-                path: "/tmp/a.log".into(),
-                device: 0,
-                inode: 0,
-                size: 0,
-                mtime_ms: 0,
-                cutoff_byte: 0,
-                sha256: "a".repeat(64),
+            device: 0,
+            inode: 0,
+            size: 0,
+            mtime_ms: 0,
+            cutoff_byte: 0,
+            sha256: "a".repeat(64),
+        };
+        let blocked = [
+            RpcCommand::ExportLogs {
+                file_id: "f".into(),
+                output_path: "/tmp/out.txt".into(),
+                format: loglayer_protocol::ExportFormat::Txt,
+                include_line_numbers: false,
             },
-        }));
-        assert!(!command_is_read_only(&RpcCommand::CancelInvalidLogConversion {
-            operation_id: "conv-1".into(),
-        }));
+            RpcCommand::ConvertInvalidLog {
+                path: "/tmp/a.log".into(),
+                encoding: None,
+                policy_id: "replace-invalid-nul-v1".into(),
+                snapshot: snapshot.clone(),
+            },
+            RpcCommand::CancelInvalidLogConversion {
+                operation_id: "conv-1".into(),
+            },
+            RpcCommand::PutWorkspaceState {
+                folder_path: None,
+                key: "k".into(),
+                value: "v".into(),
+            },
+            RpcCommand::PutWorkspaceFiles {
+                folder_path: None,
+                files: vec![],
+            },
+            RpcCommand::RemoveWorkspaceFile {
+                folder_path: None,
+                path: "a.log".into(),
+            },
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 0,
+            },
+            RpcCommand::ClearBookmarks {
+                file_id: "f".into(),
+            },
+            RpcCommand::UpdateBookmarkComment {
+                file_id: "f".into(),
+                line_index: 0,
+                comment: "c".into(),
+            },
+            RpcCommand::SetCacheConfig { cache_size_mb: 64 },
+            RpcCommand::ClearCache,
+            RpcCommand::SetWorkerConfig { max_workers: 2 },
+        ];
+        for command in blocked {
+            assert!(
+                command_blocked_in_read_only(&command),
+                "只读模式必须阻断显式写命令: {command:?}"
+            );
+        }
+
+        let allowed = [
+            RpcCommand::GetSnapshot,
+            RpcCommand::Ready,
+            RpcCommand::CliOpenPaths { paths: vec![] },
+            RpcCommand::OpenWorkspace {
+                folder_path: "/tmp".into(),
+            },
+            RpcCommand::OpenFile {
+                file_id: "f".into(),
+                path: "/tmp/a.log".into(),
+                encoding: None,
+            },
+            RpcCommand::CloseFile {
+                file_id: "f".into(),
+            },
+            RpcCommand::SetFileEncoding {
+                file_id: "f".into(),
+                encoding: "utf-8".into(),
+            },
+            RpcCommand::ApplyView {
+                file_id: "f".into(),
+                layers: vec![],
+                search: None,
+            },
+            RpcCommand::SetDecorations {
+                file_id: "f".into(),
+                layers: vec![],
+            },
+            RpcCommand::Search {
+                file_id: "f".into(),
+                query: "x".into(),
+                regex: false,
+                case_sensitive: false,
+                whole_word: false,
+                mode: loglayer_protocol::SearchMode::Highlight,
+            },
+            RpcCommand::CheckFileWatch {
+                file_id: "f".into(),
+            },
+            RpcCommand::GetLogLevelStats {
+                file_id: "f".into(),
+            },
+            RpcCommand::ExportVisibleContent {
+                file_id: "f".into(),
+                format: loglayer_protocol::ExportFormat::Txt,
+                include_line_numbers: true,
+            },
+            RpcCommand::InspectTextFile {
+                path: "/tmp/a.log".into(),
+                encoding: None,
+            },
+            RpcCommand::GetInvalidLogConversion {
+                operation_id: "conv-1".into(),
+            },
+        ];
+        for command in allowed {
+            assert!(
+                !command_blocked_in_read_only(&command),
+                "只读模式必须保持读取/计算/会话内命令可用: {command:?}"
+            );
+        }
     }
 }
