@@ -58,6 +58,8 @@ pub struct Session {
     pub render_layers: Vec<RenderLayer>,
     pub search_config: Option<SearchConfig>,
     pub result: Arc<PlanResult>,
+    /// 日志级别统计缓存：键为（源 generation, size），版本变化或清缓存后失效。
+    pub level_stats_cache: Option<((u64, u64), BTreeMap<String, u64>)>,
     pub time_summaries: TimeSummaryCache,
     pub bookmarks: BTreeMap<u64, String>,
     /// 书签内容锚点（按书签行号索引，保存源版本/字节范围/引文哈希/上下文）。
@@ -556,7 +558,7 @@ impl AppState {
     pub fn new() -> Self {
         let (rpc_events, _rpc_rx) = broadcast::channel(1024);
         let mut cache_sources = BTreeMap::new();
-        for key in ["pipeline", "search"] {
+        for key in ["pipeline", "search", "level_stats"] {
             cache_sources.insert(
                 key.to_string(),
                 CacheSourceStats {
@@ -1317,6 +1319,7 @@ impl Session {
             render_layers: Vec::new(),
             search_config: None,
             result: Arc::new(PlanResult::all_visible(line_count)),
+            level_stats_cache: None,
             time_summaries: empty_time_summary_cache(),
             bookmarks,
             bookmark_anchors,
