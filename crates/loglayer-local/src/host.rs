@@ -996,10 +996,18 @@ async fn dispatch_mutation(
                     let idx = line_index as u64;
                     if session.bookmarks.contains_key(&idx) {
                         session.bookmarks.remove(&idx);
+                        session.bookmark_anchors.remove(&idx);
                     } else {
+                        let anchor = session.anchor_for_line(idx);
                         session.bookmarks.insert(idx, String::new());
+                        if let Some(anchor) = anchor {
+                            session.bookmark_anchors.insert(idx, anchor);
+                        } else {
+                            session.bookmark_anchors.remove(&idx);
+                        }
                     }
                     state.save_bookmarks(&session.source_path, &session.bookmarks);
+                    state.save_bookmark_anchors(&session.source_path, &session.bookmark_anchors);
                     changed = true;
                 }
                 let revision = if changed {
@@ -1029,7 +1037,9 @@ async fn dispatch_mutation(
                 let changed = !session.bookmarks.is_empty();
                 if changed {
                     session.bookmarks.clear();
+                    session.bookmark_anchors.clear();
                     state.save_bookmarks(&session.source_path, &session.bookmarks);
+                    state.save_bookmark_anchors(&session.source_path, &session.bookmark_anchors);
                 }
                 let revision = if changed {
                     state.bump_workspace_revision()
@@ -1071,6 +1081,10 @@ async fn dispatch_mutation(
                             *existing = comment;
                             changed = true;
                             state.save_bookmarks(&session.source_path, &session.bookmarks);
+                            state.save_bookmark_anchors(
+                                &session.source_path,
+                                &session.bookmark_anchors,
+                            );
                         }
                     }
                 }
@@ -2754,6 +2768,132 @@ mod tests {
         assert!(json.get("workspaceRevision").is_some());
         assert!(json["cacheStats"]["pipeline"].get("memoryHit").is_some());
         assert!(json["cacheStats"]["pipeline"].get("computed").is_some());
+    }
+
+    async fn bookmarks_via_host(host: &Arc<WorkspaceHost>) -> Vec<loglayer_protocol::BookmarkEntry> {
+        let (_, result) = host
+            .execute(
+                "get-bookmarks",
+                None,
+                RpcCommand::GetBookmarks { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::Bookmarks { bookmarks } => bookmarks,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bookmark_anchors_relocate_survive_append_and_mark_dangling_on_replace() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nneedle line\nomega\n");
+        let path = file.path().to_string_lossy().to_string();
+        open_via_host(&host, "f", &path).await;
+        host.execute(
+            "toggle",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let entries = bookmarks_via_host(&host).await;
+        assert_eq!(entries.len(), 1);
+        let anchor = entries[0].anchor.as_ref().expect("bookmark must carry content anchor");
+        assert_eq!(entries[0].line_index, 1);
+        assert_eq!(anchor.quote, "needle line");
+        assert!(!anchor.dangling);
+        assert_eq!(anchor.source_id.0, entries[0].anchor.as_ref().unwrap().source_id.0);
+        assert!(!anchor.quote_hash.is_empty());
+        assert!(anchor.byte_end > anchor.byte_start);
+        // 锚点/书签 DTO 序列化不泄漏宿主绝对路径
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(!serialized.contains(&path), "anchor must not leak path: {serialized}");
+
+        // 末尾追加：原书签仍精确指向原内容
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap()
+            .write_all(b"appended tail\n")
+            .unwrap();
+        host.execute(
+            "watch-append",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_append = bookmarks_via_host(&host).await;
+        let anchor_after = after_append[0].anchor.as_ref().unwrap();
+        assert!(!anchor_after.dangling);
+        assert_eq!(anchor_after.quote, "needle line");
+        assert_eq!(after_append[0].line_index, 1);
+
+        // 替换原内容：引文不匹配 => 悬空但保留原记录/引文/哈希与注释数据
+        std::fs::write(file.path(), "alpha\ncompletely different\nomega\n").unwrap();
+        host.execute(
+            "watch-replace",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_replace = bookmarks_via_host(&host).await;
+        let dangling_anchor = after_replace[0].anchor.as_ref().unwrap();
+        assert!(dangling_anchor.dangling, "replaced content must mark bookmark dangling");
+        assert_eq!(dangling_anchor.quote, "needle line");
+        assert_eq!(dangling_anchor.quote_hash, anchor.quote_hash);
+        assert_eq!(after_replace[0].line_index, 1);
+    }
+
+    #[tokio::test]
+    async fn bookmark_anchor_persists_without_paths_and_survives_restart() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file_path = workspace.path().join("app.log");
+        std::fs::write(&file_path, "alpha\nneedle line\nomega\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        open_via_host(&host, "f", file_path.to_str().unwrap()).await;
+        host.execute(
+            "toggle-persist",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let before = bookmarks_via_host(&host).await;
+        let anchor_before = before[0].anchor.as_ref().unwrap().clone();
+
+        // 重启宿主（新 AppState）重新打开同一文件，锚点从工作区文档恢复
+        let restarted = Arc::new(AppState::new());
+        let restarted_host = WorkspaceHost::spawn(restarted);
+        open_via_host(&restarted_host, "f", file_path.to_str().unwrap()).await;
+        let after = bookmarks_via_host(&restarted_host).await;
+        assert_eq!(after.len(), 1);
+        let anchor_after = after[0].anchor.as_ref().unwrap();
+        assert_eq!(anchor_after.quote, "needle line");
+        assert_eq!(anchor_after.quote_hash, anchor_before.quote_hash);
+        assert_eq!(anchor_after.source_id.0, anchor_before.source_id.0);
+        assert!(!anchor_after.dangling);
+
+        let doc_text = std::fs::read_to_string(workspace.path().join(".loglayer/workspace.json"))
+            .unwrap();
+        assert!(!doc_text.contains(&file_path.to_string_lossy().to_string()));
+        assert!(doc_text.contains("needle line"));
     }
 
     #[tokio::test]

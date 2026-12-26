@@ -5,4 +5,8 @@ import type { SourceVersion } from "./SourceVersion";
 /**
  * 内容锚定记录：追加/移动后按引文与上下文哈希重定位，否则标记悬空。
  */
-export type ContentAnchor = { sourceId: SourceId, sourceVersion: SourceVersion, byteStart: number, byteEnd: number, quoteHash: string, quote: string, contextBefore: string, contextAfter: string, };
+export type ContentAnchor = { sourceId: SourceId, sourceVersion: SourceVersion, byteStart: number, byteEnd: number, quoteHash: string, quote: string, contextBefore: string, contextAfter: string, 
+/**
+ * 内容被替换且引文/上下文无法重定位时标记悬空；保留原记录与注释。
+ */
+dangling: boolean, };

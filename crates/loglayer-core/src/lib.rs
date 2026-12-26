@@ -1,5 +1,6 @@
 //! LogLayer 原生内核：不可变源版本、稀疏块行目录、匹配/时间/JSON/图层语义。
 
+pub mod anchor;
 pub mod bitmap;
 pub mod cancel;
 pub mod compressed;
@@ -13,4 +14,5 @@ pub mod source;
 pub mod time;
 pub mod time_index;
 
+pub use anchor::{anchor_for_line, anchor_for_range, content_hash, evidence_for_range, resolve_anchor, AnchorRecord, AnchorResolution, EvidenceRecord};
 pub use source::{CoreError, LineIndex, SourceFile};

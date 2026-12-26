@@ -3,10 +3,11 @@
 use crate::access::AccessPolicy;
 use crate::cache::PlanCache;
 use loglayer_protocol::{
-    BookmarkEntry, CacheSourceStats, FileSnapshot, FileWatchStatus, LayerDto, Principal, RpcEvent,
-    RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion, StageTiming, WatchState,
-    WorkspaceDescriptor, WorkspaceSnapshot,
+    BookmarkEntry, CacheSourceStats, ContentAnchor, FileSnapshot, FileWatchStatus, LayerDto,
+    Principal, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion,
+    StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
 };
+use loglayer_core::anchor::{anchor_for_range, resolve_anchor, AnchorRecord, AnchorResolution};
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
@@ -53,6 +54,8 @@ pub struct Session {
     pub result: Arc<PlanResult>,
     pub time_summaries: TimeSummaryCache,
     pub bookmarks: BTreeMap<u64, String>,
+    /// 书签内容锚点（按书签行号索引，保存源版本/字节范围/引文哈希/上下文）。
+    pub bookmark_anchors: BTreeMap<u64, ContentAnchor>,
     pub revision: u64,
     pub sequence: u64,
     pub generation: u64,
@@ -118,7 +121,7 @@ impl Session {
             size: self.source.size,
             fingerprint: format!("{:016x}", fnv1a_hash(&fp_input)),
             encoding: self.source.encoding.clone(),
-            cutoff_bytes: None,
+            cutoff_bytes: self.source.cutoff_bytes,
         }
     }
 
@@ -158,13 +161,68 @@ impl Session {
         })
     }
 
+    pub fn anchor_for_line(&self, line: u64) -> Option<ContentAnchor> {
+        let (start, end) = self.source.line_byte_range(line)?;
+        let record = anchor_for_range(self.source.data(), start, end)?;
+        Some(anchor_protocol_from_record(
+            &self.source_id(),
+            &self.source_version(),
+            &record,
+            false,
+        ))
+    }
+
     pub fn bookmarks_dto(&self) -> Vec<BookmarkEntry> {
+        let data = self.source.data();
+        let source_id = self.source_id();
+        let source_version = self.source_version();
         self.bookmarks
             .iter()
-            .map(|(line, comment)| BookmarkEntry {
-                line_index: *line,
-                comment: comment.clone(),
-                anchor: None,
+            .map(|(line, comment)| {
+                let mut resolved_line = *line;
+                let anchor = match self.bookmark_anchors.get(line) {
+                    Some(existing) => {
+                        let record = anchor_record_from_protocol(existing);
+                        match resolve_anchor(data, &record) {
+                            AnchorResolution::Exact { .. } => {
+                                let mut anchor = existing.clone();
+                                anchor.dangling = false;
+                                Some(anchor)
+                            }
+                            AnchorResolution::Relocated { byte_start, byte_end } => {
+                                resolved_line = self
+                                    .source
+                                    .line_of_byte_offset(byte_start)
+                                    .unwrap_or(*line);
+                                let mut anchor = existing.clone();
+                                anchor.byte_start = byte_start;
+                                anchor.byte_end = byte_end;
+                                anchor.dangling = false;
+                                Some(anchor)
+                            }
+                            AnchorResolution::Dangling => {
+                                let mut anchor = existing.clone();
+                                anchor.dangling = true;
+                                Some(anchor)
+                            }
+                        }
+                    }
+                    None => self.source.line_byte_range(*line).and_then(|(start, end)| {
+                        anchor_for_range(data, start, end).map(|record| {
+                            anchor_protocol_from_record(
+                                &source_id,
+                                &source_version,
+                                &record,
+                                false,
+                            )
+                        })
+                    }),
+                };
+                BookmarkEntry {
+                    line_index: resolved_line,
+                    comment: comment.clone(),
+                    anchor,
+                }
             })
             .collect()
     }
@@ -849,6 +907,16 @@ impl AppState {
         Some(result)
     }
 
+    /// 只读访问某工作区根对应的文档（不修改当前 workspace_dir，也不触发写盘）。
+    fn read_workspace_doc<F, R>(&self, root: &Path, f: F) -> R
+    where
+        F: FnOnce(&WorkspaceDoc) -> R,
+    {
+        let mut docs = self.workspaces.lock().unwrap();
+        let doc = docs.entry(root.to_path_buf()).or_insert_with(|| Self::load_doc(root));
+        f(doc)
+    }
+
     pub fn get_workspace_state(&self, key: &str, folder_path: Option<&str>) -> String {
         self.with_workspace(folder_path, |doc, _| {
             doc.kv.get(key).cloned().unwrap_or_default()
@@ -990,10 +1058,16 @@ impl AppState {
         format!("bookmarks.{stored}")
     }
 
-    pub fn load_bookmarks(&self, source_path: &Path) -> BTreeMap<u64, String> {
-        let root = self.current_workspace_dir();
-        let key = Self::bookmark_key(root.as_deref(), source_path);
-        let raw = self.get_workspace_state(&key, None);
+    pub fn load_bookmarks_for_root(
+        &self,
+        root: Option<&Path>,
+        source_path: &Path,
+    ) -> BTreeMap<u64, String> {
+        let key = Self::bookmark_key(root, source_path);
+        let Some(root) = root else {
+            return BTreeMap::new();
+        };
+        let raw = self.read_workspace_doc(root, |doc| doc.kv.get(&key).cloned().unwrap_or_default());
         if raw.is_empty() {
             return BTreeMap::new();
         }
@@ -1018,6 +1092,57 @@ impl AppState {
         }
         let value = Value::Object(map).to_string();
         self.put_workspace_state(None, &key, &value);
+    }
+
+    fn bookmark_anchor_key(root: Option<&Path>, source_path: &Path) -> String {
+        format!("bookmarkAnchors.{}", {
+            let stored = match root {
+                Some(root) => to_stored_path(root, &source_path.to_string_lossy()),
+                None => source_path.to_string_lossy().to_string(),
+            };
+            stored
+        })
+    }
+
+    pub fn load_bookmark_anchors_for_root(
+        &self,
+        root: Option<&Path>,
+        source_path: &Path,
+    ) -> BTreeMap<u64, ContentAnchor> {
+        let key = Self::bookmark_anchor_key(root, source_path);
+        let Some(root) = root else {
+            return BTreeMap::new();
+        };
+        let raw = self.read_workspace_doc(root, |doc| doc.kv.get(&key).cloned().unwrap_or_default());
+        if raw.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for (line, value) in map {
+            if let (Ok(line), Ok(anchor)) = (line.parse::<u64>(), serde_json::from_value::<ContentAnchor>(value)) {
+                out.insert(line, anchor);
+            }
+        }
+        out
+    }
+
+    pub fn save_bookmark_anchors(
+        &self,
+        source_path: &Path,
+        anchors: &BTreeMap<u64, ContentAnchor>,
+    ) {
+        let root = self.current_workspace_dir();
+        let key = Self::bookmark_anchor_key(root.as_deref(), source_path);
+        let mut map = serde_json::Map::new();
+        for (line, anchor) in anchors {
+            if let Ok(value) = serde_json::to_value(anchor) {
+                map.insert(line.to_string(), value);
+            }
+        }
+        self.put_workspace_state(None, &key, &Value::Object(map).to_string());
     }
 
     pub fn access_policy(&self) -> AccessPolicy {
@@ -1118,7 +1243,13 @@ impl Session {
         let source =
             SourceFile::open(&read_path, &source_path, compressed, requested_encoding, generation)?;
         let json_info = detect_json_lines(source.json_sample_lines(200));
-        let bookmarks = state.load_bookmarks(&source_path);
+        let bookmark_root = state
+            .current_workspace_dir()
+            .unwrap_or_else(|| target_workspace.clone());
+        let bookmarks = state.load_bookmarks_for_root(Some(&bookmark_root), &source_path);
+        let mut bookmark_anchors =
+            state.load_bookmark_anchors_for_root(Some(&bookmark_root), &source_path);
+        bookmark_anchors.retain(|line, _| bookmarks.contains_key(line));
         let mtime_ns = fs::metadata(&source_path)
             .and_then(|m| m.modified())
             .ok()
@@ -1136,7 +1267,7 @@ impl Session {
         let (file_dev, file_ino) = (0u64, 0u64);
         let last_size = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
         let line_count = source.line_count();
-        Ok(Session {
+        let mut session = Session {
             instance_id: uuid_like(generation),
             source: Arc::new(source),
             source_path,
@@ -1148,6 +1279,7 @@ impl Session {
             result: Arc::new(PlanResult::all_visible(line_count)),
             time_summaries: empty_time_summary_cache(),
             bookmarks,
+            bookmark_anchors,
             revision: 0,
             sequence: 0,
             generation,
@@ -1162,7 +1294,50 @@ impl Session {
             active_cancel: None,
             watch_job_seq: 0,
             watch_cancel: None,
-        })
+        };
+        // 旧文档没有锚点时，基于当前源版本为已有书签补齐锚点数据。
+        let missing_lines: Vec<u64> = session
+            .bookmarks
+            .keys()
+            .copied()
+            .filter(|line| !session.bookmark_anchors.contains_key(line))
+            .collect();
+        for line in missing_lines {
+            if let Some(anchor) = session.anchor_for_line(line) {
+                session.bookmark_anchors.insert(line, anchor);
+            }
+        }
+        Ok(session)
+    }
+}
+
+fn anchor_protocol_from_record(
+    source_id: &SourceId,
+    source_version: &SourceVersion,
+    record: &AnchorRecord,
+    dangling: bool,
+) -> ContentAnchor {
+    ContentAnchor {
+        source_id: source_id.clone(),
+        source_version: source_version.clone(),
+        byte_start: record.byte_start,
+        byte_end: record.byte_end,
+        quote_hash: record.quote_hash.clone(),
+        quote: record.quote.clone(),
+        context_before: record.context_before.clone(),
+        context_after: record.context_after.clone(),
+        dangling,
+    }
+}
+
+fn anchor_record_from_protocol(anchor: &ContentAnchor) -> AnchorRecord {
+    AnchorRecord {
+        byte_start: anchor.byte_start,
+        byte_end: anchor.byte_end,
+        quote_hash: anchor.quote_hash.clone(),
+        quote: anchor.quote.clone(),
+        context_before: anchor.context_before.clone(),
+        context_after: anchor.context_after.clone(),
     }
 }
 

@@ -41,6 +41,9 @@ pub struct ContentAnchor {
     pub context_before: String,
     #[serde(default)]
     pub context_after: String,
+    /// 内容被替换且引文/上下文无法重定位时标记悬空；保留原记录与注释。
+    #[serde(default)]
+    pub dangling: bool,
 }
 
 /// 可复现证据摘录引用：同一源版本/字节范围重放得到相同哈希。
@@ -103,5 +106,93 @@ impl<T> RevisionEnvelope<T> {
             workspace_revision,
             payload,
         }
+    }
+}
+
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn version(cutoff: Option<u64>) -> SourceVersion {
+        SourceVersion {
+            source_id: SourceId("src-001".into()),
+            generation: 3,
+            size: 128,
+            fingerprint: "0123456789abcdef".into(),
+            encoding: "utf-8".into(),
+            cutoff_bytes: cutoff,
+        }
+    }
+
+    #[test]
+    fn content_anchor_and_evidence_serialize_without_filesystem_paths() {
+        let anchor = ContentAnchor {
+            source_id: SourceId("src-001".into()),
+            source_version: version(None),
+            byte_start: 10,
+            byte_end: 20,
+            quote_hash: "abcdef0123456789".into(),
+            quote: "needle".into(),
+            context_before: "before".into(),
+            context_after: "after".into(),
+            dangling: false,
+        };
+        let evidence = EvidenceExcerpt {
+            source_id: SourceId("src-001".into()),
+            source_version: version(Some(64)),
+            byte_start: 10,
+            byte_end: 20,
+            content_hash: "abcdef0123456789".into(),
+            text: "needle".into(),
+        };
+        let anchor_json = serde_json::to_value(&anchor).unwrap();
+        let evidence_json = serde_json::to_value(&evidence).unwrap();
+        for value in [&anchor_json, &evidence_json] {
+            let text = value.to_string();
+            assert!(!text.contains("/home/"));
+            assert!(!text.contains("C:\\"));
+            assert!(!text.contains("\\\\"));
+            assert_eq!(value["sourceId"], json!("src-001"));
+        }
+        assert_eq!(anchor_json["sourceVersion"]["cutoffBytes"], Value::Null);
+        assert_eq!(evidence_json["sourceVersion"]["cutoffBytes"], json!(64));
+        assert_eq!(anchor_json["dangling"], json!(false));
+
+        // 反序列化兼容缺少新增可选字段的旧锚点
+        let legacy = json!({
+            "sourceId": "src-001",
+            "sourceVersion": {
+                "sourceId": "src-001",
+                "generation": 3,
+                "size": 128,
+                "fingerprint": "fp",
+                "encoding": "utf-8",
+                "cutoffBytes": null
+            },
+            "byteStart": 10,
+            "byteEnd": 20,
+            "quoteHash": "abcdef0123456789",
+            "quote": "needle",
+            "contextBefore": "before",
+            "contextAfter": "after"
+        });
+        let parsed: ContentAnchor = serde_json::from_value(legacy).unwrap();
+        assert!(!parsed.dangling);
+        let roundtrip: ContentAnchor =
+            serde_json::from_value(serde_json::to_value(&anchor).unwrap()).unwrap();
+        assert_eq!(roundtrip, anchor);
+    }
+
+    #[test]
+    fn source_version_cutoff_roundtrips() {
+        let base = version(None);
+        let cutoff = version(Some(64));
+        assert_ne!(base, cutoff);
+        let parsed: SourceVersion =
+            serde_json::from_value(serde_json::to_value(&cutoff).unwrap()).unwrap();
+        assert_eq!(parsed, cutoff);
+        assert_eq!(parsed.cutoff_bytes, Some(64));
     }
 }

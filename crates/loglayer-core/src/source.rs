@@ -5,6 +5,7 @@ use memchr::memchr;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const BLOCK_BYTES: u64 = 1024 * 1024;
 
@@ -230,6 +231,47 @@ impl LineIndex {
         };
         Some(&data[start..end])
     }
+
+    /// 物理行号的字节范围（不含换行符）；越界返回 None。
+    pub fn line_byte_range(&self, data: &[u8], line: u64) -> Option<(u64, u64)> {
+        let start = self.locate(data, line)?;
+        let end = match find_break(data, start, self.line_break) {
+            Some(pos) => pos,
+            None => data.len(),
+        };
+        Some((start as u64, end as u64))
+    }
+
+    /// 字节偏移对应的物理行号（用于内容锚点重定位后换算行号）。
+    pub fn line_of_offset(&self, data: &[u8], offset: usize) -> Option<u64> {
+        if self.line_count == 0 || offset > data.len() || self.checkpoints.is_empty() {
+            return None;
+        }
+        let idx = match self.checkpoints.binary_search_by_key(&(offset as u64), |cp| cp.offset) {
+            Ok(index) => index,
+            Err(0) => return None,
+            Err(index) => index - 1,
+        };
+        let checkpoint = self.checkpoints[idx];
+        let mut pos = checkpoint.offset as usize;
+        let mut line = checkpoint.line;
+        while pos < offset && line < self.line_count {
+            let Some(rel) = find_break(data, pos, self.line_break) else {
+                break;
+            };
+            let next = rel + self.line_break.len();
+            if next > offset {
+                break;
+            }
+            pos = next;
+            line += 1;
+        }
+        if line < self.line_count {
+            Some(line)
+        } else {
+            None
+        }
+    }
 }
 
 pub struct RawLineIter<'a> {
@@ -290,15 +332,17 @@ pub struct ChunkRange<'a> {
 }
 
 enum Backing {
-    Mmap(Mmap),
+    Mmap(Arc<Mmap>),
+    Memory(Arc<Vec<u8>>),
     Empty,
 }
 
-/// 不可变源版本：mmap + 编码 + 稀疏块行目录。
+/// 不可变源版本：mmap/内存字节 + 编码 + 稀疏块行目录。
 pub struct SourceFile {
     pub path: PathBuf,
     pub source_path: PathBuf,
     pub compressed: bool,
+    /// 当前视图字节数（cutoff 视图时不超过 backing 长度）。
     pub size: u64,
     pub encoding: String,
     pub encoding_label: String,
@@ -306,6 +350,8 @@ pub struct SourceFile {
     backing: Backing,
     pub index: LineIndex,
     pub generation: u64,
+    /// 绑定的截止字节偏移；Some 时忽略该偏移之后的追加内容。
+    pub cutoff_bytes: Option<u64>,
 }
 
 impl SourceFile {
@@ -338,17 +384,80 @@ impl SourceFile {
             encoding_label: sp.label.to_string(),
             encoding_source: detection.source,
             backing: match mmap {
-                Some(m) => Backing::Mmap(m),
+                Some(m) => Backing::Mmap(Arc::new(m)),
                 None => Backing::Empty,
             },
             index,
             generation,
+            cutoff_bytes: None,
         })
     }
 
+    /// 用内存字节构建源版本（核心测试与未来非文件源复用同一索引/查询语义）。
+    pub fn from_memory(
+        name: &str,
+        bytes: Vec<u8>,
+        requested_encoding: Option<&str>,
+        generation: u64,
+    ) -> Result<Self, CoreError> {
+        let sample_len = bytes.len().min(65536);
+        let detection = encoding::resolve_encoding(requested_encoding, &bytes[..sample_len])
+            .map_err(CoreError::InvalidEncoding)?;
+        let sp = encoding::spec(&detection.encoding);
+        let index = LineIndex::build(&bytes, &detection.encoding);
+        let size = bytes.len() as u64;
+        let path = PathBuf::from(name);
+        let backing = if bytes.is_empty() {
+            Backing::Empty
+        } else {
+            Backing::Memory(Arc::new(bytes))
+        };
+        Ok(Self {
+            path: path.clone(),
+            source_path: path,
+            compressed: false,
+            size,
+            encoding: detection.encoding,
+            encoding_label: sp.label.to_string(),
+            encoding_source: detection.source,
+            backing,
+            index,
+            generation,
+            cutoff_bytes: None,
+        })
+    }
+
+    /// 创建绑定到截止字节的不可变视图：后续追加/截断不影响该视图内容。
+    pub fn cutoff_view(&self, cutoff_bytes: u64, generation: u64) -> Self {
+        let effective = cutoff_bytes.min(self.size) as usize;
+        let prefix = &self.data()[..effective];
+        let index = LineIndex::build(prefix, &self.encoding);
+        let sp = encoding::spec(&self.encoding);
+        let backing = match &self.backing {
+            Backing::Mmap(mmap) => Backing::Mmap(mmap.clone()),
+            Backing::Memory(bytes) => Backing::Memory(bytes.clone()),
+            Backing::Empty => Backing::Empty,
+        };
+        Self {
+            path: self.path.clone(),
+            source_path: self.source_path.clone(),
+            compressed: self.compressed,
+            size: effective as u64,
+            encoding: self.encoding.clone(),
+            encoding_label: sp.label.to_string(),
+            encoding_source: self.encoding_source.clone(),
+            backing,
+            index,
+            generation,
+            cutoff_bytes: Some(effective as u64),
+        }
+    }
+
     pub fn data(&self) -> &[u8] {
+        let max = self.size as usize;
         match &self.backing {
-            Backing::Mmap(m) => &m[..],
+            Backing::Mmap(m) => &m[..max.min(m.len())],
+            Backing::Memory(bytes) => &bytes[..max.min(bytes.len())],
             Backing::Empty => &[],
         }
     }
@@ -379,6 +488,14 @@ impl SourceFile {
 
     pub fn raw_line(&self, line: u64) -> Option<&[u8]> {
         self.index.line_slice(self.data(), line)
+    }
+
+    pub fn line_byte_range(&self, line: u64) -> Option<(u64, u64)> {
+        self.index.line_byte_range(self.data(), line)
+    }
+
+    pub fn line_of_byte_offset(&self, offset: u64) -> Option<u64> {
+        self.index.line_of_offset(self.data(), offset.min(self.size) as usize)
     }
 
     pub fn decode_line(&self, bytes: &[u8]) -> String {
@@ -474,9 +591,10 @@ impl SourceFile {
             encoding: old.encoding.clone(),
             encoding_label: sp.label.to_string(),
             encoding_source: old.encoding_source.clone(),
-            backing: Backing::Mmap(mmap),
+            backing: Backing::Mmap(Arc::new(mmap)),
             index,
             generation,
+            cutoff_bytes: None,
         };
         Ok((source, touched_last_line))
     }
