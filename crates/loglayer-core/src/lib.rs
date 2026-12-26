@@ -9,10 +9,12 @@ pub mod export;
 pub mod json_data;
 pub mod layers;
 pub mod plan;
+pub mod render;
 pub mod search;
 pub mod source;
 pub mod time;
 pub mod time_index;
 
 pub use anchor::{anchor_for_line, anchor_for_range, content_hash, evidence_for_range, resolve_anchor, AnchorRecord, AnchorResolution, EvidenceRecord};
+pub use render::{parse_render_layers, render_line_content, render_visible_rows, RenderLayer, RenderedRow, RowStyleTokens, StyleSegment};
 pub use source::{CoreError, LineIndex, SourceFile};
