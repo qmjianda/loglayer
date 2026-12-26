@@ -4,6 +4,9 @@ use crate::source::CoreError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// 扫描/构建进度回调：参数为 0.0..=1.0 的完成比例；可从 Rayon 线程并发调用。
+pub type ProgressCallback<'a> = &'a (dyn Fn(f32) + Send + Sync);
+
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,

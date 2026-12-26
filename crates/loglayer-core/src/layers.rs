@@ -1,7 +1,7 @@
 //! 内置图层语义：过滤条件、搜索与显示替换（与既有内置行为对齐）。
 
 use crate::bitmap::LineBitmap;
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, ProgressCallback};
 use crate::json_data::{parse_json_object, resolve_field_ref};
 use crate::search::LineMatcher;
 use crate::source::{CoreError, SourceFile};
@@ -516,6 +516,42 @@ pub fn compute_base_visible_bitmap_with_summaries(
     cancel: Option<&CancelToken>,
     time_summaries: Option<&TimeSummaryMap>,
 ) -> Result<Option<LineBitmap>, CoreError> {
+    compute_base_visible_bitmap_observed(
+        source,
+        layers,
+        from_line,
+        cancel,
+        time_summaries,
+        None,
+    )
+}
+
+pub fn compute_base_visible_bitmap_with_summaries_and_progress(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+    time_summaries: Option<&TimeSummaryMap>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<Option<LineBitmap>, CoreError> {
+    compute_base_visible_bitmap_observed(
+        source,
+        layers,
+        from_line,
+        cancel,
+        time_summaries,
+        progress,
+    )
+}
+
+fn compute_base_visible_bitmap_observed(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+    time_summaries: Option<&TimeSummaryMap>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<Option<LineBitmap>, CoreError> {
     let mut conditions = Vec::new();
     for layer in layers {
         if let Some(cond) = compile_condition(layer, source)? {
@@ -559,6 +595,8 @@ pub fn compute_base_visible_bitmap_with_summaries(
     } else {
         vec![false; ranges.len()]
     };
+    let total_chunks = ranges.len().max(1) as f32;
+    let completed = std::sync::atomic::AtomicUsize::new(0);
     let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
         .par_iter()
         .enumerate()
@@ -569,6 +607,10 @@ pub fn compute_base_visible_bitmap_with_summaries(
             let chunk_lines = range.line_end.saturating_sub(range.line_start);
             let mut words = vec![0u64; (chunk_lines as usize).div_ceil(64)];
             if skip_chunks[chunk_index] {
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Some(callback) = progress {
+                    callback((done as f32 / total_chunks).min(1.0));
+                }
                 return Ok((range.line_start, words));
             }
             let mut visited = 0usize;
@@ -591,6 +633,10 @@ pub fn compute_base_visible_bitmap_with_summaries(
                     let local = (idx - range.line_start) as usize;
                     words[local / 64] |= 1u64 << (local % 64);
                 }
+            }
+            let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if let Some(callback) = progress {
+                callback((done as f32 / total_chunks).min(1.0));
             }
             Ok((range.line_start, words))
         })
@@ -632,6 +678,16 @@ pub fn compute_search_matches_from(
     from_line: u64,
     cancel: Option<&CancelToken>,
 ) -> Result<LineBitmap, CoreError> {
+    compute_search_matches_from_with_progress(source, search, from_line, cancel, None)
+}
+
+pub fn compute_search_matches_from_with_progress(
+    source: &SourceFile,
+    search: &SearchConfig,
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<LineBitmap, CoreError> {
     if search.query.is_empty() {
         return Ok(LineBitmap::empty(source.line_count()));
     }
@@ -642,7 +698,7 @@ pub fn compute_search_matches_from(
         search.whole_word,
         false,
     )?;
-    crate::search::search_lines_bitmap(source, &matcher, from_line, cancel)
+    crate::search::search_lines_bitmap_with_progress(source, &matcher, from_line, cancel, progress)
 }
 
 pub fn compute_search_matches_bitmap(

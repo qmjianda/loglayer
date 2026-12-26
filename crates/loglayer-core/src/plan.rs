@@ -1,10 +1,11 @@
 //! 查询计划结果：位图化可见集/匹配集，支持追加增量合并与取消。
 
 use crate::bitmap::LineBitmap;
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, ProgressCallback};
 use crate::layers::{
-    compute_base_visible_bitmap, compute_base_visible_bitmap_with_summaries,
-    compute_search_matches_from, LayerSpec, SearchConfig,
+    compute_base_visible_bitmap, compute_base_visible_bitmap_with_summaries_and_progress,
+    compute_search_matches_from, compute_search_matches_from_with_progress, LayerSpec,
+    SearchConfig,
 };
 use crate::time_index::TimeSummaryMap;
 use crate::source::{CoreError, SourceFile};
@@ -103,27 +104,71 @@ pub fn compute_plan_with_summaries(
     cancel: Option<&CancelToken>,
     time_summaries: Option<&TimeSummaryMap>,
 ) -> Result<PlanResult, CoreError> {
+    compute_plan_with_summaries_and_progress(
+        source,
+        layers,
+        search,
+        cancel,
+        time_summaries,
+        None,
+    )
+}
+
+pub fn compute_plan_with_summaries_and_progress(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+    search: Option<&SearchConfig>,
+    cancel: Option<&CancelToken>,
+    time_summaries: Option<&TimeSummaryMap>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<PlanResult, CoreError> {
     if let Some(token) = cancel {
         token.check()?;
     }
-    let base = compute_base_visible_bitmap_with_summaries(
+    let base_progress = |fraction: f32| {
+        if let Some(callback) = progress {
+            callback(fraction.clamp(0.0, 1.0) * 0.7);
+        }
+    };
+    let base = compute_base_visible_bitmap_with_summaries_and_progress(
         source,
         layers,
         0,
         cancel,
         time_summaries,
+        if progress.is_some() {
+            Some(&base_progress)
+        } else {
+            None
+        },
     )?;
     if let Some(token) = cancel {
         token.check()?;
     }
-    let matches = match search {
-        Some(cfg) if !cfg.query.is_empty() => {
-            compute_search_matches_from(source, cfg, 0, cancel)?
+    let match_progress = |fraction: f32| {
+        if let Some(callback) = progress {
+            callback(0.7 + fraction.clamp(0.0, 1.0) * 0.3);
         }
+    };
+    let matches = match search {
+        Some(cfg) if !cfg.query.is_empty() => compute_search_matches_from_with_progress(
+            source,
+            cfg,
+            0,
+            cancel,
+            if progress.is_some() {
+                Some(&match_progress)
+            } else {
+                None
+            },
+        )?,
         _ => LineBitmap::empty(source.line_count()),
     };
     if let Some(token) = cancel {
         token.check()?;
+    }
+    if let Some(callback) = progress {
+        callback(1.0);
     }
     Ok(PlanResult::from_parts(
         source.line_count(),

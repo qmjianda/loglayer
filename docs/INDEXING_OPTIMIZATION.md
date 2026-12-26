@@ -17,6 +17,7 @@
 - `LineBitmap` 自适应：低密度结果用升序 `Vec<u64>`，密度高于约 1/64 用带 rank 前缀的稠密位图；支持 `and`/`or`/`not`、`rank_lt`、`select`、`prefix`，随机取窗口只需按可见 rank select 物理行。
 - `PlanResult` 同时持有 base 可见集、搜索匹配集与最终显示集（过滤模式为交集），追加时可按 `evaluate_from_line` 只扫描后缀并与旧位图合并；`RELATIVE_TIME_FILTER` 等依赖最新时间戳的条件回退全量重算。
 - `CancelToken` 在并行块与定期行检查点协作式取消；过期结果不提交。
+- 扫描/摘要/搜索通过 `ProgressCallback` 汇报块级完成比例，宿主按 ≥5% 节流后以 `operationStarted` / `operationProgress` 事件推送；并发请求以 `job_seq` 栅栏保证仅最新目标原子提交。
 
 ## 版本栅栏与缓存（`loglayer-local`）
 
@@ -28,5 +29,6 @@
 ## 时间摘要与后续优化空间
 
 - `TIME_RANGE_FILTER` 首次查询按块并行构建 min/max/解析计数摘要（`time_index.rs`），按源版本/格式缓存在 `Session.time_summaries`；后续区间查询对摘要证明不可能命中的块直接跳过（约 1MiB 块粒度），缺失时间戳行在 `exclude_outside_range=false` 时保守回退扫描。`unix` 正则解析使用静态 `OnceLock` 复用；快速自动解析覆盖时区偏移（`Z`/`+HH:MM`/`+HHMM`）。
-- 渲染段由引擎计算（任务 2.8）、流式导出（任务 2.13）与前端 typed RPC/状态投影（任务 3.x/4.x）仍待实现。
+- 导出（任务 2.13）已改为锁外快照 + 约 1024 行窗口流式写入（TXT/JSON/CSV），`/api/export_logs` 峰值内存有界；`/api/export_visible_content` 保留 100,000 行上限返回字符串。
+- 渲染段由引擎计算（任务 2.8）与前端 typed RPC/状态投影（任务 3.x/4.x）仍待实现。
 - 1.3GB 正式基准脚本与 CI/nightly 分级（任务 5.1/5.2）部分结果记录在 `docs/BENCHMARKS.md`。

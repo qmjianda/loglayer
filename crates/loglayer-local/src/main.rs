@@ -1,5 +1,6 @@
 mod access;
 mod cache;
+mod export_view;
 mod plan_service;
 mod state;
 mod watch;
@@ -20,6 +21,7 @@ use loglayer_core::layers::{parse_layers, parse_search_config, SearchConfig};
 use loglayer_core::plan::compute_plan;
 use loglayer_core::source::{CoreError, SourceFile};
 use access::{url_with_token, AccessPolicy};
+use loglayer_core::export::{write_export, ExportFormat, ExportOptions};
 use plan_service::{apply_plan_request, emit_counts, take_session};
 use serde_json::{json, Map, Value};
 use state::{build_registry, build_widgets, AppState, Session};
@@ -1195,96 +1197,58 @@ async fn get_log_level_stats(
     Json(Value::Object(counts))
 }
 
-fn render_export(session: &Session, format: &str, include_line_numbers: bool, max_lines: usize) -> (String, bool, usize) {
-    let total = session.visible_len();
-    let count = (total as usize).min(max_lines);
-    let lines = session.read_visible_lines(0, count);
-    let truncated = (total as usize) > max_lines;
-    let mut rows: Vec<(u64, String)> = Vec::new();
-    for item in lines {
-        if let Some(obj) = item.as_object() {
-            let index = obj.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let content = obj.get("content").and_then(Value::as_str).unwrap_or("").to_string();
-            rows.push((index, content));
-        }
-    }
-    let content = match format {
-        "json" => {
-            let mut arr = Vec::new();
-            for (i, (index, content)) in rows.iter().enumerate() {
-                arr.push(json!({
-                    "line_number": i + 1,
-                    "original_index": index,
-                    "content": content,
-                }));
-            }
-            json!({
-                "source_file": session.source_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                "exported_at": Value::Null,
-                "total_lines": rows.len(),
-                "lines": arr,
-            })
-            .to_string()
-        }
-        "csv" => {
-            let mut out = String::new();
-            if include_line_numbers {
-                out.push_str("line_number,original_index,content\n");
-            } else {
-                out.push_str("original_index,content\n");
-            }
-            for (i, (index, content)) in rows.iter().enumerate() {
-                let escaped = format!("\"{}\"", content.replace('"', "\"\""));
-                if include_line_numbers {
-                    out.push_str(&format!("{},{},{}\n", i + 1, index, escaped));
-                } else {
-                    out.push_str(&format!("{},{}\n", index, escaped));
-                }
-            }
-            out
-        }
-        _ => {
-            let mut out = String::new();
-            for (i, (_, content)) in rows.iter().enumerate() {
-                if include_line_numbers {
-                    out.push_str(&format!("[{}] ", i + 1));
-                }
-                out.push_str(content);
-                out.push('\n');
-            }
-            out
-        }
-    };
-    (content, truncated, rows.len())
-}
-
 async fn export_visible_content(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
     let file_id = body_str(&body, "file_id");
-    let format = body.get("format").and_then(Value::as_str).unwrap_or("txt").to_lowercase();
+    let format_name = body
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("txt")
+        .to_lowercase();
     let include_line_numbers = body_bool(&body, "include_line_numbers", true);
+    let Some(format) = ExportFormat::parse(&format_name) else {
+        return Json(json!({"error": format!("Unsupported format: {format_name}")}));
+    };
     let Some(session_arc) = state.get_session(file_id) else {
         return Json(json!({"error": "文件未打开"}));
     };
-    let session = session_arc.lock().unwrap();
-    if !matches!(format.as_str(), "txt" | "json" | "csv") {
-        return Json(json!({"error": format!("Unsupported format: {format}")}));
+    let snapshot = {
+        let session = session_arc.lock().unwrap();
+        if session.visible_len() == 0 {
+            return Json(json!({"error": "没有可导出的可见行"}));
+        }
+        session.export_snapshot()
+    };
+    let mut buffer: Vec<u8> = Vec::new();
+    let source_file = snapshot.source_stem();
+    let options = ExportOptions {
+        format,
+        include_line_numbers,
+        source_file: &source_file,
+    };
+    match write_export(
+        &mut buffer,
+        snapshot.visible_len,
+        Some(100_000),
+        &options,
+        |start, count| Ok(snapshot.rows_window(start, count)),
+    ) {
+        Ok(summary) => {
+            let content = String::from_utf8_lossy(&buffer).into_owned();
+            let stem = if source_file.is_empty() {
+                "export".to_string()
+            } else {
+                source_file
+            };
+            Json(json!({
+                "content": content,
+                "filename": format!("{stem}_filtered.{}", format_name),
+                "truncated": summary.truncated,
+                "lineCount": summary.lines_written,
+                "format": format_name,
+            }))
+        }
+        Err(error) => Json(json!({"error": format!("导出失败: {error}")})),
     }
-    if session.visible_len() == 0 {
-        return Json(json!({"error": "没有可导出的可见行"}));
-    }
-    let (content, truncated, line_count) = render_export(&session, &format, include_line_numbers, 100000);
-    let stem = session
-        .source_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "export".into());
-    Json(json!({
-        "content": content,
-        "filename": format!("{stem}_filtered.{format}"),
-        "truncated": truncated,
-        "lineCount": line_count,
-        "format": format,
-    }))
 }
 
 async fn export_logs(AxState(state): AxState<App>, Json(body): Json<Value>) -> Response {
@@ -1293,15 +1257,43 @@ async fn export_logs(AxState(state): AxState<App>, Json(body): Json<Value>) -> R
     if let Some(response) = ensure_path_allowed(&state, output_path) {
         return response;
     }
-    let format = body.get("format").and_then(Value::as_str).unwrap_or("txt").to_lowercase();
+    let format_name = body
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("txt")
+        .to_lowercase();
+    let format = ExportFormat::parse(&format_name).unwrap_or(ExportFormat::Txt);
     let include_line_numbers = body_bool(&body, "include_line_numbers", true);
     let Some(session_arc) = state.get_session(file_id) else {
         return Json(json!({"success": false, "error": "File not found"})).into_response();
     };
-    let session = session_arc.lock().unwrap();
-    let (content, _, _) = render_export(&session, &format, include_line_numbers, usize::MAX);
-    match fs::write(output_path, content) {
-        Ok(_) => Json(json!({"success": true, "path": output_path})).into_response(),
+    let snapshot = session_arc.lock().unwrap().export_snapshot();
+    let file = match std::fs::File::create(output_path) {
+        Ok(file) => file,
+        Err(error) => {
+            return Json(json!({"success": false, "error": error.to_string()})).into_response();
+        }
+    };
+    let mut writer = std::io::BufWriter::new(file);
+    let source_file = snapshot.source_stem();
+    let options = ExportOptions {
+        format,
+        include_line_numbers,
+        source_file: &source_file,
+    };
+    match write_export(
+        &mut writer,
+        snapshot.visible_len,
+        None,
+        &options,
+        |start, count| Ok(snapshot.rows_window(start, count)),
+    ) {
+        Ok(_) => {
+            if let Err(error) = std::io::Write::flush(&mut writer) {
+                return Json(json!({"success": false, "error": error.to_string()})).into_response();
+            }
+            Json(json!({"success": true, "path": output_path})).into_response()
+        }
         Err(error) => Json(json!({"success": false, "error": error.to_string()})).into_response(),
     }
 }

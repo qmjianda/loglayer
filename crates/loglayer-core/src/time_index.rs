@@ -1,6 +1,6 @@
 //! 块级时间摘要与时间戳解析：供时间范围过滤跳过不可能命中的字节块，并复用跨查询摘要。
 
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, ProgressCallback};
 use crate::source::{CoreError, SourceFile};
 use crate::time::{extract_auto_timestamp_fast, parse_unix_text};
 use chrono::NaiveDateTime;
@@ -90,6 +90,15 @@ pub fn build_chunk_time_summaries(
     format_key: &str,
     cancel: Option<&CancelToken>,
 ) -> Result<Vec<BlockTimeSummary>, CoreError> {
+    build_chunk_time_summaries_with_progress(source, format_key, cancel, None)
+}
+
+pub fn build_chunk_time_summaries_with_progress(
+    source: &SourceFile,
+    format_key: &str,
+    cancel: Option<&CancelToken>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<Vec<BlockTimeSummary>, CoreError> {
     if let Some(token) = cancel {
         token.check()?;
     }
@@ -99,6 +108,8 @@ pub fn build_chunk_time_summaries(
     };
     let lb = source.index.line_break;
     let ranges = source.chunk_ranges_from(0);
+    let total_chunks = ranges.len().max(1) as f32;
+    let completed = std::sync::atomic::AtomicUsize::new(0);
     let built: Result<Vec<BlockTimeSummary>, CoreError> = ranges
         .par_iter()
         .map(|range| {
@@ -134,6 +145,10 @@ pub fn build_chunk_time_summaries(
                         None => ts,
                     });
                 }
+            }
+            let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if let Some(callback) = progress {
+                callback((done as f32 / total_chunks).min(1.0));
             }
             Ok(summary)
         })

@@ -3,13 +3,74 @@
 use crate::state::{layers_allow_cache, plan_cache_key, AppState, Session};
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::layers::{required_time_summary_formats, LayerSpec, SearchConfig};
-use loglayer_core::plan::compute_plan_with_summaries;
+use loglayer_core::plan::compute_plan_with_summaries_and_progress;
 use loglayer_core::source::CoreError;
-use loglayer_core::time_index::{build_chunk_time_summaries, TimeSummaryMap};
-use std::collections::BTreeMap;
+use loglayer_core::time_index::{
+    build_chunk_time_summaries_with_progress, TimeSummaryMap,
+};
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+struct ProgressEmitter {
+    tx: broadcast::Sender<String>,
+    file_id: String,
+    op: &'static str,
+    last_percent: AtomicU64,
+}
+
+impl ProgressEmitter {
+    fn new(tx: broadcast::Sender<String>, file_id: String, op: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            tx,
+            file_id,
+            op,
+            last_percent: AtomicU64::new(0),
+        })
+    }
+
+    fn started(&self) {
+        let message = json!({
+            "signal": "operationStarted",
+            "args": [json!(self.file_id), json!(self.op)],
+        })
+        .to_string();
+        let _ = self.tx.send(message);
+    }
+
+    fn emit_fraction(&self, fraction: f32) {
+        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u64;
+        self.emit_percent(pct);
+    }
+
+    fn emit_percent(&self, pct: u64) {
+        let pct = pct.min(100);
+        loop {
+            let previous = self.last_percent.load(Ordering::Relaxed);
+            if pct <= previous {
+                return;
+            }
+            if pct < 100 && pct.saturating_sub(previous) < 5 {
+                return;
+            }
+            if self
+                .last_percent
+                .compare_exchange(previous, pct, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                let message = json!({
+                    "signal": "operationProgress",
+                    "args": [json!(self.file_id), json!(self.op), json!(pct)],
+                })
+                .to_string();
+                let _ = self.tx.send(message);
+                return;
+            }
+        }
+    }
+}
 
 /// 提交计划结果：旧任务被取消，计算在阻塞线程池完成；只有仍属于当前请求与源版本的结果才可见。
 pub async fn apply_plan_request(
@@ -23,6 +84,17 @@ pub async fn apply_plan_request(
     let Some(session_arc) = state.get_session(file_id) else {
         return Ok(false);
     };
+    let op = if search
+        .as_ref()
+        .map(|cfg| !cfg.query.is_empty())
+        .unwrap_or(false)
+    {
+        "searching"
+    } else {
+        "filtering"
+    };
+    let emitter = ProgressEmitter::new(state.tx.clone(), file_id.to_string(), op);
+    emitter.started();
 
     let (job_seq, cancel) = {
         let mut session = session_arc.lock().unwrap();
@@ -66,10 +138,12 @@ pub async fn apply_plan_request(
                 let search_for_job = search.clone();
                 let cancel_for_job = cancel.clone();
                 let summary_cache_for_job = summary_cache.clone();
+                let emitter_for_job = emitter.clone();
                 let computed = tokio::task::spawn_blocking(move || {
                     let needed_formats = required_time_summary_formats(&layers_for_job);
+                    let total_formats = needed_formats.len().max(1) as f32;
                     let mut summaries: TimeSummaryMap = BTreeMap::new();
-                    for format in needed_formats {
+                    for (index, format) in needed_formats.into_iter().enumerate() {
                         let existing = summary_cache_for_job
                             .lock()
                             .unwrap()
@@ -78,10 +152,19 @@ pub async fn apply_plan_request(
                         let blocks = match existing {
                             Some(blocks) => blocks,
                             None => {
-                                let built = Arc::new(build_chunk_time_summaries(
+                                let base_fraction = (index as f32 / total_formats) * 0.35;
+                                let span = 0.35 / total_formats;
+                                let progress_emitter = emitter_for_job.clone();
+                                let callback = move |fraction: f32| {
+                                    progress_emitter.emit_fraction(
+                                        base_fraction + fraction.clamp(0.0, 1.0) * span,
+                                    );
+                                };
+                                let built = Arc::new(build_chunk_time_summaries_with_progress(
                                     &source_for_job,
                                     format,
                                     Some(&cancel_for_job),
+                                    Some(&callback),
                                 )?);
                                 summary_cache_for_job
                                     .lock()
@@ -92,18 +175,26 @@ pub async fn apply_plan_request(
                         };
                         summaries.insert(format.to_string(), blocks);
                     }
+                    emitter_for_job.emit_fraction(0.35);
+                    let plan_emitter = emitter_for_job.clone();
+                    let callback = move |fraction: f32| {
+                        plan_emitter.emit_fraction(0.35 + fraction.clamp(0.0, 1.0) * 0.65);
+                    };
                     let summary_ref = if summaries.is_empty() {
                         None
                     } else {
                         Some(&summaries)
                     };
-                    compute_plan_with_summaries(
+                    let result = compute_plan_with_summaries_and_progress(
                         &source_for_job,
                         &layers_for_job,
                         search_for_job.as_ref(),
                         Some(&cancel_for_job),
                         summary_ref,
-                    )
+                        Some(&callback),
+                    )?;
+                    emitter_for_job.emit_fraction(1.0);
+                    Ok::<_, CoreError>(result)
                 })
                 .await
                 .map_err(|e| CoreError::InvalidData(format!("plan job failed: {e}")))?;
@@ -151,6 +242,7 @@ pub async fn apply_plan_request(
         if let Some(key) = cache_key {
             state.plan_cache.lock().unwrap().insert(key, plan);
         }
+        emitter.emit_percent(100);
         emit_counts(state, file_id, visible_len, match_count);
         drop(sessions_guard);
         return Ok(true);
@@ -381,6 +473,133 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key("auto"));
+    }
+
+    #[tokio::test]
+    async fn progress_events_are_emitted_for_processing_and_cache_hits() {
+        let state = Arc::new(AppState::new());
+        let mut content = String::new();
+        for i in 0..6000 {
+            content.push_str(&format!("line {i} ERROR payload\n"));
+        }
+        let file = temp_log(&content);
+        let _session = open_session(&state, "f", &file).await;
+        let (layers, layers_json) = layers_of(json!([
+            {"id":"a","type":"FILTER","name":"f","enabled":true,"config":{"query":"ERROR"}}
+        ]));
+        let mut rx = state.tx.subscribe();
+        assert!(apply_plan_request(
+            &state,
+            "f",
+            layers.clone(),
+            layers_json.clone(),
+            None,
+            "null".into(),
+        )
+        .await
+        .unwrap());
+        // 第二次命中缓存也应产生 started + 100 进度事件
+        assert!(apply_plan_request(
+            &state,
+            "f",
+            layers,
+            layers_json,
+            None,
+            "null".into(),
+        )
+        .await
+        .unwrap());
+        let mut signals = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            signals.push(value);
+        }
+        let started = signals
+            .iter()
+            .filter(|msg| msg["signal"] == "operationStarted")
+            .count();
+        let progress_100 = signals
+            .iter()
+            .filter(|msg| {
+                msg["signal"] == "operationProgress"
+                    && msg["args"].as_array().map(|a| a[2] == 100).unwrap_or(false)
+            })
+            .count();
+        assert!(started >= 2);
+        assert!(progress_100 >= 2);
+        assert!(signals.iter().any(|msg| msg["signal"] == "pipelineFinished"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_commit_consistent_latest_plan() {
+        let state = Arc::new(AppState::new());
+        let mut content = String::new();
+        for i in 0..4000 {
+            let group = ["alpha", "beta", "gamma", "delta"][i / 1000];
+            content.push_str(&format!("{group} line {i}\n"));
+        }
+        let file = temp_log(&content);
+        let session = open_session(&state, "f", &file).await;
+        let bases = ["alpha", "beta", "gamma", "delta"];
+        let mut requests = Vec::new();
+        for i in 0..8 {
+            let (layers, layers_json) = layers_of(json!([
+                {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":bases[i % 4]}}
+            ]));
+            requests.push((layers, layers_json, bases[i % 4].to_string()));
+        }
+        let handles: Vec<_> = requests
+            .into_iter()
+            .map(|(layers, layers_json, query)| {
+                let state = state.clone();
+                async move {
+                    let ok = apply_plan_request(
+                        &state,
+                        "f",
+                        layers,
+                        layers_json,
+                        None,
+                        "null".into(),
+                    )
+                    .await
+                    .unwrap();
+                    (ok, query)
+                }
+            })
+            .collect();
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            futures_util::future::join_all(handles),
+        )
+        .await
+        .expect("concurrent requests timed out");
+        assert!(!results.is_empty());
+        assert!(results.iter().any(|(ok, _)| *ok));
+        let guard = session.lock().unwrap();
+        let committed_query = guard.layers[0]
+            .config
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_string();
+        let expected_range = match committed_query.as_str() {
+            "alpha" => (0, 999),
+            "beta" => (1000, 1999),
+            "gamma" => (2000, 2999),
+            "delta" => (3000, 3999),
+            other => panic!("unexpected query {other}"),
+        };
+        assert_eq!(guard.visible_len(), 1000);
+        let visible = guard.result.visible.as_ref().unwrap();
+        assert_eq!(visible.len(), 1000);
+        assert_eq!(visible.select(0), Some(expected_range.0));
+        assert_eq!(visible.select(999), Some(expected_range.1));
+        drop(guard);
+        let source_handle = session.lock().unwrap().source.clone();
+        assert!(
+            Arc::strong_count(&source_handle) <= 2,
+            "in-flight jobs should release source refs"
+        );
     }
 
     #[tokio::test]

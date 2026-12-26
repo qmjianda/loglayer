@@ -4,6 +4,7 @@ pub mod bitmap;
 pub mod cancel;
 pub mod compressed;
 pub mod encoding;
+pub mod export;
 pub mod json_data;
 pub mod layers;
 pub mod plan;
