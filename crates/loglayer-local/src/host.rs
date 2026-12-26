@@ -1779,7 +1779,11 @@ fn spawn_watch_job(
                 return;
             }
         };
-        if meta.size == snapshot.last_size && meta.mtime_ns == snapshot.last_mtime_ns {
+        if meta.size == snapshot.last_size
+            && meta.mtime_ns == snapshot.last_mtime_ns
+            && meta.dev == snapshot.file_dev
+            && meta.ino == snapshot.file_ino
+        {
             let status = state_for_job
                 .get_session(&file_id)
                 .map(|arc| {
@@ -3105,6 +3109,82 @@ mod tests {
             RpcResult::FileInfo { file } => {
                 assert_eq!(file.watch.expect("file watch status").state, WatchState::Ready);
                 assert_eq!(file.line_count, 3);
+            }
+            other => panic!("unexpected info result: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_detects_replacement_with_same_size_and_mtime() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // 替换为同大小、同 mtime 的新 inode 文件
+        let replacement = dir.path().join("replacement.log");
+        std::fs::write(&replacement, "bravo\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), 6);
+        assert_eq!(meta.modified().unwrap(), old_mtime);
+
+        host.execute(
+            "watch-same-meta",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, rows) = host
+            .execute(
+                "read-after-replace",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                assert_eq!(
+                    lines.rows[0].as_ref().unwrap().content,
+                    "bravo",
+                    "同大小同 mtime 的替换必须按 replace 重读内容"
+                );
+            }
+            other => panic!("unexpected rows result: {other:?}"),
+        }
+        let (_, info) = host
+            .execute(
+                "info-after-replace",
+                None,
+                RpcCommand::GetFileInfo { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match info {
+            RpcResult::FileInfo { file } => {
+                let watch = file.watch.expect("file watch status");
+                assert_eq!(watch.change, "replace");
             }
             other => panic!("unexpected info result: {other:?}"),
         }
