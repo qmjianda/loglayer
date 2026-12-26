@@ -2910,6 +2910,76 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn valid_gzip_failing_validation_or_encoding_cleans_decompressed_cache() {
+        use std::io::Write as _;
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let decompressed_dir = workspace_dir.path().join(".loglayer").join("decompressed");
+
+        let invalid_gz = workspace_dir.path().join("invalid-content.log.gz");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"ERROR line\nbad\x00nul\n").unwrap();
+        std::fs::write(&invalid_gz, encoder.finish().unwrap()).unwrap();
+        let error = host
+            .execute(
+                "gz-invalid-content",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "gz-invalid".into(),
+                    path: invalid_gz.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidTextFile, "NUL 内容应判非法日志: {error:?}");
+        if decompressed_dir.exists() {
+            let leftovers: Vec<_> = std::fs::read_dir(&decompressed_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "校验失败不应残留解压缓存: {leftovers:?}"
+            );
+        }
+
+        let valid_gz = workspace_dir.path().join("valid-content.log.gz");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"INFO ok\n").unwrap();
+        std::fs::write(&valid_gz, encoder.finish().unwrap()).unwrap();
+        let error = host
+            .execute(
+                "gz-bad-encoding",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "gz-encoding".into(),
+                    path: valid_gz.to_string_lossy().to_string(),
+                    encoding: Some("definitely-not-an-encoding".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput, "未知编码应返回输入错误: {error:?}");
+        if decompressed_dir.exists() {
+            let leftovers: Vec<_> = std::fs::read_dir(&decompressed_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "编码校验失败不应残留解压缓存: {leftovers:?}"
+            );
+        }
+        assert!(host.snapshot().await.unwrap().open_files.is_empty());
+    }
+
     async fn diagnostics_via_host(host: &Arc<WorkspaceHost>) -> DiagnosticsReport {
         let (_, result) = host
             .execute("diag", None, RpcCommand::GetDiagnostics, None)

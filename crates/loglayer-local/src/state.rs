@@ -1310,29 +1310,48 @@ impl Session {
         } else {
             resolved.clone()
         };
+        // 合法 gzip 解压后校验/编码/索引失败时同样清理受管解压缓存，避免残留派生文件。
+        let cleanup_read_path = |path: &Path| {
+            if compressed {
+                let _ = fs::remove_file(path);
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        };
         let inspection = match text_validation::validate_log_file(&read_path, requested_encoding) {
             Ok(value) => value,
             Err(text_validation::ValidationError::Io(error)) => {
-                return Err(loglayer_core::CoreError::Io(error))
+                cleanup_read_path(&read_path);
+                return Err(loglayer_core::CoreError::Io(error));
             }
             Err(text_validation::ValidationError::Cancelled) => {
-                return Err(loglayer_core::CoreError::Cancelled)
+                cleanup_read_path(&read_path);
+                return Err(loglayer_core::CoreError::Cancelled);
             }
             Err(text_validation::ValidationError::UnsupportedEncoding(message)) => {
-                return Err(loglayer_core::CoreError::InvalidEncoding(message))
+                cleanup_read_path(&read_path);
+                return Err(loglayer_core::CoreError::InvalidEncoding(message));
             }
         };
         if inspection.status != "valid" {
+            cleanup_read_path(&read_path);
             return Err(loglayer_core::CoreError::InvalidLog(Box::new(inspection)));
         }
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut source = SourceFile::open(
+        let mut source = match SourceFile::open(
             &read_path,
             &source_path,
             compressed,
             Some(inspection.encoding.as_str()),
             generation,
-        )?;
+        ) {
+            Ok(source) => source,
+            Err(error) => {
+                cleanup_read_path(&read_path);
+                return Err(error);
+            }
+        };
         if let Some(encoding_source) = inspection.encoding_source.as_deref() {
             source.encoding_source = encoding_source.to_string();
         }
