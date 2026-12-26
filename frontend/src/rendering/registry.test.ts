@@ -95,6 +95,29 @@ describe('HIGHLIGHT 渲染器', () => {
       [12, 15],
     ]);
   });
+
+  it('wholeWord 使用 Unicode 词字符边界（与后端一致）', () => {
+    const cjkInside = renderWithIsolation('HIGHLIGHT', '发生ERROR报错', {
+      query: 'ERROR',
+      wholeWord: true,
+      color: '#f00',
+    });
+    expect(cjkInside.segments).toEqual([]);
+
+    const punctBoundary = renderWithIsolation('HIGHLIGHT', '，ERROR！', {
+      query: 'ERROR',
+      wholeWord: true,
+      color: '#f00',
+    });
+    expect(punctBoundary.segments.map((seg) => [seg.start, seg.end])).toEqual([[1, 6]]);
+
+    const tintInside = renderWithIsolation('ROWTINT', '发生ERROR报错', {
+      query: 'ERROR',
+      wholeWord: true,
+      color: '#f00',
+    });
+    expect(tintInside.rowStyle).toBeUndefined();
+  });
 });
 
 describe('ROWTINT 渲染器', () => {
@@ -170,6 +193,12 @@ describe('LEVEL 渲染器', () => {
   it('整词匹配，不误伤子串', () => {
     const r = renderWithIsolation('LEVEL', 'ERRORS are many', {});
     expect(r.segments).toEqual([]); // ERROR 后跟 S，非整词
+  });
+
+  it('LEVEL 整词边界遵循 Unicode 词字符（中文词内不误高亮）', () => {
+    expect(renderWithIsolation('LEVEL', '错误ERROR报错', {}).segments).toEqual([]);
+    const bounded = renderWithIsolation('LEVEL', '，ERROR！', {});
+    expect(bounded.segments.map((seg) => [seg.start, seg.end])).toEqual([[1, 6]]);
   });
 
   it('复用编译后的级别正则并跨渲染重置 lastIndex', () => {
