@@ -15,6 +15,7 @@ pub mod search;
 pub mod sha256;
 pub mod text_validation;
 pub mod source;
+pub mod stats;
 pub mod time;
 pub mod time_index;
 

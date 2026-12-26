@@ -345,6 +345,9 @@ class TypedBridge implements FileBridgeAPI {
       case 'pipelineFinished':
         this.pipelineFinished.emit(kind.fileId, kind.visibleLen, kind.matchCount);
         break;
+      case 'statsFinished':
+        this.statsFinished.emit(kind.fileId, JSON.stringify(kind.stats));
+        break;
       case 'operationStarted':
         this.operationStarted.emit(kind.fileId, kind.operation);
         break;

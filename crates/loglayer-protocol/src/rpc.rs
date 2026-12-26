@@ -82,6 +82,14 @@ pub struct SearchConfigDto {
     pub mode: SearchMode,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(rename_all = "camelCase")]
+pub struct LayerStatsDto {
+    pub count: u64,
+    pub distribution: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, TS)]
 #[ts(export_to = "rpc/")]
 #[serde(rename_all = "snake_case")]
@@ -842,6 +850,10 @@ pub enum RpcEventKind {
         match_count: u64,
         revision: u64,
     },
+    StatsFinished {
+        file_id: String,
+        stats: BTreeMap<String, LayerStatsDto>,
+    },
     OperationStarted { file_id: String, operation: String },
     OperationProgress {
         file_id: String,
@@ -977,6 +989,31 @@ mod tests {
         let encoded = serde_json::to_string(&response).unwrap();
         let parsed: ServerMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed, response);
+    }
+
+    #[test]
+    fn stats_finished_event_round_trips_with_camel_case() {
+        let event = ServerMessage::Event(RpcEvent {
+            sequence: 9,
+            workspace_revision: 4,
+            event: RpcEventKind::StatsFinished {
+                file_id: "f1".into(),
+                stats: BTreeMap::from([(
+                    "l1".into(),
+                    LayerStatsDto {
+                        count: 3,
+                        distribution: vec![1.0, 0.5],
+                    },
+                )]),
+            },
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["event"]["kind"], "statsFinished");
+        assert_eq!(value["event"]["fileId"], "f1");
+        assert_eq!(value["event"]["stats"]["l1"]["count"], 3);
+        assert_eq!(value["event"]["stats"]["l1"]["distribution"][0], 1.0);
+        let parsed: ServerMessage = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, event);
     }
 
     #[test]
