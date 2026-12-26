@@ -6,6 +6,7 @@
 use crate::json_data::resolve_field_ref;
 use crate::layers::{transform_content, LayerSpec};
 use crate::plan::PlanResult;
+use crate::search::word_boundary_ok;
 use crate::source::{CoreError, SourceFile};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
@@ -189,20 +190,6 @@ fn text_matcher(config: &Map<String, Value>) -> Option<Regex> {
         .case_insensitive(!case_sensitive)
         .build()
         .ok()
-}
-
-fn word_boundary_ok(content: &str, start: usize, end: usize) -> bool {
-    let before = content[..start]
-        .chars()
-        .next_back()
-        .map(|ch| !crate::search::is_word_char(ch))
-        .unwrap_or(true);
-    let after = content[end..]
-        .chars()
-        .next()
-        .map(|ch| !crate::search::is_word_char(ch))
-        .unwrap_or(true);
-    before && after
 }
 
 fn text_matches(content: &str, config: &Map<String, Value>) -> bool {
