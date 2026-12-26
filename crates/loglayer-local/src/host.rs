@@ -79,6 +79,7 @@ enum HostMsg {
         plan: PlanResult,
         json_info: JsonLinesInfo,
         new_generation: u64,
+        cancel: CancelToken,
         reply: oneshot::Sender<HostResult>,
     },
     CommitPlan {
@@ -500,8 +501,14 @@ async fn run_actor(
                 plan,
                 json_info,
                 new_generation,
+                cancel,
                 reply,
             } => {
+                if cancel.is_cancelled() {
+                    let _ = reply.send(Err(RpcError::cancelled("cancelled")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
                 let sessions_guard = state.sessions.lock().unwrap();
                 let current = sessions_guard
                     .get(&file_id)
@@ -910,7 +917,8 @@ async fn dispatch_mutation(
                 let mut session = session_arc.lock().unwrap();
                 session.job_seq += 1;
                 let job_seq = session.job_seq;
-                let token = CancelToken::new();
+                // 复用该请求的取消令牌：RPC Cancel/连接关闭必须能取消编码切换并阻止提交。
+                let token = cancel.clone();
                 if let Some(previous) = session.active_cancel.replace(token.clone()) {
                     previous.cancel();
                 }
@@ -987,6 +995,7 @@ async fn dispatch_mutation(
                                 plan,
                                 json_info,
                                 new_generation,
+                                cancel: token.clone(),
                                 reply,
                             })
                             .await;
@@ -4176,6 +4185,71 @@ mod tests {
         // 结束态稳定可序列化
         let final_report = diagnostics_via_host(&host).await;
         assert!(final_report.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_during_encoding_switch_does_not_commit() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let content = "2026-01-01 10:00:00 INFO line payload payload\n".repeat(180_000);
+        let file = temp_log(&content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let token = CancelToken::new();
+        let cancel_token = token.clone();
+        let host_for_job = host.clone();
+        let job = tokio::spawn(async move {
+            host_for_job
+                .execute(
+                    "enc-cancel",
+                    None,
+                    RpcCommand::SetFileEncoding {
+                        file_id: "f".into(),
+                        encoding: "gbk".into(),
+                    },
+                    Some(cancel_token),
+                )
+                .await
+        });
+        // 等到编码任务已进入 dispatch 并登记活跃取消令牌，再取消该 RPC 请求
+        let mut started = false;
+        for _ in 0..2000 {
+            if state
+                .get_session("f")
+                .map(|session| session.lock().unwrap().active_cancel.is_some())
+                .unwrap_or(false)
+            {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(started, "编码任务应已进入 dispatch");
+        token.cancel();
+
+        let result = job.await.unwrap();
+        assert!(
+            result.is_err(),
+            "已取消的编码切换请求不得返回成功: {result:?}"
+        );
+        assert_eq!(
+            result.unwrap_err().code,
+            RpcErrorCode::Cancelled,
+            "取消编码切换应返回 Cancelled 分类"
+        );
+
+        // 等待可能迟到的提交落定，会话编码必须保持原值
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let snapshot = host.snapshot().await.unwrap();
+        let opened = snapshot
+            .open_files
+            .iter()
+            .find(|file| file.file_id == "f")
+            .expect("file remains open");
+        assert_eq!(
+            opened.encoding, "utf-8",
+            "取消的编码切换不得提交新编码/新源版本"
+        );
     }
 
     #[tokio::test]
