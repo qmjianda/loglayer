@@ -208,6 +208,13 @@ async fn ready(AxState(state): AxState<App>) -> Json<Value> {
     if !pending.is_empty() {
         let mut results = Vec::new();
         for path in pending {
+            if Path::new(&path).is_dir() {
+                let dir = PathBuf::from(&path);
+                *state.workspace_dir.lock().unwrap() = Some(dir.clone());
+                state.emit("workspaceOpened", vec![json!(dir.to_string_lossy())]);
+                results.push(json!({"path": path, "ok": true, "dir": true}));
+                continue;
+            }
             let file_id = format!("cli-{}", simple_hash(&path));
             let ok = match Session::open(&state, &file_id, &path, None) {
                 Ok(session) => {
@@ -1248,9 +1255,65 @@ async fn serve_fallback() -> Response {
 
 #[tokio::main]
 async fn main() {
+    let mut port: u16 = 12345;
+    let mut host = String::from("127.0.0.1");
+    let mut no_browser = false;
+    let mut paths: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" | "-p" => {
+                if let Some(value) = args.next() {
+                    if let Ok(parsed) = value.parse::<u16>() {
+                        port = parsed;
+                    }
+                }
+            }
+            "--host" => {
+                if let Some(value) = args.next() {
+                    host = value;
+                }
+            }
+            "--no-browser" => no_browser = true,
+            "--version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!("Usage: loglayer [--port PORT] [--host HOST] [--no-browser] [paths...]");
+                return;
+            }
+            _ if arg.starts_with("--") => {}
+            _ => paths.push(arg),
+        }
+    }
     let state = Arc::new(AppState::new());
-    let frontend_dist = std::env::var("LOGLAYER_WEB_DIR").unwrap_or_else(|_| "frontend/dist".into());
-    let app = Router::new()
+    if !paths.is_empty() {
+        *state.pending_cli_paths.lock().unwrap() = paths.clone();
+    }
+    let mut web_dir = std::env::var("LOGLAYER_WEB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            if PathBuf::from("dist/index.html").exists() {
+                PathBuf::from("dist")
+            } else {
+                PathBuf::from("frontend/dist")
+            }
+        });
+    if !web_dir.exists() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for name in ["www", "dist"] {
+                    let candidate = dir.join(name);
+                    if candidate.exists() {
+                        web_dir = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let api = Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/platform", get(get_platform))
         .route("/api/version", get(get_version))
@@ -1302,18 +1365,33 @@ async fn main() {
         .route("/api/ready", post(ready))
         .route("/api/cli/open_paths", post(cli_open_paths))
         .with_state(state.clone())
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .fallback(serve_fallback);
-    let _ = frontend_dist;
-    let port: u16 = std::env::args()
-        .skip_while(|a| a != "--port")
-        .nth(1)
-        .and_then(|p| p.parse().ok())
-        .or_else(|| std::env::var("LOGLAYER_PORT").ok().and_then(|p| p.parse().ok()))
-        .unwrap_or(12345);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("bind loglayer port");
-    eprintln!("[LogLayer] native host listening on http://127.0.0.1:{port}");
+        .layer(tower_http::cors::CorsLayer::permissive());
+    let app = if web_dir.exists() {
+        let index = web_dir.join("index.html");
+        let serve_dir = tower_http::services::ServeDir::new(&web_dir)
+            .not_found_service(tower_http::services::ServeFile::new(&index));
+        api.fallback_service(serve_dir)
+    } else {
+        api.fallback(serve_fallback)
+    };
+    let addr = format!("{host}:{port}");
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("[LogLayer] failed to bind {addr}: {err}");
+            std::process::exit(1);
+        }
+    };
+    let url_host = if host == "0.0.0.0" { "127.0.0.1" } else { host.as_str() };
+    eprintln!("[LogLayer] native host listening on http://{url_host}:{port}");
+    if !no_browser {
+        let url = format!("http://{url_host}:{port}");
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(&url).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    }
     axum::serve(listener, app).await.expect("server");
 }

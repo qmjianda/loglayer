@@ -102,3 +102,21 @@ python tests/benchmarks/phase2_gate.py
 ```
 
 Do not compare results across machines without recording the operating system, CPU, memory, fixture size, and application revision.
+
+## Native Rust engine (rewrite branch, 2026-12-26)
+
+新原生内核（`crates/loglayer-core` + `crates/loglayer-local`）的轻量基准，用于日常回归与非 drvfs 磁盘的 CPU 热路径对比：
+
+- 参考环境：Linux/WSL2，本地文件 `/tmp/opencode/bench100.log`，82,057,778 bytes / 1,700,000 行（每 5 行为带时间戳行，其余为普通行）
+- 复现：
+  ```bash
+  cargo run --release -p loglayer-core --example native_bench -- /tmp/opencode/bench100.log
+  ```
+- 结果：
+  | 操作 | 耗时 |
+  | --- | ---: |
+  | 稀疏块行目录构建（含编码检测/JSON 采样） | 18.4 ms |
+  | 全文搜索 `ERROR`（Rayon 并行字节匹配） | 23.9 ms |
+  | 时间范围过滤（并行扫描 + 时间快路径） | 39.5 ms |
+- 说明：该结果不包含 `/mnt/d` drvfs 冷页缓存 I/O；1.3GB 正式门禁仍以独立 benchmark/nightly 任务为准，不作为此处的固定承诺。
+
