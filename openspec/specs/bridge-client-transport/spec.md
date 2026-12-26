@@ -5,33 +5,39 @@ TBD - created by archiving change bridge-client-transport. Update Purpose after 
 
 ## Requirements
 
-### Requirement: Bridge HTTP 错误契约
+### Requirement: 类型化 RPC 传输错误契约
 
-系统 SHALL 对 `bridge_client` 的 REST 请求检查 HTTP 状态与 JSON 解析：非 2xx MUST 抛出带 `status`/`endpoint` 的 `BridgeHttpError`；2xx 但非 JSON MUST 抛出可识别的错误，不得把解析异常泄漏为无上下文错误。
+系统 SHALL 使前端类型化 RPC 客户端明确区分连接中断、协议帧/解析错误、服务端业务错误、取消与过期结果；传输或解析失败 MUST 返回带稳定分类与请求/方法上下文的结构化错误，不得静默返回空数据，也不得把底层异常泄漏为无上下文的普通错误。
 
-#### Scenario: HTTP 500
+#### Scenario: 连接中断
 
-- **WHEN** 后端返回 500
-- **THEN** 抛出 `BridgeHttpError`，包含 status=500 与 endpoint
-- **AND** 不返回空对象或静默失败
+- **WHEN** 请求进行中连接断开且无法完成
+- **THEN** 客户端返回连接中断分类的结构化错误并携带请求标识
+- **AND** 不返回空结果伪装成功
 
-#### Scenario: 非 JSON 响应
+#### Scenario: 损坏的协议帧或解析失败
 
-- **WHEN** 后端返回 200 但 body 不是 JSON
-- **THEN** 抛出 `BridgeHttpError`
-- **AND** 调用方可区分“传输失败”与“空数据”
+- **WHEN** 服务端返回无法解析或不符合协议形状的载荷
+- **THEN** 客户端返回协议错误分类并包含方法/请求上下文
+- **AND** 调用方可区分传输失败与空数据
 
-#### Scenario: 成功响应
+#### Scenario: 服务端错误与取消
 
-- **WHEN** 后端返回 200 JSON
-- **THEN** 返回解析后的对象
+- **WHEN** 服务端返回非法输入、不可用或请求被取消
+- **THEN** 客户端得到对应错误分类及结构化上下文
+- **AND** 取消与过期结果不会作为普通错误打扰用户
 
-### Requirement: bridge_client 导入单一
+### Requirement: 前端单一 RPC 客户端导入
 
-`useSearch` SHALL 静态导入 `bridge_client` 的搜索导航函数，不得同时保留动态 `import()`；构建产物 MUST NOT 因混合导入产生无效动态拆包警告。
+搜索导航及所有业务请求 SHALL 通过同一生成的类型化 RPC 客户端静态调用，不得同时保留旧 `bridge_client` 的 REST/WS 路径或混用动态 `import()`；构建产物 MUST NOT 因混合导入产生无效动态拆包警告。
 
-#### Scenario: 搜索导航调用
+#### Scenario: 业务调用统一走 RPC 客户端
 
-- **WHEN** `useSearch` 调用 `getSearchMatchIndex` / `getNearestSearchRank`
-- **THEN** 使用顶部静态导入
-- **AND** `useSearch` 中不存在 `await import('../bridge_client')`
+- **WHEN** 前端执行搜索导航、书签导航、行窗口读取或工作区命令
+- **THEN** 均经同一类型化客户端与生成类型完成调用
+
+#### Scenario: 无混合导入拆包告警
+
+- **WHEN** 执行前端构建与静态检查
+- **THEN** 不存在对旧客户端与动态导入的混用
+- **AND** 构建产物不出现无效动态拆包警告

@@ -77,8 +77,8 @@
 5. 刷新页面验证工作区/标签/搜索/书签恢复；用损坏的 `workspace.json` 或 localStorage 验证回退且不白屏。
 6. 检查无登录、分享、团队或知识库入口；仅本机回环监听。
 
-## 未完成 / 后续
+## 合并切换结果（2026-12-27）
 
-1. **任务 6.5 合并切换（剩余动作）**：0.5.0 功能/文档已合并并移植、全部自动化门禁已绿；本分支已完成非法日志转换、只读/进度/标尺适配并归档主线两个变更。
-   - 主工作区 `/mnt/d/Project/loglayer` 仍处于旧 `main`（9eda5af）且保留用户未提交 `AGENTS.md` 修改与未跟踪 `openspec/changes/add-team-log-investigation-workflow/`（内容已原样进入本分支，待切换）。
-   - 需同步 `main` 到本分支提交、切换主工作区并归档 `rewrite-local-engine-preserve-ui`（不能在未确认主工作区清理方式前贸然覆盖其工作树）。
+- `main` 已在主工作区 `/mnt/d/Project/loglayer` fast-forward 到本分支提交；切换前已确认 `AGENTS.md` 的「版本发布标准」与「AI 开发者评估基准」、未跟踪团队提案 `openspec/changes/add-team-log-investigation-workflow/` 均已完整保留到主线（原主工作区本地改动与旧 Python 残留另备份在 `/tmp/opencode/main-user-backup/`，未删除任何用户内容）。
+- 任务 6.5 已完成；`rewrite-local-engine-preserve-ui` 已归档（归档记录见 `openspec/changes/archive/`），旧 Python 后端/旧缓存路径/旧测试已移除。
+- 当前仅保留未开始的后续设计变更 `add-team-log-investigation-workflow`（0/77，仅规格草稿，无实现、无团队功能引入）。
