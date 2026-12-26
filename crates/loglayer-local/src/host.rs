@@ -2594,7 +2594,12 @@ async fn search_workspace_impl(
     let trimmed_query = query.clone();
     tokio::task::spawn_blocking(move || {
         let matcher = LineMatcher::compile(&trimmed_query, regex, case_sensitive, whole_word, false)
-            .map_err(|e| map_core_error(e, ""))?;
+            .map_err(|e| match e {
+                CoreError::InvalidPattern(detail) => {
+                    RpcError::invalid_input(format!("搜索表达式无效: {detail}"))
+                }
+                other => map_core_error(other, ""),
+            })?;
         let mut paths = Vec::new();
         crate::walk_workspace_files(Path::new(&root), &mut paths, 2000);
         let mut files = Vec::new();
@@ -5234,6 +5239,36 @@ mod tests {
         assert!(
             !serialized.contains("secret.log"),
             "目录递归列表不得跟随符号链接逃逸到白名单外: {serialized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_search_invalid_regex_reports_readable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.log"), "ERROR alpha\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let err = host
+            .execute(
+                "ws-invalid-regex",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "[".into(),
+                    regex: true,
+                    case_sensitive: false,
+                    whole_word: false,
+                    max_results: 100,
+                },
+                None,
+            )
+            .await
+            .expect_err("非法正则应返回错误");
+        assert_eq!(err.code, RpcErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("搜索表达式无效"),
+            "错误文案应包含可读中文语义（旧实现为“搜索表达式无效: ...”）: {}",
+            err.message
         );
     }
 
