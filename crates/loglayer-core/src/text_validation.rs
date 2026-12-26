@@ -5,11 +5,11 @@
 //! 并在用户确认快照后流式生成严格合法 UTF-8 派生副本（原文件永不修改）。
 
 use crate::encoding::{self, EncodingSpec};
-use crate::sha256::{sha256_hex, Sha256};
+use crate::sha256::Sha256;
 use encoding_rs::CoderResult;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -73,6 +73,7 @@ pub enum ConversionError {
     InvalidInput(String),
 }
 
+#[derive(Debug)]
 enum ScanError {
     Cancelled,
     Io(io::Error),
@@ -205,7 +206,9 @@ struct ScanProcessor<'w, 'c> {
     writer: Option<&'w mut dyn Write>,
     output_hasher: Option<Sha256>,
     cancel: Option<&'c dyn Fn() -> bool>,
-    next_cancel_check: usize,
+    next_cancel_check: u64,
+    /// 当前扫描段首字节在完整文件中的绝对偏移（分块流式扫描时由外层设置）。
+    offset_base: u64,
     preview: String,
     preview_chars: usize,
     preview_truncated: bool,
@@ -230,6 +233,7 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
             output_hasher,
             cancel,
             next_cancel_check: 0,
+            offset_base: 0,
             preview: String::new(),
             preview_chars: 0,
             preview_truncated: false,
@@ -248,8 +252,9 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
         if self.cancel.is_none() {
             return Ok(());
         }
-        if pos >= self.next_cancel_check {
-            self.next_cancel_check = pos + 65536;
+        let absolute = self.offset_base.saturating_add(pos as u64);
+        if absolute >= self.next_cancel_check {
+            self.next_cancel_check = absolute + 65536;
             if let Some(check) = self.cancel {
                 if check() {
                     return Err(ScanError::Cancelled);
@@ -450,14 +455,10 @@ fn valid_utf8_sequence_len(data: &[u8], index: usize) -> Option<usize> {
         .map(|_| len)
 }
 
-fn scan_utf8(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), ScanError> {
+fn scan_utf8_body(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), ScanError> {
+    let base = processor.offset_base;
     let len = data.len();
-    let bom_len = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        3
-    } else {
-        0
-    };
-    let mut index = bom_len;
+    let mut index = 0usize;
     // 常见合法 UTF-8（大日志快路径）：无 NUL 且整段严格合法时一次 SIMD 校验 + 单次统计。
     if index < len && memchr::memchr(0, &data[index..]).is_none() {
         match std::str::from_utf8(&data[index..]) {
@@ -474,10 +475,10 @@ fn scan_utf8(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), S
                     }
                 }
                 index += valid_end;
-                if valid_end < len - bom_len {
+                if valid_end < len {
                     // 截断/非法序列交给逐字节容错路径统计定位。
                     processor.maybe_cancel(index)?;
-                    processor.emit_invalid(index as u64, 1)?;
+                    processor.emit_invalid(base + index as u64, 1)?;
                     index += 1;
                 } else {
                     return Ok(());
@@ -491,7 +492,7 @@ fn scan_utf8(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), S
         let byte = data[index];
         if byte == 0 {
             flush_utf8_run(data, run_start, index, processor)?;
-            processor.emit_nul(index as u64)?;
+            processor.emit_nul(base + index as u64)?;
             index += 1;
             run_start = index;
             continue;
@@ -504,13 +505,26 @@ fn scan_utf8(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), S
             Some(seq_len) => index += seq_len,
             None => {
                 flush_utf8_run(data, run_start, index, processor)?;
-                processor.emit_invalid(index as u64, 1)?;
+                processor.emit_invalid(base + index as u64, 1)?;
                 index += 1;
                 run_start = index;
             }
         }
     }
     flush_utf8_run(data, run_start, index, processor)
+}
+
+#[cfg(test)]
+fn scan_utf8(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), ScanError> {
+    let bom_len = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    processor.offset_base += bom_len as u64;
+    let result = scan_utf8_body(&data[bom_len..], processor);
+    processor.offset_base -= bom_len as u64;
+    result
 }
 
 fn flush_string_buffer(
@@ -524,14 +538,14 @@ fn flush_string_buffer(
     Ok(())
 }
 
-fn scan_utf16(
+fn scan_utf16_body(
     data: &[u8],
     little_endian: bool,
     processor: &mut ScanProcessor<'_, '_>,
 ) -> Result<(), ScanError> {
+    let base = processor.offset_base;
     let len = data.len();
-    let bom: &[u8] = if little_endian { b"\xFF\xFE" } else { b"\xFE\xFF" };
-    let mut index = if data.starts_with(bom) { 2 } else { 0 };
+    let mut index = 0usize;
     let mut buffer = String::new();
     while index + 1 < len {
         processor.maybe_cancel(index)?;
@@ -542,7 +556,7 @@ fn scan_utf16(
         };
         if unit == 0 {
             flush_string_buffer(&mut buffer, processor)?;
-            processor.emit_nul(index as u64)?;
+            processor.emit_nul(base + index as u64)?;
             index += 2;
             continue;
         }
@@ -568,13 +582,13 @@ fn scan_utf16(
                 }
             }
             flush_string_buffer(&mut buffer, processor)?;
-            processor.emit_invalid(index as u64, 2)?;
+            processor.emit_invalid(base + index as u64, 2)?;
             index += 2;
             continue;
         }
         if (0xDC00..=0xDFFF).contains(&unit) {
             flush_string_buffer(&mut buffer, processor)?;
-            processor.emit_invalid(index as u64, 2)?;
+            processor.emit_invalid(base + index as u64, 2)?;
             index += 2;
             continue;
         }
@@ -588,9 +602,23 @@ fn scan_utf16(
     }
     flush_string_buffer(&mut buffer, processor)?;
     if index < len {
-        processor.emit_invalid(index as u64, (len - index) as u64)?;
+        processor.emit_invalid(base + index as u64, (len - index) as u64)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn scan_utf16(
+    data: &[u8],
+    little_endian: bool,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    let bom: &[u8] = if little_endian { b"\xFF\xFE" } else { b"\xFE\xFF" };
+    let bom_len = if data.starts_with(bom) { 2 } else { 0 };
+    processor.offset_base += bom_len as u64;
+    let result = scan_utf16_body(&data[bom_len..], little_endian, processor);
+    processor.offset_base -= bom_len as u64;
+    result
 }
 
 fn single_byte_table(encoding_id: &str) -> Vec<char> {
@@ -604,18 +632,18 @@ fn single_byte_table(encoding_id: &str) -> Vec<char> {
         .collect()
 }
 
-fn scan_single_byte(
+fn feed_single_byte_segment(
+    table: &[char],
     data: &[u8],
-    encoding_id: &str,
+    base: u64,
     processor: &mut ScanProcessor<'_, '_>,
 ) -> Result<(), ScanError> {
-    let table = single_byte_table(encoding_id);
     let mut buffer = String::new();
     for (index, &byte) in data.iter().enumerate() {
         processor.maybe_cancel(index)?;
         if byte == 0 {
             flush_string_buffer(&mut buffer, processor)?;
-            processor.emit_nul(index as u64)?;
+            processor.emit_nul(base + index as u64)?;
             continue;
         }
         buffer.push(table[byte as usize]);
@@ -624,6 +652,17 @@ fn scan_single_byte(
         }
     }
     flush_string_buffer(&mut buffer, processor)
+}
+
+#[cfg(test)]
+fn scan_single_byte(
+    data: &[u8],
+    encoding_id: &str,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    let table = single_byte_table(encoding_id);
+    let base = processor.offset_base;
+    feed_single_byte_segment(&table, data, base, processor)
 }
 
 fn process_cjk_output(
@@ -653,6 +692,7 @@ fn process_cjk_output(
     Ok(())
 }
 
+#[cfg(test)]
 fn scan_cjk(
     data: &[u8],
     encoding_id: &str,
@@ -690,6 +730,7 @@ fn scan_cjk(
     Ok(())
 }
 
+#[cfg(test)]
 fn scan_with_encoding<'w>(
     data: &[u8],
     encoding_id: &str,
@@ -709,6 +750,389 @@ fn scan_with_encoding<'w>(
         _ => scan_cjk(data, id, &mut processor)?,
     }
     Ok(processor.finish())
+}
+
+// ===== 分块流式扫描：校验/检查/转换的堆内存不随文件大小线性增长 =====
+
+/// 流式读取固定块大小（1 MiB）；跨块多字节/代理对由各编码状态机保留少量 pending 字节。
+const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+const CJK_DECODE_CHUNK_BYTES: usize = 65536;
+
+enum StreamKind {
+    Utf8 {
+        started: bool,
+        head: Vec<u8>,
+        pending: Vec<u8>,
+        next_abs: u64,
+    },
+    Utf16 {
+        little_endian: bool,
+        started: bool,
+        head: Vec<u8>,
+        pending: Vec<u8>,
+        next_abs: u64,
+    },
+    SingleByte {
+        table: Vec<char>,
+        next_abs: u64,
+    },
+    Cjk {
+        decoder: encoding_rs::Decoder,
+        output: String,
+        input_offset: u64,
+    },
+}
+
+struct StreamScanner<'w, 'c> {
+    processor: ScanProcessor<'w, 'c>,
+    kind: StreamKind,
+}
+
+/// 返回缓冲区末尾“可能是合法多字节序列未完成前缀”的字节数（0..=3）。
+fn utf8_incomplete_tail_len(buf: &[u8]) -> usize {
+    let len = buf.len();
+    if len == 0 {
+        return 0;
+    }
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let byte = buf[i];
+        let need = if (0xC2..=0xDF).contains(&byte) {
+            2
+        } else if (0xE0..=0xEF).contains(&byte) {
+            3
+        } else if (0xF0..=0xF4).contains(&byte) {
+            4
+        } else {
+            continue;
+        };
+        let have = len - i;
+        if have < need && buf[i + 1..].iter().all(|b| (0x80..=0xBF).contains(b)) {
+            return have;
+        }
+        return 0;
+    }
+    0
+}
+
+fn feed_utf8_data(
+    processor: &mut ScanProcessor<'_, '_>,
+    pending: &mut Vec<u8>,
+    next_abs: &mut u64,
+    data: &[u8],
+    last: bool,
+) -> Result<(), ScanError> {
+    if !pending.is_empty() {
+        let mut combined = Vec::with_capacity(pending.len() + data.len());
+        combined.extend_from_slice(pending);
+        combined.extend_from_slice(data);
+        pending.clear();
+        return feed_utf8_data(processor, pending, next_abs, &combined, last);
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    let end = if last {
+        data.len()
+    } else {
+        data.len() - utf8_incomplete_tail_len(data)
+    };
+    let base = *next_abs;
+    processor.offset_base = base;
+    scan_utf8_body(&data[..end], processor)?;
+    pending.clear();
+    pending.extend_from_slice(&data[end..]);
+    *next_abs = base + end as u64;
+    Ok(())
+}
+
+fn feed_utf8(
+    processor: &mut ScanProcessor<'_, '_>,
+    started: &mut bool,
+    head: &mut Vec<u8>,
+    pending: &mut Vec<u8>,
+    next_abs: &mut u64,
+    chunk: &[u8],
+    last: bool,
+) -> Result<(), ScanError> {
+    if !*started {
+        head.extend_from_slice(chunk);
+        if head.len() < 3 && !last {
+            return Ok(());
+        }
+        let skip = if head.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+        let data = std::mem::take(head);
+        *started = true;
+        *next_abs = skip as u64;
+        return feed_utf8_data(processor, pending, next_abs, &data[skip..], last);
+    }
+    feed_utf8_data(processor, pending, next_abs, chunk, last)
+}
+
+fn feed_utf16_data(
+    processor: &mut ScanProcessor<'_, '_>,
+    little_endian: bool,
+    pending: &mut Vec<u8>,
+    next_abs: &mut u64,
+    data: &[u8],
+    last: bool,
+) -> Result<(), ScanError> {
+    if !pending.is_empty() {
+        let mut combined = Vec::with_capacity(pending.len() + data.len());
+        combined.extend_from_slice(pending);
+        combined.extend_from_slice(data);
+        pending.clear();
+        return feed_utf16_data(
+            processor,
+            little_endian,
+            pending,
+            next_abs,
+            &combined,
+            last,
+        );
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    let end = if last {
+        data.len()
+    } else {
+        let mut end = data.len();
+        if end % 2 == 1 {
+            end -= 1;
+        }
+        if end >= 2 {
+            let unit = if little_endian {
+                u16::from_le_bytes([data[end - 2], data[end - 1]])
+            } else {
+                u16::from_be_bytes([data[end - 2], data[end - 1]])
+            };
+            if (0xD800..=0xDBFF).contains(&unit) {
+                end -= 2;
+            }
+        }
+        end
+    };
+    let base = *next_abs;
+    processor.offset_base = base;
+    scan_utf16_body(&data[..end], little_endian, processor)?;
+    pending.clear();
+    pending.extend_from_slice(&data[end..]);
+    *next_abs = base + end as u64;
+    Ok(())
+}
+
+fn feed_utf16(
+    processor: &mut ScanProcessor<'_, '_>,
+    little_endian: bool,
+    started: &mut bool,
+    head: &mut Vec<u8>,
+    pending: &mut Vec<u8>,
+    next_abs: &mut u64,
+    chunk: &[u8],
+    last: bool,
+) -> Result<(), ScanError> {
+    if !*started {
+        head.extend_from_slice(chunk);
+        if head.len() < 2 && !last {
+            return Ok(());
+        }
+        let bom: &[u8] = if little_endian { b"\xFF\xFE" } else { b"\xFE\xFF" };
+        let skip = if head.starts_with(bom) { 2 } else { 0 };
+        let data = std::mem::take(head);
+        *started = true;
+        *next_abs = skip as u64;
+        return feed_utf16_data(
+            processor,
+            little_endian,
+            pending,
+            next_abs,
+            &data[skip..],
+            last,
+        );
+    }
+    feed_utf16_data(processor, little_endian, pending, next_abs, chunk, last)
+}
+
+fn feed_cjk(
+    processor: &mut ScanProcessor<'_, '_>,
+    decoder: &mut encoding_rs::Decoder,
+    output: &mut String,
+    input_offset: &mut u64,
+    chunk: &[u8],
+    last: bool,
+) -> Result<(), ScanError> {
+    let mut pos = 0usize;
+    while pos < chunk.len() || last {
+        let end = (pos + CJK_DECODE_CHUNK_BYTES).min(chunk.len());
+        let slice_last = last && end == chunk.len();
+        let mut slice = &chunk[pos..end];
+        loop {
+            processor.check_cancel()?;
+            output.clear();
+            let (result, read, _) = decoder.decode_to_string(slice, output, slice_last);
+            if !output.is_empty() {
+                process_cjk_output(output, *input_offset, processor)?;
+            }
+            *input_offset += read as u64;
+            pos += read;
+            slice = &slice[read..];
+            match result {
+                CoderResult::OutputFull => {
+                    output.reserve(CJK_DECODE_CHUNK_BYTES * 4);
+                    continue;
+                }
+                CoderResult::InputEmpty => break,
+            }
+        }
+        if last && end == chunk.len() {
+            break;
+        }
+        if pos >= chunk.len() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl<'w, 'c> StreamScanner<'w, 'c> {
+    fn new(
+        encoding_id: &str,
+        writer: Option<&'w mut dyn Write>,
+        cancel: Option<&'c dyn Fn() -> bool>,
+    ) -> Result<Self, ScanError> {
+        let id = encoding::normalize_encoding(encoding_id).unwrap_or("utf-8");
+        let processor = ScanProcessor::new(writer, cancel);
+        processor.check_cancel()?;
+        let kind = match id {
+            "utf-8" => StreamKind::Utf8 {
+                started: false,
+                head: Vec::new(),
+                pending: Vec::new(),
+                next_abs: 0,
+            },
+            "utf-16-le" | "utf-16-be" => StreamKind::Utf16 {
+                little_endian: id == "utf-16-le",
+                started: false,
+                head: Vec::new(),
+                pending: Vec::new(),
+                next_abs: 0,
+            },
+            "windows-1252" | "windows-1251" => StreamKind::SingleByte {
+                table: single_byte_table(id),
+                next_abs: 0,
+            },
+            _ => {
+                let encoding = encoding::encoding_rs_for(id);
+                StreamKind::Cjk {
+                    decoder: encoding.new_decoder_without_bom_handling(),
+                    output: String::with_capacity(CJK_DECODE_CHUNK_BYTES * 5 + 64),
+                    input_offset: 0,
+                }
+            }
+        };
+        Ok(Self { processor, kind })
+    }
+
+    fn feed(&mut self, chunk: &[u8], last: bool) -> Result<(), ScanError> {
+        let Self { processor, kind } = self;
+        processor.check_cancel()?;
+        match kind {
+            StreamKind::Utf8 {
+                started,
+                head,
+                pending,
+                next_abs,
+            } => feed_utf8(processor, started, head, pending, next_abs, chunk, last),
+            StreamKind::Utf16 {
+                little_endian,
+                started,
+                head,
+                pending,
+                next_abs,
+            } => feed_utf16(
+                processor,
+                *little_endian,
+                started,
+                head,
+                pending,
+                next_abs,
+                chunk,
+                last,
+            ),
+            StreamKind::SingleByte { table, next_abs } => {
+                let base = *next_abs;
+                if !chunk.is_empty() {
+                    feed_single_byte_segment(table, chunk, base, processor)?;
+                    *next_abs = base + chunk.len() as u64;
+                }
+                Ok(())
+            }
+            StreamKind::Cjk {
+                decoder,
+                output,
+                input_offset,
+            } => feed_cjk(processor, decoder, output, input_offset, chunk, last),
+        }
+    }
+
+    fn finish(mut self) -> Result<ScanOutcome, ScanError> {
+        {
+            let Self { processor, kind } = &mut self;
+            match kind {
+                StreamKind::Utf8 {
+                    started,
+                    head,
+                    pending,
+                    next_abs,
+                } => feed_utf8(processor, started, head, pending, next_abs, &[], true)?,
+                StreamKind::Utf16 {
+                    little_endian,
+                    started,
+                    head,
+                    pending,
+                    next_abs,
+                } => feed_utf16(
+                    processor,
+                    *little_endian,
+                    started,
+                    head,
+                    pending,
+                    next_abs,
+                    &[],
+                    true,
+                )?,
+                StreamKind::SingleByte { .. } => {}
+                StreamKind::Cjk {
+                    decoder,
+                    output,
+                    input_offset,
+                } => feed_cjk(processor, decoder, output, input_offset, &[], true)?,
+            }
+            processor.check_cancel()?;
+        }
+        let Self { processor, .. } = self;
+        Ok(processor.finish())
+    }
+}
+
+fn scan_file_encoding(
+    resolved: &Path,
+    encoding_id: &str,
+    cancel: Option<&dyn Fn() -> bool>,
+    writer: Option<&mut dyn Write>,
+) -> Result<ScanOutcome, ScanError> {
+    let mut file = File::open(resolved)?;
+    let mut scanner = StreamScanner::new(encoding_id, writer, cancel)?;
+    let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        scanner.feed(&buffer[..read], false)?;
+    }
+    scanner.finish()
 }
 
 fn file_identity(metadata: &fs::Metadata) -> (i64, i64) {
@@ -826,12 +1250,37 @@ fn classify_binary(scanner: &ScanOutcome, sample: &[u8]) -> (bool, &'static str)
     (false, "invalid_text")
 }
 
-fn read_file_data(path: &Path) -> Result<(fs::Metadata, Vec<u8>), io::Error> {
+/// 只读取用于编码探测/二进制分类的头部样本（≤64 KiB），不把整文件读入内存。
+fn read_preview_sample(path: &Path) -> Result<(fs::Metadata, Vec<u8>), io::Error> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
-    let mut data = Vec::with_capacity(metadata.len().min(16 * 1024 * 1024) as usize);
-    file.read_to_end(&mut data)?;
-    Ok((metadata, data))
+    let want = metadata.len().min(65536) as usize;
+    let mut sample = vec![0u8; want];
+    let mut filled = 0usize;
+    while filled < want {
+        let read = file.read(&mut sample[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    sample.truncate(filled);
+    Ok((metadata, sample))
+}
+
+/// 分块读取计算 SHA-256（固定缓冲，堆占用恒定）。
+fn stream_sha256(path: &Path) -> Result<String, io::Error> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 fn inspect_internal(
@@ -850,9 +1299,8 @@ fn inspect_internal(
             Some(id)
         }
     };
-    let (metadata, data) = read_file_data(&resolved)?;
-    let sample_len = data.len().min(65536);
-    let sample = &data[..sample_len];
+    let (metadata, sample_vec) = read_preview_sample(&resolved)?;
+    let sample = sample_vec.as_slice();
     let detected = if canonical_requested.is_none() {
         Some(encoding::detect_encoding(sample))
     } else {
@@ -874,7 +1322,7 @@ fn inspect_internal(
     let requested_label = canonical_requested.unwrap_or("auto").to_string();
     let spec_by_id = |id: &str| -> EncodingSpec { encoding::spec(id) };
 
-    let primary_outcome = scan_with_encoding(&data, primary, cancel, None)?;
+    let primary_outcome = scan_file_encoding(&resolved, primary, cancel, None)?;
 
     let make_result = |status: &str, encoding_id: &str, source: Option<&str>, outcome: &ScanOutcome, snapshot: Option<TextFileSnapshot>, extra: TextInspectionExtra| -> TextInspection {
         let sp = spec_by_id(encoding_id);
@@ -907,7 +1355,7 @@ fn inspect_internal(
             &resolved,
             &metadata,
             metadata.len(),
-            sha256_hex(&data),
+            stream_sha256(&resolved)?,
         ))
     } else {
         None
@@ -973,7 +1421,7 @@ fn inspect_internal(
     let mut valid_alternates: Vec<String> = Vec::new();
     let mut first_alternate_outcome: Option<ScanOutcome> = None;
     for candidate in alternate_candidates {
-        let outcome = scan_with_encoding(&data, candidate, cancel, None)?;
+        let outcome = scan_file_encoding(&resolved, candidate, cancel, None)?;
         if outcome.invalid_bytes == 0 && outcome.nul_count == 0 {
             valid_alternates.push(candidate.to_string());
             if canonical_requested.is_none() && first_alternate_outcome.is_none() {
@@ -1303,17 +1751,25 @@ pub fn convert_log_file_snapshot(
             "source was truncated since confirmation".into(),
         ));
     }
-    let mut data = Vec::with_capacity(snapshot.cutoff_byte as usize);
-    {
-        let mut limited = (&mut file).take(snapshot.cutoff_byte);
-        limited.read_to_end(&mut data)?;
-    }
-    if data.len() as u64 != snapshot.cutoff_byte {
-        return Err(ConversionError::SourceChanged(
-            "source was truncated since confirmation".into(),
-        ));
-    }
-    let input_hash = sha256_hex(&data);
+    // 先分块校验确认截止前缀的 SHA-256（固定 1MiB 缓冲，内存不随文件大小增长）。
+    let input_hash = {
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut remaining = snapshot.cutoff_byte;
+        while remaining > 0 {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = file.read(&mut buffer[..want])?;
+            if read == 0 {
+                return Err(ConversionError::SourceChanged(
+                    "source was truncated since confirmation".into(),
+                ));
+            }
+            hasher.update(&buffer[..read]);
+            remaining -= read as u64;
+        }
+        hasher.finalize_hex()
+    };
     if !snapshot.sha256.eq_ignore_ascii_case(&input_hash) {
         return Err(ConversionError::SourceChanged(
             "source content changed since confirmation".into(),
@@ -1344,7 +1800,22 @@ pub fn convert_log_file_snapshot(
             .open(&tmp_path)?;
         let _ = set_file_permissions(&tmp_path);
         let mut writer = BufWriter::with_capacity(COPY_CHUNK_BYTES, out_file);
-        let outcome = scan_with_encoding(&data, &canonical, cancel_check, Some(&mut writer))?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut scanner = StreamScanner::new(&canonical, Some(&mut writer), cancel_check)?;
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut remaining = snapshot.cutoff_byte;
+        while remaining > 0 {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = file.read(&mut buffer[..want])?;
+            if read == 0 {
+                return Err(ConversionError::SourceChanged(
+                    "source was truncated since confirmation".into(),
+                ));
+            }
+            scanner.feed(&buffer[..read], false)?;
+            remaining -= read as u64;
+        }
+        let outcome = scanner.finish()?;
         writer.flush()?;
         let out_file = writer.into_inner().map_err(|error| error.into_error())?;
         out_file.sync_all()?;
@@ -1752,5 +2223,126 @@ mod tests {
         assert!(!output.contains(&0));
         assert_eq!(record.replacements.get("invalidBytes"), Some(&1));
         assert_eq!(record.replacements.get("nulCount"), Some(&1));
+    }
+
+    fn scan_chunks(data: &[u8], encoding: &str, pattern: &[usize]) -> (ScanOutcome, Vec<u8>) {
+        let mut output = Vec::new();
+        let mut scanner = StreamScanner::new(encoding, Some(&mut output), None).unwrap();
+        let mut pos = 0usize;
+        let mut step = 0usize;
+        while pos < data.len() {
+            let size = pattern[step % pattern.len()].max(1);
+            let end = (pos + size).min(data.len());
+            scanner.feed(&data[pos..end], false).unwrap();
+            pos = end;
+            step += 1;
+        }
+        let outcome = scanner.finish().unwrap();
+        (outcome, output)
+    }
+
+    fn assert_stream_matches_whole(name: &str, data: &[u8], encoding: &str, compare_samples: bool) {
+        let mut whole_output = Vec::new();
+        let whole = scan_with_encoding(data, encoding, None, Some(&mut whole_output)).unwrap();
+        for pattern in [vec![1usize], vec![2], vec![3, 5, 1, 7], vec![4096, 1, 3], vec![65536]] {
+            let (chunked, chunked_output) = scan_chunks(data, encoding, &pattern);
+            assert_eq!(
+                chunked.invalid_bytes, whole.invalid_bytes,
+                "{name} pattern {pattern:?} invalid_bytes"
+            );
+            assert_eq!(chunked.nul_count, whole.nul_count, "{name} {pattern:?} nul_count");
+            assert_eq!(
+                chunked.max_invalid_span, whole.max_invalid_span,
+                "{name} {pattern:?} max_invalid_span"
+            );
+            assert_eq!(chunked.total_chars, whole.total_chars, "{name} {pattern:?} total_chars");
+            assert_eq!(
+                chunked.control_count, whole.control_count,
+                "{name} {pattern:?} control_count"
+            );
+            assert_eq!(chunked.preview, whole.preview, "{name} {pattern:?} preview");
+            assert_eq!(
+                chunked.preview_truncated, whole.preview_truncated,
+                "{name} {pattern:?} preview_truncated"
+            );
+            assert_eq!(chunked.output_bytes, whole.output_bytes, "{name} {pattern:?} output_bytes");
+            assert_eq!(
+                chunked.output_sha256, whole.output_sha256,
+                "{name} {pattern:?} output_sha256"
+            );
+            assert_eq!(chunked_output, whole_output, "{name} {pattern:?} output");
+            if compare_samples {
+                assert_eq!(chunked.samples, whole.samples, "{name} {pattern:?} samples");
+            } else {
+                assert_eq!(
+                    chunked.samples.len(),
+                    whole.samples.len(),
+                    "{name} {pattern:?} samples.len"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_chunk_boundaries_match_whole_scan_for_all_encodings() {
+        // UTF-8：BOM、中文、emoji、NUL、连续/孤立非法字节与末尾截断多字节序列
+        let mut utf8 = Vec::new();
+        utf8.extend_from_slice(b"\xEF\xBB\xBF");
+        for _ in 0..17 {
+            utf8.extend_from_slice("2026 中文日志 😀\n".as_bytes());
+        }
+        utf8.extend_from_slice(b"\x81\x82\x00");
+        utf8.extend_from_slice("日志内容\n".as_bytes());
+        utf8.extend_from_slice(&[0xE4, 0xB8]);
+        assert_stream_matches_whole("utf-8", &utf8, "utf-8", true);
+
+        // UTF-16LE（BOM）+ 代理对 / NUL / 孤立代理 / 尾部奇数字节
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "日志 😀 ok\n".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        utf16le.extend_from_slice(&0u16.to_le_bytes());
+        utf16le.extend_from_slice(&0xD83Du16.to_le_bytes());
+        utf16le.extend_from_slice(b"a\0");
+        utf16le.extend_from_slice(&[0x41]);
+        assert_stream_matches_whole("utf-16-le", &utf16le, "utf-16-le", true);
+
+        // UTF-16BE（无 BOM）含孤立低代理
+        let mut utf16be = Vec::new();
+        for unit in "中文 line 😀\n".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        utf16be.extend_from_slice(&0xDC00u16.to_be_bytes());
+        assert_stream_matches_whole("utf-16-be", &utf16be, "utf-16-be", true);
+
+        // windows-1252（单字节）含 NUL 与高位字节
+        let mut win = Vec::new();
+        for _ in 0..9 {
+            win.extend_from_slice(b"caf\xe9 log line\r\n");
+        }
+        win.extend_from_slice(b"\x00\x80\xff");
+        assert_stream_matches_whole("windows-1252", &win, "windows-1252", true);
+
+        // GBK：合法中文 + 非法首字节 + 后续中文
+        let mut gbk = encoding_rs::GBK.encode("错误日志 中文内容 登录失败\n").0.into_owned();
+        gbk.extend_from_slice(b"\x81");
+        let more = encoding_rs::GBK.encode("继续正常日志 第二行\n").0.into_owned();
+        gbk.extend_from_slice(&more);
+        assert_stream_matches_whole("gbk", &gbk, "gbk", false);
+    }
+
+    #[test]
+    fn streaming_production_chunk_boundary_splits_multibyte_sequences() {
+        let mut data = vec![b'a'; STREAM_CHUNK_BYTES - 1];
+        data.extend_from_slice("😀中文日志".as_bytes());
+        data.extend_from_slice(&vec![b'b'; STREAM_CHUNK_BYTES + 3]);
+        data.extend_from_slice(&[0xE4, 0xB8]);
+        assert_stream_matches_whole("utf-8-1mib-boundary", &data, "utf-8", true);
+
+        // GBK 双字节字符跨 1MiB 块边界
+        let mut gbk = vec![b'x'; STREAM_CHUNK_BYTES - 1];
+        gbk.extend_from_slice("中文错误日志".as_bytes());
+        gbk.extend_from_slice(&vec![b'y'; STREAM_CHUNK_BYTES + 1]);
+        assert_stream_matches_whole("gbk-1mib-boundary", &gbk, "gbk", false);
     }
 }
