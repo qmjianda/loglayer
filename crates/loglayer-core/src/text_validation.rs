@@ -216,6 +216,8 @@ struct ScanProcessor<'w, 'c> {
     invalid_bytes: u64,
     nul_count: u64,
     max_invalid_span: u64,
+    invalid_span_len: u64,
+    invalid_span_end: Option<u64>,
     total_chars: u64,
     control_count: u64,
     samples: Vec<TextSample>,
@@ -241,6 +243,8 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
             invalid_bytes: 0,
             nul_count: 0,
             max_invalid_span: 0,
+            invalid_span_len: 0,
+            invalid_span_end: None,
             total_chars: 0,
             control_count: 0,
             samples: Vec::new(),
@@ -324,6 +328,8 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
     }
 
     fn apply_ascii_plain(&mut self, bytes: &[u8], newlines: u64, controls: u64) {
+        self.invalid_span_len = 0;
+        self.invalid_span_end = None;
         self.total_chars += bytes.len() as u64;
         self.control_count += controls;
         self.current_line += newlines;
@@ -341,6 +347,9 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
         if text.is_empty() {
             return Ok(());
         }
+        // 合法文本打断连续非法字节跨度统计。
+        self.invalid_span_len = 0;
+        self.invalid_span_end = None;
         if text.is_ascii() {
             let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count() as u64;
             let controls = text
@@ -382,8 +391,16 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
             return Ok(());
         }
         self.invalid_bytes += count;
-        if count > self.max_invalid_span {
-            self.max_invalid_span = count;
+        // 相邻（上一段结束偏移 == 当前起点）的非法字节序列累计为连续跨度。
+        let span = if self.invalid_span_end == Some(offset) {
+            self.invalid_span_len.saturating_add(count)
+        } else {
+            count
+        };
+        self.invalid_span_len = span;
+        self.invalid_span_end = Some(offset.saturating_add(count));
+        if span > self.max_invalid_span {
+            self.max_invalid_span = span;
         }
         if self.samples.len() < 12 {
             self.samples.push(TextSample {
@@ -400,6 +417,8 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
     }
 
     fn emit_nul(&mut self, offset: u64) -> Result<(), ScanError> {
+        self.invalid_span_len = 0;
+        self.invalid_span_end = None;
         self.nul_count += 1;
         if self.samples.len() < 12 {
             self.samples.push(TextSample {
@@ -2367,6 +2386,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn max_invalid_span_tracks_longest_consecutive_invalid_run() {
+        // 3 个连续非法字节 + 4 个连续非法字节 + 末尾截断的 2 字节序列 => 最长连续 4
+        let data = b"ok \x81\x82\x83 end \x91\x92\x93\x94 stop \xE4\xB8\n";
+        let outcome = scan_with_encoding(data, "utf-8", None, None).unwrap();
+        assert_eq!(outcome.invalid_bytes, 9);
+        assert_eq!(outcome.max_invalid_span, 4);
+
+        // UTF-16LE：3 个连续孤立代理（各 2 字节）应累计为连续 6 字节
+        let utf16 = [
+            0x41u8, 0x00, 0x00, 0xD8, 0x00, 0xD8, 0x00, 0xD8, 0x42, 0x00,
+        ];
+        let outcome = scan_with_encoding(&utf16, "utf-16-le", None, None).unwrap();
+        assert_eq!(outcome.invalid_bytes, 6);
+        assert_eq!(outcome.max_invalid_span, 6);
     }
 
     #[test]
