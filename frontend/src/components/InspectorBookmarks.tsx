@@ -4,6 +4,8 @@ import { handleActivationKey } from '../utils/keyboard';
 interface InspectorBookmarksProps {
   bookmarks: Record<number, string>;
   previews: Record<number, string>;
+  /** 内容锚点无法重定位（源内容被替换/移动）的书签行：展示悬空提示但保留原记录 */
+  danglingBookmarks?: Record<number, boolean>;
   onToggleBookmark: (lineIndex: number) => void;
   onClearBookmarks: () => void;
   onJumpToBookmark: (idx: number) => void;
@@ -12,6 +14,7 @@ interface InspectorBookmarksProps {
 export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
   bookmarks,
   previews,
+  danglingBookmarks = {},
   onToggleBookmark,
   onClearBookmarks,
   onJumpToBookmark,
@@ -45,6 +48,14 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                     <span className="text-theme-warning text-[11px] font-mono">
                       #{(idx + 1).toLocaleString()}
                     </span>
+                    {danglingBookmarks[idx] && (
+                      <span
+                        title="原内容已变化，锚点悬空"
+                        className="text-[10px] px-1 py-0.5 rounded bg-theme-danger/15 text-theme-danger border border-theme-danger/30"
+                      >
+                        悬空
+                      </span>
+                    )}
                     {comment && (
                       <span className="text-[11px] text-theme-primary truncate max-w-[140px] font-medium">
                         {comment}

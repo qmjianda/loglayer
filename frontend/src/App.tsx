@@ -334,6 +334,7 @@ const AppContent: React.FC = () => {
   const {
     bookmarks,
     previews: bookmarkPreviews,
+    danglingBookmarks,
     toggle: handleToggleBookmark,
     updateComment: handleUpdateBookmarkComment,
     clear: handleClearBookmarks,
@@ -1014,6 +1015,7 @@ const AppContent: React.FC = () => {
           isMobile={responsive.isMobile}
           bookmarks={bookmarks}
           bookmarkPreviews={bookmarkPreviews}
+          danglingBookmarks={danglingBookmarks}
           presets={presets}
           canUndo={canUndo}
           canRedo={canRedo}

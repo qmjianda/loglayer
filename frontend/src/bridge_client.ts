@@ -913,6 +913,16 @@ export async function toggleBookmark(
   }
 }
 
+export async function getBookmarkEntries(fileId: string): Promise<BookmarkEntry[] | null> {
+  try {
+    const result = await callAndPick({ kind: 'get_bookmarks', fileId }, 'bookmarks');
+    return result.bookmarks;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getBookmarkEntries error:', error);
+    return null;
+  }
+}
+
 export async function getBookmarks(fileId: string): Promise<Record<number, string>> {
   try {
     return await bookmarkCommand({ kind: 'get_bookmarks', fileId });

@@ -50,6 +50,7 @@ interface InspectorPanelProps {
   // 书签
   bookmarks: Record<number, string>;
   bookmarkPreviews: Record<number, string>;
+  danglingBookmarks?: Record<number, boolean>;
   onToggleBookmark: (lineIndex: number) => void;
   onClearBookmarks: () => void;
   onJumpToBookmark: (idx: number) => void;
@@ -145,6 +146,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   saveStatus,
   bookmarks,
   bookmarkPreviews,
+  danglingBookmarks = {},
   onToggleBookmark,
   onClearBookmarks,
   onJumpToBookmark,
@@ -621,6 +623,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             <InspectorBookmarks
               bookmarks={bookmarks}
               previews={bookmarkPreviews}
+              danglingBookmarks={danglingBookmarks}
               onToggleBookmark={onToggleBookmark}
               onClearBookmarks={onClearBookmarks}
               onJumpToBookmark={onJumpToBookmark}

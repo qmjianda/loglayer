@@ -3,6 +3,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 
 vi.mock('../bridge_client', () => ({
   getBookmarks: vi.fn(),
+  getBookmarkEntries: vi.fn(),
   toggleBookmark: vi.fn(),
   updateBookmarkComment: vi.fn(),
   clearBookmarks: vi.fn(),
@@ -10,10 +11,16 @@ vi.mock('../bridge_client', () => ({
   physicalToVisualIndex: vi.fn(),
 }));
 
-import { getBookmarks, getLinesByIndices, physicalToVisualIndex } from '../bridge_client';
+import {
+  getBookmarks,
+  getBookmarkEntries,
+  getLinesByIndices,
+  physicalToVisualIndex,
+} from '../bridge_client';
 import { invalidateBookmarkCache, useBookmarks } from './useBookmarks';
 
 const getBookmarksMock = getBookmarks as ReturnType<typeof vi.fn>;
+const getBookmarkEntriesMock = getBookmarkEntries as ReturnType<typeof vi.fn>;
 const getLinesMock = getLinesByIndices as ReturnType<typeof vi.fn>;
 const physicalToVisualMock = physicalToVisualIndex as ReturnType<typeof vi.fn>;
 
@@ -31,6 +38,8 @@ afterEach(() => {
   invalidateBookmarkCache('A');
   invalidateBookmarkCache('B');
   getBookmarksMock.mockReset();
+  getBookmarkEntriesMock.mockReset();
+  getBookmarkEntriesMock.mockResolvedValue(undefined);
   getLinesMock.mockReset();
   getLinesMock.mockResolvedValue([]);
   physicalToVisualMock.mockReset();
@@ -175,5 +184,39 @@ describe('useBookmarks 请求竞态', () => {
       await promise;
     });
     expect(onJump).not.toHaveBeenCalled();
+  });
+
+  it('读取内容锚点并暴露悬空书签（记录与注释保留）', async () => {
+    getBookmarkEntriesMock.mockResolvedValue([
+      {
+        lineIndex: 3,
+        comment: '检查超时',
+        anchor: {
+          sourceId: 'src-a',
+          sourceVersion: {
+            sourceId: 'src-a',
+            generation: 1,
+            size: 10,
+            fingerprint: 'fp',
+            encoding: 'utf-8',
+            cutoffBytes: null,
+          },
+          byteStart: 4,
+          byteEnd: 8,
+          quoteHash: 'abcd',
+          quote: 'WARN',
+          contextBefore: '',
+          contextAfter: '',
+          dangling: true,
+        },
+      },
+      { lineIndex: 5, comment: '', anchor: null },
+    ]);
+
+    const { result } = renderHook(() => useBookmarks('A'));
+
+    await waitFor(() => expect(result.current.bookmarks).toEqual({ 3: '检查超时', 5: '' }));
+    expect(result.current.danglingBookmarks).toEqual({ 3: true });
+    expect(result.current.bookmarkAnchors[3]?.quote).toBe('WARN');
   });
 });
