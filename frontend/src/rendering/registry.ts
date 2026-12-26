@@ -174,9 +174,16 @@ export function buildMatcher(source: string, config: TextMatchConfig, global = f
   const flags = global && !baseFlags.includes('g') ? baseFlags + 'g' : baseFlags;
   const raw = config.regex ? source : source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const base = new RegExp(raw, flags);
-  const matcher = config.wholeWord
-    ? new RegExp(`(?:^|[^\\w])(${base.source})(?=$|[^\\w])`, flags)
-    : base;
+  let matcher = base;
+  if (config.wholeWord) {
+    // 与后端 search::is_word_char 一致：Unicode 字母/数字/下划线为词字符（lookbehind 不吞前导分隔符）
+    try {
+      const unicodeFlags = flags.includes('u') ? flags : `${flags}u`;
+      matcher = new RegExp(`(?<![\\p{L}\\p{N}_])(${base.source})(?![\\p{L}\\p{N}_])`, unicodeFlags);
+    } catch {
+      matcher = new RegExp(`(?:^|[^\\w])(${base.source})(?=$|[^\\w])`, flags);
+    }
+  }
 
   matcherCache.set(key, matcher);
   if (matcherCache.size > MATCHER_CACHE_LIMIT) {
@@ -257,7 +264,12 @@ export function getLevelMatcher(level: string): RegExp {
   const cached = levelMatcherCache.get(level);
   if (cached) return cached;
   const escaped = level.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const matcher = new RegExp(`\\b${escaped}\\b`, 'gi');
+  let matcher: RegExp;
+  try {
+    matcher = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+  } catch {
+    matcher = new RegExp(`\\b${escaped}\\b`, 'gi');
+  }
   levelMatcherCache.set(level, matcher);
   if (levelMatcherCache.size > LEVEL_MATCHER_CACHE_LIMIT) {
     const oldest = levelMatcherCache.keys().next().value;
