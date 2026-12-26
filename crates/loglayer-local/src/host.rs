@@ -1723,6 +1723,35 @@ fn spawn_plan_job(
     });
 }
 
+fn restore_watch_ready_after_failure(
+    state: &AppState,
+    file_id: &str,
+    snapshot: &watch::WatchSnapshot,
+    watch_job_seq: u64,
+) {
+    let Some(arc) = state.get_session(file_id) else {
+        return;
+    };
+    let status = {
+        let mut session = arc.lock().unwrap();
+        if session.instance_id != snapshot.instance_id
+            || session.generation != snapshot.generation
+            || session.watch_job_seq != watch_job_seq
+            || session.watch_state != WatchState::Updating
+        {
+            None
+        } else {
+            session.watch_state = WatchState::Ready;
+            session.revision += 1;
+            session.sequence += 1;
+            Some(session.watch_status(file_id))
+        }
+    };
+    if let Some(status) = status {
+        state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated { status });
+    }
+}
+
 fn spawn_watch_job(
     state: &Arc<AppState>,
     host_tx: &mpsc::Sender<HostMsg>,
@@ -1838,7 +1867,7 @@ fn spawn_watch_job(
             return;
         }
         let new_generation = state_for_job.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let (watch_job_seq, watch_cancel) = {
+        let (watch_job_seq, watch_cancel, updating_status) = {
             let mut session = session_arc.lock().unwrap();
             if session.instance_id != snapshot.instance_id
                 || session.generation != snapshot.generation
@@ -1858,8 +1887,21 @@ fn spawn_watch_job(
             if let Some(previous) = session.watch_cancel.replace(cancel.clone()) {
                 previous.cancel();
             }
-            (seq, cancel.clone())
+            let updating = if session.watch_state != WatchState::Updating {
+                session.watch_state = WatchState::Updating;
+                session.revision += 1;
+                session.sequence += 1;
+                Some(session.watch_status(&file_id))
+            } else {
+                None
+            };
+            (seq, cancel.clone(), updating)
         };
+        if let Some(status) = updating_status {
+            state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
+                status,
+            });
+        }
         let cancel_for_job = watch_cancel.clone();
         let snapshot_for_job = snapshot.clone();
         let computed = tokio::task::spawn_blocking(move || {
@@ -1881,10 +1923,22 @@ fn spawn_watch_job(
                     .await;
             }
             Ok(Err(error)) => {
+                restore_watch_ready_after_failure(
+                    &state_for_job,
+                    &file_id,
+                    &snapshot,
+                    watch_job_seq,
+                );
                 let _ = reply.send(Err(map_core_error(error, &job_request_id)
                     .with_context("fileId", &file_id)));
             }
             Err(error) => {
+                restore_watch_ready_after_failure(
+                    &state_for_job,
+                    &file_id,
+                    &snapshot,
+                    watch_job_seq,
+                );
                 let _ = reply.send(Err(RpcError::internal(format!(
                     "watch job failed: {error}"
                 ))
@@ -3142,6 +3196,64 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_refresh_publishes_updating_state_then_ready() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap()
+            .write_all(b"beta\n")
+            .unwrap();
+        let (_, result) = host
+            .execute(
+                "watch-updating",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::FileWatch { status } => assert_eq!(status.state, WatchState::Ready),
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+
+        let mut states = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                states.push((status.state, status.revision, status.sequence));
+            }
+        }
+        assert_eq!(
+            states.iter().map(|(state, _, _)| *state).collect::<Vec<_>>(),
+            vec![WatchState::Updating, WatchState::Ready],
+            "监视刷新应先发布 updating 事件，再发布 ready 事件: {states:?}"
+        );
+        assert!(states[1].1 > states[0].1 && states[1].2 > states[0].2);
+        let (_, info) = host
+            .execute(
+                "watch-info",
+                None,
+                RpcCommand::GetFileInfo { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match info {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(file.watch.expect("watch status").state, WatchState::Ready);
+                assert_eq!(file.line_count, 2);
+            }
+            other => panic!("unexpected info: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn watch_status_transitions_emit_events_without_duplicates() {
         let state = Arc::new(AppState::new());
