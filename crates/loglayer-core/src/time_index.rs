@@ -2,7 +2,7 @@
 
 use crate::cancel::{CancelToken, ProgressCallback};
 use crate::source::{ChunkRange, CoreError, SourceFile};
-use crate::time::{extract_auto_timestamp_fast, parse_unix_text};
+use crate::time::parse_unix_text;
 use chrono::NaiveDateTime;
 use rayon::prelude::*;
 use regex::Regex;
@@ -61,10 +61,11 @@ impl BlockTimeSummary {
 
 /// 与现有 `TIME_RANGE_FILTER.time_format` 语义一致：仅 "unix" 特殊，其余走自动解析。
 pub fn time_format_key(time_format: &str) -> &'static str {
-    if time_format == "unix" {
-        "unix"
-    } else {
-        "auto"
+    match time_format {
+        "iso" => "iso",
+        "standard" => "standard",
+        "unix" => "unix",
+        _ => "auto",
     }
 }
 
@@ -73,14 +74,17 @@ fn unix_regex() -> &'static Regex {
     UNIX_RE.get_or_init(|| Regex::new(r"(?:^|\D)(\d{13}|\d{10})(?:\D|$)").expect("valid unix regex"))
 }
 
-/// 按 TIME_RANGE_FILTER 的解析语义提取行内时间戳。
+/// 按 TIME_RANGE_FILTER 的 time_format 语义提取行内时间戳；未知/缺失回退自动格式。
 pub fn parse_time_for_filter(content: &str, time_format: &str) -> Option<NaiveDateTime> {
-    if time_format_key(time_format) == "unix" {
-        let captures = unix_regex().captures(content)?;
-        let matched = captures.get(1)?;
-        parse_unix_text(matched.as_str())
-    } else {
-        extract_auto_timestamp_fast(content)
+    match time_format_key(time_format) {
+        "unix" => {
+            let captures = unix_regex().captures(content)?;
+            let matched = captures.get(1)?;
+            parse_unix_text(matched.as_str())
+        }
+        "iso" => crate::time::extract_iso_timestamp_fast(content),
+        "standard" => crate::time::extract_standard_timestamp_fast(content),
+        _ => crate::time::extract_auto_timestamp_fast(content),
     }
 }
 
@@ -142,10 +146,7 @@ pub fn build_chunk_time_summaries_with_progress(
     if let Some(token) = cancel {
         token.check()?;
     }
-    let format = match format_key {
-        "unix" => "unix",
-        _ => "auto",
-    };
+    let format = time_format_key(format_key);
     let ranges = source.chunk_ranges_from(0);
     let total_chunks = ranges.len().max(1) as f32;
     let completed = std::sync::atomic::AtomicUsize::new(0);
@@ -184,10 +185,7 @@ pub fn extend_chunk_time_summaries(
     if let Some(token) = cancel {
         token.check()?;
     }
-    let format = match format_key {
-        "unix" => "unix",
-        _ => "auto",
-    };
+    let format = time_format_key(format_key);
     let ranges = source.chunk_ranges_from(0);
     if ranges.is_empty() {
         return Ok(Vec::new());
@@ -233,6 +231,33 @@ mod tests {
         f.write_all(content.as_bytes()).unwrap();
         f.flush().unwrap();
         SourceFile::open(f.path(), f.path(), false, None, 1).unwrap()
+    }
+
+    #[test]
+    fn time_format_restricts_timestamp_patterns() {
+        use crate::time_index::parse_time_for_filter;
+        let iso_time = parse_time_for_filter("2024-06-01T12:00:00 INFO iso", "iso");
+        assert!(iso_time.is_some());
+        assert!(parse_time_for_filter("2024-06-01T20:00:00+08:00 INFO offset", "iso").is_some());
+        assert!(parse_time_for_filter("2024-06-01 12:00:00 INFO standard", "iso").is_none());
+        assert!(parse_time_for_filter("1705312245 INFO unix", "iso").is_none());
+
+        assert!(parse_time_for_filter("2024-06-01 12:00:00 INFO standard", "standard").is_some());
+        assert!(parse_time_for_filter("2024-06-01 12:00:00,123 INFO log4j", "standard").is_some());
+        assert!(parse_time_for_filter("2024-06-01 12:00:00.123 INFO ms", "standard").is_some());
+        assert!(parse_time_for_filter("2024-06-01T12:00:00 INFO iso", "standard").is_none());
+        assert!(parse_time_for_filter("1705312245 INFO unix", "standard").is_none());
+
+        assert!(parse_time_for_filter("1705312245 INFO unix", "unix").is_some());
+        assert!(parse_time_for_filter("2024-06-01 12:00:00 INFO standard", "unix").is_none());
+        assert!(parse_time_for_filter("2024-06-01T12:00:00 INFO iso", "unix").is_none());
+
+        for format in ["auto", "bogus", ""] {
+            assert!(parse_time_for_filter("2024-06-01T12:00:00 INFO iso", format).is_some());
+            assert!(parse_time_for_filter("2024-06-01 12:00:00 INFO standard", format).is_some());
+            assert!(parse_time_for_filter("01/15/2024 10:30:45 INFO us", format).is_some());
+            assert!(parse_time_for_filter("1705312245 INFO unix", format).is_some());
+        }
     }
 
     #[test]

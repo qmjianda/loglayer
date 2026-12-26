@@ -951,6 +951,50 @@ mod tests {
     }
 
     #[test]
+    fn time_range_filter_honors_time_format_selection() {
+        use crate::plan::compute_plan;
+        fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
+            match &plan.visible {
+                Some(bitmap) => bitmap.to_vec(),
+                None => (0..plan.universe).collect(),
+            }
+        }
+        let src = source_of(
+            "2024-06-01T12:00:00 INFO iso\n2024-06-01 12:00:00 INFO standard\n1705312245 INFO unix\n",
+            None,
+        );
+        let iso = vec![layer(
+            "TIME_RANGE_FILTER",
+            serde_json::json!({
+                "start_time": "2024-01-01T00:00:00Z",
+                "end_time": "2024-12-31T23:59:59Z",
+                "time_format": "iso"
+            }),
+        )];
+        assert_eq!(visible(&compute_plan(&src, &iso, None, None).unwrap()), vec![0]);
+
+        let standard = vec![layer(
+            "TIME_RANGE_FILTER",
+            serde_json::json!({
+                "start_time": "2024-01-01 00:00:00",
+                "end_time": "2024-12-31 23:59:59",
+                "time_format": "standard"
+            }),
+        )];
+        assert_eq!(visible(&compute_plan(&src, &standard, None, None).unwrap()), vec![1]);
+
+        let unix = vec![layer(
+            "TIME_RANGE_FILTER",
+            serde_json::json!({
+                "start_time": "1705312200",
+                "end_time": "1705312300",
+                "time_format": "unix"
+            }),
+        )];
+        assert_eq!(visible(&compute_plan(&src, &unix, None, None).unwrap()), vec![2]);
+    }
+
+    #[test]
     fn relative_time_invalid_config_noop_and_exclude_older_false_keeps_all() {
         use crate::plan::compute_plan;
         fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {

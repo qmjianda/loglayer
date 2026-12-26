@@ -156,14 +156,25 @@ fn digit_at(b: &[u8], idx: usize, count: usize) -> Option<u32> {
     Some(value)
 }
 
-fn fast_parse_date_at(line: &str, i: usize) -> Option<NaiveDateTime> {
+fn fast_parse_date_time_at(
+    line: &str,
+    i: usize,
+    required_sep: Option<u8>,
+    allow_tz: bool,
+) -> Option<NaiveDateTime> {
     let b = line.as_bytes();
     if i + 19 > b.len() {
         return None;
     }
     let y = digit_at(b, i, 4)?;
-    if b[i + 4] != b'-' || b[i + 7] != b'-' || b[i + 10] != b' ' && b[i + 10] != b'T' {
+    let sep = b[i + 10];
+    if b[i + 4] != b'-' || b[i + 7] != b'-' || (sep != b' ' && sep != b'T') {
         return None;
+    }
+    if let Some(required) = required_sep {
+        if sep != required {
+            return None;
+        }
     }
     let mo = digit_at(b, i + 5, 2)?;
     let d = digit_at(b, i + 8, 2)?;
@@ -193,6 +204,9 @@ fn fast_parse_date_at(line: &str, i: usize) -> Option<NaiveDateTime> {
     let date = NaiveDate::from_ymd_opt(y as i32, mo, d)?;
     let time = NaiveTime::from_hms_nano_opt(h, mi, sec, nanos)?;
     let mut dt = date.and_time(time);
+    if !allow_tz {
+        return Some(dt);
+    }
     if pos < b.len() && (b[pos] == b'Z' || b[pos] == b'z') {
         return Some(dt);
     }
@@ -244,6 +258,51 @@ fn fast_parse_time_only_at(line: &str, i: usize) -> Option<NaiveDateTime> {
     Some(NaiveDate::from_ymd_opt(1900, 1, 1)?.and_hms_opt(h, mi, sec)?)
 }
 
+/// 仅匹配 ISO 8601（`YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM|±HHMM]`），用于 time_format=iso。
+pub fn extract_iso_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start == 4 {
+            if let Some(dt) = fast_parse_date_time_at(line, start, Some(b'T'), true) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+/// 仅匹配标准空格日期时间（`YYYY-MM-DD HH:MM:SS[.frac]`，含逗号毫秒；忽略时区后缀按 naive 处理），
+/// 用于 time_format=standard。
+pub fn extract_standard_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start == 4 {
+            if let Some(dt) = fast_parse_date_time_at(line, start, Some(b' '), false) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
 /// 快速扫描行内时间戳（避免逐行正则/多次格式解析）；覆盖内置常见格式。
 pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
     let b = line.as_bytes();
@@ -269,7 +328,7 @@ pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
                 }
             }
         }
-        if let Some(dt) = fast_parse_date_at(line, run_start) {
+        if let Some(dt) = fast_parse_date_time_at(line, run_start, None, true) {
             return Some(dt);
         }
         if let Some(dt) = fast_parse_us_at(line, run_start) {
