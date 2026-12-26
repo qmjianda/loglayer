@@ -1578,7 +1578,7 @@ fn spawn_plan_job(
     };
 
     let cache_key = if layers_allow_cache(&layers) {
-        Some(plan_cache_key(&source, &layers_json, &search_key))
+        Some(plan_cache_key(&source, &layers, &search_key))
     } else {
         None
     };
@@ -3435,6 +3435,49 @@ mod tests {
             RpcResult::Diagnostics { report } => report,
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn plan_cache_reuses_result_across_ui_metadata_changes() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha one\nbeta two\nalpha three\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let base = layer_filter("alpha");
+        host.execute("view-base", None, view_layers(vec![base.clone()], None), None)
+            .await
+            .unwrap();
+        let first = diagnostics_via_host(&host).await;
+        assert_eq!(first.cache_stats["pipeline"].computed, 1);
+        assert_eq!(first.cache_stats["pipeline"].memory_hit, 0);
+
+        // 仅修改 UI 元数据（名称/折叠/锁定/分组/系统托管标记/图层 id），功能配置不变：
+        // 计划结果完全相同，必须命中同一缓存条目而不是整文件重算。
+        let mut redecorated = base;
+        redecorated.id = "renamed-layer-id".into();
+        redecorated.name = "改名后的过滤图层".into();
+        redecorated.is_collapsed = Some(true);
+        redecorated.is_locked = Some(true);
+        redecorated.group_id = Some("folder-1".into());
+        redecorated.is_system_managed = Some(false);
+        host.execute(
+            "view-redecorated",
+            None,
+            view_layers(vec![redecorated], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let second = diagnostics_via_host(&host).await;
+        assert_eq!(
+            second.cache_stats["pipeline"].computed, 1,
+            "仅 UI 元数据变化不得导致计划重算"
+        );
+        assert_eq!(
+            second.cache_stats["pipeline"].memory_hit, 1,
+            "功能等价的图层配置必须复用缓存结果"
+        );
     }
 
     #[tokio::test]
