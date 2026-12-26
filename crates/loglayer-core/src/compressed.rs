@@ -92,12 +92,22 @@ pub fn materialize_gzip(source_path: &Path, workspace_dir: Option<&Path>) -> Res
     let primary_dir = workspace_dir
         .map(|w| w.join(".loglayer").join("decompressed"))
         .unwrap_or_else(|| std::env::temp_dir().join("loglayer-decompressed"));
+    let loglayer_dir = primary_dir
+        .parent()
+        .filter(|parent| parent.file_name().and_then(|name| name.to_str()) == Some(".loglayer"))
+        .map(Path::to_path_buf);
+    let loglayer_existed = loglayer_dir.as_ref().map(|dir| dir.exists()).unwrap_or(false);
     let dir_existed = primary_dir.exists();
     match prepare_in_dir(source_path, &primary_dir, &source_id, &snapshot) {
         Ok(path) => Ok(path),
         Err(err) => {
             if !dir_existed {
                 let _ = fs::remove_dir(&primary_dir);
+                if !loglayer_existed {
+                    if let Some(dir) = &loglayer_dir {
+                        let _ = fs::remove_dir(dir);
+                    }
+                }
             }
             // 仅 I/O 不可写时回退系统临时目录；损坏 gzip 直接报错。
             if matches!(err, CoreError::Io(_)) {

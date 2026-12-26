@@ -2917,6 +2917,10 @@ mod tests {
                 .collect();
             assert!(leftovers.is_empty(), "解压失败不应残留文件: {leftovers:?}");
         }
+        assert!(
+            !workspace_dir.path().join(".loglayer").exists(),
+            "解压失败不得留下空 .loglayer 目录"
+        );
     }
 
     #[tokio::test]
@@ -2986,6 +2990,10 @@ mod tests {
                 "编码校验失败不应残留解压缓存: {leftovers:?}"
             );
         }
+        assert!(
+            !workspace_dir.path().join(".loglayer").exists(),
+            "校验/编码失败不得留下空 .loglayer 目录"
+        );
         assert!(host.snapshot().await.unwrap().open_files.is_empty());
     }
 
