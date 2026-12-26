@@ -50,6 +50,18 @@ fn find_break(data: &[u8], from: usize, lb: &[u8]) -> Option<usize> {
     if lb.len() == 1 {
         return memchr(lb[0], &data[from..]).map(|p| from + p);
     }
+    if lb.len() == 2 {
+        // UTF-16 换行是两个字节的码元，必须按 2 字节对齐查找；
+        // 否则相邻字符的高低字节可能拼出伪换行（如 BE `4E 00 0A 10` 中的 `00 0A`）。
+        let mut pos = if from % 2 == 0 { from } else { from.saturating_add(1) };
+        while pos + 1 < data.len() {
+            if data[pos] == lb[0] && data[pos + 1] == lb[1] {
+                return Some(pos);
+            }
+            pos += 2;
+        }
+        return None;
+    }
     let first = lb[0];
     let mut pos = from;
     while pos < data.len() {
@@ -967,6 +979,38 @@ mod tests {
         assert_eq!(extended.read_physical(1).unwrap(), "two");
         assert_eq!(extended.read_physical(2).unwrap(), "three");
         assert_eq!(extended.read_physical(3).unwrap(), "four");
+    }
+
+    #[test]
+    fn utf16_line_breaks_must_be_code_unit_aligned() {
+        // U+4E00 一 + U+0A10 古木基文：UTF-16BE 字节为 4E 00 0A 10，
+        // 奇数偏移处出现 00 0A 伪换行序列，不得把合法 UTF-16 行切断。
+        let be_units: [u16; 6] = [0x4E00, 0x0A10, 0x000A, 0x006F, 0x006B, 0x000A];
+        let mut be = Vec::new();
+        for unit in be_units {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let be_source =
+            SourceFile::from_memory("be.log", be, Some("utf-16-be"), 1).unwrap();
+        assert_eq!(be_source.line_count(), 2, "UTF-16BE 不应在奇数偏移伪换行处切行");
+        assert_eq!(be_source.read_physical(0).as_deref(), Some("一\u{0A10}"));
+        assert_eq!(be_source.read_physical(1).as_deref(), Some("ok"));
+
+        // U+0A10 + U+4E00 的 UTF-16LE 字节 10 0A 00 4E 在奇数偏移出现 0A 00 伪换行。
+        let le_units: [u16; 6] = [0x0A10, 0x4E00, 0x000A, 0x006F, 0x006B, 0x000A];
+        let mut le = Vec::new();
+        for unit in le_units {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let le_source =
+            SourceFile::from_memory("le.log", le, Some("utf-16-le"), 2).unwrap();
+        assert_eq!(le_source.line_count(), 2, "UTF-16LE 不应在奇数偏移伪换行处切行");
+        assert_eq!(le_source.read_physical(0).as_deref(), Some("\u{0A10}一"));
+        assert_eq!(le_source.read_physical(1).as_deref(), Some("ok"));
+        assert_eq!(
+            le_source.raw_lines().map(|(_, bytes)| bytes.len()).collect::<Vec<_>>(),
+            vec![4, 4]
+        );
     }
 
     #[test]
