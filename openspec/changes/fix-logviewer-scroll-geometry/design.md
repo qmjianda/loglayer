@@ -32,6 +32,7 @@
   - `thumbPos = clamp(round(scrollPosition * ratio), 0, travel)`
 - 拖动：pointer capture，`nextScroll = startScroll + deltaY / ratio`；轨道点击：滑块中心移至点击位置并换算出 scrollTop。
 - 响应式布局：右侧独立列（Ruler 12px + 滚动条 14px），滚动容器 `flex-1 min-w-0`；滚动条与 Ruler 高度取 `viewportHeight`，不与原生横向滚动条重叠。
+- Overview Ruler 仅在存在图层分布或书签标记时渲染（12px 独立列），并移除其自带的滚动位置指示框，避免无标记时与自绘滚动条并列成“两个进度条”。
 - Chromium/WebKit 通过 `::-webkit-scrollbar { width: 0; height: 10px }` 隐藏原生纵向、保留原生横向；自绘纵向滚动条在 `@supports selector(::-webkit-scrollbar)` 下显示，其他浏览器回退原生滚动条（Ruler 列仍独立，不遮挡）。
 - 全局补 `::-webkit-scrollbar-corner { background: var(--bg-primary); }`。
 

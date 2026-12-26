@@ -75,7 +75,9 @@ def test_large_file_scroll_geometry_and_scrollbar(
 
     last_index = large_log_lines - 1
     layout = page.evaluate(LAYOUT_JS)
-    assert layout["scroller"] and layout["ruler"] and layout["track"] and layout["thumb"], layout
+    assert layout["scroller"] and layout["track"] and layout["thumb"], layout
+    # 默认无图层/书签标记时不渲染空 Overview Ruler，避免与滚动条并列成两个进度条
+    assert layout["ruler"] is None, f"无标记时不应显示空 Ruler: {layout['ruler']}"
     assert layout["offsetWidth"] - layout["clientWidth"] == 0, (
         f"Chromium 应隐藏原生纵向滚动条，避免与自绘滚动条重复: {layout}"
     )
@@ -84,10 +86,11 @@ def test_large_file_scroll_geometry_and_scrollbar(
     # 滑块长度 >= 44px
     assert layout["thumb"]["height"] >= 44, f"大文件滑块过短: {layout['thumb']}"
 
-    # Ruler 与滚动条分列不重叠
-    assert layout["ruler"]["right"] <= layout["track"]["left"] + 0.5, (
-        f"Ruler 与滚动条重叠: ruler={layout['ruler']} track={layout['track']}"
-    )
+    # 若有 Ruler，必须与滚动条分列不重叠
+    if layout["ruler"] is not None:
+        assert layout["ruler"]["right"] <= layout["track"]["left"] + 0.5, (
+            f"Ruler 与滚动条重叠: ruler={layout['ruler']} track={layout['track']}"
+        )
     assert layout["thumb"]["height"] <= layout["track"]["height"], layout
 
     # 横向滚动时行号 gutter 保持 sticky 固定在滚动容器左侧（overflow: clip 不建立新滚动容器）

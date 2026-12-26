@@ -12,7 +12,7 @@
 | 1.3GB 参考基准 | `native_bench` 记录见 `docs/BENCHMARKS.md` | 索引 184–211ms、RssAnon 5.1–5.9MiB、窗口 p99 0.15–0.17ms、搜索 53–55ms、首次时间过滤 455–460ms、二次 46–47ms |
 | 前端类型/静态检查 | `npx tsc --noEmit`、`npm run lint`、`npm run format:check`、`npm run protocol:check` | 通过 |
 | 前端构建 | `npm run build` | 通过 |
-| 前端单测 | `npm test` | 118 files / 732 tests passed |
+| 前端单测 | `npm test` | 118 files / 735 tests passed |
 | light Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and not heavy" -q` | 64 passed, 6 deselected |
 | heavy 1.3GB Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and heavy" -q` | 6 passed, 64 deselected |
 | 单二进制（内嵌前端）冒烟 | `cargo build --release -p loglayer-local --features embed-frontend && node scripts/smoke.mjs target/release/loglayer` | OK（内嵌资源 + `/rpc` 打开/时间过滤/搜索/书签/导出） |
@@ -39,8 +39,9 @@
 - 修复：
   - `viewerGeometry` 增加显式底部留白（半屏逻辑高度）并纳入统一物理/逻辑滚动范围；内容窗口父层用 `top: scrollTop`（避免大数 transform 精度损失）+ `overflow: clip` 裁剪到视口，内层仅承担逻辑窗口偏移，`scrollHeight` 不再被内容层撑大；滚轮与拖动共用同一上限。
   - 新增 `VirtualScrollbar` 自绘纵向滚动条（最小滑块 44px、拖动/轨道点击、ARIA），Chromium 隐藏原生纵向滚动条保留原生横向；非 WebKit 回退原生滚动条；`Ruler` 移入独立列不再覆盖滚动条；补齐 `::-webkit-scrollbar-corner` 主题色。
-  - 新增/更新测试：`viewerGeometry.test.ts`、`viewportTranslate.test.ts`、`scrollbar.test.ts`、`VirtualScrollbar.test.tsx`、`tests/e2e/test_large_scroll_ergonomics.py`（heavy）。
-- 验证：全量 Vitest 118 files / 732 passed；light E2E 64 passed（6 deselected）；heavy E2E 6 passed（含 22.9M 行滚轮/拖动到底、最后一行完整可见、底部半屏留白、滑块 ≥44px、Ruler/滚动条不重叠、横向滚动行号 sticky）；`tsc`/ESLint/Prettier/`npm run build`/release 冒烟均通过。
+  - Overview Ruler 仅在存在图层分布/书签标记时渲染，并移除自带滚动位置指示框，避免与自绘滚动条并列成“两个进度条”。
+  - 新增/更新测试：`viewerGeometry.test.ts`、`viewportTranslate.test.ts`、`scrollbar.test.ts`、`VirtualScrollbar.test.tsx`、`LogViewer.scrollbars.test.tsx`、`tests/e2e/test_large_scroll_ergonomics.py`（heavy）。
+- 验证：全量 Vitest 118 files / 735 passed；light E2E 64 passed（6 deselected）；heavy E2E 6 passed（含 22.9M 行滚轮/拖动到底、最后一行完整可见、底部半屏留白、滑块 ≥44px、Ruler/滚动条不重叠、横向滚动行号 sticky）；`tsc`/ESLint/Prettier/`npm run build`/release 冒烟均通过。
 
 ## UI 手动测试清单（人工验收时执行）
 

@@ -51,3 +51,9 @@ Overview Ruler 和自绘纵向滚动条 SHALL 位于滚动容器右侧独立列�
 - **WHEN** 日志视图显示 Overview Ruler 与纵向滚动条
 - **THEN** Ruler 矩形与滚动条轨道/滑块矩形不相交
 - **AND** 横向滚动条右端无白色方块
+
+#### Scenario: 无标记时不显示第二条进度条
+
+- **WHEN** 当前视图没有任何图层分布或书签标记
+- **THEN** 不渲染空的 Overview Ruler 列及其滚动位置指示框
+- **AND** 右侧只显示自绘纵向滚动条

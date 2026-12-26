@@ -230,7 +230,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     windowEnd,
     itemCount,
     realTotalHeight,
-    logicalTotalHeight,
     virtualTotalHeight,
     useScaling,
     maxPhysicalScroll,
@@ -729,6 +728,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const isEmptyView = !!fileId && totalLines === 0 && !isSearching;
   const showLoading = fileId && !isContentReady;
 
+  // 仅在确实存在图层/书签标记时显示 Overview Ruler；无标记时不渲染空竖条，
+  // 避免与自绘滚动条并列成“两个进度条”。
+  const hasRulerMarkers = useMemo(() => {
+    if (!showRuler || totalLines <= 0) return false;
+    if (Object.keys(bookmarks).length > 0) return true;
+    return Object.values(layerStats).some((stats: any) =>
+      Boolean(stats?.distribution?.some((value: number) => value > 0)),
+    );
+  }, [showRuler, totalLines, bookmarks, layerStats]);
+
   const handleScrollbarScrollTo = useCallback(
     (position: number) => {
       const el = containerRef.current;
@@ -888,8 +897,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         </div>
       </div>
 
-      {/* Overview Ruler（右侧独立列，不覆盖滚动条，不贡献 scrollHeight） */}
-      {showRuler && totalLines > 0 && (
+      {/* Overview Ruler（仅在有标记时显示，独立列不覆盖滚动条；滚动位置由自绘滚动条表达） */}
+      {hasRulerMarkers && (
         <div
           className="shrink-0 self-start relative"
           data-log-ruler="true"
@@ -939,20 +948,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
               />
             );
           })}
-          <div
-            style={{
-              position: 'absolute',
-              left: 0,
-              top: (logicalScrollTop / Math.max(1, logicalTotalHeight)) * viewportHeight,
-              height: Math.max(
-                5,
-                (viewportHeight / Math.max(1, logicalTotalHeight)) * viewportHeight,
-              ),
-              width: 12,
-              border: '1px solid rgba(255,255,255,0.2)',
-              boxSizing: 'border-box',
-            }}
-          />
         </div>
       )}
 

@@ -82,7 +82,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
 
   const {
     realTotalHeight,
-    logicalTotalHeight,
     virtualTotalHeight,
     bottomBlank,
     useScaling,
@@ -153,7 +152,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     windowEnd,
     itemCount,
     realTotalHeight,
-    logicalTotalHeight,
     virtualTotalHeight,
     bottomBlank,
     useScaling,
