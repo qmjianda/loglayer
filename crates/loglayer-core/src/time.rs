@@ -22,26 +22,42 @@ fn common_patterns() -> &'static [Regex] {
 
 fn parse_offset(s: &str) -> Option<(i64, &str)> {
     let trimmed = s.trim();
-    if trimmed.ends_with('Z') || trimmed.ends_with('z') {
-        return Some((0, &trimmed[..trimmed.len() - 1]));
-    }
     let bytes = trimmed.as_bytes();
     let n = bytes.len();
+    if n == 0 {
+        return None;
+    }
+    if matches!(bytes[n - 1], b'Z' | b'z') {
+        return Some((0, &trimmed[..n - 1]));
+    }
+    // 仅在确认尾部（ASCII）时区标记后再切片；避免非 ASCII 文本在固定字节偏移处触发 UTF-8 边界 panic。
     if n >= 6 {
-        let tail = &trimmed[n - 6..];
-        if (tail.starts_with('+') || tail.starts_with('-')) && tail.as_bytes()[3] == b':' {
-            let sign = if tail.starts_with('-') { -1 } else { 1 };
-            let hh: i64 = tail[1..3].parse().ok()?;
-            let mm: i64 = tail[4..6].parse().ok()?;
+        let sign = match bytes[n - 6] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => 0,
+        };
+        if sign != 0
+            && bytes[n - 3] == b':'
+            && bytes[n - 5].is_ascii_digit()
+            && bytes[n - 4].is_ascii_digit()
+            && bytes[n - 2].is_ascii_digit()
+            && bytes[n - 1].is_ascii_digit()
+        {
+            let hh = i64::from((bytes[n - 5] - b'0') * 10 + (bytes[n - 4] - b'0'));
+            let mm = i64::from((bytes[n - 2] - b'0') * 10 + (bytes[n - 1] - b'0'));
             return Some((sign * (hh * 3600 + mm * 60), &trimmed[..n - 6]));
         }
     }
     if n >= 5 {
-        let tail = &trimmed[n - 5..];
-        if (tail.starts_with('+') || tail.starts_with('-')) && tail[1..].chars().all(|c| c.is_ascii_digit()) {
-            let sign = if tail.starts_with('-') { -1 } else { 1 };
-            let hh: i64 = tail[1..3].parse().ok()?;
-            let mm: i64 = tail[3..5].parse().ok()?;
+        let sign = match bytes[n - 5] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => 0,
+        };
+        if sign != 0 && bytes[n - 4..].iter().all(u8::is_ascii_digit) {
+            let hh = i64::from((bytes[n - 4] - b'0') * 10 + (bytes[n - 3] - b'0'));
+            let mm = i64::from((bytes[n - 2] - b'0') * 10 + (bytes[n - 1] - b'0'));
             return Some((sign * (hh * 3600 + mm * 60), &trimmed[..n - 5]));
         }
     }
@@ -387,6 +403,26 @@ mod tests {
         assert_eq!(parse_unix_text("1705314645"), Some(base));
         assert_eq!(parse_unix_text("1705314645123"), Some(base + Duration::milliseconds(123)));
         assert_eq!(parse_datetime_text("2024-01-15T18:30:45+08:00"), Some(base));
+    }
+
+    #[test]
+    fn non_ascii_text_never_panics_time_parsing() {
+        // 尾部固定字节切片必须在其后判断 ASCII 时区标记，否则非 ASCII 字符会触发 UTF-8 边界 panic。
+        assert_eq!(parse_datetime_text("中文x"), None);
+        assert_eq!(parse_datetime_text("中文"), None);
+        assert_eq!(parse_datetime_text("2024-01-15 10:30:45 中文"), None);
+        assert_eq!(parse_datetime_text("2024-01-15T10:30:45+08:00 日志"), None);
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45 错误", "%Y-%m-%d %H:%M:%S"),
+            None
+        );
+        // 合法紧凑时区后缀仍按偏移解析。
+        let utc = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(2, 30, 45)
+            .unwrap();
+        assert_eq!(parse_datetime_text("2024-01-15T10:30:45+0800"), Some(utc));
+        assert_eq!(parse_datetime_text("2024-01-15T10:30:45+08:00"), Some(utc));
     }
 
     #[test]
