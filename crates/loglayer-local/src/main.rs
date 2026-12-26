@@ -51,20 +51,7 @@ async fn health() -> Json<Value> {
 
 // ---------------- directory / search helpers shared with host RPC ----------------
 
-pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" || raw.starts_with("~/") {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let rest = raw.trim_start_matches('~').trim_start_matches('/');
-        if rest.is_empty() {
-            PathBuf::from(home)
-        } else {
-            PathBuf::from(home).join(rest)
-        }
-    } else {
-        PathBuf::from(raw)
-    }
-}
-
+pub(crate) use access::expand_tilde;
 pub(crate) fn list_directory_items(folder_path: &str) -> Vec<Value> {
     let path = expand_tilde(folder_path);
     let path = if path.as_os_str().is_empty() {

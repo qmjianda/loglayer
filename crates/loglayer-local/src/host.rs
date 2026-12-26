@@ -666,6 +666,25 @@ fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_c
     });
 }
 
+/// 校验访问白名单并返回展开 `~` 后的实际路径：判定与执行必须使用同一路径。
+fn resolve_allowed_path(state: &AppState, raw: &str) -> Result<PathBuf, RpcError> {
+    if !state.path_allowed(raw) {
+        return Err(RpcError::unauthorized("path is outside allowed roots"));
+    }
+    Ok(crate::expand_tilde(raw))
+}
+
+fn resolve_allowed_folder(
+    state: &AppState,
+    folder_path: Option<&str>,
+) -> Result<Option<String>, RpcError> {
+    let Some(folder) = folder_path.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let resolved = resolve_allowed_path(state, folder)?;
+    Ok(Some(resolved.to_string_lossy().to_string()))
+}
+
 /// 仅同步工作区目录上下文（供按 folder_path 的文档读写使用），不视为工作区切换，
 /// 不递增 epoch/不发 workspaceOpened 事件；避免打开新目录文件时误清理当前 UI 会话。
 fn sync_workspace_context(state: &AppState, folder_path: Option<&str>) {
@@ -684,16 +703,16 @@ fn switch_workspace(
     if folder_path.trim().is_empty() {
         return Err(RpcError::invalid_input("folderPath is required"));
     }
-    if !state.path_allowed(folder_path) {
-        return Err(RpcError::unauthorized("path is outside allowed roots"));
-    }
+    let resolved_folder = resolve_allowed_path(state, folder_path)?
+        .to_string_lossy()
+        .to_string();
     *workspace_epoch += 1;
-    state.workspace_root_for(Some(folder_path));
+    state.workspace_root_for(Some(&resolved_folder));
     let revision = state.bump_workspace_revision();
     if let Some(descriptor) = state.workspace_descriptor() {
         state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceOpened {
             workspace: descriptor,
-            local_path: Some(folder_path.to_string()),
+            local_path: Some(resolved_folder),
         });
     }
     Ok(revision)
@@ -746,11 +765,14 @@ async fn dispatch_mutation(
                 .with_request_id(&request_id)));
                 return;
             }
-            if !state.path_allowed(&path) {
-                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
-                    .with_request_id(&request_id)));
-                return;
-            }
+            let resolved_path = match resolve_allowed_path(state, &path) {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
+            };
+            let path = resolved_path.to_string_lossy().to_string();
             let epoch = *workspace_epoch;
             let state_for_job = state.clone();
             let tx = host_tx.clone();
@@ -1189,15 +1211,15 @@ async fn dispatch_mutation(
             key,
             value,
         } => {
-            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !state.path_allowed(folder) {
-                    let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
-                        .with_request_id(&request_id)));
+            let resolved_folder = match resolve_allowed_folder(state, folder_path.as_deref()) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
                     return;
                 }
-            }
-            sync_workspace_context(state, folder_path.as_deref());
-            let ok = state.put_workspace_state(folder_path.as_deref(), &key, &value);
+            };
+            sync_workspace_context(state, resolved_folder.as_deref());
+            let ok = state.put_workspace_state(resolved_folder.as_deref(), &key, &value);
             if ok {
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceChanged {
@@ -1210,15 +1232,15 @@ async fn dispatch_mutation(
             }
         }
         RpcCommand::PutWorkspaceFiles { folder_path, files } => {
-            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !state.path_allowed(folder) {
-                    let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
-                        .with_request_id(&request_id)));
+            let resolved_folder = match resolve_allowed_folder(state, folder_path.as_deref()) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
                     return;
                 }
-            }
-            sync_workspace_context(state, folder_path.as_deref());
-            let ok = state.put_workspace_files(folder_path.as_deref(), files);
+            };
+            sync_workspace_context(state, resolved_folder.as_deref());
+            let ok = state.put_workspace_files(resolved_folder.as_deref(), files);
             if ok {
                 let revision = state.bump_workspace_revision();
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
@@ -1228,15 +1250,15 @@ async fn dispatch_mutation(
             }
         }
         RpcCommand::RemoveWorkspaceFile { folder_path, path } => {
-            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !state.path_allowed(folder) {
-                    let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
-                        .with_request_id(&request_id)));
+            let resolved_folder = match resolve_allowed_folder(state, folder_path.as_deref()) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
                     return;
                 }
-            }
-            sync_workspace_context(state, folder_path.as_deref());
-            let ok = state.remove_workspace_file(folder_path.as_deref(), &path);
+            };
+            sync_workspace_context(state, resolved_folder.as_deref());
+            let ok = state.remove_workspace_file(resolved_folder.as_deref(), &path);
             if ok {
                 let revision = state.bump_workspace_revision();
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
@@ -1246,14 +1268,16 @@ async fn dispatch_mutation(
             }
         }
         RpcCommand::SaveWorkspaceConfig { folder_path, config } => {
-            if !state.path_allowed(&folder_path) {
-                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
-                    .with_request_id(&request_id)));
-                return;
-            }
-            sync_workspace_context(state, Some(&folder_path));
+            let resolved_folder = match resolve_allowed_path(state, &folder_path) {
+                Ok(path) => path.to_string_lossy().to_string(),
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
+            };
+            sync_workspace_context(state, Some(&resolved_folder));
             let config_json = serde_json::to_string(&config).unwrap_or_else(|_| "{}".into());
-            let ok = state.save_workspace_config(&folder_path, &config_json);
+            let ok = state.save_workspace_config(&resolved_folder, &config_json);
             if ok {
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceChanged {
@@ -1316,10 +1340,11 @@ async fn dispatch_mutation(
             let mut results = Vec::new();
             let mut opened_snapshots = Vec::new();
             let mut workspace_opened = false;
-            for path in pending {
-                if Path::new(&path).is_dir() {
-                    let dir = PathBuf::from(&path);
-                    *state.workspace_dir.lock().unwrap() = Some(dir.clone());
+            for raw_path in pending {
+                let resolved = crate::expand_tilde(&raw_path);
+                let path = resolved.to_string_lossy().to_string();
+                if resolved.is_dir() {
+                    *state.workspace_dir.lock().unwrap() = Some(resolved);
                     *workspace_epoch += 1;
                     workspace_opened = true;
                     results.push(ReadyItem {
@@ -1386,12 +1411,13 @@ async fn dispatch_mutation(
             policy_id,
             snapshot,
         } => {
-            if !state.path_allowed(&path) {
-                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
-                    .with_request_id(&request_id)));
-                return;
-            }
-            let resolved = crate::expand_tilde(&path);
+            let resolved = match resolve_allowed_path(state, &path) {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
+            };
             let source_path = resolved.to_string_lossy().to_string();
             let core_snapshot = snapshot_dto_to_core(&snapshot);
             match state.conversions.submit(
@@ -1794,21 +1820,18 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             .map(|file| RpcResult::FileInfo { file })
             .ok_or_else(|| RpcError::not_found("file is not open").with_context("fileId", &file_id)),
         RpcCommand::ListDirectory { path } => {
-            if !state.path_allowed(&path) {
-                return Err(RpcError::unauthorized("path is outside allowed roots"));
-            }
-            let entries: Vec<DirectoryEntry> = crate::list_directory_items(&path)
-                .into_iter()
-                .filter_map(|value| serde_json::from_value::<DirectoryEntry>(value).ok())
-                .collect();
+            let resolved = resolve_allowed_path(state, &path)?;
+            let entries: Vec<DirectoryEntry> =
+                crate::list_directory_items(&resolved.to_string_lossy())
+                    .into_iter()
+                    .filter_map(|value| serde_json::from_value::<DirectoryEntry>(value).ok())
+                    .collect();
             Ok(RpcResult::DirectoryEntries { entries })
         }
         RpcCommand::ListLogsInFolder { path } => {
-            if !state.path_allowed(&path) {
-                return Err(RpcError::unauthorized("path is outside allowed roots"));
-            }
+            let resolved = resolve_allowed_path(state, &path)?;
             let mut items = Vec::new();
-            crate::collect_log_files(&crate::expand_tilde(&path), &mut items);
+            crate::collect_log_files(&resolved, &mut items);
             let files: Vec<FolderLogFile> = items
                 .into_iter()
                 .filter_map(|value| serde_json::from_value::<FolderLogFile>(value).ok())
@@ -1837,10 +1860,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             Ok(RpcResult::EncodingOptions { encodings })
         }
         RpcCommand::InspectTextFile { path, encoding } => {
-            if !state.path_allowed(&path) {
-                return Err(RpcError::unauthorized("path is outside allowed roots"));
-            }
-            let resolved = crate::expand_tilde(&path);
+            let resolved = resolve_allowed_path(state, &path)?;
             let joined = tokio::task::spawn_blocking(move || {
                 text_validation::inspect_log_file(&resolved, encoding.as_deref(), None)
             })
@@ -2049,29 +2069,21 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             Ok(RpcResult::LogLevelStats { stats })
         }
         RpcCommand::GetWorkspaceState { key, folder_path } => {
-            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !state.path_allowed(folder) {
-                    return Err(RpcError::unauthorized("path is outside allowed roots"));
-                }
-            }
-            let raw = state.get_workspace_state(&key, folder_path.as_deref());
+            let resolved_folder = resolve_allowed_folder(state, folder_path.as_deref())?;
+            let raw = state.get_workspace_state(&key, resolved_folder.as_deref());
             let value = if raw.is_empty() { None } else { Some(raw) };
             Ok(RpcResult::WorkspaceValue { value })
         }
         RpcCommand::GetWorkspaceFiles { folder_path } => {
-            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !state.path_allowed(folder) {
-                    return Err(RpcError::unauthorized("path is outside allowed roots"));
-                }
-            }
-            let files = state.get_workspace_files(folder_path.as_deref());
+            let resolved_folder = resolve_allowed_folder(state, folder_path.as_deref())?;
+            let files = state.get_workspace_files(resolved_folder.as_deref());
             Ok(RpcResult::WorkspaceFiles { files })
         }
         RpcCommand::LoadWorkspaceConfig { folder_path } => {
-            if !state.path_allowed(&folder_path) {
-                return Err(RpcError::unauthorized("path is outside allowed roots"));
-            }
-            let raw = state.load_workspace_config(&folder_path);
+            let resolved_folder = resolve_allowed_path(state, &folder_path)?
+                .to_string_lossy()
+                .to_string();
+            let raw = state.load_workspace_config(&resolved_folder);
             let config = parse_workspace_config(&raw);
             Ok(RpcResult::WorkspaceConfig { config })
         }
@@ -2118,11 +2130,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             whole_word,
             max_results,
         } => {
-            if !state.path_allowed(&root) {
-                return Err(RpcError::unauthorized("path is outside allowed roots"));
-            }
+            let resolved_root = resolve_allowed_path(state, &root)?
+                .to_string_lossy()
+                .to_string();
             let result = search_workspace_impl(
-                root,
+                resolved_root,
                 query,
                 regex,
                 case_sensitive,
@@ -2287,15 +2299,13 @@ fn export_logs(
     format: ProtoExportFormat,
     include_line_numbers: bool,
 ) -> Result<RpcResult, RpcError> {
-    if !state.path_allowed(output_path) {
-        return Err(RpcError::unauthorized("path is outside allowed roots"));
-    }
+    let resolved_path = resolve_allowed_path(state, output_path)?;
     let Some(session_arc) = state.get_session(file_id) else {
         return Err(RpcError::not_found("file is not open").with_context("fileId", file_id));
     };
     let snapshot = session_arc.lock().unwrap().export_snapshot();
     let export_started = Instant::now();
-    let file = fs::File::create(output_path)
+    let file = fs::File::create(&resolved_path)
         .map_err(|e| RpcError::invalid_input(format!("cannot create export file: {e}")))?;
     let mut writer = std::io::BufWriter::new(file);
     let core_format = match format {
@@ -2321,7 +2331,7 @@ fn export_logs(
             match writer.flush() {
                 Ok(()) => Ok(RpcResult::ExportLogs {
                     success: true,
-                    path: Some(output_path.to_string()),
+                    path: Some(resolved_path.to_string_lossy().to_string()),
                 }),
                 Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
             }
@@ -4236,6 +4246,192 @@ mod tests {
                 !command_blocked_in_read_only(&command),
                 "只读模式必须保持读取/计算/会话内命令可用: {command:?}"
             );
+        }
+    }
+
+    struct HomeEnvGuard(Option<String>);
+
+    impl HomeEnvGuard {
+        fn capture() -> Self {
+            Self(std::env::var("HOME").ok())
+        }
+    }
+
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tilde_paths_are_expanded_consistently_across_rpc_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = HomeEnvGuard::capture();
+        std::env::set_var("HOME", home.path());
+        let logs = home.path().join("logs");
+        let exports = home.path().join("exports");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&exports).unwrap();
+        std::fs::write(logs.join("app.log"), "hello tilde\nsecond line\n").unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut policy = crate::access::AccessPolicy::default();
+        policy.allowed_roots = vec![std::fs::canonicalize(home.path()).unwrap()];
+        state.set_access_policy(policy);
+        let host = WorkspaceHost::spawn(state);
+
+        let (_, listed) = host
+            .execute(
+                "tilde-list",
+                None,
+                RpcCommand::ListDirectory {
+                    path: "~/logs".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match listed {
+            RpcResult::DirectoryEntries { entries } => assert!(entries.iter().any(|e| e.name == "app.log")),
+            other => panic!("unexpected directory entries: {other:?}"),
+        }
+
+        let (_, opened) = host
+            .execute(
+                "tilde-open",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "tilde".into(),
+                    path: "~/logs/app.log".into(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(opened, RpcResult::FileInfo { .. }),
+            "OpenFile 应展开 ~ 后打开文件: {opened:?}"
+        );
+
+        let (_, found) = host
+            .execute(
+                "tilde-search",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: "~/logs".into(),
+                    query: "hello".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    max_results: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match found {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(result.total, 1, "SearchWorkspace 应展开 ~: {:?}", result.files);
+                assert_eq!(
+                    result.root.as_deref(),
+                    Some(home.path().join("logs").to_string_lossy().as_ref())
+                );
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+
+        let (_, exported) = host
+            .execute(
+                "tilde-export",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "tilde".into(),
+                    output_path: "~/exports/out.txt".into(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match exported {
+            RpcResult::ExportLogs { success, path } => {
+                assert!(success, "ExportLogs 应成功写入展开后的 ~ 路径");
+                assert_eq!(
+                    std::fs::read_to_string(exports.join("out.txt")).unwrap(),
+                    "hello tilde\nsecond line\n"
+                );
+                assert_eq!(
+                    path.as_deref(),
+                    Some(home.path().join("exports/out.txt").to_string_lossy().as_ref())
+                );
+            }
+            other => panic!("unexpected export result: {other:?}"),
+        }
+
+        let (_, put) = host
+            .execute(
+                "tilde-put",
+                None,
+                RpcCommand::PutWorkspaceState {
+                    folder_path: Some("~/logs".into()),
+                    key: "last".into(),
+                    value: "app.log".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(put, RpcResult::Ack { ok: true }));
+        assert!(
+            logs.join(".loglayer").join("workspace.json").is_file(),
+            "工作区文档必须写入展开后的 ~ 目录"
+        );
+        let (_, fetched) = host
+            .execute(
+                "tilde-get",
+                None,
+                RpcCommand::GetWorkspaceState {
+                    key: "last".into(),
+                    folder_path: Some("~/logs".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match fetched {
+            RpcResult::WorkspaceValue { value } => assert_eq!(value.as_deref(), Some("app.log")),
+            other => panic!("unexpected workspace value: {other:?}"),
+        }
+
+        host.execute(
+            "tilde-cli",
+            None,
+            RpcCommand::CliOpenPaths {
+                paths: vec!["~/logs/app.log".into()],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, ready) = host
+            .execute("tilde-ready", None, RpcCommand::Ready, None)
+            .await
+            .unwrap();
+        match ready {
+            RpcResult::Ready { results } => {
+                assert_eq!(results.len(), 1);
+                assert!(results[0].ok, "Ready 应展开 CLI ~ 路径: {results:?}");
+                assert_eq!(
+                    results[0].path,
+                    home.path().join("logs/app.log").to_string_lossy()
+                );
+            }
+            other => panic!("unexpected ready result: {other:?}"),
         }
     }
 }
