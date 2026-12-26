@@ -94,3 +94,23 @@ cargo run --release --quiet -p loglayer-core --example perf_gate -- --full /tmp/
 
 - 首次小 fixture 基线 JSON 见 `docs/bench-baseline.json`；完整 1.3GB 基准对照见上文预算表。
 - 统一本地验证入口：`npm run verify`（cargo test、协议校验、tsc、lint、格式、Vitest 与前端构建）。
+
+## 打开前严格校验基准（2026-12-27）
+
+非法日志严格校验移植进打开路径后，`Session::open` 在索引前会完整扫描一次文件。使用 `large_test.log`（1.3GB / 22,919,353 行，ASCII CRLF）复制到 WSL 原生 ext4 `/tmp` 后测量（避免 drvfs 读带宽干扰）：
+
+```bash
+cp tests/logs/large_test.log /tmp/loglayer-large-test.log
+cargo run --release --quiet -p loglayer-core --example validation_bench -- /tmp/loglayer-large-test.log
+```
+
+| 阶段（预热后） | 优化前 | 优化后（只读映射 + ASCII SIMD 统计） |
+| --- | ---: | ---: |
+| `validate_log_file`（完整严格校验） | 537–561 ms | 245–330 ms |
+| `SourceFile::open`（稀疏索引） | 296 ms | 174–181 ms（同环境波动） |
+| 校验 + 索引合计（打开路径） | 约 833–857 ms | 约 433 ms（≤0.5s 预算） |
+| 32MiB `validate` 峰值堆（内存回归） | 2.17 MB | 1.05 MB |
+
+说明：WSL `/mnt/d` drvfs 顺序读带宽约 300MB/s，直接在该挂载测得的绝对耗时受读带宽影响，不代表参考环境；上表使用原生 ext4 上的同一 fixture。
+
+- 优化点：`inspect_internal` 改用只读 mmap + 固定 1MiB 分块扫描（不再 `File::read` 拷贝整文件堆缓冲）；校验/检查无输出路径对“纯 ASCII 且无 NUL”块使用单趟 SSE2 统计换行/控制符（非 x86_64 回退标量）；非 ASCII/NUL/非法序列仍走原有严格容错路径，字段与预览逐项一致。
