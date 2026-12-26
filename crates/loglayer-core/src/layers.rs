@@ -345,33 +345,57 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
             })))
         }
         "RELATIVE_TIME_FILTER" => {
-            let unit = str_field(c, "unit");
-            let value_text = str_field(c, "value");
-            let value = value_text.trim().parse::<f64>().ok();
-            let anchor = str_field(c, "anchor");
-            let exclude_older = bool_field(c, "exclude_older", true);
-            if value_text.trim().is_empty() {
+            // 非法配置整体 no-op：unit ∈ {minutes,hours,days}；value 为有限正数；anchor ∈ {now,latest}。
+            // 缺省/Null 字段按前端默认处理（hours / 1 / now）。
+            let anchor = match c.get("anchor") {
+                None | Some(Value::Null) => "now".to_string(),
+                Some(Value::String(value)) => value.clone(),
+                _ => return Ok(None),
+            };
+            if anchor != "now" && anchor != "latest" {
                 return Ok(None);
             }
-            let Some(value) = value else {
+            let unit = match c.get("unit") {
+                None | Some(Value::Null) => "hours".to_string(),
+                Some(Value::String(value)) => value.clone(),
+                _ => return Ok(None),
+            };
+            if !matches!(unit.as_str(), "minutes" | "hours" | "days") {
+                return Ok(None);
+            }
+            let value_text = match c.get("value") {
+                None | Some(Value::Null) => "1".to_string(),
+                Some(Value::String(value)) => value.trim().to_string(),
+                Some(Value::Number(number)) => number.to_string(),
+                _ => return Ok(None),
+            };
+            let Ok(value) = value_text.parse::<f64>() else {
                 return Ok(None);
             };
+            if !value.is_finite() || value <= 0.0 {
+                return Ok(None);
+            }
+            let minutes = match unit.as_str() {
+                "minutes" => value,
+                "hours" => value * 60.0,
+                "days" => value * 1440.0,
+                _ => return Ok(None),
+            };
+            let milliseconds = minutes * 60_000.0;
+            if !milliseconds.is_finite() || milliseconds > i64::MAX as f64 {
+                return Ok(None);
+            }
+            let exclude_older = bool_field(c, "exclude_older", true);
+            if !exclude_older {
+                // 关闭「排除更早的日志」时保留全部行（旧行、新行与缺失时间戳行），无需计算 cutoff。
+                return Ok(None);
+            }
             let base = if anchor == "latest" {
                 source.latest_timestamp()
             } else {
                 Some(crate::time::now_utc_naive())
             };
-            let cutoff = base.and_then(|base| {
-                let minutes = match unit.as_str() {
-                    "days" => value * 1440.0,
-                    "hours" => value * 60.0,
-                    _ => value,
-                };
-                if !minutes.is_finite() {
-                    return None;
-                }
-                Some(base - Duration::milliseconds((minutes * 60_000.0) as i64))
-            });
+            let cutoff = base.map(|base| base - Duration::milliseconds(milliseconds as i64));
             Ok(Some(VisibilityCondition::RelativeTime(RelativeTimeCondition {
                 cutoff,
                 exclude_older,
@@ -489,16 +513,16 @@ pub fn required_time_summary_formats(layers: &[LayerSpec]) -> Vec<&'static str> 
 }
 
 fn relative_matches(cond: &RelativeTimeCondition, content: &str) -> bool {
+    // exclude_older=false 语义为不过滤任何行（含新行/旧行/缺失时间戳行）。
+    if !cond.exclude_older {
+        return true;
+    }
     let Some(cutoff) = cond.cutoff else {
         return true;
     };
-    let Some(ts) = parse_time_for_filter(content, "auto") else {
-        return !cond.exclude_older;
-    };
-    if cond.exclude_older {
-        ts >= cutoff
-    } else {
-        ts < cutoff
+    match parse_time_for_filter(content, "auto") {
+        Some(ts) => ts >= cutoff,
+        None => false,
     }
 }
 
@@ -924,6 +948,55 @@ mod tests {
     fn encoding_decodes_lines() {
         let bytes = b"a\nb\n";
         assert_eq!(decode_bytes(bytes, "utf-8"), "a\nb\n");
+    }
+
+    #[test]
+    fn relative_time_invalid_config_noop_and_exclude_older_false_keeps_all() {
+        use crate::plan::compute_plan;
+        fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
+            match &plan.visible {
+                Some(bitmap) => bitmap.to_vec(),
+                None => (0..plan.universe).collect(),
+            }
+        }
+        let src = source_of(
+            "2020-01-01T00:00:00Z INFO old\n2024-01-01T00:00:00Z INFO new\nno timestamp here\n",
+            None,
+        );
+        let all = vec![0, 1, 2];
+        for config in [
+            serde_json::json!({"unit":"weeks","value":"2"}),
+            serde_json::json!({"unit":"HOURS","value":"2"}),
+            serde_json::json!({"unit":"","value":"2"}),
+            serde_json::json!({"unit":"hours","value":"0"}),
+            serde_json::json!({"unit":"hours","value":"-1"}),
+            serde_json::json!({"unit":"hours","value":"abc"}),
+            serde_json::json!({"unit":"hours","value":"nan"}),
+            serde_json::json!({"unit":"hours","value":"inf"}),
+            serde_json::json!({"unit":"hours","value":"2","anchor":"weeks"}),
+        ] {
+            let layers = vec![layer("RELATIVE_TIME_FILTER", config.clone())];
+            let plan = compute_plan(&src, &layers, None, None).unwrap();
+            assert_eq!(visible(&plan), all, "非法配置必须 no-op: {config}");
+        }
+
+        let layers_false = vec![layer(
+            "RELATIVE_TIME_FILTER",
+            serde_json::json!({"unit":"hours","value":"1","anchor":"now","exclude_older":false}),
+        )];
+        let plan_false = compute_plan(&src, &layers_false, None, None).unwrap();
+        assert_eq!(visible(&plan_false), all, "exclude_older=false 必须保留全部行");
+
+        let latest_src = source_of(
+            "2024-06-01T10:00:00Z INFO latest\n2024-06-01T08:30:00Z INFO old\n",
+            None,
+        );
+        let layers_default = vec![layer(
+            "RELATIVE_TIME_FILTER",
+            serde_json::json!({"anchor":"latest"}),
+        )];
+        let plan_default = compute_plan(&latest_src, &layers_default, None, None).unwrap();
+        assert_eq!(visible(&plan_default), vec![0], "缺省 value/unit 应默认最近 1 小时");
     }
 
     #[test]
