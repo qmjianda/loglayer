@@ -16,4 +16,4 @@
 
 - [x] 3.1 核心/协议/宿主/前端目标测试转绿。
 - [x] 3.2 `cargo test --workspace`、`cargo check --workspace`、`perf_gate`、`npx tsc --noEmit`、`npm run lint`、`npm run format:check`、`npm run protocol:check`、`npm run build` 通过。
-- [ ] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
