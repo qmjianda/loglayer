@@ -317,6 +317,7 @@ async fn set_file_encoding(
     session.source = Arc::new(new_source);
     session.json_info = json_info;
     session.result = Arc::new(plan);
+    session.time_summaries = loglayer_core::time_index::empty_time_summary_cache();
     session.generation = new_generation;
     session.revision += 1;
     session.sequence += 1;
@@ -653,6 +654,19 @@ async fn set_cache_config(AxState(state): AxState<App>, Json(body): Json<Value>)
 
 async fn clear_cache(AxState(state): AxState<App>) -> Json<Value> {
     state.plan_cache.lock().unwrap().clear();
+    let sessions: Vec<Arc<std::sync::Mutex<Session>>> = state
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    for session in sessions {
+        if let Ok(mut guard) = session.lock() {
+            guard.time_summaries =
+                loglayer_core::time_index::empty_time_summary_cache();
+        }
+    }
     Json(json!(true))
 }
 

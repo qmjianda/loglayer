@@ -198,11 +198,18 @@ fn fast_parse_date_at(line: &str, i: usize) -> Option<NaiveDateTime> {
     }
     if pos + 5 <= b.len() && (b[pos] == b'+' || b[pos] == b'-') {
         let sign = if b[pos] == b'-' { -1 } else { 1 };
-        if let (Some(oh), Some(om)) = (digit_at(b, pos + 1, 2), digit_at(b, pos + 4, 2)) {
-            if b[pos + 3] == b':' {
+        if pos + 6 <= b.len() && b[pos + 3] == b':' {
+            if let (Some(oh), Some(om)) =
+                (digit_at(b, pos + 1, 2), digit_at(b, pos + 4, 2))
+            {
                 dt = dt - Duration::seconds(sign as i64 * (oh as i64 * 3600 + om as i64 * 60));
                 return Some(dt);
             }
+        } else if let (Some(oh), Some(om)) =
+            (digit_at(b, pos + 1, 2), digit_at(b, pos + 3, 2))
+        {
+            dt = dt - Duration::seconds(sign as i64 * (oh as i64 * 3600 + om as i64 * 60));
+            return Some(dt);
         }
     }
     Some(dt)
@@ -321,6 +328,25 @@ mod tests {
         assert_eq!(parse_unix_text("1705314645"), Some(base));
         assert_eq!(parse_unix_text("1705314645123"), Some(base + Duration::milliseconds(123)));
         assert_eq!(parse_datetime_text("2024-01-15T18:30:45+08:00"), Some(base));
+    }
+
+    #[test]
+    fn timezone_offsets_match_reference_parser() {
+        use crate::time_index::parse_time_for_filter;
+        for ts in [
+            "2024-01-15T10:00:00+08:00",
+            "2024-01-15T10:00:00+0800",
+            "2024-01-15T10:00:00-05:00",
+            "2024-01-15T10:00:00-0500",
+            "2024-01-15T10:00:00Z",
+            "2024-01-15 10:00:00+08:00",
+            "2024-01-15 10:00:00+0800",
+        ] {
+            let line = format!("[INFO] {ts} request ok");
+            let fast = parse_time_for_filter(&line, "auto");
+            let reference = parse_datetime_text(ts);
+            assert_eq!(fast, reference, "ts={ts}");
+        }
     }
 
     #[test]

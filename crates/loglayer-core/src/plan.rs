@@ -3,8 +3,10 @@
 use crate::bitmap::LineBitmap;
 use crate::cancel::CancelToken;
 use crate::layers::{
-    compute_base_visible_bitmap, compute_search_matches_from, LayerSpec, SearchConfig,
+    compute_base_visible_bitmap, compute_base_visible_bitmap_with_summaries,
+    compute_search_matches_from, LayerSpec, SearchConfig,
 };
+use crate::time_index::TimeSummaryMap;
 use crate::source::{CoreError, SourceFile};
 use std::sync::Arc;
 
@@ -91,10 +93,26 @@ pub fn compute_plan(
     search: Option<&SearchConfig>,
     cancel: Option<&CancelToken>,
 ) -> Result<PlanResult, CoreError> {
+    compute_plan_with_summaries(source, layers, search, cancel, None)
+}
+
+pub fn compute_plan_with_summaries(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+    search: Option<&SearchConfig>,
+    cancel: Option<&CancelToken>,
+    time_summaries: Option<&TimeSummaryMap>,
+) -> Result<PlanResult, CoreError> {
     if let Some(token) = cancel {
         token.check()?;
     }
-    let base = compute_base_visible_bitmap(source, layers, 0, cancel)?;
+    let base = compute_base_visible_bitmap_with_summaries(
+        source,
+        layers,
+        0,
+        cancel,
+        time_summaries,
+    )?;
     if let Some(token) = cancel {
         token.check()?;
     }
@@ -279,6 +297,75 @@ mod tests {
             extended.visible.as_ref().unwrap().to_vec(),
             vec![0, 3]
         );
+    }
+
+
+    #[test]
+    fn time_summary_plan_matches_full_scan_across_ranges() {
+        use crate::time_index::{build_chunk_time_summaries, TimeSummaryMap};
+        use chrono::{Duration, NaiveDate};
+        use std::io::Write;
+        let base = NaiveDate::from_ymd_opt(2024, 3, 7)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let mut content = String::new();
+        for i in 0..30000i64 {
+            if i % 13 == 0 {
+                content.push_str(&format!("missing timestamp line {i}\n"));
+            } else {
+                let ts = base + Duration::seconds((i * 7919) % 600000);
+                content.push_str(&format!(
+                    "{} INFO entry {i}\n",
+                    ts.format("%Y-%m-%d %H:%M:%S")
+                ));
+            }
+        }
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        let source = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+        let summaries = build_chunk_time_summaries(&source, "auto", None).unwrap();
+        let mut map = TimeSummaryMap::new();
+        map.insert("auto".into(), Arc::new(summaries));
+
+        let cases = [
+            ("2024-03-07 01:00:00", "2024-03-07 01:00:40", true),
+            ("2024-03-08 12:00:00", "2024-03-09 12:00:00", true),
+            ("2024-03-12 00:00:00", "", true),
+            ("", "2024-03-07 00:10:00", true),
+            ("2024-03-08 12:00:00", "2024-03-09 12:00:00", false),
+        ];
+        for (start, end, exclude) in cases {
+            let layers = parse_layers(&json!([
+                {
+                    "id": "t",
+                    "type": "TIME_RANGE_FILTER",
+                    "name": "time",
+                    "enabled": true,
+                    "config": {
+                        "start_time": start,
+                        "end_time": end,
+                        "time_format": "auto",
+                        "exclude_outside_range": exclude
+                    }
+                }
+            ]))
+            .unwrap();
+            let expected = compute_plan(&source, &layers, None, None).unwrap();
+            let got =
+                compute_plan_with_summaries(&source, &layers, None, None, Some(&map)).unwrap();
+            assert_eq!(got.visible_len, expected.visible_len, "case={start}..{end} exclude={exclude}");
+            assert_eq!(
+                got.visible.as_ref().map(|v| v.to_vec()),
+                expected.visible.as_ref().map(|v| v.to_vec()),
+                "case={start}..{end} exclude={exclude}"
+            );
+            assert_eq!(
+                got.visible.as_ref().map(|v| v.to_vec()),
+                expected.visible.as_ref().map(|v| v.to_vec())
+            );
+        }
     }
 
     #[test]

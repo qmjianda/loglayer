@@ -116,6 +116,14 @@ pub fn search_lines_bitmap(
     }
     let ascii_compatible = source.index.line_break.len() == 1;
     let lb = source.index.line_break;
+    // 常见快速路径：ASCII 单字节换行 + 字面量搜索（非反转/非正则/不含换行）。
+    // 在整块字节上做一次 regex find_iter，再按换行位置映射回行号，避免逐行正则调用开销。
+    let fast_literal = ascii_compatible
+        && lb == b"\n"
+        && matcher.bytes.is_some()
+        && !matcher.regex
+        && !matcher.invert
+        && !matcher.query.as_bytes().contains(&b'\n');
     let ranges = source.chunk_ranges_from(from_line);
     let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
         .par_iter()
@@ -125,6 +133,42 @@ pub fn search_lines_bitmap(
             }
             let chunk_lines = range.line_end.saturating_sub(range.line_start);
             let mut words = vec![0u64; (chunk_lines as usize).div_ceil(64)];
+            if fast_literal {
+                let re = matcher.bytes.as_ref().unwrap();
+                let bytes = range.bytes;
+                let mut line = range.line_start;
+                let mut scan_pos = 0usize;
+                let mut match_index = 0usize;
+                for found in re.find_iter(bytes) {
+                    if let Some(token) = cancel {
+                        if match_index % 4096 == 0 {
+                            token.check()?;
+                        }
+                    }
+                    match_index += 1;
+                    let start = found.start();
+                    if start > scan_pos {
+                        line += memchr::memchr_iter(b'\n', &bytes[scan_pos..start]).count() as u64;
+                        scan_pos = start;
+                    }
+                    if matcher.whole_word {
+                        let before = start.checked_sub(1).map(|i| bytes[i]);
+                        let after = bytes.get(found.end()).copied();
+                        if before.map(is_word_byte).unwrap_or(false)
+                            || after.map(is_word_byte).unwrap_or(false)
+                        {
+                            continue;
+                        }
+                    }
+                    if line >= from_line && line < range.line_end {
+                        let local = (line - range.line_start) as usize;
+                        if local < chunk_lines as usize {
+                            words[local / 64] |= 1u64 << (local % 64);
+                        }
+                    }
+                }
+                return Ok((range.line_start, words));
+            }
             let mut counter = 0usize;
             for (idx, line_bytes) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
                 if let Some(token) = cancel {
@@ -186,6 +230,54 @@ mod tests {
     #[test]
     fn invalid_regex_returns_error() {
         assert!(LineMatcher::compile("(", true, false, false, false).is_err());
+    }
+
+    #[test]
+    fn fast_literal_path_matches_reference_scan() {
+        let content = "ERROR first\r\nno match\nmyERROR tail\nERROR whole ERROR\n\nerror lower case\nlast ERROR";
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        let source = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+
+        fn reference(source: &SourceFile, matcher: &LineMatcher, from_line: u64) -> Vec<u64> {
+            let mut out = Vec::new();
+            for (idx, line) in source.raw_lines() {
+                if idx < from_line {
+                    continue;
+                }
+                if matcher.query.is_empty() && !matcher.invert {
+                    continue;
+                }
+                let matched = matcher.matches_bytes(line, true);
+                if matched {
+                    out.push(idx);
+                }
+            }
+            out
+        }
+
+        for (query, regex, case_sensitive, whole_word, invert) in [
+            ("ERROR", false, true, false, false),
+            ("error", false, false, false, false),
+            ("ERROR", false, false, true, false),
+            ("ERROR", false, true, true, false),
+            ("ERROR", false, false, true, true),
+            ("ERR.*", true, true, false, false),
+            ("错误", false, false, false, false),
+        ] {
+            let matcher =
+                LineMatcher::compile(query, regex, case_sensitive, whole_word, invert).unwrap();
+            let full = search_lines_bitmap(&source, &matcher, 0, None).unwrap().to_vec();
+            assert_eq!(full, reference(&source, &matcher, 0), "query={query}");
+            let partial = search_lines_bitmap(&source, &matcher, 3, None).unwrap().to_vec();
+            assert_eq!(
+                partial,
+                reference(&source, &matcher, 3),
+                "partial query={query}"
+            );
+        }
     }
 
     #[test]

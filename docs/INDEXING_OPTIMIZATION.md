@@ -25,8 +25,8 @@
 - `cache.rs` 为字节预算 LRU，键包含源版本、编码/大小/行数与计划哈希、引擎版本；淘汰不影响活动会话持有的 `Arc<PlanResult>`。
 - `.gz` 解压到工作区 `.loglayer/decompressed/` 受管临时文件（失败回退/清理）。
 
-## 后续优化空间
+## 时间摘要与后续优化空间
 
-- 时间条件块级 min/max 摘要与有序日志二分剪枝（任务 2.5）。
-- 渲染段由引擎计算（任务 2.8）与流式导出（任务 2.13）。
-- 1.3GB 正式基准门禁与 CI/nightly 分级（任务 5.1/5.2）。
+- `TIME_RANGE_FILTER` 首次查询按块并行构建 min/max/解析计数摘要（`time_index.rs`），按源版本/格式缓存在 `Session.time_summaries`；后续区间查询对摘要证明不可能命中的块直接跳过（约 1MiB 块粒度），缺失时间戳行在 `exclude_outside_range=false` 时保守回退扫描。`unix` 正则解析使用静态 `OnceLock` 复用；快速自动解析覆盖时区偏移（`Z`/`+HH:MM`/`+HHMM`）。
+- 渲染段由引擎计算（任务 2.8）、流式导出（任务 2.13）与前端 typed RPC/状态投影（任务 3.x/4.x）仍待实现。
+- 1.3GB 正式基准脚本与 CI/nightly 分级（任务 5.1/5.2）部分结果记录在 `docs/BENCHMARKS.md`。

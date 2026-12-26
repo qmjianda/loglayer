@@ -10,5 +10,6 @@ pub mod plan;
 pub mod search;
 pub mod source;
 pub mod time;
+pub mod time_index;
 
 pub use source::{CoreError, LineIndex, SourceFile};

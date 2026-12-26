@@ -2,9 +2,11 @@
 
 use crate::state::{layers_allow_cache, plan_cache_key, AppState, Session};
 use loglayer_core::cancel::CancelToken;
-use loglayer_core::layers::{LayerSpec, SearchConfig};
-use loglayer_core::plan::compute_plan;
+use loglayer_core::layers::{required_time_summary_formats, LayerSpec, SearchConfig};
+use loglayer_core::plan::compute_plan_with_summaries;
 use loglayer_core::source::CoreError;
+use loglayer_core::time_index::{build_chunk_time_summaries, TimeSummaryMap};
+use std::collections::BTreeMap;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -37,12 +39,16 @@ pub async fn apply_plan_request(
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        let (source, generation) = {
+        let (source, generation, summary_cache) = {
             let session = session_arc.lock().unwrap();
             if session.job_seq != job_seq {
                 return Ok(false);
             }
-            (session.source.clone(), session.generation)
+            (
+                session.source.clone(),
+                session.generation,
+                session.time_summaries.clone(),
+            )
         };
         let cache_key = if layers_allow_cache(&layers) {
             Some(plan_cache_key(&source, &layers_json, &search_cache_key))
@@ -59,12 +65,44 @@ pub async fn apply_plan_request(
                 let layers_for_job = layers.clone();
                 let search_for_job = search.clone();
                 let cancel_for_job = cancel.clone();
+                let summary_cache_for_job = summary_cache.clone();
                 let computed = tokio::task::spawn_blocking(move || {
-                    compute_plan(
+                    let needed_formats = required_time_summary_formats(&layers_for_job);
+                    let mut summaries: TimeSummaryMap = BTreeMap::new();
+                    for format in needed_formats {
+                        let existing = summary_cache_for_job
+                            .lock()
+                            .unwrap()
+                            .get(format)
+                            .cloned();
+                        let blocks = match existing {
+                            Some(blocks) => blocks,
+                            None => {
+                                let built = Arc::new(build_chunk_time_summaries(
+                                    &source_for_job,
+                                    format,
+                                    Some(&cancel_for_job),
+                                )?);
+                                summary_cache_for_job
+                                    .lock()
+                                    .unwrap()
+                                    .insert(format.to_string(), built.clone());
+                                built
+                            }
+                        };
+                        summaries.insert(format.to_string(), blocks);
+                    }
+                    let summary_ref = if summaries.is_empty() {
+                        None
+                    } else {
+                        Some(&summaries)
+                    };
+                    compute_plan_with_summaries(
                         &source_for_job,
                         &layers_for_job,
                         search_for_job.as_ref(),
                         Some(&cancel_for_job),
+                        summary_ref,
                     )
                 })
                 .await
@@ -286,6 +324,63 @@ mod tests {
         .unwrap());
         assert_eq!(state.computed_count.load(Ordering::Relaxed), 2);
         assert_eq!(state.plan_cache.lock().unwrap().stats().misses, 2);
+    }
+
+    #[tokio::test]
+    async fn time_range_queries_reuse_block_summaries() {
+        let state = Arc::new(AppState::new());
+        let mut content = String::from("2024-01-15 10:00:00 INFO a\n");
+        content.push_str("2024-01-15 10:05:00 ERROR b\n");
+        content.push_str("2024-01-15 10:10:00 INFO c\n");
+        let file = temp_log(&content);
+        let session = open_session(&state, "f", &file).await;
+        let first_layers = json!([{
+            "id":"t","type":"TIME_RANGE_FILTER","name":"time","enabled":true,
+            "config":{"start_time":"2024-01-15 10:02:00","end_time":"2024-01-15 10:06:00","time_format":"auto","exclude_outside_range":true}
+        }]);
+        let (layers, layers_json) = layers_of(first_layers);
+        assert!(apply_plan_request(
+            &state,
+            "f",
+            layers,
+            layers_json,
+            None,
+            "null".into(),
+        )
+        .await
+        .unwrap());
+        assert_eq!(session.lock().unwrap().visible_len(), 1);
+        assert!(session
+            .lock()
+            .unwrap()
+            .time_summaries
+            .lock()
+            .unwrap()
+            .contains_key("auto"));
+
+        let second_layers = json!([{
+            "id":"t","type":"TIME_RANGE_FILTER","name":"time","enabled":true,
+            "config":{"start_time":"2024-01-15 10:09:00","end_time":"","time_format":"auto","exclude_outside_range":true}
+        }]);
+        let (layers2, layers_json2) = layers_of(second_layers);
+        assert!(apply_plan_request(
+            &state,
+            "f",
+            layers2,
+            layers_json2,
+            None,
+            "null".into(),
+        )
+        .await
+        .unwrap());
+        assert_eq!(session.lock().unwrap().visible_len(), 1);
+        assert!(session
+            .lock()
+            .unwrap()
+            .time_summaries
+            .lock()
+            .unwrap()
+            .contains_key("auto"));
     }
 
     #[tokio::test]

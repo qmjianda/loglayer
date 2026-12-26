@@ -5,13 +5,12 @@ use crate::cancel::CancelToken;
 use crate::json_data::{parse_json_object, resolve_field_ref};
 use crate::search::LineMatcher;
 use crate::source::{CoreError, SourceFile};
-use crate::time::{
-    extract_auto_timestamp_fast, parse_datetime_text, parse_unix_text, parse_with_format,
-};
+use crate::time::{parse_datetime_text, parse_with_format};
+use crate::time_index::{parse_time_for_filter, time_format_key, TimeSummaryMap};
 use chrono::Duration;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -354,7 +353,7 @@ fn latest_timestamp(source: &SourceFile) -> Option<chrono::NaiveDateTime> {
     let mut latest: Option<chrono::NaiveDateTime> = None;
     for (_, bytes) in source.raw_lines() {
         let text = source.decode_cow(bytes);
-        if let Some(ts) = extract_auto_timestamp_fast(&text) {
+        if let Some(ts) = parse_time_for_filter(&text, "auto") {
             if latest.map(|l| ts > l).unwrap_or(true) {
                 latest = Some(ts);
             }
@@ -446,26 +445,35 @@ fn time_filter_matches(cond: &TimeRangeFilterCondition, content: &str) -> bool {
     if cond.start.is_none() && cond.end.is_none() {
         return true;
     }
-    let ts = match cond.time_format.as_str() {
-        "unix" => {
-            let re = Regex::new(r"(?:^|\D)(\d{13}|\d{10})(?:\D|$)").unwrap();
-            re.captures(content)
-                .and_then(|c| c.get(1))
-                .and_then(|m| parse_unix_text(m.as_str()))
-        }
-        _ => extract_auto_timestamp_fast(content),
-    };
+    let ts = parse_time_for_filter(content, &cond.time_format);
     let Some(ts) = ts else {
         return !cond.exclude_outside_range;
     };
     cond.start.map(|s| ts >= s).unwrap_or(true) && cond.end.map(|e| ts <= e).unwrap_or(true)
 }
 
+/// 当前启用的 TIME_RANGE_FILTER 需要哪些块时间摘要格式（"auto"/"unix"）。
+pub fn required_time_summary_formats(layers: &[LayerSpec]) -> Vec<&'static str> {
+    let mut formats = BTreeSet::new();
+    for layer in layers {
+        if !layer.enabled || layer.kind != "TIME_RANGE_FILTER" {
+            continue;
+        }
+        let start = str_field(&layer.config, "start_time");
+        let end = str_field(&layer.config, "end_time");
+        if start.trim().is_empty() && end.trim().is_empty() {
+            continue;
+        }
+        formats.insert(time_format_key(&str_field(&layer.config, "time_format")));
+    }
+    formats.into_iter().collect()
+}
+
 fn relative_matches(cond: &RelativeTimeCondition, content: &str) -> bool {
     let Some(cutoff) = cond.cutoff else {
         return true;
     };
-    let Some(ts) = extract_auto_timestamp_fast(content) else {
+    let Some(ts) = parse_time_for_filter(content, "auto") else {
         return !cond.exclude_older;
     };
     if cond.exclude_older {
@@ -497,6 +505,17 @@ pub fn compute_base_visible_bitmap(
     from_line: u64,
     cancel: Option<&CancelToken>,
 ) -> Result<Option<LineBitmap>, CoreError> {
+    compute_base_visible_bitmap_with_summaries(source, layers, from_line, cancel, None)
+}
+
+/// 带块级时间摘要的扫描：若任意时间条件可证明某块无命中，则跳过该块的行解码/解析。
+pub fn compute_base_visible_bitmap_with_summaries(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+    time_summaries: Option<&TimeSummaryMap>,
+) -> Result<Option<LineBitmap>, CoreError> {
     let mut conditions = Vec::new();
     for layer in layers {
         if let Some(cond) = compile_condition(layer, source)? {
@@ -513,14 +532,45 @@ pub fn compute_base_visible_bitmap(
     let start_line = from_line.min(universe);
     let lb = source.index.line_break;
     let ranges = source.chunk_ranges_from(start_line);
+    let skip_chunks: Vec<bool> = if let Some(summary_map) = time_summaries {
+        ranges
+            .iter()
+            .map(|range| {
+                conditions.iter().any(|cond| match cond {
+                    VisibilityCondition::TimeRangeFilter(tc) => summary_map
+                        .get(time_format_key(&tc.time_format))
+                        .and_then(|blocks| {
+                            blocks
+                                .iter()
+                                .find(|block| block.line_start == range.line_start)
+                        })
+                        .map(|block| {
+                            block.range_impossible(
+                                tc.start,
+                                tc.end,
+                                tc.exclude_outside_range,
+                            )
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                })
+            })
+            .collect()
+    } else {
+        vec![false; ranges.len()]
+    };
     let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
         .par_iter()
-        .map(|range| {
+        .enumerate()
+        .map(|(chunk_index, range)| {
             if let Some(token) = cancel {
                 token.check()?;
             }
             let chunk_lines = range.line_end.saturating_sub(range.line_start);
             let mut words = vec![0u64; (chunk_lines as usize).div_ceil(64)];
+            if skip_chunks[chunk_index] {
+                return Ok((range.line_start, words));
+            }
             let mut visited = 0usize;
             for (idx, raw) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
                 if let Some(token) = cancel {

@@ -8,6 +8,7 @@ use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
 use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
 use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
 use loglayer_core::source::SourceFile;
+use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -42,6 +43,7 @@ pub struct Session {
     pub layers_json: String,
     pub search_config: Option<SearchConfig>,
     pub result: Arc<PlanResult>,
+    pub time_summaries: TimeSummaryCache,
     pub bookmarks: BTreeMap<u64, String>,
     pub revision: u64,
     pub sequence: u64,
@@ -724,6 +726,7 @@ impl Session {
             layers_json: "[]".into(),
             search_config: None,
             result: Arc::new(PlanResult::all_visible(line_count)),
+            time_summaries: empty_time_summary_cache(),
             bookmarks,
             revision: 0,
             sequence: 0,

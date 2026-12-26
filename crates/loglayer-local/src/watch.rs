@@ -8,6 +8,7 @@ use loglayer_core::plan::{
     can_extend_plan_append, compute_plan, extend_plan_append, PlanResult,
 };
 use loglayer_core::source::{CoreError, SourceFile};
+use loglayer_core::time_index::empty_time_summary_cache;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -126,6 +127,7 @@ pub fn try_commit_refresh(
     session.source = refresh.source;
     session.json_info = refresh.json_info;
     session.result = refresh.plan;
+    session.time_summaries = empty_time_summary_cache();
     session.generation = session.source.generation;
     session.last_size = meta.size;
     session.last_mtime_ns = meta.mtime_ns;
