@@ -78,7 +78,15 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<WatchMeta> {
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (dev, ino) = {
+        use std::os::windows::fs::MetadataExt;
+        (
+            u64::from(meta.volume_serial_number().unwrap_or(0)),
+            meta.file_index().unwrap_or(0),
+        )
+    };
+    #[cfg(not(any(unix, windows)))]
     let (dev, ino) = (0u64, 0u64);
     Ok(WatchMeta {
         size: meta.len(),
@@ -563,5 +571,19 @@ mod tests {
         token.cancel();
         let err = compute_refresh(&snapshot, meta, 105, &token).err().unwrap();
         assert!(matches!(err, CoreError::Cancelled));
+    }
+
+    #[test]
+    fn read_meta_reports_platform_file_identity() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"identity\n").unwrap();
+        file.flush().unwrap();
+        let meta = read_meta(file.path()).unwrap();
+        assert!(
+            meta.dev != 0 || meta.ino != 0,
+            "file identity must be available on this platform (dev={}, ino={})",
+            meta.dev,
+            meta.ino
+        );
     }
 }
