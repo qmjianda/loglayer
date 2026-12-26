@@ -1255,9 +1255,60 @@ fn fnv1a_hex(data: &[u8]) -> String {
     format!("{:016x}", fnv1a_hash(data))
 }
 
-/// 缓存键：源版本（generation/编码/大小/行数）+ 计划配置 + 引擎版本。
-pub fn plan_cache_key(source: &SourceFile, layers_key: &str, search_key: &str) -> String {
-    let layers_hash = fnv1a_hex(layers_key.as_bytes());
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(&map[key]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// 规范化图层功能键：仅包含影响结果的功能字段（类型/启用/配置，按原顺序），
+/// 忽略 id/name/折叠/锁定/分组等 UI 元数据，并对配置对象键排序。
+pub fn canonical_layers_key(layers: &[LayerSpec]) -> String {
+    let mut out = String::from("[");
+    for (index, layer) in layers.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let entry = json!({
+            "type": layer.kind,
+            "enabled": layer.enabled,
+            "config": layer.config,
+        });
+        out.push_str(&canonical_json(&entry));
+    }
+    out.push(']');
+    out
+}
+
+/// 缓存键：源版本（generation/编码/大小/行数）+ 规范化计划配置 + 引擎版本。
+pub fn plan_cache_key(source: &SourceFile, layers: &[LayerSpec], search_key: &str) -> String {
+    let layers_hash = fnv1a_hex(canonical_layers_key(layers).as_bytes());
     let search_hash = fnv1a_hex(search_key.as_bytes());
     format!(
         "engine={ENGINE_VERSION}|gen={}|encoding={}|size={}|lines={}|layers={}|search={}",
@@ -1837,6 +1888,47 @@ mod plan_cache_policy_tests {
             }
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn canonical_layers_key_ignores_ui_metadata_and_config_key_order() {
+        let layers = |value: serde_json::Value| {
+            loglayer_core::layers::parse_layers(&value).unwrap()
+        };
+        let a = layers(serde_json::json!([{
+            "id": "a",
+            "type": "FILTER",
+            "name": "原名",
+            "enabled": true,
+            "isCollapsed": false,
+            "config": {"query": "ERROR", "regex": false, "extra": {"b": 2, "a": 1}}
+        }]));
+        let b = layers(serde_json::json!([{
+            "id": "renamed-id",
+            "type": "FILTER",
+            "name": "新名字",
+            "enabled": true,
+            "isCollapsed": true,
+            "config": {"extra": {"a": 1, "b": 2}, "regex": false, "query": "ERROR"}
+        }]));
+        assert_eq!(canonical_layers_key(&a), canonical_layers_key(&b));
+
+        let disabled = layers(serde_json::json!([{
+            "id": "a",
+            "type": "FILTER",
+            "name": "原名",
+            "enabled": false,
+            "config": {"query": "ERROR", "regex": false, "extra": {"a": 1, "b": 2}}
+        }]));
+        assert_ne!(canonical_layers_key(&a), canonical_layers_key(&disabled));
+        let changed = layers(serde_json::json!([{
+            "id": "a",
+            "type": "FILTER",
+            "name": "原名",
+            "enabled": true,
+            "config": {"query": "WARN", "regex": false, "extra": {"a": 1, "b": 2}}
+        }]));
+        assert_ne!(canonical_layers_key(&a), canonical_layers_key(&changed));
     }
 
     #[test]
