@@ -174,6 +174,38 @@ fn parse_translated_datetime(text: &str, fmt: &str) -> Option<NaiveDateTime> {
     None
 }
 
+/// 旧 Python `parse_datetime` 的 `%s`/`unix` 语义：整数走精确路径，
+/// 小数/科学计数法按 float 秒解析；大于 1e12 视为毫秒（与旧实现一致）。
+fn parse_unix_flexible(text: &str) -> Option<NaiveDateTime> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return parse_unix_text(s);
+    }
+    let value: f64 = s.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let seconds = if value > 1e12 { value / 1000.0 } else { value };
+    let whole = seconds.trunc();
+    if whole < i64::MIN as f64 || whole > i64::MAX as f64 {
+        return None;
+    }
+    let mut secs = whole as i64;
+    // Python datetime 精度为微秒；从 float 秒换算时按微秒取整，避免二进制浮点误差。
+    let mut micros = ((seconds - whole) * 1_000_000.0).round() as i64;
+    if micros >= 1_000_000 {
+        secs += 1;
+        micros -= 1_000_000;
+    } else if micros < 0 {
+        secs -= 1;
+        micros += 1_000_000;
+    }
+    DateTime::from_timestamp(secs, (micros * 1000) as u32).map(|dt| dt.naive_utc())
+}
+
 pub fn parse_with_format(text: &str, format: &str) -> Option<NaiveDateTime> {
     let fmt = format.trim();
     let text = text.trim();
@@ -183,7 +215,7 @@ pub fn parse_with_format(text: &str, format: &str) -> Option<NaiveDateTime> {
     // 与旧 TimeRangeMatcher/strptime 语义一致：自定义格式严格匹配，
     // 不自动追加小数秒/时区候选，也不在格式失败后回退到通用自动解析。
     if fmt == "unix" || fmt == "%s" {
-        return parse_unix_text(text);
+        return parse_unix_flexible(text);
     }
     let (chrono_fmt, comma_fraction) = translate_python_format(fmt);
     if !comma_fraction {
@@ -514,6 +546,31 @@ mod tests {
             Some(base),
             "显式 %z 格式解析 Z 时区"
         );
+    }
+
+    #[test]
+    fn parse_with_format_unix_accepts_fractional_seconds() {
+        let base = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 45)
+            .unwrap();
+        assert_eq!(
+            parse_with_format("1705314645.123", "unix"),
+            Some(base + Duration::milliseconds(123)),
+            "自定义 unix 格式应支持小数秒（旧 Python float 语义）"
+        );
+        assert_eq!(
+            parse_with_format("1705314645.5", "%s"),
+            Some(base + Duration::milliseconds(500)),
+            "%s 格式应支持小数秒"
+        );
+        assert_eq!(
+            parse_with_format("1705314645123.5", "unix"),
+            Some(base + Duration::milliseconds(123) + Duration::microseconds(500)),
+            "13 位毫秒小数应折算为毫秒+小数微秒"
+        );
+        assert_eq!(parse_with_format("1705314645123", "unix"), Some(base + Duration::milliseconds(123)));
+        assert_eq!(parse_with_format("not-unix", "unix"), None);
     }
 
     #[test]
