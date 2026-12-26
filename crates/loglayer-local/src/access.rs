@@ -69,18 +69,24 @@ fn generate_token() -> String {
     base64_url(&bytes)
 }
 
-fn expand_home(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    expand_tilde_with_home(raw, &home)
+}
+
+pub(crate) fn expand_tilde_with_home(raw: &str, home: &str) -> PathBuf {
     if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
-        let home = env::var("HOME")
-            .or_else(|_| env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".into());
         let rest = raw.trim_start_matches('~').trim_start_matches(['/', '\\']);
         if rest.is_empty() {
-            return PathBuf::from(home);
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
         }
-        return PathBuf::from(home).join(rest);
+    } else {
+        PathBuf::from(raw)
     }
-    PathBuf::from(raw)
 }
 
 fn normalize_existing_or_parent(path: &Path) -> PathBuf {
@@ -161,7 +167,7 @@ impl AccessPolicy {
                 continue;
             }
             let normalized =
-                normalize_lexically(&normalize_existing_or_parent(&expand_home(trimmed)));
+                normalize_lexically(&normalize_existing_or_parent(&expand_tilde(trimmed)));
             if !roots.contains(&normalized) {
                 roots.push(normalized);
             }
@@ -205,7 +211,7 @@ impl AccessPolicy {
         if path.trim().is_empty() {
             return false;
         }
-        let target = normalize_lexically(&normalize_existing_or_parent(&expand_home(path)));
+        let target = normalize_lexically(&normalize_existing_or_parent(&expand_tilde(path)));
         self.allowed_roots.iter().any(|root| {
             #[cfg(windows)]
             {
@@ -308,6 +314,28 @@ mod tests {
         let unrestricted = AccessPolicy::resolve("127.0.0.1", None, false, vec![]);
         assert!(unrestricted.path_allowed(&outside.to_string_lossy()));
         assert!(unrestricted.path_allowed(""));
+    }
+
+    #[test]
+    fn tilde_expansion_handles_root_and_both_separators() {
+        let home = Path::new("/home/tester");
+        assert_eq!(expand_tilde_with_home("~", "/home/tester"), home);
+        assert_eq!(
+            expand_tilde_with_home("~/logs/app.log", "/home/tester"),
+            home.join("logs/app.log")
+        );
+        assert_eq!(
+            expand_tilde_with_home("~\\logs\\app.log", "/home/tester"),
+            home.join("logs\\app.log")
+        );
+        assert_eq!(
+            expand_tilde_with_home("/var/log/app.log", "/home/tester"),
+            PathBuf::from("/var/log/app.log")
+        );
+        assert_eq!(
+            expand_tilde_with_home("~other/app.log", "/home/tester"),
+            PathBuf::from("~other/app.log")
+        );
     }
 
     #[test]

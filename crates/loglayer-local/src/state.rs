@@ -705,14 +705,14 @@ impl AppState {
     /// 只读解析工作区根：按 folder_path 定位但不切换/不设置当前 workspace_dir。
     fn workspace_root_for_read(&self, folder_path: Option<&str>) -> Option<PathBuf> {
         if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
-            return Some(PathBuf::from(fp));
+            return Some(crate::expand_tilde(fp));
         }
         self.current_workspace_dir()
     }
 
     pub fn workspace_root_for(&self, folder_path: Option<&str>) -> Option<PathBuf> {
         if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
-            let root = PathBuf::from(fp);
+            let root = crate::expand_tilde(fp);
             let mut guard = self.workspace_dir.lock().unwrap();
             if guard.as_ref() != Some(&root) {
                 *guard = Some(root.clone());
