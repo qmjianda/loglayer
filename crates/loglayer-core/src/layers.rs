@@ -357,7 +357,7 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
                 return Ok(None);
             };
             let base = if anchor == "latest" {
-                latest_timestamp(source)
+                source.latest_timestamp()
             } else {
                 Some(crate::time::now_utc_naive())
             };
@@ -379,19 +379,6 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
         }
         _ => Ok(None),
     }
-}
-
-fn latest_timestamp(source: &SourceFile) -> Option<chrono::NaiveDateTime> {
-    let mut latest: Option<chrono::NaiveDateTime> = None;
-    for (_, bytes) in source.raw_lines() {
-        let text = source.decode_cow(bytes);
-        if let Some(ts) = parse_time_for_filter(&text, "auto") {
-            if latest.map(|l| ts > l).unwrap_or(true) {
-                latest = Some(ts);
-            }
-        }
-    }
-    latest
 }
 
 fn json_field_matches(cond: &JsonFieldCondition, active: bool, content: &str) -> bool {

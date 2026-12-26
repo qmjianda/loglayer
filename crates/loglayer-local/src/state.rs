@@ -1221,9 +1221,13 @@ pub fn parse_render_layers_from_json(layers_json: &str) -> Vec<RenderLayer> {
 }
 
 pub fn layers_allow_cache(layers: &[LayerSpec]) -> bool {
-    !layers
-        .iter()
-        .any(|layer| layer.enabled && layer.kind == "RELATIVE_TIME_FILTER")
+    // 仅 anchor=latest 的相对时间过滤在同一源版本内是确定性的，可复用计划缓存；
+    // anchor=now（缺省）cutoff 随时间变化，不进入计划缓存。
+    !layers.iter().any(|layer| {
+        layer.enabled
+            && layer.kind == "RELATIVE_TIME_FILTER"
+            && layer.config.get("anchor").and_then(|v| v.as_str()) != Some("latest")
+    })
 }
 
 impl Session {
@@ -1653,5 +1657,36 @@ mod persistence_tests {
             );
         }
         assert!(!doc_dir(&dir).join("workspace.json.tmp").exists());
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_policy_tests {
+    use super::*;
+
+    fn layers_from(config: serde_json::Value) -> Vec<loglayer_core::layers::LayerSpec> {
+        loglayer_core::layers::parse_layers(&serde_json::json!([
+            {
+                "id": "l",
+                "type": "RELATIVE_TIME_FILTER",
+                "name": "relative",
+                "enabled": true,
+                "config": config,
+            }
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn relative_time_plan_cache_policy_allows_only_latest_anchor() {
+        assert!(layers_allow_cache(&layers_from(serde_json::json!({
+            "unit": "hours", "value": "1", "anchor": "latest"
+        }))));
+        assert!(!layers_allow_cache(&layers_from(serde_json::json!({
+            "unit": "hours", "value": "1", "anchor": "now"
+        }))));
+        assert!(!layers_allow_cache(&layers_from(serde_json::json!({
+            "unit": "hours", "value": "1"
+        }))));
     }
 }
