@@ -22,7 +22,7 @@ LogLayer 的图层执行已迁移到 Rust 原生引擎（`crates/loglayer-core/s
 
 内置图层的 UI 元数据（表单 schema、图标、分类）由
 `crates/loglayer-local/src/registry.json` 提供，widget 元数据由 `widgets.json` 提供，
-前端通过 `/api/get_layer_registry` 与 `/api/get_ui_widgets` 读取。
+前端通过 RPC `get_layer_registry` 与 `get_ui_widgets` 读取。
 
 ## 新增数据层（过滤/转换）
 

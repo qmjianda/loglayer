@@ -3,19 +3,6 @@
 use std::env;
 use std::path::{Component, Path, PathBuf};
 
-const READ_ONLY_BLOCKED: &[(&str, &str)] = &[
-    ("POST", "/api/export_logs"),
-    ("PUT", "/api/workspace/state"),
-    ("PUT", "/api/workspace/files"),
-    ("POST", "/api/workspace/files/remove"),
-    ("POST", "/api/save_workspace_config"),
-    ("POST", "/api/toggle_bookmark"),
-    ("POST", "/api/clear_bookmarks"),
-    ("POST", "/api/update_bookmark_comment"),
-    ("POST", "/api/cache_config"),
-    ("POST", "/api/cache/clear"),
-];
-
 #[derive(Debug, Clone, Default)]
 pub struct AccessPolicy {
     pub token: Option<String>,
@@ -211,13 +198,6 @@ impl AccessPolicy {
         diff == 0
     }
 
-    pub fn is_read_only_blocked(&self, method: &str, path: &str) -> bool {
-        self.read_only
-            && READ_ONLY_BLOCKED
-                .iter()
-                .any(|(m, p)| *m == method && *p == path)
-    }
-
     pub fn path_allowed(&self, path: &str) -> bool {
         if self.allowed_roots.is_empty() {
             return true;
@@ -289,15 +269,11 @@ mod tests {
     }
 
     #[test]
-    fn read_only_blocks_only_explicit_mutations() {
+    fn read_only_policy_resolves_from_argument_or_env() {
         let policy = AccessPolicy::resolve("127.0.0.1", None, true, vec![]);
-        assert!(policy.is_read_only_blocked("POST", "/api/export_logs"));
-        assert!(policy.is_read_only_blocked("POST", "/api/cache/clear"));
-        assert!(policy.is_read_only_blocked("PUT", "/api/workspace/state"));
-        assert!(!policy.is_read_only_blocked("POST", "/api/sync_all"));
-        assert!(!policy.is_read_only_blocked("GET", "/api/workspace/state"));
+        assert!(policy.read_only);
         let normal = AccessPolicy::resolve("127.0.0.1", None, false, vec![]);
-        assert!(!normal.is_read_only_blocked("POST", "/api/export_logs"));
+        assert!(!normal.read_only);
     }
 
     #[test]

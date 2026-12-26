@@ -23,6 +23,6 @@ rayon = "1"
 thiserror = "2"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["fs", "cors"] }
+tower-http = { version = "0.6", features = ["fs"] }
 futures-util = "0.3"
 getrandom = "0.3"

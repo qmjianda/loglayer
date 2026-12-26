@@ -124,7 +124,7 @@ jobs:
         run: |
           docker run -d --name loglayer-ci --rm -p 12345:12345 loglayer:ci
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:12345/api/version; then exit 0; fi
+            if curl -fsS http://127.0.0.1:12345/health; then exit 0; fi
             sleep 1
           done
           docker logs loglayer-ci

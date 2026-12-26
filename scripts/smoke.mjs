@@ -199,9 +199,11 @@ async function exerciseRpc(port) {
 
 let failed = false;
 try {
-  const versionRes = await waitFor(`http://127.0.0.1:${port}/api/version`);
+  const versionRes = await waitFor(`http://127.0.0.1:${port}/health`);
   const version = await versionRes.json();
-  if (!version.version) throw new Error('missing version in /api/version');
+  if (!version.version || version.status !== 'ok') {
+    throw new Error('missing version in /health');
+  }
   const indexRes = await fetch(`http://127.0.0.1:${port}/`);
   const html = await indexRes.text();
   if (indexRes.status !== 200 || !html.includes('LogLayer')) {
@@ -213,8 +215,12 @@ try {
   if (assetRes.status !== 200 || !(await assetRes.text()).length) {
     throw new Error(`embedded asset ${asset} failed: status=${assetRes.status}`);
   }
-  const missing = await fetch(`http://127.0.0.1:${port}/api/does-not-exist`);
-  if (missing.status !== 404) throw new Error(`unknown api should 404, got ${missing.status}`);
+  const missing = await fetch(`http://127.0.0.1:${port}/missing-asset.js`);
+  if (missing.status !== 404) throw new Error(`missing asset should 404, got ${missing.status}`);
+  const legacyApi = await fetch(`http://127.0.0.1:${port}/api/version`);
+  if (legacyApi.status !== 404) {
+    throw new Error(`legacy REST route should be removed (404), got ${legacyApi.status}`);
+  }
   await exerciseRpc(port);
   console.log(`[smoke] OK ${bin} v${version.version} (${workdir})`);
 } catch (error) {

@@ -77,34 +77,6 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn metadata_fields(&self) -> serde_json::Map<String, Value> {
-        let mut obj = serde_json::Map::new();
-        let name = self
-            .source_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        obj.insert("name".into(), json!(name));
-        obj.insert("size".into(), json!(self.source.size));
-        obj.insert("lineCount".into(), json!(self.source.line_count()));
-        obj.insert("path".into(), json!(self.source_path.to_string_lossy()));
-        obj.insert("encoding".into(), json!(self.source.encoding));
-        obj.insert("encodingLabel".into(), json!(self.source.encoding_label));
-        obj.insert("encodingSource".into(), json!(self.source.encoding_source));
-        obj.insert("jsonLines".into(), json!(self.json_info.is_json_lines));
-        obj.insert("jsonFieldPaths".into(), json!(self.json_info.field_paths));
-        let mut values = serde_json::Map::new();
-        for (path, vals) in &self.json_info.field_values {
-            values.insert(path.clone(), json!(vals));
-        }
-        obj.insert("jsonFieldValues".into(), Value::Object(values));
-        obj
-    }
-
-    pub fn file_loaded_json(&self) -> String {
-        Value::Object(self.metadata_fields()).to_string()
-    }
-
     pub fn source_id(&self) -> SourceId {
         SourceId(format!(
             "src-{:016x}",
@@ -512,17 +484,6 @@ impl Session {
         rows
     }
 
-    pub fn visible_bookmarks_json(&self) -> Value {
-        let mut map = serde_json::Map::new();
-        let line_count = self.source.line_count();
-        for (&idx, comment) in &self.bookmarks {
-            if idx < line_count || line_count == 0 {
-                map.insert(idx.to_string(), json!(comment));
-            }
-        }
-        Value::Object(map)
-    }
-
     pub fn bookmark_nearest_visual(&self, current_index: i64, direction: &str) -> i64 {
         if self.bookmarks.is_empty() {
             return -1;
@@ -569,7 +530,6 @@ pub struct AppState {
     pub max_workers: Mutex<usize>,
     pub plan_cache: Mutex<PlanCache>,
     pub access_policy: Mutex<AccessPolicy>,
-    pub tx: broadcast::Sender<String>,
     /// 类型化 RPC 事件广播（带单调 sequence/revision）。
     pub rpc_events: broadcast::Sender<RpcEvent>,
     pub workspace_revision: AtomicU64,
@@ -585,7 +545,6 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
-        let (tx, _rx) = broadcast::channel(256);
         let (rpc_events, _rpc_rx) = broadcast::channel(1024);
         let mut cache_sources = BTreeMap::new();
         for key in ["pipeline", "search"] {
@@ -605,7 +564,6 @@ impl AppState {
             max_workers: Mutex::new(4),
             plan_cache: Mutex::new(PlanCache::new(DEFAULT_CACHE_MB * 1024 * 1024)),
             access_policy: Mutex::new(AccessPolicy::default()),
-            tx,
             rpc_events,
             workspace_revision: AtomicU64::new(0),
             event_sequence: AtomicU64::new(0),
@@ -653,11 +611,6 @@ impl AppState {
 
     pub fn cache_sources_snapshot(&self) -> BTreeMap<String, CacheSourceStats> {
         self.cache_sources.lock().unwrap().clone()
-    }
-
-    pub fn emit(&self, signal: &str, args: Vec<Value>) {
-        let msg = json!({"signal": signal, "args": args}).to_string();
-        let _ = self.tx.send(msg);
     }
 
     pub fn workspace_revision(&self) -> u64 {

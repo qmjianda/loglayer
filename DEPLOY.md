@@ -44,7 +44,7 @@ loglayer --version
 loglayer --help
 ```
 
-默认地址：<http://127.0.0.1:12345>。开发模式前端：`npm run dev` 访问 <http://127.0.0.1:3000>，Vite 代理 `/api` 与 `/ws` 到 `127.0.0.1:12345`。
+默认地址：<http://127.0.0.1:12345>。开发模式前端：`npm run dev` 访问 <http://127.0.0.1:3000>，浏览器直连宿主 `/rpc`（`127.0.0.1:12345`）。
 
 ## Docker
 
@@ -57,17 +57,17 @@ docker run --rm -p 12345:12345 -v "$PWD:/workspace" loglayer
 
 ## 访问控制
 
-- **令牌认证**：`--token` 或 `LOGLAYER_TOKEN`。启用后 `/api/*`（仅 `/api/version` 公开）要求 `Authorization: Bearer <token>`；`/ws` 要求 `?token=<token>`。
+- **令牌认证**：`--token` 或 `LOGLAYER_TOKEN`。启用后 `/rpc` WebSocket 连接必须携带 `?token=<token>`；`/health` 保持公开用于端口/平台探测。
 - **非回环自动令牌**：`--host 0.0.0.0` 等非回环地址未配置 token 时，自动生成随机 token 并打印带 `?token=` 的访问 URL。
-- **只读模式**：拒绝导出到文件、工作区/书签写入、缓存配置/清理等显式写入 API（HTTP 403）；查询/读取接口不受影响。
-- **允许根目录**：所有路径类 API（打开文件、列目录、工作区路径、工作区搜索、导出输出路径等）解析真实路径后必须位于允许根目录内，越界与符号链接逃逸返回 403。
+- **只读模式**：RPC 层拒绝导出到文件、工作区/书签写入、缓存/并发配置等显式写入命令（返回 `unauthorized` 结构化错误）；查询/读取命令不受影响。
+- **允许根目录**：所有路径类 RPC 命令（打开文件、列目录、工作区路径、工作区搜索、导出输出路径等）解析真实路径后必须位于允许根目录内，越界与符号链接逃逸被拒绝。
 
-前端从 URL `?token=` 读取令牌后存入当前标签页 sessionStorage 并从地址栏移除；REST/WS 请求自动附带凭据。
+前端从 URL `?token=` 读取令牌后存入当前标签页 sessionStorage 并从地址栏移除；RPC WebSocket 握手自动附带 `?token=`。
 
 ## 数据与缓存
 
 - 工作区文档保存在 `<workspace>/.loglayer/workspace.json`（单写者防抖/原子替换，损坏时备份为 `workspace.corrupt.json` 并回退空文档）。
-- 查询结果缓存仅在内存中，按字节预算 LRU 淘汰；设置里的缓存大小/清理调用 `/api/cache_config`、`/api/cache/clear`，不写磁盘派生索引。
+- 查询结果缓存仅在内存中，按字节预算 LRU 淘汰；设置里的缓存大小/清理/并发线程数通过 RPC `set_cache_config`/`clear_cache`/`set_worker_config` 生效，不写磁盘派生索引。
 - `.gz` 文件按需解压到 `.loglayer/decompressed/`（不可写时回退系统临时目录），损坏压缩包返回错误且不残留临时文件。
 
 ## 发布

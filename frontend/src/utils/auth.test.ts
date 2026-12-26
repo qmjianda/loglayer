@@ -41,8 +41,8 @@ describe('auth token 管理', () => {
 
     window.history.replaceState(null, '', '/?token=abc123');
     resetAuthTokenCache();
-    expect(authWebSocketUrl('ws://127.0.0.1:12345/ws')).toBe(
-      'ws://127.0.0.1:12345/ws?token=abc123',
+    expect(authWebSocketUrl('ws://127.0.0.1:12345/rpc')).toBe(
+      'ws://127.0.0.1:12345/rpc?token=abc123',
     );
   });
 });

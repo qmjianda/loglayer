@@ -9,7 +9,6 @@ use loglayer_core::plan::{
 };
 use loglayer_core::source::{CoreError, SourceFile};
 use loglayer_core::time_index::empty_time_summary_cache;
-use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,23 +82,6 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<WatchMeta> {
         mtime_ns,
         dev,
         ino,
-    })
-}
-
-pub fn status_json(file_id: &str, session: &Session, state_label: &str) -> Value {
-    json!({
-        "fileId": file_id,
-        "sessionId": session.instance_id,
-        "revision": session.revision,
-        "sequence": session.sequence,
-        "generation": session.watch_generation,
-        "appendedTotal": session.appended_total,
-        "state": state_label,
-        "change": session.watch_change,
-        "rawLineCount": session.source.line_count(),
-        "lineCount": session.visible_len(),
-        "matchCount": session.match_len(),
-        "size": session.source.size,
     })
 }
 

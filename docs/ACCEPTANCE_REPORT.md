@@ -20,7 +20,14 @@
 
 说明：heavy E2E 首轮暴露“大文件打开时首次 syncAll 早于宿主提交 → not_found 控制台错误”，已在 `bridge_client.ts` 静默跳过并补单测（`bridge_client.test.ts`），重跑 5/5 通过。
 
+## 任务 6.2 清理结果
+
+- `crates/loglayer-local/src/main.rs` 已移除全部旧 `/api/*` 与 `/ws` 兼容路由、旧中间件及 `plan_service.rs`，仅保留类型化 `/rpc` 与公开 `GET /health`。
+- `AppState` 移除 legacy 广播通道/`emit`，`access.rs` 移除 REST 只读路径表；只读/token/允许根目录校验保留在 RPC 层。
+- `bridge_client.ts`/前端无 localStorage 业务副本、无 REST/WS 客户端调用；`utils/auth.ts` 仅保留 RPC WebSocket token 注入。
+- E2E 清理与直连用例迁移到 `/rpc`（`tests/e2e/rpc_reset.mjs` + `helpers.rpc`）；`scripts/smoke.mjs`、`check_e2e_platform.py`、Docker healthcheck、CI 均改为 `/health`。
+- light E2E 复跑 64 passed；文档同步更新。
+
 ## 未完成 / 后续
 
-1. **任务 6.2**：旧 `/api/*` 与 `/ws` 兼容路由仍保留在 `crates/loglayer-local/src/main.rs`（前端业务路径已全部走 `/rpc`，`bridge_client.ts` 无 REST/WS 调用）；旧 E2E 清理/直连用例与 `scripts/check_e2e_platform.py` 仍依赖少量 `/api/*`，需迁移后删除。
-2. **任务 6.5**：最终合并/切换到主线需在 6.2 清理完成后执行；当前分支未合并。
+1. **任务 6.5**：最终合并/切换到主线与归档需在评审后执行；当前分支 `openspec/rewrite-local-engine-preserve-ui` 未合并。

@@ -122,8 +122,8 @@ Generate heavy fixtures with `python3 scripts/gen_big_file.py tests/logs/large_t
 
 前端通过单一类型化 WebSocket RPC 端点 `/rpc` 连接单写者宿主（`loglayer-protocol` 为单一协议源，
 `ts-rs` 生成前端类型）；命令/响应/事件/取消/订阅均带 revision/sequence，`WorkspaceSnapshot` 与事件
-投影为前端单一状态层。宿主保留 `/api/*` 与 `/ws` 兼容路由仅供旧测试/脚本使用，将在清理任务中移除。
-健康检查与版本：`/api/version`、`/api/platform`；诊断包含阶段耗时与内存结果复用/重算统计。
+投影为前端单一状态层；旧 REST/WS 兼容路由已移除。健康检查与版本：`GET /health`（含 `status/version/platform/protocolVersion`）；
+诊断通过 RPC `get_diagnostics` 返回阶段耗时与内存结果复用/重算统计。
 
 ### Benchmarks
 
@@ -166,7 +166,7 @@ cargo build --release -p loglayer-local --features embed-frontend
 
 ```bash
 cargo run -p loglayer-local -- --no-browser --port 12345
-npm run dev     # http://127.0.0.1:3000，代理 /api 与 /ws
+npm run dev     # http://127.0.0.1:3000，RPC 直连本地宿主 127.0.0.1:12345
 ```
 
 CLI 参数：`--port`、`--host`、`--no-browser`、`--token`、`--read-only`、`--allowed-root`、`--version`、`--help`，以及一个或多个文件/目录路径。
@@ -174,7 +174,7 @@ CLI 参数：`--port`、`--host`、`--no-browser`、`--token`、`--read-only`、
 ### 数据与缓存
 
 - 工作区文档：`<workspace>/.loglayer/workspace.json`（损坏时备份为 `workspace.corrupt.json` 并回退）。
-- 结果缓存仅在内存中，按字节预算 LRU 淘汰；设置中的缓存大小/清理对应 `/api/cache_config`、`/api/cache/clear`。
+- 结果缓存仅在内存中，按字节预算 LRU 淘汰；设置中的缓存大小/清理与并发线程数通过 RPC `set_cache_config`/`clear_cache`/`set_worker_config` 生效。
 - `.gz` 解压产物位于 `.loglayer/decompressed/`；损坏压缩包报错且无残留。
 
 ### 测试与文档

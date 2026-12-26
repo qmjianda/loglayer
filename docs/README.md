@@ -22,7 +22,7 @@
 
 ## 文件监视读取说明
 
-- 文件监视由前端每约 1.2 秒轮询 `POST /api/check_file_watch` 触发，宿主在会话锁外检查元数据、打开新源并计算计划，再以版本栅栏提交。
+- 文件监视由前端每约 1.2 秒轮询 RPC `check_file_watch` 触发，宿主在会话锁外检查元数据、打开新源并计算计划，再以版本栅栏提交。
 - 同一 inode 的尾部追加只扩展稀疏块行目录并扫描新增字节；旧末行被续写时会重新评估受影响的后缀；截断、同大小改写与 inode 替换会重建索引并提升 `watch_generation`。
 - `fileWatchUpdated` WebSocket 事件与轮询响应返回同一状态：`sessionId` 区分关闭重开，`revision` 在内容提交时递增，`generation` 在重建时递增，`appendedTotal` 仅在同一代内累计新增物理行；状态为 `updating`、`ready` 或 `unavailable`。
 - 旧版本任务完成后若发现 `generation`/元数据/任务序号已变化会被丢弃，不污染当前视图；关闭文件会取消在途任务。

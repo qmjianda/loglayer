@@ -31,6 +31,6 @@ WORKDIR /home/appuser
 
 EXPOSE 12345
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
-    CMD curl -fsS http://127.0.0.1:12345/api/version >/dev/null || exit 1
+    CMD curl -fsS http://127.0.0.1:12345/health >/dev/null || exit 1
 
 CMD ["loglayer", "--no-browser", "--host", "0.0.0.0", "--port", "12345"]

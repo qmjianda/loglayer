@@ -31,7 +31,7 @@
 npm ci                              # 前端依赖
 npm run build                       # tsc + vite build（输出 dist/）
 cargo run -p loglayer-local -- --no-browser --port 12345   # 原生宿主（开发）
-npm run dev                         # 前端 Vite (port 3000)，代理 /api 与 /ws 到 127.0.0.1:12345
+npm run dev                         # 前端 Vite (port 3000)，RPC 直连本地宿主 127.0.0.1:12345
 cargo build --release -p loglayer-local --features embed-frontend  # 内嵌前端单二进制
 node scripts/smoke.mjs target/release/loglayer                      # 二进制冒烟
 bash scripts/build-release.sh       # 构建前端 + release 二进制 + 冒烟（输出 dist_release/）
@@ -39,7 +39,7 @@ bash scripts/build-release.sh       # 构建前端 + release 二进制 + 冒烟�
 
 - 前后端开发时是两个独立进程，各开一个终端。宿主端口 `--port`（默认 12345），`--host 0.0.0.0` 可外部访问。
 - 生产单二进制使用 `--features embed-frontend`，从构建时 `dist/` 生成 `EMBEDDED_FILES`（`crates/loglayer-local/build.rs`）；未启用该 feature 时优先从 `LOGLAYER_WEB_DIR`/`dist/`/`frontend/dist/` 或可执行文件旁 `www`/`dist` 加载。
-- 访问控制 CLI：`--token`（或 `LOGLAYER_TOKEN`）、`--read-only`（`LOGLAYER_READ_ONLY=1`）、可重复 `--allowed-root`（`LOGLAYER_ALLOWED_ROOTS`）；非回环 host 未显式 token 时自动生成并打印 `?token=` URL。实现位于 `crates/loglayer-local/src/access.rs` 与 `access_middleware`。
+- 访问控制 CLI：`--token`（或 `LOGLAYER_TOKEN`）、`--read-only`（`LOGLAYER_READ_ONLY=1`）、可重复 `--allowed-root`（`LOGLAYER_ALLOWED_ROOTS`）；非回环 host 未显式 token 时自动生成并打印 `?token=` URL。实现位于 `crates/loglayer-local/src/access.rs` 与 RPC 层校验（`rpc.rs`/`host.rs`）。
 
 ## 测试
 
@@ -57,7 +57,7 @@ npm run e2e:env                 # 仅环境自检（依赖/内存/端口）
 
 - e2e 测试位于 `tests/e2e/`，通过 pytest + Playwright 驱动浏览器并启动 `target/debug/loglayer`。此前根 `tests/conftest.py` 与 Python 单测/集成测试已移除。
 - **服务生命周期**：`tests/e2e/conftest.py` 默认构建 `loglayer-local` 并**强制杀掉**占用 12345/3000 的既有进程再启动（保证测最新代码）；设 `LOGLAYER_E2E_REUSE=1` 或 `--reuse` 才复用已在跑实例。**不会**自动复用已在跑的实例。
-- **WSL 下不要复用 Windows 宿主跑 e2e**：测试用例临时日志位于 WSL `/tmp`，Windows 进程无法访问，会表现为大量“打开文件/找元素”超时（非代码回归）。`npm run e2e:env` 会请求 12345 的 `/api/platform` 校验平台，跨平台占用会直接 exit 2；请先停止 Windows 上的 LogLayer。
+- **WSL 下不要复用 Windows 宿主跑 e2e**：测试用例临时日志位于 WSL `/tmp`，Windows 进程无法访问，会表现为大量“打开文件/找元素”超时（非代码回归）。`npm run e2e:env` 会请求 12345 的 `/health`（platform 字段）校验平台，跨平台占用会直接 exit 2；请先停止 Windows 上的 LogLayer。
 - e2e 前置：`python3 -m pip install pytest playwright requests && python3 -m playwright install chromium`；大日志 `tests/logs/large_test.log`（1.3GB，gitignored）不存在时 heavy 测试被 skip，用 `python3 scripts/gen_big_file.py tests/logs/large_test.log` 生成。
 - **大文件测试（heavy）内存要求高**：WSL2 内存不足可能被 OOM 杀死（表现为页面 crash / 连接被拒）。建议 `~/.wslconfig` 配 `memory=12GB`；`npm run e2e:env` 会检测并提示。
 - 后端单测直接在 `crates/loglayer-core` / `crates/loglayer-local` 的 `#[cfg(test)]` 模块中；不依赖系统 `rg` 或 Python 后端。
@@ -91,10 +91,10 @@ cargo check --workspace
               │                                                      │
   crates/      │            frontend                                  │
 ┌──────────────▼──┐        ┌───────────────▼───────────────────────┐  │
-│ loglayer-local  │  REST   │ bridge_client.ts (兼容 REST/WS 客户端) │  │
+│ loglayer-local  │  RPC    │ bridge_client.ts (类型化 RPC 适配)     │  │
 │ main.rs 路由    │────────▶│ App.tsx ── hooks/ ── components/      │  │
 │ state.rs 会话   │  ◀─────│   └─ LogViewer.tsx (DOM 虚拟滚动)      │  │
-│ plan_service.rs │   WS   │   └─ SearchPanel / LayersPanel 等      │  │
+│ rpc.rs /rpc     │   WS   │   └─ SearchPanel / LayersPanel 等      │  │
 │ watch.rs 监视   │        │   └─ rendering/ 前端渲染器注册表       │  │
 │ cache.rs  LRU   │        │   └─ store/ searchStore (per-tab)      │  │
 │ access.rs 安全  │        └────────────────────────────────────────┘  │
@@ -112,68 +112,35 @@ cargo check --workspace
 ```
 
 - **Rust 引擎核心（`crates/loglayer-core`）**：`source.rs`（mmap、`SourceFile`、`LineIndex` 稀疏检查点约 1MiB、`LineIndex::extend` 增量追加、`chunk_ranges_from`）、`encoding.rs`、`compressed.rs`（gzip 受管解压）、`layers.rs`（过滤/时间/级别/区间/JSON/替换条件与并行扫描）、`search.rs`（字节/文本/正则/大小写/全词匹配与并行搜索位图）、`bitmap.rs`（稀疏/稠密自适应 `LineBitmap`、rank/select、and/or/not、prefix、chunk 拼装）、`plan.rs`（`PlanResult`、`compute_plan`、`extend_plan_append`）、`time.rs`、`json_data.rs`、`cancel.rs`（`CancelToken`）。
-- **原生本地宿主（`crates/loglayer-local`）**：`main.rs`（Axum REST/WS 兼容接口、静态资源/内嵌资源服务、CLI 与访问控制中间件，仍保留旧兼容路由）、`host.rs`（单写者 `WorkspaceHost` 命令循环：校验/准备→actor 原子提交、`workspace_revision`/事件 `sequence`、过期结果丢弃、取消与进度事件、快照不含绝对路径）、`rpc.rs`（`/rpc` 类型化 WebSocket RPC 服务、重连快照、订阅过滤与事件重同步）、`state.rs`（`AppState`、`Session`、工作区 JSON 持久化、书签、缓存键）、`plan_service.rs`（旧 REST 路径的后台并行计算、取消、版本栅栏提交、事件）、`watch.rs`（锁外刷新 + 增量追加/重建/提交栅栏）、`cache.rs`（字节预算 LRU）、`access.rs`（token/只读/允许根目录）、`build.rs`（`embed-frontend` 生成内嵌静态资源表）、`registry.json`/`widgets.json`（图层与 widget 元数据）。
+- **原生本地宿主（`crates/loglayer-local`）**：`main.rs`（Axum `/health` 与 `/rpc` 路由、静态资源/内嵌资源服务、CLI）、`host.rs`（单写者 `WorkspaceHost` 命令循环：校验/准备→actor 原子提交、`workspace_revision`/事件 `sequence`、过期结果丢弃、取消与进度事件、快照不含绝对路径）、`rpc.rs`（`/rpc` 类型化 WebSocket RPC 服务、重连快照、订阅过滤与事件重同步、token/只读校验）、`state.rs`（`AppState`、`Session`、工作区 JSON 持久化、书签锚点、缓存键、诊断统计）、`watch.rs`（锁外刷新 + 增量追加/重建/提交栅栏）、`cache.rs`（字节预算 LRU）、`access.rs`（token/只读标志/允许根目录）、`build.rs`（`embed-frontend` 生成内嵌静态资源表）、`registry.json`/`widgets.json`（图层与 widget 元数据）。
 - **共享协议基础（`crates/loglayer-protocol`）**：`SourceId`/`SourceVersion`（含 cutoff 字段）、`ContentAnchor`、`EvidenceExcerpt`、`Principal`、`RevisionEnvelope`、`RpcError`/`RpcErrorCode` 与单一 RPC 信封类型（`ClientMessage`/`ServerMessage`/`RpcCommand`/`RpcResult`/`RpcEventKind`/`WorkspaceSnapshot`）；由 `ts-rs` 生成到 `frontend/src/generated/`，用 `npm run protocol:generate` 更新、`npm run protocol:check`（或 `bash scripts/check-protocol-types.sh`）校验无漂移。
-- **前端核心**：`frontend/src/App.tsx`（编排层：hooks 调用/状态/信号绑定）、`components/layout/`（SidebarView/InspectorDock/AppOverlays）、`hooks/useFileActions.ts`、`hooks/useCommands.ts`、`bridge_client.ts`（已切换为类型化 RPC 适配：单一 `rpc/client.ts` 静态导入、无 REST/WS/二次 JSON 载荷；保留现有 hooks 的信号/函数外表面）、`rpc/client.ts`（生成类型化 RPC 客户端：连接中断/协议错误/业务错误/取消/过期分类、自动重连、取消与订阅）、`store/workspaceProjection.ts`（服务端快照+事件单一投影：sequence/revision 过滤、重连快照替换；已接入桥接事件流，hooks 局部状态迁移仍待 4.2 收尾）、`components/LogViewer.tsx`（DOM 虚拟滚动，性能关键）、`rendering/`（渲染器注册表 `registry.ts` + 规则引擎 `ruleEngine.ts`）、`store/searchStore.ts`（per-tab 搜索状态）、`utils/storage.ts`（localStorage 唯一入口）。生成目录 `frontend/src/generated/` 不参与 Prettier/ESLint 格式化，由协议校验脚本约束。
+- **前端核心**：`frontend/src/App.tsx`（编排层：hooks 调用/状态/信号绑定）、`components/layout/`（SidebarView/InspectorDock/AppOverlays）、`hooks/useFileActions.ts`、`hooks/useCommands.ts`、`bridge_client.ts`（已切换为类型化 RPC 适配：单一 `rpc/client.ts` 静态导入、无 REST/WS/二次 JSON 载荷；保留现有 hooks 的信号/函数外表面）、`rpc/client.ts`（生成类型化 RPC 客户端：连接中断/协议错误/业务错误/取消/过期分类、自动重连、取消与订阅）、`store/workspaceProjection.ts`（服务端快照+事件单一投影：sequence/revision 过滤、重连快照替换；已接入桥接事件流与请求新鲜度协调 `requestScope.ts`）、`components/LogViewer.tsx`（DOM 虚拟滚动，性能关键）、`rendering/`（渲染器注册表 `registry.ts` + 规则引擎 `ruleEngine.ts`）、`store/searchStore.ts`（per-tab 搜索状态）、`utils/storage.ts`（localStorage 唯一入口）。生成目录 `frontend/src/generated/` 不参与 Prettier/ESLint 格式化，由协议校验脚本约束。
 - **图层系统**：数据层（FILTER/LEVEL/RANGE/JSON_FIELD/TIME/RELATIVE_TIME/TRANSFORM/REPLACE）在 Rust `compute_plan` 管线；渲染层（HIGHLIGHT/ROWTINT/LEVEL/JSON_STRUCTURED/JSON_FIELD_HIGHLIGHT）由核心 `render` 对可见行计算主题无关 `style_token` 段/行样式，`read_visible_lines` 返回，前端 `rendering/styleToken.ts` 仅映射主题 CSS（旧本地渲染器仅作无 segments 回退与单测基线）。
 - **per-tab 搜索**：搜索词/配置/rank 存 `searchStore`（key=panelId），切 tab 自动恢复；后端每文件维护当前 `PlanResult`，结果缓存键含源版本/计划哈希/引擎版本。
 - **书签**：后端工作区 KV 持久化行号+注释；前端渲染标记。
-- **可观测**：`/api/diagnostics` 返回 `cache_stats`（缓存命中/计算次数）与 sessions；前端 `Ctrl/Cmd+Shift+D` 打开 Debug overlay。
+- **可观测**：RPC `get_diagnostics` 返回 `cacheStats`（内存复用/原生重算）、阶段耗时与 sessions；前端 `Ctrl/Cmd+Shift+D` 打开 Debug overlay。
 - **会话持久化**：`.loglayer/workspace.json`（旧 `cache.db`/`workspace.db` 不再读写）；`.loglayer/decompressed/` 存放 gz 解压材料。
 - **端口**：宿主默认 12345、vite 3000；e2e 默认重启服务，仅 `--reuse`/`LOGLAYER_E2E_REUSE=1` 复用已在跑的实例。
 
 ## 关键接口
 
-### REST API（`crates/loglayer-local/src/main.rs`）
+### 类型化 RPC（`/rpc` WebSocket，`crates/loglayer-protocol` 单一类型源）
 
-```
-POST /api/open_file              # 打开文件（支持 encoding）
-POST /api/close_file             # 关闭文件（取消在途任务，移除会话）
-GET  /api/open_files             # 已打开文件
-POST /api/set_file_encoding      # 切换编码并重算计划
-GET  /api/file_info              # 文件元数据/编码/JSON 采样
-POST /api/sync_all               # 全量应用图层+搜索（后台并行 + 版本栅栏 + 结果缓存）
-POST /api/sync_layers            # 数据层图层（兼容别名）
-POST /api/sync_decorations       # 视觉层图层
-POST /api/search_ripgrep         # 搜索（兼容入口）
-GET  /api/read_processed_lines   # 读取可见行窗口（session_id/revision 校验）
-POST /api/get_lines_by_indices   # 按物理行号取预览
-GET  /api/get_search_match_index | /api/get_nearest_search_rank | /api/get_search_matches_range | /api/get_search_results_page
-GET  /api/physical_to_visual_index
-POST /api/toggle_bookmark | /api/clear_bookmarks | /api/update_bookmark_comment
-GET  /api/get_bookmarks | /api/get_nearest_bookmark_index
-POST /api/check_file_watch       # 文件监视刷新
-GET  /api/log_level_stats
-POST /api/export_visible_content | /api/export_logs
-POST /api/search_workspace
-GET  /api/get_layer_registry | /api/get_ui_widgets | /api/get_widget_data
-POST /api/reload_plugins
-GET  /api/diagnostics
-POST /api/ready | /api/cli/open_paths
-GET  /api/platform | /api/version | /api/has_native_dialogs | /api/encodings
-GET/POST /api/cache_config, POST /api/cache/clear
-GET/POST /api/worker_config
-GET/POST/PUT /api/workspace/state | /api/workspace/files | /api/workspace/files/remove
-POST /api/save_workspace_config, GET /api/load_workspace_config
-GET/POST /api/list_directory, GET /api/list_logs_in_folder
-```
+所有业务命令经生成类型客户端发送 `ClientMessage::Request`（`expectedRevision` 可选），响应/事件携带单调 `workspaceRevision` 与 `event.sequence`；支持 `Subscribe` 快照 + 增量事件与 `Cancel`。命令按领域覆盖：
+- 文件：`open_file`/`close_file`/`list_open_files`/`get_file_info`/`set_file_encoding`、`read_visible_lines`（窗口+sessionId/revision 校验，返回 `segments`/`rowStyle` style_token）、`get_lines_by_indices`。
+- 视图/搜索：`apply_view`（图层+搜索条件）、`search`、`get_search_match_index`/`get_nearest_search_rank`/`get_search_matches_range`/`get_search_results_page`、`physical_to_visual_index`、`search_workspace`。
+- 书签/监视：`toggle_bookmark`/`get_bookmarks`/`clear_bookmarks`/`update_bookmark_comment`/`get_nearest_bookmark_index`（锚点 DTO）、`check_file_watch`。
+- 工作区/设置/诊断：`get_workspace_state`/`put_workspace_state`/`get_workspace_files`/`put_workspace_files`/`remove_workspace_file`/`save_workspace_config`/`load_workspace_config`、`get_cache_config`/`set_cache_config`/`clear_cache`、`get_worker_config`/`set_worker_config`、`export_visible_content`/`export_logs`、`get_layer_registry`/`get_ui_widgets`/`get_widget_data`/`reload_plugins`、`get_diagnostics`、`open_workspace`、`ready`/`cli_open_paths`。
+- 健康检查：`GET /health`（公开，返回版本/平台/协议版本）。
 
-### WebSocket 信号（`/ws`）
-
-```
-fileLoaded          # 文件加载/编码切换 (file_id, metadata JSON string)
-pipelineFinished    # 计划提交完成 (file_id, visible_len, match_count)
-fileWatchUpdated    # 监视状态 (status object)
-operationStatusChanged / operationError
-```
+事件：`fileLoaded`/`fileClosed`/`pipelineFinished`/`operationStarted`/`operationProgress`/`operationError`/`operationStatusChanged`/`fileWatchUpdated`/`bookmarksChanged`/`workspaceOpened`/`pendingFilesCount`/`workspaceChanged`。
 
 ## 已知限制 / 待办
 
 | 限制 | 描述 | 跟进 |
 |:-----|:-----|:-----|
 | 1.3GB 正式门禁 | 已记录 1.3GB 基准并接入 `perf_gate`/heavy workflow；本机 heavy E2E 仍需大日志与足够内存 | OpenSpec 任务 5.4/6.5 |
-| 兼容路由清理 | `/api/*` 与 `/ws` 仅保留给旧 E2E/脚本兼容，前端已全部走 `/rpc` | 任务 6.2 |
-| 前端状态层迁移 | 主 UI 已通过类型化 RPC 客户端通信并实时写入快照投影 store；各 hooks 手写请求序号/保存哈希与局部状态尚未完全收敛，旧 REST/WS 兼容路由待删除 | 任务 4.2/6.2 |
+| 前端状态层 | 主 UI 已通过类型化 RPC 客户端通信并实时写入快照投影 store；请求新鲜度/保存协调已集中化 | 已完成 |
 | 团队扩展 | 仅保留协议类型/边界，无团队数据库/CRDT/认证 | 由 `add-team-log-investigation-workflow` 后续推进 |
 | 流式导出 | 导出当前一次性生成完整字符串 | 任务 2.13 |
 | 大文件滚动 | 1000 万行以上需要滚动缩放 | 前端 `useScrollScaling` |

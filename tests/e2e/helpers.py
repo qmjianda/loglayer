@@ -8,6 +8,7 @@ e2e 公共交互工具：封装前端 UI 交互与断言，供各测试用例复
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -15,6 +16,79 @@ from typing import Dict, List, Optional, Tuple
 VIRTUAL_HEIGHT_LIMIT = 30_000_000
 # 可视区期望高度下界：正常面板可视区至少几百像素，绝不应是虚拟高度量级
 MIN_REASONABLE_VIEWPORT = 50
+
+# 记录用例打开文件/文件夹所在目录，供 conftest 在用例前后清理工作区文档布局/文件历史。
+OPENED_DIRS: set[str] = set()
+
+
+def note_workspace_dir(path: str) -> None:
+    if not path:
+        return
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    if folder:
+        OPENED_DIRS.add(os.path.abspath(folder))
+
+
+_RPC_EVAL_JS = """async (commands) => {
+  const ws = new WebSocket(`ws://${location.hostname}:12345/rpc`);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('rpc open timeout')), 10000);
+    ws.onopen = () => { clearTimeout(timer); resolve(); };
+    ws.onerror = () => { clearTimeout(timer); reject(new Error('rpc open failed')); };
+  });
+  const pending = new Map();
+  ws.onmessage = (event) => {
+    let msg;
+    try { msg = JSON.parse(String(event.data)); } catch { return; }
+    if (msg.type !== 'response') return;
+    const entry = pending.get(msg.requestId);
+    if (!entry) return;
+    pending.delete(msg.requestId);
+    if (msg.status === 'ok') entry.resolve(msg.result);
+    else entry.reject(new Error(`${msg.error?.code}: ${msg.error?.message}`));
+  };
+  ws.onclose = () => {
+    for (const entry of pending.values()) entry.reject(new Error('rpc closed'));
+    pending.clear();
+  };
+  const call = (frame) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(frame.requestId);
+      reject(new Error(`rpc timeout ${frame.requestId}`));
+    }, 15000);
+    pending.set(frame.requestId, {
+      resolve: (value) => { clearTimeout(timer); resolve(value); },
+      reject: (error) => { clearTimeout(timer); reject(error); },
+    });
+    ws.send(JSON.stringify(frame));
+  });
+  await call({ type: 'subscribe', requestId: 'helper-sub', sinceSequence: null, fileIds: null });
+  const results = [];
+  try {
+    let seq = 0;
+    for (const command of commands) {
+      seq += 1;
+      results.push(await call({
+        type: 'request',
+        requestId: `helper-${seq}`,
+        expectedRevision: null,
+        command,
+      }));
+    }
+  } finally {
+    ws.close();
+  }
+  return results;
+}"""
+
+
+def rpc(page, commands: list[dict]) -> list[dict]:
+    """通过页面内 WebSocket 调用类型化 /rpc，顺序执行返回结果数组。"""
+    return page.evaluate(_RPC_EVAL_JS, commands)
+
+
+def rpc_one(page, command: dict) -> dict:
+    return rpc(page, [command])[0]
 
 
 # ---------- 通用等待 ----------
@@ -109,6 +183,7 @@ def open_file_via_picker(page, file_path: str, timeout: int = 60000):
     流程：点击"浏览并打开" → 输入框填入文件所在目录 → 点击文件项。
     等待选择器关闭、目标文件面板 ready 可见，再返回。
     """
+    note_workspace_dir(file_path)
     page.locator('button:has-text("浏览并打开")').first.click(timeout=10000)
     page.wait_for_selector('.rpp-input', timeout=10000)
 

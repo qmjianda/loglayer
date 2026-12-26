@@ -35,10 +35,13 @@ def test_command_entry_is_horizontally_centered(page, frontend_errors):
 def test_inspector_summary_removed_no_level_stats(page, level_log, frontend_errors):
     stats_requests = []
     page.on(
-        "request",
-        lambda req: stats_requests.append(req.url)
-        if "/api/log_level_stats" in req.url
-        else None,
+        "websocket",
+        lambda ws: ws.on(
+            "framesent",
+            lambda payload: stats_requests.append(str(payload))
+            if "get_log_level_stats" in str(payload)
+            else None,
+        ),
     )
     helpers.open_file_via_picker(page, str(level_log))
     view = page.locator('[data-logviewer="true"]:visible')
