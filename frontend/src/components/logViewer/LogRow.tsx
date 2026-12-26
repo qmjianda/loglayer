@@ -49,9 +49,20 @@ interface LogRowProps {
   showVirtualLineNumbers?: boolean;
 }
 
+interface ActiveHighlight {
+  order: number;
+  end: number;
+  color: string;
+  opacity: number;
+  isSearch: boolean;
+}
+
 /**
- * Merge potentially overlapping highlights into non-overlapping segments.
- * Later segments (by start position) win over earlier ones.
+ * Merge potentially overlapping highlights into non-overlapping segments covering `[0, contentLength)`.
+ *
+ * 重叠时输入顺序靠后的高亮优先（图层段在前、搜索段在后，因此搜索高亮可见；
+ * 多个图层段时后段覆盖前段）。使用按优先级的大顶堆扫描所有端点，复杂度 O(k log k)，
+ * 输出段严格连续且不重复、不遗漏字符。
  */
 function mergeHighlights(
   highlights: Array<{
@@ -63,32 +74,114 @@ function mergeHighlights(
   }>,
   contentLength: number,
 ): HighlightSegment[] {
-  if (!highlights || highlights.length === 0) {
-    return contentLength > 0
-      ? [{ start: 0, end: contentLength, color: '', opacity: 100, isSearch: false }]
-      : [];
-  }
-  const sorted = [...highlights].sort((a, b) => a.start - b.start || a.end - b.end);
-  const segments: HighlightSegment[] = [];
-  let cursor = 0;
-  for (const h of sorted) {
-    if (h.start > cursor) {
-      segments.push({ start: cursor, end: h.start, color: '', opacity: 100, isSearch: false });
-      cursor = h.start;
-    }
-    if (h.end <= cursor) continue;
-    segments.push({
-      start: h.start,
-      end: h.end,
-      color: h.color,
-      opacity: h.opacity,
-      isSearch: !!h.isSearch,
+  if (contentLength <= 0) return [];
+
+  const normalized: Array<{
+    order: number;
+    start: number;
+    end: number;
+    color: string;
+    opacity: number;
+    isSearch: boolean;
+  }> = [];
+  highlights.forEach((highlight, index) => {
+    const start = Math.max(0, Math.min(contentLength, highlight.start));
+    const end = Math.max(0, Math.min(contentLength, highlight.end));
+    if (end <= start) return;
+    normalized.push({
+      order: index,
+      start,
+      end,
+      color: highlight.color,
+      opacity: highlight.opacity,
+      isSearch: !!highlight.isSearch,
     });
-    cursor = h.end;
-    if (cursor >= contentLength) break;
+  });
+
+  if (normalized.length === 0) {
+    return [{ start: 0, end: contentLength, color: '', opacity: 100, isSearch: false }];
   }
-  if (cursor < contentLength) {
-    segments.push({ start: cursor, end: contentLength, color: '', opacity: 100, isSearch: false });
+
+  const byStart = [...normalized].sort((a, b) => a.start - b.start);
+  const boundaries: number[] = [0, contentLength];
+  for (const item of normalized) {
+    boundaries.push(item.start, item.end);
+  }
+  boundaries.sort((a, b) => a - b);
+
+  const heap: ActiveHighlight[] = [];
+  const pushActive = (item: ActiveHighlight) => {
+    heap.push(item);
+    let child = heap.length - 1;
+    while (child > 0) {
+      const parent = (child - 1) >> 1;
+      if (heap[parent].order >= heap[child].order) break;
+      [heap[parent], heap[child]] = [heap[child], heap[parent]];
+      child = parent;
+    }
+  };
+  const popActive = () => {
+    const top = heap[0];
+    const tail = heap.pop();
+    if (heap.length > 0 && tail) {
+      heap[0] = tail;
+      let parent = 0;
+      for (;;) {
+        const left = parent * 2 + 1;
+        const right = left + 1;
+        let largest = parent;
+        if (left < heap.length && heap[left].order > heap[largest].order) largest = left;
+        if (right < heap.length && heap[right].order > heap[largest].order) largest = right;
+        if (largest === parent) break;
+        [heap[parent], heap[largest]] = [heap[largest], heap[parent]];
+        parent = largest;
+      }
+    }
+    return top;
+  };
+
+  const uniqueBoundaries: number[] = [];
+  for (const value of boundaries) {
+    if (uniqueBoundaries.length === 0 || uniqueBoundaries[uniqueBoundaries.length - 1] !== value) {
+      uniqueBoundaries.push(value);
+    }
+  }
+
+  const segments: HighlightSegment[] = [];
+  let nextHighlight = 0;
+  for (let i = 0; i + 1 < uniqueBoundaries.length; i += 1) {
+    const x = uniqueBoundaries[i];
+    const nextX = uniqueBoundaries[i + 1];
+    while (nextHighlight < byStart.length && byStart[nextHighlight].start <= x) {
+      const item = byStart[nextHighlight];
+      pushActive({
+        order: item.order,
+        end: item.end,
+        color: item.color,
+        opacity: item.opacity,
+        isSearch: item.isSearch,
+      });
+      nextHighlight += 1;
+    }
+    while (heap.length > 0 && heap[0].end <= x) {
+      popActive();
+    }
+    const active = heap[0];
+    const color = active ? active.color : '';
+    const opacity = active ? active.opacity : 100;
+    const isSearch = active ? active.isSearch : false;
+    const previous = segments[segments.length - 1];
+    if (
+      previous &&
+      previous.end === x &&
+      previous.color === color &&
+      previous.opacity === opacity &&
+      previous.isSearch === isSearch
+    ) {
+      previous.end = nextX;
+    } else {
+      segments.push({ start: x, end: nextX, color, opacity, isSearch });
+    }
   }
   return segments;
 }
