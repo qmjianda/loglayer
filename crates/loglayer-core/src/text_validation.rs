@@ -1927,6 +1927,9 @@ pub fn convert_log_file_snapshot(
         file.seek(SeekFrom::Start(0))?;
         let mut scanner = StreamScanner::new(&canonical, Some(&mut writer), cancel_check)?;
         let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        // 边转换边对实际读取的截止前缀计算 SHA-256，流式结束前与确认快照比对，
+        // 防止预检之后、转换读取之前文件被原地改写（同 inode/大小）而产出与确认不符的内容。
+        let mut input_hasher = Sha256::new();
         let mut remaining = snapshot.cutoff_byte;
         while remaining > 0 {
             let want = remaining.min(buffer.len() as u64) as usize;
@@ -1936,8 +1939,17 @@ pub fn convert_log_file_snapshot(
                     "source was truncated since confirmation".into(),
                 ));
             }
+            input_hasher.update(&buffer[..read]);
             scanner.feed(&buffer[..read], false)?;
             remaining -= read as u64;
+        }
+        if !snapshot
+            .sha256
+            .eq_ignore_ascii_case(&input_hasher.finalize_hex())
+        {
+            return Err(ConversionError::SourceChanged(
+                "source content changed during conversion".into(),
+            ));
         }
         let outcome = scanner.finish()?;
         writer.flush()?;
@@ -2320,6 +2332,39 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, ConversionError::Cancelled));
         assert!(!outdir2.exists() || std::fs::read_dir(&outdir2).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn conversion_detects_in_place_source_change_during_streaming() {
+        // 初始哈希预检通过后、流式转换读取前原地改写同长度内容：必须检测为 SourceChanged。
+        let (dir, path) = write_temp("race.log", b"2026 ERROR bad \x81\n2026 INFO ok\n");
+        let inspection = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        let snapshot = inspection.snapshot.clone().unwrap();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let check_path = path.clone();
+        let mutate = move || {
+            if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let mut bytes = std::fs::read(&check_path).unwrap();
+                bytes[0] = b'F';
+                std::fs::write(&check_path, bytes).unwrap();
+            }
+            false
+        };
+        let outdir = dir.path().join(".loglayer").join("converted");
+        let error = convert_log_file_snapshot(
+            &path,
+            &snapshot,
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &outdir,
+            Some(&mutate as &dyn Fn() -> bool),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ConversionError::SourceChanged(_)),
+            "转换期间源前缀内容变化必须拒绝发布: {error:?}"
+        );
+        assert!(!outdir.exists() || std::fs::read_dir(&outdir).unwrap().next().is_none());
     }
 
     #[test]
