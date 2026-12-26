@@ -745,6 +745,8 @@ fn normalize_replacement(template: &str, regex: &Regex) -> Option<String> {
 struct CompiledTransform {
     regex: Option<Regex>,
     replacement: String,
+    /// 整词匹配在替换时按统一 Unicode 词边界判断，而非在正则中包裹 `\b`。
+    whole_word: bool,
 }
 
 impl CompiledTransform {
@@ -752,28 +754,26 @@ impl CompiledTransform {
         if !layer.enabled {
             return None;
         }
-        let (pattern_regex, template) = if layer.kind == "TRANSFORM" || layer.kind == "REPLACE" {
+        let (pattern_regex, template, whole_word) = if layer.kind == "TRANSFORM" || layer.kind == "REPLACE" {
             let find = str_field(&layer.config, "find");
             if find.is_empty() {
                 return None;
             }
-            let mut pattern = if bool_field(&layer.config, "regex", false) {
+            let pattern = if bool_field(&layer.config, "regex", false) {
                 find
             } else {
                 regex::escape(&find)
             };
-            if bool_field(&layer.config, "wholeWord", false) {
-                pattern = format!(r"\b(?:{pattern})\b");
-            }
+            let whole_word = bool_field(&layer.config, "wholeWord", false);
             let case_insensitive = !bool_field(&layer.config, "caseSensitive", false);
             let regex = RegexBuilder::new(&pattern)
                 .case_insensitive(case_insensitive)
                 .build()
                 .ok()?;
-            (regex, str_field(&layer.config, "replace"))
+            (regex, str_field(&layer.config, "replace"), whole_word)
         } else if layer.kind == "demo.basics:anonymize" {
             let regex = Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").ok()?;
-            (regex, "[MASKED]".into())
+            (regex, "[MASKED]".into(), false)
         } else {
             return None;
         };
@@ -781,11 +781,26 @@ impl CompiledTransform {
         Some(Self {
             regex: Some(pattern_regex),
             replacement,
+            whole_word,
         })
     }
 
     fn apply(&self, content: &str) -> String {
         match &self.regex {
+            Some(regex) if self.whole_word => regex
+                .replace_all(content, |caps: &regex::Captures<'_>| {
+                    let Some(matched) = caps.get(0) else {
+                        return String::new();
+                    };
+                    if crate::search::word_boundary_ok(content, matched.start(), matched.end()) {
+                        let mut replaced = String::new();
+                        caps.expand(&self.replacement, &mut replaced);
+                        replaced
+                    } else {
+                        matched.as_str().to_string()
+                    }
+                })
+                .into_owned(),
             Some(regex) => regex.replace_all(content, self.replacement.as_str()).into_owned(),
             None => content.to_string(),
         }
@@ -1309,6 +1324,36 @@ mod tests {
             compute_base_visible(&level_src, &empty_levels).unwrap().unwrap(),
             Vec::<u64>::new(),
             "显式空 levels 数组必须隐藏全部行"
+        );
+    }
+
+    #[test]
+    fn transform_whole_word_uses_unicode_word_boundaries_for_punctuation_and_cjk() {
+        let run = |find: &str, content: &str| {
+            transform_content(
+                content,
+                &[layer(
+                    "TRANSFORM",
+                    serde_json::json!({"find": find, "replace": "X", "wholeWord": true}),
+                )],
+            )
+        };
+        assert_eq!(run(".log", "a .log file"), "a X file");
+        assert_eq!(run(".log", "foo.log"), "foo.log");
+        assert_eq!(run("ERROR!", "say ERROR! now"), "say X now");
+        assert_eq!(run("ERROR!", "ERROR!MORE"), "ERROR!MORE");
+        assert_eq!(run("ERROR", "发生ERROR报错"), "发生ERROR报错");
+        assert_eq!(run("ERROR", "，ERROR！"), "，X！");
+        // 整词模式下正则捕获组引用仍按替换模板展开
+        assert_eq!(
+            transform_content(
+                "id=42 ok",
+                &[layer(
+                    "TRANSFORM",
+                    serde_json::json!({"find": r"id=(\d+)", "replace": "uid=$1", "regex": true, "wholeWord": true}),
+                )],
+            ),
+            "uid=42 ok"
         );
     }
 

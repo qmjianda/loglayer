@@ -156,6 +156,22 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// 整词边界的统一语义：匹配区间前后字符均不得为 Unicode 词字符；
+/// 不依赖 `\b`（其在匹配首尾为非词字符时与“前后非词”语义不同）。
+pub fn word_boundary_ok(content: &str, start: usize, end: usize) -> bool {
+    let before = content[..start]
+        .chars()
+        .next_back()
+        .map(is_word_char)
+        .unwrap_or(false);
+    let after = content[end..]
+        .chars()
+        .next()
+        .map(is_word_char)
+        .unwrap_or(false);
+    !before && !after
+}
+
 pub fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
