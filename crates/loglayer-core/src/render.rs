@@ -191,20 +191,16 @@ fn text_matcher(config: &Map<String, Value>) -> Option<Regex> {
         .ok()
 }
 
-fn is_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
 fn word_boundary_ok(content: &str, start: usize, end: usize) -> bool {
     let before = content[..start]
         .chars()
         .next_back()
-        .map(|ch| !is_word_char(ch))
+        .map(|ch| !crate::search::is_word_char(ch))
         .unwrap_or(true);
     let after = content[end..]
         .chars()
         .next()
-        .map(|ch| !is_word_char(ch))
+        .map(|ch| !crate::search::is_word_char(ch))
         .unwrap_or(true);
     before && after
 }
@@ -797,6 +793,47 @@ mod tests {
             rendered.row_style.unwrap().background_token.as_deref(),
             Some("rowtint|#0000ff|20")
         );
+    }
+
+    #[test]
+    fn unicode_whole_word_boundaries_match_filter_semantics() {
+        let highlight = highlight_layer(
+            json!({"query": "ERROR", "wholeWord": true, "color": "#f00"}),
+        );
+        assert!(
+            render_line_content(0, "发生ERROR报错", &[highlight.clone()], false)
+                .segments
+                .is_empty(),
+            "中文词内的 ERROR 不是整词，不应高亮"
+        );
+        let bounded = render_line_content(0, "，ERROR！", &[highlight], false);
+        assert_eq!(
+            bounded
+                .segments
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>(),
+            vec![(3, 8)],
+            "全角标点属于非词边界，整词应高亮"
+        );
+
+        let level = layers_of(json!([{
+            "id": "lv",
+            "type": "LEVEL",
+            "name": "lv",
+            "enabled": true,
+            "config": {}
+        }]))
+        .remove(0);
+        assert!(
+            render_line_content(0, "错误ERROR报错", &[level.clone()], false)
+                .segments
+                .is_empty(),
+            "中文词内的 ERROR 不应触发 LEVEL 渲染"
+        );
+        assert!(!render_line_content(0, "，ERROR！", &[level], false)
+            .segments
+            .is_empty());
     }
 
     #[test]

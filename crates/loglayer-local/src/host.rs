@@ -2402,7 +2402,7 @@ async fn search_workspace_impl(
                     break;
                 }
                 let matched = if ascii_compatible {
-                    matcher.matches_bytes(bytes, true)
+                    matcher.matches_bytes_with_encoding(bytes, true, &source.encoding)
                 } else {
                     matcher.matches_text(&source.decode_line(bytes))
                 };
@@ -4095,6 +4095,50 @@ mod tests {
                     .expect("结果应包含 plain.log");
                 assert_eq!(plain.matches[0].line, 1);
                 assert!(result.files.iter().all(|f| f.name != "bad.log.gz"));
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_search_whole_word_uses_unicode_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cjk.log"),
+            "发生ERROR报错\n，ERROR！\nERROR_CODE\nERROR plain\n",
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, result) = host
+            .execute(
+                "ws-whole-unicode",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "ERROR".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: true,
+                    max_results: 100,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkspaceSearch { result } => {
+                let lines: Vec<u64> = result
+                    .files
+                    .iter()
+                    .flat_map(|file| file.matches.iter().map(|m| m.line))
+                    .collect();
+                assert_eq!(
+                    lines,
+                    vec![2, 4],
+                    "整词应仅命中全角标点/空白边界行: {:?}",
+                    result.files
+                );
             }
             other => panic!("unexpected workspace search result: {other:?}"),
         }
