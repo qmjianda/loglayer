@@ -1763,54 +1763,64 @@ fn verify_derived_output(path: &Path) -> Result<String, ConversionError> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(COPY_CHUNK_BYTES, file);
     let mut buffer = vec![0u8; 65536];
-    let mut carry: Vec<u8> = Vec::new();
+    // pending 仅保留首块 BOM 判断所需字节或跨块未完成的 UTF-8 尾字节；只对完整前缀哈希，避免尾字节重复计入。
+    let mut pending: Vec<u8> = Vec::new();
     let mut hasher = Sha256::new();
-    let mut first = true;
+    let mut bom_checked = false;
     loop {
         let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
+        if read > 0 {
+            pending.extend_from_slice(&buffer[..read]);
         }
-        let mut chunk = Vec::with_capacity(carry.len() + read);
-        chunk.extend_from_slice(&carry);
-        chunk.extend_from_slice(&buffer[..read]);
-        carry.clear();
-        if first {
-            first = false;
-            if chunk.starts_with(b"\xEF\xBB\xBF") && chunk.len() >= 3 {
+        if !bom_checked {
+            if pending.len() < 3 && read > 0 {
+                continue;
+            }
+            bom_checked = true;
+            if pending.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 return Err(ConversionError::OutputInvalid(
                     "converted output must not contain BOM".into(),
                 ));
             }
-            if chunk.len() < 3 && !chunk.is_empty() {
-                // 保留字节直到能判断 BOM。
-                carry = chunk;
-                continue;
+        }
+        if !pending.is_empty() {
+            let complete_len = match std::str::from_utf8(&pending) {
+                Ok(_) => pending.len(),
+                Err(error) => {
+                    if error.error_len().is_some() {
+                        return Err(ConversionError::OutputInvalid(
+                            "converted output is not strict UTF-8 without NUL".into(),
+                        ));
+                    }
+                    error.valid_up_to()
+                }
+            };
+            let complete = &pending[..complete_len];
+            if complete.contains(&0) {
+                return Err(ConversionError::OutputInvalid(
+                    "converted output is not strict UTF-8 without NUL".into(),
+                ));
             }
-        }
-        hasher.update(&chunk);
-        if chunk.contains(&0) {
-            return Err(ConversionError::OutputInvalid(
-                "converted output is not strict UTF-8 without NUL".into(),
-            ));
-        }
-        match std::str::from_utf8(&chunk) {
-            Ok(_) => {}
-            Err(error) => {
-                if error.error_len().is_some() {
+            hasher.update(complete);
+            if complete_len < pending.len() {
+                if read == 0 {
                     return Err(ConversionError::OutputInvalid(
                         "converted output is not strict UTF-8 without NUL".into(),
                     ));
                 }
-                let valid_up_to = error.valid_up_to();
-                carry.extend_from_slice(&chunk[valid_up_to..]);
+                pending = pending[complete_len..].to_vec();
+            } else {
+                pending.clear();
             }
         }
-    }
-    if !carry.is_empty() {
-        return Err(ConversionError::OutputInvalid(
-            "converted output is not strict UTF-8 without NUL".into(),
-        ));
+        if read == 0 {
+            if !pending.is_empty() {
+                return Err(ConversionError::OutputInvalid(
+                    "converted output is not strict UTF-8 without NUL".into(),
+                ));
+            }
+            break;
+        }
     }
     Ok(hasher.finalize_hex())
 }
@@ -2479,6 +2489,53 @@ mod tests {
         let more = encoding_rs::GBK.encode("继续正常日志 第二行\n").0.into_owned();
         gbk.extend_from_slice(&more);
         assert_stream_matches_whole("gbk", &gbk, "gbk", false);
+    }
+
+    #[test]
+    fn conversion_succeeds_when_multibyte_output_crosses_verify_chunk_boundary() {
+        // 前 65535 字节 ASCII，随后中文字符的第一个字节落在 verify_derived_output 的 64KiB 读取块末尾。
+        let mut data = vec![b'a'; 65535];
+        data.extend_from_slice("中\n".as_bytes());
+        let (dir, path) = write_temp("boundary.log", &data);
+        let inspection = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        assert_eq!(inspection.status, "valid");
+        let record = convert_log_file_snapshot(
+            &path,
+            inspection.snapshot.as_ref().unwrap(),
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &dir.path().join("out"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(record.output_bytes, data.len() as u64);
+        let output = std::fs::read(&record.output_path).unwrap();
+        assert_eq!(output, data);
+
+        // 真实非法日志路径：替换字符 U+FFFD（3 字节）跨过同一 64KiB 校验边界。
+        let mut invalid = vec![b'a'; 65535];
+        invalid.extend_from_slice(b"\x81\x00\n");
+        let (dir2, path2) = write_temp("boundary-invalid.log", &invalid);
+        let inspection2 = inspect_log_file(&path2, Some("utf-8"), None).unwrap();
+        assert_eq!(inspection2.status, "invalid_text");
+        let record2 = convert_log_file_snapshot(
+            &path2,
+            inspection2.snapshot.as_ref().unwrap(),
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &dir2.path().join("out"),
+            None,
+        )
+        .unwrap();
+        let output2 = std::fs::read(&record2.output_path).unwrap();
+        assert_eq!(&output2[65535..65538], "\u{FFFD}".as_bytes());
+        assert_eq!(
+            &output2[65538..65541],
+            "\u{2400}".as_bytes(),
+            "NUL 应替换为 U+2400 并紧随替换字符"
+        );
+        assert_eq!(record2.replacements.get("invalidBytes"), Some(&1));
+        assert_eq!(record2.replacements.get("nulCount"), Some(&1));
     }
 
     #[test]
