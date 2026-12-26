@@ -112,11 +112,13 @@ Do not compare results across machines without recording the operating system, C
   ```bash
   cargo run --release -p loglayer-core --example native_bench -- /tmp/opencode/bench100.log
   ```
-- 结果：
-  | 操作 | 耗时 |
-  | --- | ---: |
-  | 稀疏块行目录构建（含编码检测/JSON 采样） | 18.4 ms |
-  | 全文搜索 `ERROR`（Rayon 并行字节匹配） | 23.9 ms |
-  | 时间范围过滤（并行扫描 + 时间快路径） | 39.5 ms |
+- 结果（热页缓存多次运行范围，2026-12-26）：
+  | 操作 | 耗时 | 说明 |
+  | --- | ---: | --- |
+  | 稀疏块行目录构建（含编码检测/JSON 采样） | 15.8–16.7 ms | 不保留全量行偏移，约 1MiB 检查点 |
+  | 全文搜索 `ERROR`（Rayon 并行字节匹配） | 21.1–30.3 ms | 稀疏/稠密自适应行位图 |
+  | 时间范围过滤（并行扫描 + 时间快路径） | 36.6–39.4 ms | 可见 56,668 行，位图占用 215,840 bytes |
+- 结果缓存：以 `(源版本 generation, 编码/大小/行数, 计划哈希, engine version)` 为键，按字节预算 LRU 淘汰；命中复用 `PlanResult` 位图，不重扫文件。
+- 追加更新：同一 inode 尾部追加仅扩展稀疏目录并扫描新增字节；1.3GB 正式门禁仍以独立 benchmark/nightly 任务为准。
 - 说明：该结果不包含 `/mnt/d` drvfs 冷页缓存 I/O；1.3GB 正式门禁仍以独立 benchmark/nightly 任务为准，不作为此处的固定承诺。
 

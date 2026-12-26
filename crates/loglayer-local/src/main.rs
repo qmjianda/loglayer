@@ -1,4 +1,7 @@
+mod cache;
+mod plan_service;
 mod state;
+mod watch;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State as AxState};
@@ -7,18 +10,22 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::is_gzip_path;
 use loglayer_core::encoding::list_encoding_options;
 use loglayer_core::json_data::detect_json_lines;
-use loglayer_core::layers::{parse_layers, parse_search_config};
+use loglayer_core::layers::{parse_layers, parse_search_config, SearchConfig};
+use loglayer_core::plan::compute_plan;
 use loglayer_core::source::{CoreError, SourceFile};
+use plan_service::{apply_plan_request, emit_counts, take_session};
 use serde_json::{json, Map, Value};
 use state::{build_registry, build_widgets, AppState, Session};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 use tokio::sync::broadcast;
 
 type App = Arc<AppState>;
@@ -45,17 +52,6 @@ fn query_u64(q: &HashMap<String, String>, key: &str, default: u64) -> u64 {
     q.get(key).and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
-fn emit_session_counts(state: &AppState, file_id: &str, session: &Session) {
-    state.emit(
-        "pipelineFinished",
-        vec![
-            json!(file_id),
-            json!(session.visible_len()),
-            json!(session.search_matches.len()),
-        ],
-    );
-    state.emit("operationStatusChanged", vec![json!(file_id), json!("ready"), json!(100)]);
-}
 
 async fn ws_handler(ws: WebSocketUpgrade, AxState(state): AxState<App>) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -152,38 +148,109 @@ async fn open_file(AxState(state): AxState<App>, Json(body): Json<Value>) -> Jso
 
 async fn close_file(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
     let file_id = body_str(&body, "file_id");
-    state.sessions.lock().unwrap().remove(file_id);
+    let _ = take_session(&state, file_id);
     Json(json!(true))
 }
 
-async fn set_file_encoding(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
-    let file_id = body_str(&body, "file_id");
-    let requested = body.get("encoding").and_then(Value::as_str);
-    let Some(session_arc) = state.get_session(file_id) else {
+async fn set_file_encoding(
+    AxState(state): AxState<App>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let file_id = body_str(&body, "file_id").to_string();
+    let requested = body
+        .get("encoding")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    let Some(session_arc) = state.get_session(&file_id) else {
         return Json(json!(false));
     };
-    let mut session = match session_arc.lock() {
-        Ok(g) => g,
-        Err(_) => return Json(json!(false)),
+    let (job_seq, cancel, source, layers, search, generation) = {
+        let mut session = session_arc.lock().unwrap();
+        session.job_seq += 1;
+        let job_seq = session.job_seq;
+        let token = CancelToken::new();
+        if let Some(previous) = session.active_cancel.replace(token.clone()) {
+            previous.cancel();
+        }
+        // 编码切换使旧 watch/查询任务失效
+        session.watch_job_seq += 1;
+        if let Some(previous) = session.watch_cancel.take() {
+            previous.cancel();
+        }
+        (
+            job_seq,
+            token,
+            session.source.clone(),
+            session.layers.clone(),
+            session.search_config.clone(),
+            session.generation,
+        )
     };
-    let result = session.source.reindex_with_encoding(requested);
-    if result.is_err() {
+    let new_generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let source_for_job = source.clone();
+    let requested_for_job = requested.clone();
+    let layers_for_job = layers.clone();
+    let search_for_job = search.clone();
+    let cancel_for_job = cancel.clone();
+    let computed = match tokio::task::spawn_blocking(move || {
+        let new_source = SourceFile::open(
+            &source_for_job.path,
+            &source_for_job.source_path,
+            source_for_job.compressed,
+            requested_for_job.as_deref(),
+            new_generation,
+        )?;
+        let plan = compute_plan(
+            &new_source,
+            &layers_for_job,
+            search_for_job.as_ref(),
+            Some(&cancel_for_job),
+        )?;
+        let json_info = detect_json_lines(new_source.json_sample_lines(200));
+        Ok::<_, CoreError>((new_source, plan, json_info))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("[Encoding] job failed: {error}");
+            return Json(json!(false));
+        }
+    };
+    let (new_source, plan, json_info) = match computed {
+        Ok(value) => value,
+        Err(CoreError::Cancelled) => return Json(json!(false)),
+        Err(error) => {
+            eprintln!("[Encoding] failed for {file_id}: {error}");
+            return Json(json!(false));
+        }
+    };
+    let sessions_guard = state.sessions.lock().unwrap();
+    let current = sessions_guard
+        .get(&file_id)
+        .map(|current| Arc::ptr_eq(current, &session_arc))
+        .unwrap_or(false);
+    if !current {
         return Json(json!(false));
     }
-    session.json_info = detect_json_lines(session.source.json_sample_lines(200));
-    // 编码切换后原条件/搜索结果需按新源重新计算
-    if session.recompute().is_err() {
+    let mut session = session_arc.lock().unwrap();
+    if session.job_seq != job_seq || session.generation != generation {
         return Json(json!(false));
     }
+    session.source = Arc::new(new_source);
+    session.json_info = json_info;
+    session.result = Arc::new(plan);
+    session.generation = new_generation;
+    session.revision += 1;
+    session.sequence += 1;
+    session.active_cancel = None;
     let payload = session.file_loaded_json();
     let visible_len = session.visible_len();
-    let match_count = session.search_matches.len();
+    let match_count = session.match_len();
     drop(session);
     state.emit("fileLoaded", vec![json!(file_id), json!(payload)]);
-    state.emit(
-        "pipelineFinished",
-        vec![json!(file_id), json!(visible_len), json!(match_count)],
-    );
+    emit_counts(&state, &file_id, visible_len, match_count);
+    drop(sessions_guard);
     Json(json!(true))
 }
 
@@ -427,20 +494,31 @@ async fn load_workspace_config(
 async fn get_cache_config(AxState(state): AxState<App>) -> Json<Value> {
     let mb = *state.cache_size_mb.lock().unwrap();
     let session_count = state.sessions.lock().unwrap().len();
+    let stats = state.plan_cache.lock().unwrap().stats();
     Json(json!({
         "cacheSizeMB": mb,
-        "totalBytes": 0,
+        "totalBytes": stats.used_bytes,
         "fileCount": session_count,
+        "entries": stats.entries,
+        "hits": stats.hits,
+        "misses": stats.misses,
+        "evictions": stats.evictions,
     }))
 }
 
 async fn set_cache_config(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
     let size = body_i64(&body, "cache_size_mb", 2048).max(1) as u64;
     *state.cache_size_mb.lock().unwrap() = size;
+    state
+        .plan_cache
+        .lock()
+        .unwrap()
+        .set_capacity_bytes(size * 1024 * 1024);
     Json(json!(true))
 }
 
-async fn clear_cache() -> Json<Value> {
+async fn clear_cache(AxState(state): AxState<App>) -> Json<Value> {
+    state.plan_cache.lock().unwrap().clear();
     Json(json!(true))
 }
 
@@ -459,53 +537,47 @@ async fn set_worker_config(AxState(state): AxState<App>, Json(body): Json<Value>
 
 // ---------------- pipeline & search ----------------
 
-async fn sync_layers_impl(
-    state: &App,
-    body: &Value,
-) -> Result<bool, CoreError> {
+async fn sync_layers_impl(state: &App, body: &Value) -> Result<bool, CoreError> {
     let file_id = body_str(body, "file_id").to_string();
-    let layers_json = body_str(body, "layers_json");
-    let search_json = body.get("search_json").and_then(Value::as_str);
-    let Some(session_arc) = state.get_session(&file_id) else {
-        return Ok(false);
-    };
-    let layers_value: Value = serde_json::from_str(layers_json)
+    let layers_json = body_str(body, "layers_json").to_string();
+    let search_raw = body.get("search_json").and_then(Value::as_str);
+    let layers_value: Value = serde_json::from_str(&layers_json)
         .map_err(|e| CoreError::InvalidData(format!("invalid layers_json: {e}")))?;
     let layers = parse_layers(&layers_value)?;
-    let search_value = match search_json {
+    let search_value = match search_raw {
         None | Some("") => None,
-        Some(s) => serde_json::from_str::<Value>(s).ok(),
+        Some(text) => Some(
+            serde_json::from_str::<Value>(text)
+                .map_err(|e| CoreError::InvalidData(format!("invalid search_json: {e}")))?,
+        ),
     };
     let search = parse_search_config(search_value.as_ref())?;
-    let mut session = match session_arc.lock() {
-        Ok(g) => g,
-        Err(_) => return Ok(false),
-    };
-    session.layers = layers;
-    session.search_config = search;
-    let started = Instant::now();
-    session.recompute()?;
-    state
-        .computed_count
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let visible_len = session.visible_len();
-    let match_count = session.search_matches.len();
-    let elapsed_ms = started.elapsed().as_millis();
-    let _ = elapsed_ms;
-    drop(session);
-    emit_session_counts(state, &file_id, &session_arc.lock().unwrap());
-    let _ = (visible_len, match_count);
-    Ok(true)
+    let search_cache_key = search_raw.unwrap_or("null").to_string();
+    apply_plan_request(
+        state,
+        &file_id,
+        layers,
+        layers_json,
+        search,
+        search_cache_key,
+    )
+    .await
 }
 
 async fn sync_all(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
     match sync_layers_impl(&state, &body).await {
         Ok(ok) => Json(json!(ok)),
         Err(error) => {
-            state.emit(
-                "operationError",
-                vec![json!(body_str(&body, "file_id")), json!("sync"), json!(error.to_string())],
-            );
+            if !matches!(error, CoreError::Cancelled) {
+                state.emit(
+                    "operationError",
+                    vec![
+                        json!(body_str(&body, "file_id")),
+                        json!("sync"),
+                        json!(error.to_string()),
+                    ],
+                );
+            }
             Json(json!(false))
         }
     }
@@ -535,12 +607,10 @@ async fn sync_decorations(AxState(state): AxState<App>, Json(body): Json<Value>)
             Err(_) => return Json(json!(false)),
         };
         session.layers = layers;
-        (session.visible_len(), session.search_matches.len())
+        session.layers_json = layers_json.to_string();
+        (session.visible_len(), session.match_len())
     };
-    state.emit(
-        "pipelineFinished",
-        vec![json!(file_id), json!(visible_len), json!(matches)],
-    );
+    emit_counts(&state, &file_id, visible_len, matches);
     Json(json!(true))
 }
 
@@ -549,35 +619,53 @@ async fn search_ripgrep(AxState(state): AxState<App>, Json(body): Json<Value>) -
     let Some(session_arc) = state.get_session(&file_id) else {
         return Json(json!(false));
     };
+    let (layers, layers_json) = {
+        let session = match session_arc.lock() {
+            Ok(g) => g,
+            Err(_) => return Json(json!(false)),
+        };
+        (session.layers.clone(), session.layers_json.clone())
+    };
     let query = body_str(&body, "query").to_string();
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or("highlight");
-    let mut session = match session_arc.lock() {
-        Ok(g) => g,
-        Err(_) => return Json(json!(false)),
-    };
-    session.search_config = if query.is_empty() {
+    let regex = body_bool(&body, "regex", false);
+    let case_sensitive = body_bool(&body, "case_sensitive", false);
+    let whole_word = body_bool(&body, "whole_word", false);
+    let search = if query.is_empty() {
         None
     } else {
-        Some(loglayer_core::layers::SearchConfig {
-            query,
-            regex: body_bool(&body, "regex", false),
-            case_sensitive: body_bool(&body, "case_sensitive", false),
-            whole_word: body_bool(&body, "whole_word", false),
+        Some(SearchConfig {
+            query: query.clone(),
+            regex,
+            case_sensitive,
+            whole_word,
             mode: mode.to_string(),
         })
     };
-    if session.recompute().is_err() {
-        return Json(json!(false));
-    }
-    let visible_len = session.visible_len();
-    let matches = session.search_matches.len();
-    drop(session);
-    state.emit(
-        "pipelineFinished",
-        vec![json!(file_id), json!(visible_len), json!(matches)],
+    let search_key = format!(
+        "q={query}|re={regex}|cs={case_sensitive}|ww={whole_word}|m={mode}"
     );
-    state.emit("operationStatusChanged", vec![json!(file_id), json!("ready"), json!(100)]);
-    Json(json!(true))
+    match apply_plan_request(
+        &state,
+        &file_id,
+        layers,
+        layers_json,
+        search,
+        search_key,
+    )
+    .await
+    {
+        Ok(ok) => Json(json!(ok)),
+        Err(error) => {
+            if !matches!(error, CoreError::Cancelled) {
+                state.emit(
+                    "operationError",
+                    vec![json!(file_id), json!("search"), json!(error.to_string())],
+                );
+            }
+            Json(json!(false))
+        }
+    }
 }
 
 async fn read_processed_lines(
@@ -650,17 +738,18 @@ async fn get_search_matches_range(
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let file_id = params.get("file_id").map(String::as_str).unwrap_or("");
-    let start = query_i64(&params, "start_rank", 0).max(0) as usize;
+    let start = query_i64(&params, "start_rank", 0).max(0) as u64;
     let count = query_i64(&params, "count", 0).max(0) as usize;
     let result = match state.get_session(file_id) {
         Some(s) => {
             let session = s.lock().unwrap();
-            let end = (start + count).min(session.search_matches.len());
-            if start >= end {
-                Vec::new()
-            } else {
-                session.search_matches[start..end].to_vec()
-            }
+            session
+                .result
+                .matches
+                .iter()
+                .skip(start as usize)
+                .take(count)
+                .collect::<Vec<u64>>()
         }
         None => Vec::new(),
     };
@@ -719,7 +808,7 @@ async fn toggle_bookmark(AxState(state): AxState<App>, Json(body): Json<Value>) 
     }
     let bookmarks = session.visible_bookmarks_json();
     let visible_len = session.visible_len();
-    let matches = session.search_matches.len();
+    let matches = session.match_len();
     drop(session);
     state.emit("pipelineFinished", vec![json!(file_id), json!(visible_len), json!(matches)]);
     Json(bookmarks)
@@ -743,7 +832,7 @@ async fn clear_bookmarks(AxState(state): AxState<App>, Json(body): Json<Value>) 
         session.bookmarks.clear();
         persist_session_bookmarks(&state, &session);
         let visible_len = session.visible_len();
-        let matches = session.search_matches.len();
+        let matches = session.match_len();
         drop(session);
         state.emit("pipelineFinished", vec![json!(file_id), json!(visible_len), json!(matches)]);
     }
@@ -793,133 +882,137 @@ async fn check_file_watch(AxState(state): AxState<App>, Json(body): Json<Value>)
     let Some(session_arc) = state.get_session(&file_id) else {
         return Json(json!({"error": "File not open"}));
     };
-    let mut session = session_arc.lock().unwrap();
-    if session.compressed {
-        return Json(json!({
-            "fileId": file_id,
-            "sessionId": session.instance_id,
-            "revision": session.revision,
-            "sequence": session.sequence,
-            "generation": session.watch_generation,
-            "appendedTotal": 0,
-            "state": "unavailable",
-            "change": "unchanged",
-            "rawLineCount": session.source.line_count(),
-            "lineCount": session.visible_len(),
-            "matchCount": session.search_matches.len(),
-            "size": session.source.size,
-        }));
-    }
-    let source_path = session.source_path.clone();
-    let prev_size = session.last_size;
-    let prev_mtime = session.last_mtime_ns;
-    let (size, mtime_ns, cur_dev, cur_ino) = match fs::metadata(&source_path) {
-        Ok(m) => {
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i128)
-                .unwrap_or(0);
-            #[cfg(unix)]
-            let (dev, ino) = {
-                use std::os::unix::fs::MetadataExt;
-                (m.dev(), m.ino())
-            };
-            #[cfg(not(unix))]
-            let (dev, ino) = (session.file_dev, session.file_ino);
-            (m.len(), mtime, dev, ino)
+    let snapshot = {
+        let session = session_arc.lock().unwrap();
+        if session.compressed {
+            let mut value = watch::status_json(&file_id, &session, "unavailable");
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("appendedTotal".into(), json!(0));
+                obj.insert("change".into(), json!("unchanged"));
+            }
+            return Json(value);
         }
+        watch::take_snapshot(&session)
+    };
+    let meta = match watch::read_meta(&snapshot.source_path) {
+        Ok(meta) => meta,
         Err(_) => {
-            let status = json!({
-                "fileId": file_id,
-                "sessionId": session.instance_id,
-                "revision": session.revision,
-                "sequence": session.sequence,
-                "generation": session.watch_generation,
-                "appendedTotal": session.appended_total,
-                "state": "unavailable",
-                "change": session.watch_change,
-                "rawLineCount": session.source.line_count(),
-                "lineCount": session.visible_len(),
-                "matchCount": session.search_matches.len(),
-                "size": session.source.size,
-            });
+            let sessions_guard = state.sessions.lock().unwrap();
+            let current = sessions_guard
+                .get(&file_id)
+                .map(|current| Arc::ptr_eq(current, &session_arc))
+                .unwrap_or(false);
+            if !current {
+                return Json(json!({"error": "File not open"}));
+            }
+            let session = session_arc.lock().unwrap();
+            let snapshot_still_matches = session.instance_id == snapshot.instance_id
+                && session.generation == snapshot.generation
+                && session.last_size == snapshot.last_size
+                && session.last_mtime_ns == snapshot.last_mtime_ns;
+            if !snapshot_still_matches {
+                return Json(watch::status_json(&file_id, &session, "ready"));
+            }
+            let status = watch::status_json(&file_id, &session, "unavailable");
             drop(session);
             state.emit("fileWatchUpdated", vec![status.clone()]);
+            drop(sessions_guard);
             return Json(status);
         }
     };
-    let changed = size != prev_size || mtime_ns != prev_mtime;
-    if changed {
-        let generation = session.generation + 1;
-        let encoding = session.source.encoding.clone();
-        if let Ok(new_source) =
-            SourceFile::open(&source_path, &source_path, false, Some(&encoding), generation)
+    if meta.size == snapshot.last_size && meta.mtime_ns == snapshot.last_mtime_ns {
+        let session = session_arc.lock().unwrap();
+        let label = if session.compressed { "unavailable" } else { "ready" };
+        return Json(watch::status_json(&file_id, &session, label));
+    }
+
+    let new_generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let (watch_job_seq, cancel) = {
+        let mut session = session_arc.lock().unwrap();
+        if session.instance_id != snapshot.instance_id || session.generation != snapshot.generation
         {
-            let old_line_count = session.source.line_count();
-            let identity_changed = cur_dev != session.file_dev || cur_ino != session.file_ino;
-            let change = if identity_changed {
-                "replace"
-            } else if size < prev_size {
-                "truncate"
-            } else if size == prev_size {
-                "rewrite"
-            } else {
-                "append"
+            return Json(watch::status_json(&file_id, &session, "ready"));
+        }
+        session.watch_job_seq += 1;
+        let job_seq = session.watch_job_seq;
+        let token = CancelToken::new();
+        if let Some(previous) = session.watch_cancel.replace(token.clone()) {
+            previous.cancel();
+        }
+        (job_seq, token)
+    };
+    let snapshot_for_job = snapshot.clone();
+    let cancel_for_job = cancel.clone();
+    let computed = tokio::task::spawn_blocking(move || {
+        watch::compute_refresh(&snapshot_for_job, meta, new_generation, &cancel_for_job)
+    })
+    .await;
+    let refresh = match computed {
+        Ok(Ok(refresh)) => refresh,
+        Ok(Err(CoreError::Cancelled)) => {
+            return match state.get_session(&file_id) {
+                Some(arc) => {
+                    let session = arc.lock().unwrap();
+                    let label = if session.compressed { "unavailable" } else { "ready" };
+                    Json(watch::status_json(&file_id, &session, label))
+                }
+                None => Json(json!({"error": "File not open"})),
             };
-            let new_line_count = new_source.line_count();
-            session.source = new_source;
-            session.json_info = detect_json_lines(session.source.json_sample_lines(200));
-            session.generation = generation;
-            session.last_size = size;
-            session.last_mtime_ns = mtime_ns;
-            session.file_dev = cur_dev;
-            session.file_ino = cur_ino;
-            session.revision += 1;
-            session.sequence += 1;
-            if change == "append" {
-                let added_lines = new_line_count.saturating_sub(old_line_count);
-                session.appended_total = session.appended_total + added_lines;
-            } else {
-                session.watch_generation += 1;
-                session.appended_total = 0;
+        }
+        Ok(Err(error)) => {
+            eprintln!("[Watch] refresh failed for {file_id}: {error}");
+            let sessions_guard = state.sessions.lock().unwrap();
+            let current = sessions_guard
+                .get(&file_id)
+                .map(|current| Arc::ptr_eq(current, &session_arc))
+                .unwrap_or(false);
+            if !current {
+                return Json(json!({"error": "File not open"}));
             }
-            session.watch_change = change.to_string();
-            let _ = session.recompute();
-            let status = json!({
-                "fileId": file_id,
-                "sessionId": session.instance_id,
-                "revision": session.revision,
-                "sequence": session.sequence,
-                "generation": session.watch_generation,
-                "appendedTotal": session.appended_total,
-                "state": "ready",
-                "change": session.watch_change,
-                "rawLineCount": session.source.line_count(),
-                "lineCount": session.visible_len(),
-                "matchCount": session.search_matches.len(),
-                "size": session.source.size,
-            });
+            let mut session = session_arc.lock().unwrap();
+            if session.watch_job_seq != watch_job_seq
+                || session.generation != snapshot.generation
+                || session.last_size != snapshot.last_size
+                || session.last_mtime_ns != snapshot.last_mtime_ns
+            {
+                return Json(watch::status_json(&file_id, &session, "ready"));
+            }
+            session.watch_cancel = None;
+            let status = watch::status_json(&file_id, &session, "unavailable");
             drop(session);
             state.emit("fileWatchUpdated", vec![status.clone()]);
+            drop(sessions_guard);
             return Json(status);
         }
+        Err(error) => {
+            eprintln!("[Watch] job failed for {file_id}: {error}");
+            return Json(json!({"error": "File not open"}));
+        }
+    };
+
+    let sessions_guard = state.sessions.lock().unwrap();
+    let current = sessions_guard
+        .get(&file_id)
+        .map(|current| Arc::ptr_eq(current, &session_arc))
+        .unwrap_or(false);
+    if !current {
+        return Json(json!({"error": "File not open"}));
     }
-    let status = json!({
-        "fileId": file_id,
-        "sessionId": session.instance_id,
-        "revision": session.revision,
-        "sequence": session.sequence,
-        "generation": session.watch_generation,
-        "appendedTotal": session.appended_total,
-        "state": "ready",
-        "change": session.watch_change,
-        "rawLineCount": session.source.line_count(),
-        "lineCount": session.visible_len(),
-        "matchCount": session.search_matches.len(),
-        "size": session.source.size,
-    });
+    let mut session = session_arc.lock().unwrap();
+    let committed = watch::try_commit_refresh(
+        &mut session,
+        &snapshot,
+        refresh,
+        meta,
+        watch_job_seq,
+    );
+    if !committed {
+        return Json(watch::status_json(&file_id, &session, "ready"));
+    }
+    let status = watch::status_json(&file_id, &session, "ready");
+    drop(session);
+    state.emit("fileWatchUpdated", vec![status.clone()]);
+    drop(sessions_guard);
     Json(status)
 }
 
@@ -1225,17 +1318,23 @@ async fn diagnostics(AxState(state): AxState<App>) -> Json<Value> {
             json!({
                 "path": session.source_path.to_string_lossy(),
                 "timing": {},
-                "matches": session.search_matches.len(),
-                "visible": if session.visible_indices.is_some() { json!(session.visible_len()) } else { Value::Null },
+                "matches": session.match_len(),
+                "visible": if session.result.visible.is_some() { json!(session.visible_len()) } else { Value::Null },
             }),
         );
     }
+    let cache_stats = state.plan_cache.lock().unwrap().stats();
     Json(json!({
         "cache_stats": {
-            "pipeline": {"memory_hit": 0, "sqlite_hit": 0, "computed": computed},
-            "search": {"memory_hit": 0, "sqlite_hit": 0, "computed": computed},
+            "pipeline": {"memory_hit": cache_stats.hits, "sqlite_hit": 0, "computed": computed},
+            "search": {"memory_hit": cache_stats.hits, "sqlite_hit": 0, "computed": computed},
         },
-        "stats_cache": {},
+        "stats_cache": {
+            "entries": cache_stats.entries,
+            "used_bytes": cache_stats.used_bytes,
+            "capacity_bytes": cache_stats.capacity_bytes,
+            "evictions": cache_stats.evictions,
+        },
         "sessions": sessions,
     }))
 }

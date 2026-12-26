@@ -18,9 +18,11 @@ pub enum CoreError {
     InvalidPattern(String),
     #[error("invalid data: {0}")]
     InvalidData(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
     pub offset: u64,
     pub line: u64,
@@ -33,6 +35,7 @@ pub struct LineIndex {
     pub bom_len: usize,
     pub line_break: &'static [u8],
     pub size: u64,
+    pub next_checkpoint: u64,
 }
 
 fn find_break(data: &[u8], from: usize, lb: &[u8]) -> Option<usize> {
@@ -67,6 +70,7 @@ impl LineIndex {
                 bom_len,
                 line_break: sp.line_break,
                 size,
+                next_checkpoint: bom_len as u64 + BLOCK_BYTES,
             };
         }
 
@@ -123,7 +127,74 @@ impl LineIndex {
             }
         }
 
-        Self { checkpoints, line_count, bom_len, line_break: sp.line_break, size }
+        Self { checkpoints, line_count, bom_len, line_break: sp.line_break, size, next_checkpoint: next_cp }
+    }
+
+    /// 追加更新稀疏目录：只扫描旧末尾之后的新字节，保持检查点/行数语义与全量构建一致。
+    pub fn extend(old: &LineIndex, old_data: &[u8], new_data: &[u8], encoding: &str) -> Self {
+        if old.size == 0 {
+            return Self::build(new_data, encoding);
+        }
+        if new_data.len() as u64 <= old.size {
+            return Self::build(new_data, encoding);
+        }
+        let sp = encoding::spec(encoding);
+        let lb = sp.line_break;
+        let bom_len = old.bom_len;
+        let old_size = old.size as usize;
+        debug_assert!(old_data.len() >= old_size && old_data[..old_size] == new_data[..old_size]);
+        let mut checkpoints = old.checkpoints.clone();
+        let mut next_cp = old.next_checkpoint;
+        let mut line_count = old.line_count;
+        let mut pos = old_size;
+        let len = new_data.len();
+
+        fn maybe_checkpoint(
+            checkpoints: &mut Vec<Checkpoint>,
+            next_cp: &mut u64,
+            offset: usize,
+            line: u64,
+        ) {
+            if checkpoints.is_empty() {
+                checkpoints.push(Checkpoint { offset: offset as u64, line });
+                while offset as u64 >= *next_cp {
+                    *next_cp += BLOCK_BYTES;
+                }
+                return;
+            }
+            if offset as u64 >= *next_cp {
+                checkpoints.push(Checkpoint { offset: offset as u64, line });
+                while offset as u64 >= *next_cp {
+                    *next_cp += BLOCK_BYTES;
+                }
+            }
+        }
+
+        let old_ended_break = old_data[..old_size].ends_with(lb);
+        let existing_open = !old_ended_break && old.line_count > 0;
+        if pos < len && !existing_open {
+            maybe_checkpoint(&mut checkpoints, &mut next_cp, pos, line_count);
+            line_count += 1;
+        }
+        while pos < len {
+            let Some(break_pos) = find_break(new_data, pos, lb) else {
+                break;
+            };
+            pos = break_pos + lb.len();
+            if pos < len {
+                maybe_checkpoint(&mut checkpoints, &mut next_cp, pos, line_count);
+                line_count += 1;
+            }
+        }
+        let _ = bom_len;
+        Self {
+            checkpoints,
+            line_count,
+            bom_len,
+            line_break: old.line_break,
+            size: new_data.len() as u64,
+            next_checkpoint: next_cp,
+        }
     }
 
     /// 找到物理行号的起始偏移与其行号；越界返回 None。
@@ -210,6 +281,12 @@ impl<'a> Iterator for RawLineIter<'a> {
         self.line += 1;
         Some((line, &self.data[start..end]))
     }
+}
+
+pub struct ChunkRange<'a> {
+    pub line_start: u64,
+    pub line_end: u64,
+    pub bytes: &'a [u8],
 }
 
 enum Backing {
@@ -334,6 +411,76 @@ impl SourceFile {
         out
     }
 
+    /// 切分与 [from_line, line_count) 相交的块，带块行范围，供增量/范围扫描。
+    pub fn chunk_ranges_from(&self, from_line: u64) -> Vec<ChunkRange<'_>> {
+        let data = self.data();
+        let total = self.index.line_count;
+        if self.index.checkpoints.is_empty() || total == 0 || from_line >= total {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, cp) in self.index.checkpoints.iter().enumerate() {
+            let line_end = self
+                .index
+                .checkpoints
+                .get(i + 1)
+                .map(|next| next.line)
+                .unwrap_or(total)
+                .min(total);
+            if line_end <= from_line || cp.line >= total {
+                continue;
+            }
+            let start = cp.offset as usize;
+            let end = self
+                .index
+                .checkpoints
+                .get(i + 1)
+                .map(|next| next.offset as usize)
+                .unwrap_or(data.len());
+            if start < end {
+                out.push(ChunkRange {
+                    line_start: cp.line,
+                    line_end,
+                    bytes: &data[start..end],
+                });
+            }
+        }
+        out
+    }
+
+    /// 基于旧版本目录只扫描新追加字节，返回新源与是否改写了旧最后一行。
+    /// 前置条件：文件在同一 inode 上追加，编码/换行模式与旧版本一致（保留旧编码元数据）。
+    pub fn open_incremental(
+        old: &SourceFile,
+        _requested_encoding: Option<&str>,
+        generation: u64,
+    ) -> Result<(Self, bool), CoreError> {
+        let file = File::open(&old.path)?;
+        let size = file.metadata()?.len();
+        if size <= old.size {
+            return Err(CoreError::InvalidData("file not appended".into()));
+        }
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let data: &[u8] = &mmap[..];
+        let sp = encoding::spec(&old.encoding);
+        let index = LineIndex::extend(&old.index, old.data(), data, &old.encoding);
+        let touched_last_line =
+            old.line_count() > 0 && !old.data().ends_with(old.index.line_break);
+        let source = Self {
+            path: old.path.clone(),
+            source_path: old.source_path.clone(),
+            compressed: old.compressed,
+            size,
+            encoding: old.encoding.clone(),
+            encoding_label: sp.label.to_string(),
+            encoding_source: old.encoding_source.clone(),
+            backing: Backing::Mmap(mmap),
+            index,
+            generation,
+        };
+        Ok((source, touched_last_line))
+    }
+
     pub fn chunk_iter<'a>(chunk: &'a [u8], line_start: u64, line_break: &'static [u8]) -> RawLineIter<'a> {
         RawLineIter::from_chunk(chunk, line_start, line_break)
     }
@@ -443,6 +590,103 @@ mod tests {
         assert_eq!(src.line_count(), 2);
         assert_eq!(src.read_physical(0).unwrap(), "hello");
         assert_eq!(src.read_physical(1).unwrap(), "world");
+    }
+
+    #[test]
+    fn extend_matches_full_rebuild_across_appends() {
+        let cases: &[(&[u8], &[u8], &str)] = &[
+            (b"", b"a", "utf-8"),
+            (b"a", b"b", "utf-8"),
+            (b"a", b"\nb", "utf-8"),
+            (b"a", b"\n", "utf-8"),
+            (b"a\n", b"b", "utf-8"),
+            (b"a\n", b"b\n", "utf-8"),
+            (b"a\n", b"\n", "utf-8"),
+            (b"a\r\n", b"b\r\nc", "utf-8"),
+            (b"\n", b"\n\n", "utf-8"),
+            (b"\xef\xbb\xbf", b"hello\nworld", "utf-8"),
+            (b"\xef\xbb\xbf", b"\n\n", "utf-8"),
+        ];
+        for (old_bytes, suffix, encoding) in cases {
+            let old_idx = LineIndex::build(old_bytes, encoding);
+            let mut combined = old_bytes.to_vec();
+            combined.extend_from_slice(suffix);
+            let extended = LineIndex::extend(&old_idx, old_bytes, &combined, encoding);
+            let full = LineIndex::build(&combined, encoding);
+            assert_eq!(extended.line_count, full.line_count, "old={old_bytes:?} suffix={suffix:?}");
+            assert_eq!(extended.checkpoints, full.checkpoints, "old={old_bytes:?} suffix={suffix:?}");
+            assert_eq!(extended.next_checkpoint, full.next_checkpoint);
+        }
+
+        // UTF-16 LE 追加
+        let encode = |s: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            for ch in s.encode_utf16() {
+                out.extend_from_slice(&ch.to_le_bytes());
+            }
+            out
+        };
+        let old_bytes = encode("a\nb");
+        let suffix = encode("\nc\n");
+        let mut combined = old_bytes.clone();
+        combined.extend_from_slice(&suffix);
+        let old_idx = LineIndex::build(&old_bytes, "utf-16-le");
+        let extended = LineIndex::extend(&old_idx, &old_bytes, &combined, "utf-16-le");
+        let full = LineIndex::build(&combined, "utf-16-le");
+        assert_eq!(extended.line_count, full.line_count);
+        assert_eq!(extended.checkpoints, full.checkpoints);
+
+        // 跨越多个 1MiB 检查点阈值，连续多轮追加
+        let mut base = String::new();
+        let mut i = 0;
+        while base.len() < (BLOCK_BYTES as usize) + 5000 {
+            base.push_str(&format!("line {i:06} payload\n"));
+            i += 1;
+        }
+        let mut old_bytes = base.into_bytes();
+        let mut old_idx = LineIndex::build(&old_bytes, "utf-8");
+        assert!(old_idx.checkpoints.len() >= 2);
+        for step in 0..3 {
+            let mut new_bytes = old_bytes.clone();
+            for j in 0..7000 {
+                new_bytes.extend_from_slice(format!("append {step}-{j:05} data\n").as_bytes());
+            }
+            let extended =
+                LineIndex::extend(&old_idx, &old_bytes, &new_bytes, "utf-8");
+            let full = LineIndex::build(&new_bytes, "utf-8");
+            assert_eq!(extended.line_count, full.line_count);
+            assert_eq!(extended.checkpoints, full.checkpoints);
+            assert_eq!(extended.next_checkpoint, full.next_checkpoint);
+            old_bytes = new_bytes;
+            old_idx = extended;
+        }
+        // 无尾部换行的旧前缀被追加补完
+        let mut new_bytes = old_bytes.clone();
+        new_bytes.extend_from_slice(b"tail without newline");
+        let extended = LineIndex::extend(&old_idx, &old_bytes, &new_bytes, "utf-8");
+        let full = LineIndex::build(&new_bytes, "utf-8");
+        assert_eq!(extended.line_count, full.line_count);
+        assert_eq!(extended.checkpoints, full.checkpoints);
+    }
+
+    #[test]
+    fn open_incremental_reads_appended_lines() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(b"one\ntwo").unwrap();
+        f.flush().unwrap();
+        let old = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+        assert_eq!(old.line_count(), 2);
+        use std::fs::OpenOptions;
+        let mut handle = OpenOptions::new().append(true).open(f.path()).unwrap();
+        handle.write_all(b"\nthree\nfour").unwrap();
+        handle.flush().unwrap();
+        let (extended, touched) = SourceFile::open_incremental(&old, None, 2).unwrap();
+        assert!(touched);
+        assert_eq!(extended.line_count(), 4);
+        assert_eq!(extended.read_physical(0).unwrap(), "one");
+        assert_eq!(extended.read_physical(1).unwrap(), "two");
+        assert_eq!(extended.read_physical(2).unwrap(), "three");
+        assert_eq!(extended.read_physical(3).unwrap(), "four");
     }
 
     #[test]

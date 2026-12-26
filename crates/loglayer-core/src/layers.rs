@@ -1,5 +1,7 @@
 //! 内置图层语义：过滤条件、搜索与显示替换（与既有内置行为对齐）。
 
+use crate::bitmap::LineBitmap;
+use crate::cancel::CancelToken;
 use crate::json_data::{parse_json_object, resolve_field_ref};
 use crate::search::LineMatcher;
 use crate::source::{CoreError, SourceFile};
@@ -129,7 +131,7 @@ fn levels_from(config: &Map<String, Value>) -> Vec<String> {
 #[derive(Debug)]
 enum VisibilityCondition {
     Filter(LineMatcher),
-    Level { levels: Vec<String> },
+    Level { regex: Option<Regex> },
     Range { start: i64, end: i64 },
     JsonField(JsonFieldCondition, bool), // condition, active
     TimeRangeCustom(TimeRangeCustomCondition),
@@ -190,7 +192,22 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
         }
         "LEVEL" => {
             let levels = levels_from(c);
-            Ok(Some(VisibilityCondition::Level { levels }))
+            if levels.is_empty() {
+                return Ok(Some(VisibilityCondition::Level { regex: None }));
+            }
+            let pattern = format!(
+                r"\b(?:{})\b",
+                levels
+                    .iter()
+                    .map(|l| regex::escape(l))
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            let regex = RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .ok();
+            Ok(Some(VisibilityCondition::Level { regex }))
         }
         "RANGE" => {
             let start = int_field(c, "start", 1);
@@ -461,16 +478,8 @@ fn relative_matches(cond: &RelativeTimeCondition, content: &str) -> bool {
 fn eval_condition(cond: &VisibilityCondition, content: &str, line_number: i64) -> bool {
     match cond {
         VisibilityCondition::Filter(m) => m.matches_text(content),
-        VisibilityCondition::Level { levels } => {
-            if levels.is_empty() {
-                return false;
-            }
-            let pattern = format!(r"\b(?:{})\b", levels.iter().map(|l| regex::escape(l)).collect::<Vec<_>>().join("|"));
-            RegexBuilder::new(&pattern)
-                .case_insensitive(true)
-                .build()
-                .map(|re| re.is_match(content))
-                .unwrap_or(false)
+        VisibilityCondition::Level { regex } => {
+            regex.as_ref().map(|re| re.is_match(content)).unwrap_or(false)
         }
         VisibilityCondition::Range { start, end } => line_number >= *start && line_number <= *end,
         VisibilityCondition::JsonField(cond, active) => json_field_matches(cond, *active, content),
@@ -480,11 +489,14 @@ fn eval_condition(cond: &VisibilityCondition, content: &str, line_number: i64) -
     }
 }
 
-/// 计算过滤条件（AND）下的基础可见物理行集；没有任何过滤条件返回 None 表示全可见。
-pub fn compute_base_visible(
+/// 计算过滤条件（AND）下的基础可见物理行位图；没有任何过滤条件返回 None 表示全可见。
+/// `from_line` 用于追加增量：只重算 >= from_line 的后缀，结果位图 universe 仍为全文件行数。
+pub fn compute_base_visible_bitmap(
     source: &SourceFile,
     layers: &[LayerSpec],
-) -> Result<Option<Vec<u64>>, CoreError> {
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<LineBitmap>, CoreError> {
     let mut conditions = Vec::new();
     for layer in layers {
         if let Some(cond) = compile_condition(layer, source)? {
@@ -494,27 +506,58 @@ pub fn compute_base_visible(
     if conditions.is_empty() {
         return Ok(None);
     }
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let universe = source.line_count();
+    let start_line = from_line.min(universe);
     let lb = source.index.line_break;
-    let chunks = source.chunks();
-    let per_chunk: Vec<Vec<u64>> = chunks
+    let ranges = source.chunk_ranges_from(start_line);
+    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
         .par_iter()
-        .map(|(line_start, bytes)| {
-            let mut local = Vec::new();
-            for (idx, raw) in SourceFile::chunk_iter(bytes, *line_start, lb) {
+        .map(|range| {
+            if let Some(token) = cancel {
+                token.check()?;
+            }
+            let chunk_lines = range.line_end.saturating_sub(range.line_start);
+            let mut words = vec![0u64; (chunk_lines as usize).div_ceil(64)];
+            let mut visited = 0usize;
+            for (idx, raw) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
+                if let Some(token) = cancel {
+                    if visited % 4096 == 0 && idx >= start_line {
+                        token.check()?;
+                    }
+                }
+                visited += 1;
+                if idx < start_line {
+                    continue;
+                }
                 let line_number = idx as i64 + 1;
                 let content = source.decode_cow(raw);
-                if conditions.iter().all(|c| eval_condition(c, &content, line_number)) {
-                    local.push(idx);
+                if conditions
+                    .iter()
+                    .all(|c| eval_condition(c, &content, line_number))
+                {
+                    let local = (idx - range.line_start) as usize;
+                    words[local / 64] |= 1u64 << (local % 64);
                 }
             }
-            local
+            Ok((range.line_start, words))
         })
         .collect();
-    let mut visible = Vec::new();
-    for mut chunk in per_chunk {
-        visible.append(&mut chunk);
+    let chunks = per_chunk?;
+    if let Some(token) = cancel {
+        token.check()?;
     }
-    Ok(Some(visible))
+    Ok(Some(LineBitmap::from_chunk_bits(universe, chunks)))
+}
+
+/// 兼容辅助：一次性返回升序物理行号。
+pub fn compute_base_visible(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+) -> Result<Option<Vec<u64>>, CoreError> {
+    Ok(compute_base_visible_bitmap(source, layers, 0, None)?.map(|bitmap| bitmap.to_vec()))
 }
 
 pub fn has_filter_layers(layers: &[LayerSpec]) -> bool {
@@ -533,12 +576,14 @@ pub fn has_filter_layers(layers: &[LayerSpec]) -> bool {
     })
 }
 
-pub fn compute_search_matches(
+pub fn compute_search_matches_from(
     source: &SourceFile,
     search: &SearchConfig,
-) -> Result<Vec<u64>, CoreError> {
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+) -> Result<LineBitmap, CoreError> {
     if search.query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(LineBitmap::empty(source.line_count()));
     }
     let matcher = LineMatcher::compile(
         &search.query,
@@ -547,7 +592,25 @@ pub fn compute_search_matches(
         search.whole_word,
         false,
     )?;
-    crate::search::search_lines(source, &matcher)
+    crate::search::search_lines_bitmap(source, &matcher, from_line, cancel)
+}
+
+pub fn compute_search_matches_bitmap(
+    source: &SourceFile,
+    search: Option<&SearchConfig>,
+    cancel: Option<&CancelToken>,
+) -> Result<LineBitmap, CoreError> {
+    match search {
+        Some(cfg) if !cfg.query.is_empty() => compute_search_matches_from(source, cfg, 0, cancel),
+        _ => Ok(LineBitmap::empty(source.line_count())),
+    }
+}
+
+pub fn compute_search_matches(
+    source: &SourceFile,
+    search: &SearchConfig,
+) -> Result<Vec<u64>, CoreError> {
+    Ok(compute_search_matches_from(source, search, 0, None)?.to_vec())
 }
 
 pub fn transform_content(content: &str, layers: &[LayerSpec]) -> String {

@@ -1,0 +1,439 @@
+//! 文件监视刷新：追加增量目录/计划、截断/轮转重建，所有重活都在会话锁外完成。
+
+use crate::state::Session;
+use loglayer_core::cancel::CancelToken;
+use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
+use loglayer_core::layers::{LayerSpec, SearchConfig};
+use loglayer_core::plan::{
+    can_extend_plan_append, compute_plan, extend_plan_append, PlanResult,
+};
+use loglayer_core::source::{CoreError, SourceFile};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+#[derive(Clone)]
+pub struct WatchSnapshot {
+    pub instance_id: String,
+    pub generation: u64,
+    pub job_seq: u64,
+    pub last_size: u64,
+    pub last_mtime_ns: i128,
+    pub file_dev: u64,
+    pub file_ino: u64,
+    pub source_path: PathBuf,
+    pub source: Arc<SourceFile>,
+    pub layers: Vec<LayerSpec>,
+    pub search_config: Option<SearchConfig>,
+    pub old_result: Arc<PlanResult>,
+}
+
+#[derive(Clone, Copy)]
+pub struct WatchMeta {
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+pub struct WatchRefresh {
+    pub source: Arc<SourceFile>,
+    pub plan: Arc<PlanResult>,
+    pub json_info: JsonLinesInfo,
+    pub change: String,
+}
+
+pub fn take_snapshot(session: &Session) -> WatchSnapshot {
+    WatchSnapshot {
+        instance_id: session.instance_id.clone(),
+        generation: session.generation,
+        job_seq: session.job_seq,
+        last_size: session.last_size,
+        last_mtime_ns: session.last_mtime_ns,
+        file_dev: session.file_dev,
+        file_ino: session.file_ino,
+        source_path: session.source_path.clone(),
+        source: session.source.clone(),
+        layers: session.layers.clone(),
+        search_config: session.search_config.clone(),
+        old_result: session.result.clone(),
+    }
+}
+
+pub fn read_meta(path: &std::path::Path) -> std::io::Result<WatchMeta> {
+    let meta = fs::metadata(path)?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    Ok(WatchMeta {
+        size: meta.len(),
+        mtime_ns,
+        dev,
+        ino,
+    })
+}
+
+pub fn status_json(file_id: &str, session: &Session, state_label: &str) -> Value {
+    json!({
+        "fileId": file_id,
+        "sessionId": session.instance_id,
+        "revision": session.revision,
+        "sequence": session.sequence,
+        "generation": session.watch_generation,
+        "appendedTotal": session.appended_total,
+        "state": state_label,
+        "change": session.watch_change,
+        "rawLineCount": session.source.line_count(),
+        "lineCount": session.visible_len(),
+        "matchCount": session.match_len(),
+        "size": session.source.size,
+    })
+}
+
+/// 在会话锁内校验版本/任务栅栏并原子提交刷新结果；过期任务返回 false 且不修改状态。
+pub fn try_commit_refresh(
+    session: &mut Session,
+    snapshot: &WatchSnapshot,
+    refresh: WatchRefresh,
+    meta: WatchMeta,
+    watch_job_seq: u64,
+) -> bool {
+    let fence_ok = session.watch_job_seq == watch_job_seq
+        && session.job_seq == snapshot.job_seq
+        && session.generation == snapshot.generation
+        && session.instance_id == snapshot.instance_id
+        && session.last_size == snapshot.last_size
+        && session.last_mtime_ns == snapshot.last_mtime_ns
+        && session.file_dev == snapshot.file_dev
+        && session.file_ino == snapshot.file_ino;
+    if !fence_ok {
+        return false;
+    }
+    let old_line_count = session.source.line_count();
+    let change = refresh.change;
+    session.source = refresh.source;
+    session.json_info = refresh.json_info;
+    session.result = refresh.plan;
+    session.generation = session.source.generation;
+    session.last_size = meta.size;
+    session.last_mtime_ns = meta.mtime_ns;
+    session.file_dev = meta.dev;
+    session.file_ino = meta.ino;
+    session.revision += 1;
+    session.sequence += 1;
+    if change == "append" {
+        let new_line_count = session.source.line_count();
+        session.appended_total = session
+            .appended_total
+            .saturating_add(new_line_count.saturating_sub(old_line_count));
+    } else {
+        session.watch_generation += 1;
+        session.appended_total = 0;
+    }
+    session.watch_change = change;
+    session.watch_cancel = None;
+    true
+}
+
+fn open_full(snapshot: &WatchSnapshot, generation: u64) -> Result<SourceFile, CoreError> {
+    let requested = if snapshot.source.encoding_source == "user" {
+        Some(snapshot.source.encoding.as_str())
+    } else {
+        None
+    };
+    SourceFile::open(
+        &snapshot.source_path,
+        &snapshot.source_path,
+        false,
+        requested,
+        generation,
+    )
+}
+
+/// 计算新版本源、计划与文件元数据；不修改任何共享状态。
+pub fn compute_refresh(
+    snapshot: &WatchSnapshot,
+    meta: WatchMeta,
+    new_generation: u64,
+    cancel: &CancelToken,
+) -> Result<WatchRefresh, CoreError> {
+    let identity_changed = meta.dev != snapshot.file_dev || meta.ino != snapshot.file_ino;
+    let change = if identity_changed {
+        "replace"
+    } else if meta.size < snapshot.last_size {
+        "truncate"
+    } else if meta.size == snapshot.last_size {
+        "rewrite"
+    } else {
+        "append"
+    };
+
+    let mut incremental_used = false;
+    let mut touched_last = false;
+    let new_source = if change == "append" && snapshot.source.size >= 65536 {
+        match SourceFile::open_incremental(
+            &snapshot.source,
+            Some(&snapshot.source.encoding),
+            new_generation,
+        ) {
+            Ok((source, touched)) => {
+                incremental_used = true;
+                touched_last = touched;
+                source
+            }
+            Err(_) => open_full(snapshot, new_generation)?,
+        }
+    } else {
+        open_full(snapshot, new_generation)?
+    };
+    cancel.check()?;
+
+    let plan = if change == "append" && incremental_used && can_extend_plan_append(&snapshot.layers)
+    {
+        let evaluate_from = if touched_last && snapshot.old_result.universe > 0 {
+            snapshot.old_result.universe - 1
+        } else {
+            snapshot.old_result.universe
+        };
+        match extend_plan_append(
+            &snapshot.old_result,
+            &new_source,
+            &snapshot.layers,
+            snapshot.search_config.as_ref(),
+            evaluate_from,
+            Some(cancel),
+        ) {
+            Ok(plan) => plan,
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(_) => compute_plan(
+                &new_source,
+                &snapshot.layers,
+                snapshot.search_config.as_ref(),
+                Some(cancel),
+            )?,
+        }
+    } else {
+        compute_plan(
+            &new_source,
+            &snapshot.layers,
+            snapshot.search_config.as_ref(),
+            Some(cancel),
+        )?
+    };
+    cancel.check()?;
+    let json_info = detect_json_lines(new_source.json_sample_lines(200));
+    Ok(WatchRefresh {
+        source: Arc::new(new_source),
+        plan: Arc::new(plan),
+        json_info,
+        change: change.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AppState, Session};
+    use loglayer_core::layers::{parse_layers, SearchConfig};
+    use loglayer_core::plan::compute_plan;
+    use serde_json::json;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    fn open_session_with_plan(
+        file: &tempfile::NamedTempFile,
+        layers_value: serde_json::Value,
+        search: Option<SearchConfig>,
+    ) -> Session {
+        let state = AppState::new();
+        let mut session =
+            Session::open(&state, "f", file.path().to_str().unwrap(), None).unwrap();
+        let layers = parse_layers(&layers_value).unwrap();
+        let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
+        session.layers = layers;
+        session.search_config = search;
+        session.result = Arc::new(plan);
+        session
+    }
+
+    fn open_with_plan(
+        file: &tempfile::NamedTempFile,
+        layers_value: serde_json::Value,
+        search: Option<SearchConfig>,
+    ) -> WatchSnapshot {
+        take_snapshot(&open_session_with_plan(file, layers_value, search))
+    }
+
+    fn append(file: &tempfile::NamedTempFile, bytes: &[u8]) {
+        let mut handle = OpenOptions::new().append(true).open(file.path()).unwrap();
+        handle.write_all(bytes).unwrap();
+        handle.flush().unwrap();
+    }
+
+    fn big_lines_file(ending_with_newline: bool) -> tempfile::NamedTempFile {
+        let mut content = String::new();
+        let mut i = 0usize;
+        while content.len() < 70_000 {
+            content.push_str(&format!(
+                "2026-01-01 10:00:00 INFO keep needle line {i:05} payload payload\n"
+            ));
+            i += 1;
+        }
+        if !ending_with_newline {
+            content.push_str("last line alpha beta");
+        }
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    #[test]
+    fn incremental_append_refresh_matches_full_recompute() {
+        let file = big_lines_file(true);
+        let layers_value = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"keep","regex":false}}
+        ]);
+        let search = Some(SearchConfig {
+            query: "needle".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: "highlight".into(),
+        });
+        let snapshot = open_with_plan(&file, layers_value, search.clone());
+        let old_lines = snapshot.source.line_count();
+        append(&file, b"2026-01-01 10:00:01 INFO keep needle appended\nplain line\n");
+        let meta = read_meta(&file.path()).unwrap();
+        let refresh = compute_refresh(&snapshot, meta, 100, &CancelToken::new()).unwrap();
+        assert_eq!(refresh.change, "append");
+        assert_eq!(refresh.source.line_count(), old_lines + 2);
+        let full = compute_plan(&refresh.source, &snapshot.layers, search.as_ref(), None).unwrap();
+        assert_eq!(refresh.plan.visible_len, full.visible_len);
+        assert_eq!(refresh.plan.matches.to_vec(), full.matches.to_vec());
+        assert_eq!(
+            refresh.plan.visible.as_ref().map(|v| v.to_vec()),
+            full.visible.as_ref().map(|v| v.to_vec())
+        );
+    }
+
+    #[test]
+    fn append_touching_last_line_matches_full_recompute() {
+        let file = big_lines_file(false);
+        let layers_value = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"alpha","regex":false}}
+        ]);
+        let snapshot = open_with_plan(&file, layers_value, None);
+        let old_lines = snapshot.source.line_count();
+        append(&file, b" extended\nalpha new line\n");
+        let meta = read_meta(&file.path()).unwrap();
+        let refresh = compute_refresh(&snapshot, meta, 101, &CancelToken::new()).unwrap();
+        assert_eq!(refresh.change, "append");
+        assert_eq!(refresh.source.line_count(), old_lines + 1);
+        let full = compute_plan(&refresh.source, &snapshot.layers, None, None).unwrap();
+        assert_eq!(
+            refresh.plan.visible.as_ref().map(|v| v.to_vec()),
+            full.visible.as_ref().map(|v| v.to_vec())
+        );
+        // 旧最后一行被改写后重新匹配
+        assert!(refresh.plan.visible.as_ref().unwrap().contains(old_lines - 1));
+    }
+
+    #[test]
+    fn rewrite_truncate_and_replace_detect_changes() {
+        let file = big_lines_file(true);
+        let snapshot = open_with_plan(&file, json!([]), None);
+        let old_count = snapshot.source.line_count();
+
+        // 同大小改写
+        std::fs::write(file.path(), vec![b'x'; snapshot.last_size as usize]).unwrap();
+        let meta = read_meta(&file.path()).unwrap();
+        let rewrite = compute_refresh(&snapshot, meta, 102, &CancelToken::new()).unwrap();
+        assert_eq!(rewrite.change, "rewrite");
+        assert_eq!(rewrite.source.line_count(), 1);
+
+        // 截断（同一 inode，更小）
+        std::fs::write(file.path(), b"one\ntwo\n").unwrap();
+        let meta = read_meta(&file.path()).unwrap();
+        let truncated = compute_refresh(&snapshot, meta, 103, &CancelToken::new()).unwrap();
+        assert_eq!(truncated.change, "truncate");
+        assert_eq!(truncated.source.line_count(), 2);
+        assert!(truncated.source.line_count() < old_count);
+
+        // 轮转替换（inode 变化）
+        std::fs::write(file.path(), b"replacement\n").unwrap();
+        let meta = WatchMeta {
+            size: 12,
+            mtime_ns: 1,
+            dev: snapshot.file_dev.wrapping_add(1),
+            ino: snapshot.file_ino.wrapping_add(1),
+        };
+        let replaced = compute_refresh(&snapshot, meta, 104, &CancelToken::new()).unwrap();
+        assert_eq!(replaced.change, "replace");
+        assert_eq!(replaced.source.size, 12);
+    }
+
+    #[test]
+    fn commit_fence_accepts_current_task_and_rejects_late_task() {
+        let file = big_lines_file(true);
+        let mut session = open_session_with_plan(&file, json!([]), None);
+        session.watch_job_seq = 7;
+        let snapshot = take_snapshot(&session);
+        let old_revision = session.revision;
+        append(&file, b"fresh line\n");
+        let meta = read_meta(&file.path()).unwrap();
+        let refresh =
+            compute_refresh(&snapshot, meta, 200, &CancelToken::new()).unwrap();
+        assert!(try_commit_refresh(
+            &mut session,
+            &snapshot,
+            refresh,
+            meta,
+            7
+        ));
+        assert_eq!(session.revision, old_revision + 1);
+        assert_eq!(session.appended_total, 1);
+        assert_eq!(session.generation, 200);
+
+        // 另一耗时旧任务基于更新前的快照迟到完成：必须被拒绝且不污染当前版本
+        let current_generation = session.generation;
+        let current_lines = session.source.line_count();
+        append(&file, b"another line\n");
+        let meta2 = read_meta(&file.path()).unwrap();
+        let stale_refresh =
+            compute_refresh(&snapshot, meta2, 201, &CancelToken::new()).unwrap();
+        assert!(!try_commit_refresh(
+            &mut session,
+            &snapshot,
+            stale_refresh,
+            meta2,
+            7
+        ));
+        assert_eq!(session.generation, current_generation);
+        assert_eq!(session.source.line_count(), current_lines);
+        assert_eq!(session.revision, old_revision + 1);
+    }
+
+    #[test]
+    fn cancelled_refresh_does_not_build_result() {
+        let file = big_lines_file(true);
+        let snapshot = open_with_plan(&file, json!([]), None);
+        let meta = read_meta(&file.path()).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        let err = compute_refresh(&snapshot, meta, 105, &token).err().unwrap();
+        assert!(matches!(err, CoreError::Cancelled));
+    }
+}

@@ -1,5 +1,7 @@
 //! 行级匹配器与搜索执行：文本/正则/大小写/全词 + 编码感知。
 
+use crate::bitmap::LineBitmap;
+use crate::cancel::CancelToken;
 use crate::source::{CoreError, SourceFile};
 use regex::bytes::Regex as BytesRegex;
 use rayon::prelude::*;
@@ -98,22 +100,42 @@ pub fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// 在源文件上按行匹配，返回升序物理行号。
-pub fn search_lines(
+/// 在源文件上按行匹配，返回位图结果；`from_line` 允许只扫描追加后缀。
+pub fn search_lines_bitmap(
     source: &SourceFile,
     matcher: &LineMatcher,
-) -> Result<Vec<u64>, CoreError> {
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+) -> Result<LineBitmap, CoreError> {
+    let universe = source.line_count();
     if matcher.query.is_empty() && !matcher.invert {
-        return Ok(Vec::new());
+        return Ok(LineBitmap::empty(universe));
+    }
+    if let Some(token) = cancel {
+        token.check()?;
     }
     let ascii_compatible = source.index.line_break.len() == 1;
     let lb = source.index.line_break;
-    let chunks = source.chunks();
-    let per_chunk: Vec<Vec<u64>> = chunks
+    let ranges = source.chunk_ranges_from(from_line);
+    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
         .par_iter()
-        .map(|(line_start, bytes)| {
-            let mut local = Vec::new();
-            for (idx, line_bytes) in SourceFile::chunk_iter(bytes, *line_start, lb) {
+        .map(|range| {
+            if let Some(token) = cancel {
+                token.check()?;
+            }
+            let chunk_lines = range.line_end.saturating_sub(range.line_start);
+            let mut words = vec![0u64; (chunk_lines as usize).div_ceil(64)];
+            let mut counter = 0usize;
+            for (idx, line_bytes) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
+                if let Some(token) = cancel {
+                    if counter % 4096 == 0 && idx >= from_line {
+                        token.check()?;
+                    }
+                }
+                counter += 1;
+                if idx < from_line {
+                    continue;
+                }
                 let matched = if matcher.bytes.is_some() && ascii_compatible {
                     matcher.matches_bytes(line_bytes, true)
                 } else {
@@ -121,17 +143,26 @@ pub fn search_lines(
                     matcher.matches_text(&cow)
                 };
                 if matched {
-                    local.push(idx);
+                    let local = (idx - range.line_start) as usize;
+                    words[local / 64] |= 1u64 << (local % 64);
                 }
             }
-            local
+            Ok((range.line_start, words))
         })
         .collect();
-    let mut out = Vec::new();
-    for mut chunk in per_chunk {
-        out.append(&mut chunk);
+    let chunks = per_chunk?;
+    if let Some(token) = cancel {
+        token.check()?;
     }
-    Ok(out)
+    Ok(LineBitmap::from_chunk_bits(universe, chunks))
+}
+
+/// 兼容辅助：一次性返回升序物理行号（内部仍走块并行位图）。
+pub fn search_lines(
+    source: &SourceFile,
+    matcher: &LineMatcher,
+) -> Result<Vec<u64>, CoreError> {
+    Ok(search_lines_bitmap(source, matcher, 0, None)?.to_vec())
 }
 
 #[cfg(test)]

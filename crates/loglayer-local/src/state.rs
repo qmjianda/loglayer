@@ -1,10 +1,11 @@
-//! 本地主机状态：会话、工作区文档、书签与派生结果（单写者语义）。
+//! 本地主机状态：会话、工作区文档、书签与版本化查询结果。
 
+use crate::cache::PlanCache;
+use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
-use loglayer_core::layers::{
-    compute_base_visible, compute_search_matches, transform_content, LayerSpec, SearchConfig,
-};
+use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
+use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
 use loglayer_core::source::SourceFile;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -13,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+
+pub const DEFAULT_CACHE_MB: u64 = 2048;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceDoc {
@@ -30,15 +33,14 @@ fn default_version() -> u32 {
 
 pub struct Session {
     pub instance_id: String,
-    pub source: SourceFile,
+    pub source: Arc<SourceFile>,
     pub source_path: PathBuf,
     pub compressed: bool,
     pub json_info: JsonLinesInfo,
     pub layers: Vec<LayerSpec>,
+    pub layers_json: String,
     pub search_config: Option<SearchConfig>,
-    pub search_matches: Vec<u64>,
-    pub base_visible: Option<Vec<u64>>,
-    pub visible_indices: Option<Vec<u64>>,
+    pub result: Arc<PlanResult>,
     pub bookmarks: BTreeMap<u64, String>,
     pub revision: u64,
     pub sequence: u64,
@@ -50,6 +52,11 @@ pub struct Session {
     pub last_mtime_ns: i128,
     pub file_dev: u64,
     pub file_ino: u64,
+    /// 会话内请求栅栏：新查询递增并取消旧任务，提交时校验。
+    pub job_seq: u64,
+    pub active_cancel: Option<CancelToken>,
+    pub watch_job_seq: u64,
+    pub watch_cancel: Option<CancelToken>,
 }
 
 impl Session {
@@ -82,97 +89,73 @@ impl Session {
     }
 
     pub fn visible_len(&self) -> u64 {
-        match &self.visible_indices {
-            Some(v) => v.len() as u64,
-            None => self.source.line_count(),
-        }
+        self.result.visible_len
+    }
+
+    pub fn match_len(&self) -> usize {
+        self.result.matches.len()
     }
 
     pub fn physical_to_visual(&self, physical: u64) -> u64 {
-        let Some(visible) = &self.visible_indices else {
+        let Some(visible) = &self.result.visible else {
             return physical;
         };
         if visible.is_empty() {
             return 0;
         }
-        match visible.binary_search(&physical) {
-            Ok(i) => i as u64,
-            Err(i) => {
-                if i > 0 {
-                    (i - 1) as u64
-                } else {
-                    0
-                }
+        if visible.contains(physical) {
+            visible.rank_lt(physical)
+        } else {
+            let before = visible.rank_lt(physical);
+            if before > 0 {
+                before - 1
+            } else {
+                0
             }
         }
-    }
-
-    pub fn recompute(&mut self) -> Result<(), loglayer_core::CoreError> {
-        let base = compute_base_visible(&self.source, &self.layers)?;
-        let matches = match &self.search_config {
-            Some(cfg) if !cfg.query.is_empty() => compute_search_matches(&self.source, cfg)?,
-            _ => Vec::new(),
-        };
-        self.base_visible = base;
-        self.search_matches = matches;
-        self.apply_search_filter();
-        Ok(())
-    }
-
-    pub fn apply_search_filter(&mut self) {
-        let base = self.base_visible.clone();
-        let config = self.search_config.as_ref();
-        if let Some(cfg) = config {
-            if cfg.mode == "filter" && !cfg.query.is_empty() {
-                let matches = &self.search_matches;
-                let visible = match &base {
-                    Some(v) => v
-                        .iter()
-                        .copied()
-                        .filter(|idx| matches.binary_search(idx).is_ok())
-                        .collect::<Vec<_>>(),
-                    None => matches.clone(),
-                };
-                self.search_matches = visible.clone();
-                self.visible_indices = Some(visible);
-                return;
-            }
-        }
-        self.visible_indices = base;
     }
 
     pub fn search_match_rank_to_visual(&self, rank: i64) -> i64 {
-        if rank < 0 || rank as usize >= self.search_matches.len() {
+        if rank < 0 {
             return -1;
         }
-        self.physical_to_visual(self.search_matches[rank as usize]) as i64
+        let Some(physical) = self.result.matches.select(rank as u64) else {
+            return -1;
+        };
+        self.physical_to_visual(physical) as i64
     }
 
     pub fn nearest_search_rank(&self, current_index: i64, direction: &str) -> i64 {
-        if self.search_matches.is_empty() {
+        let matches = &self.result.matches;
+        if matches.is_empty() {
             return -1;
         }
-        let current_physical: i64 = match &self.visible_indices {
-            Some(v) if current_index >= 0 && (current_index as usize) < v.len() => {
-                v[current_index as usize] as i64
+        let current_physical: i64 = match &self.result.visible {
+            Some(visible)
+                if current_index >= 0 && (current_index as u64) < visible.count() =>
+            {
+                visible.select(current_index as u64).unwrap_or(0) as i64
             }
             _ => current_index,
         };
-        let matches: Vec<i64> = self.search_matches.iter().map(|&x| x as i64).collect();
-        let rank = matches.partition_point(|&m| m <= current_physical);
+        let rank_le = if current_physical < 0 {
+            0u64
+        } else {
+            matches.rank_lt(current_physical as u64 + 1)
+        };
         if direction == "next" {
-            if rank < matches.len() {
-                rank as i64
+            if rank_le < matches.count() {
+                rank_le as i64
             } else {
                 0
             }
         } else {
-            let mut target = rank as isize - 1;
-            if target >= 0 && matches[target as usize] == current_physical {
+            let mut target = rank_le as i64 - 1;
+            if target >= 0 && matches.select(target as u64) == Some(current_physical as u64) {
                 target -= 1;
             }
             if target >= 0 {
-                target as i64
+                target
             } else {
                 matches.len() as i64 - 1
             }
@@ -189,12 +172,15 @@ impl Session {
         }
         let end = (start + count as u64).min(total);
         let expected = (end - start) as usize;
-        let need_transform = self
-            .layers
-            .iter()
-            .any(|l| l.enabled && matches!(l.kind.as_str(), "TRANSFORM" | "REPLACE" | "demo.basics:anonymize"));
+        let need_transform = self.layers.iter().any(|l| {
+            l.enabled
+                && matches!(
+                    l.kind.as_str(),
+                    "TRANSFORM" | "REPLACE" | "demo.basics:anonymize"
+                )
+        });
         let mut out: Vec<Value> = Vec::with_capacity(expected);
-        if self.visible_indices.is_none() {
+        if self.result.visible.is_none() {
             let mut window = self.source.read_physical_window(start, expected);
             for (offset, content) in window.drain(..).enumerate() {
                 let physical = start + offset as u64;
@@ -209,9 +195,12 @@ impl Session {
                 }
             }
         } else {
-            let visible = self.visible_indices.as_ref().unwrap();
+            let visible = self.result.visible.as_ref().unwrap();
             for visual in start..end {
-                let physical = visible[visual as usize];
+                let Some(physical) = visible.select(visual) else {
+                    out.push(Value::Null);
+                    continue;
+                };
                 match self.source.read_physical(physical) {
                     Some(mut text) => {
                         if need_transform {
@@ -243,18 +232,24 @@ impl Session {
     }
 
     pub fn search_results_page(&self, start_rank: i64, count: i64) -> Vec<Value> {
-        let start = start_rank.max(0) as usize;
-        let limit = count.clamp(1, 200) as usize;
-        let end = (start + limit).min(self.search_matches.len());
+        let matches = &self.result.matches;
+        let start = start_rank.max(0) as u64;
+        let limit = count.clamp(1, 200) as u64;
+        let end = (start + limit).min(matches.count());
         let mut rows = Vec::new();
         for rank in start..end {
-            let physical = self.search_matches[rank];
-            let (visual, hidden) = match &self.visible_indices {
+            let Some(physical) = matches.select(rank) else {
+                continue;
+            };
+            let (visual, hidden) = match &self.result.visible {
                 None => (physical as i64, false),
-                Some(visible) => match visible.binary_search(&physical) {
-                    Ok(pos) => (pos as i64, false),
-                    Err(_) => (-1, true),
-                },
+                Some(visible) => {
+                    if visible.contains(physical) {
+                        (visible.rank_lt(physical) as i64, false)
+                    } else {
+                        (-1, true)
+                    }
+                }
             };
             let content = if !hidden {
                 self.source
@@ -302,9 +297,11 @@ impl Session {
         if keys.is_empty() {
             return -1;
         }
-        let current_physical: i64 = match &self.visible_indices {
-            Some(v) if current_index >= 0 && (current_index as usize) < v.len() => {
-                v[current_index as usize] as i64
+        let current_physical: i64 = match &self.result.visible {
+            Some(visible)
+                if current_index >= 0 && (current_index as u64) < visible.count() =>
+            {
+                visible.select(current_index as u64).unwrap_or(0) as i64
             }
             _ => current_index,
         };
@@ -330,6 +327,7 @@ pub struct AppState {
     pub workspaces: Mutex<HashMap<PathBuf, WorkspaceDoc>>,
     pub cache_size_mb: Mutex<u64>,
     pub max_workers: Mutex<usize>,
+    pub plan_cache: Mutex<PlanCache>,
     pub tx: broadcast::Sender<String>,
     pub pending_cli_paths: Mutex<Vec<String>>,
     pub generation: AtomicU64,
@@ -343,8 +341,9 @@ impl AppState {
             sessions: Mutex::new(HashMap::new()),
             workspace_dir: Mutex::new(None),
             workspaces: Mutex::new(HashMap::new()),
-            cache_size_mb: Mutex::new(2048),
+            cache_size_mb: Mutex::new(DEFAULT_CACHE_MB),
             max_workers: Mutex::new(4),
+            plan_cache: Mutex::new(PlanCache::new(DEFAULT_CACHE_MB * 1024 * 1024)),
             tx,
             pending_cli_paths: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
@@ -394,7 +393,11 @@ impl AppState {
             let backup = path.with_extension("corrupt.json");
             let _ = fs::rename(&path, backup);
         }
-        WorkspaceDoc { version: 2, kv: BTreeMap::new(), files: Vec::new() }
+        WorkspaceDoc {
+            version: 2,
+            kv: BTreeMap::new(),
+            files: Vec::new(),
+        }
     }
 
     fn persist_doc(root: &Path, doc: &WorkspaceDoc) {
@@ -426,8 +429,10 @@ impl AppState {
     }
 
     pub fn get_workspace_state(&self, key: &str, folder_path: Option<&str>) -> String {
-        self.with_workspace(folder_path, |doc, _| doc.kv.get(key).cloned().unwrap_or_default())
-            .unwrap_or_default()
+        self.with_workspace(folder_path, |doc, _| {
+            doc.kv.get(key).cloned().unwrap_or_default()
+        })
+        .unwrap_or_default()
     }
 
     pub fn put_workspace_state(&self, folder_path: Option<&str>, key: &str, value: &str) -> bool {
@@ -439,7 +444,8 @@ impl AppState {
     }
 
     pub fn get_workspace_files(&self, folder_path: Option<&str>) -> Vec<Value> {
-        self.with_workspace(folder_path, |doc, _| doc.files.clone()).unwrap_or_default()
+        self.with_workspace(folder_path, |doc, _| doc.files.clone())
+            .unwrap_or_default()
     }
 
     pub fn put_workspace_files(&self, folder_path: Option<&str>, files: Vec<Value>) -> bool {
@@ -451,11 +457,12 @@ impl AppState {
             .into_iter()
             .map(|mut entry| {
                 if let Some(obj) = entry.as_object_mut() {
-                    if let Some(path) = obj.get("path").and_then(Value::as_str).map(|s| s.to_string()) {
-                        obj.insert(
-                            "path".into(),
-                            json!(to_stored_path(&root, &path)),
-                        );
+                    if let Some(path) = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                    {
+                        obj.insert("path".into(), json!(to_stored_path(&root, &path)));
                     }
                 }
                 entry
@@ -475,12 +482,11 @@ impl AppState {
         };
         let stored = to_stored_path(&root, path);
         self.with_workspace(folder_path, |doc, _| {
-            let before = doc.files.len();
             doc.files.retain(|entry| {
                 let p = entry.get("path").and_then(Value::as_str).unwrap_or("");
                 p != path && p != stored
             });
-            doc.files.len() != before || true
+            true
         })
         .unwrap_or(false)
     }
@@ -493,13 +499,23 @@ impl AppState {
             Some(r) => r,
             None => return false,
         };
-        let Some(obj) = config.as_object() else { return false };
-        let files = obj.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
+        let Some(obj) = config.as_object() else {
+            return false;
+        };
+        let files = obj
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let stored: Vec<Value> = files
             .into_iter()
             .map(|mut entry| {
                 if let Some(eobj) = entry.as_object_mut() {
-                    if let Some(path) = eobj.get("path").and_then(Value::as_str).map(|s| s.to_string()) {
+                    if let Some(path) = eobj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                    {
                         eobj.insert("path".into(), json!(to_stored_path(&root, &path)));
                     }
                 }
@@ -529,7 +545,11 @@ impl AppState {
             if doc.files.is_empty() {
                 return String::new();
             }
-            let active = doc.kv.get("activeFilePath").cloned().filter(|s| !s.is_empty());
+            let active = doc
+                .kv
+                .get("activeFilePath")
+                .cloned()
+                .filter(|s| !s.is_empty());
             let value = json!({
                 "version": 2,
                 "lastModified": "",
@@ -582,6 +602,7 @@ impl AppState {
     pub fn get_session(&self, file_id: &str) -> Option<Arc<Mutex<Session>>> {
         self.sessions.lock().unwrap().get(file_id).cloned()
     }
+
 }
 
 fn to_stored_path(root: &Path, abs_path: &str) -> String {
@@ -595,6 +616,36 @@ fn to_stored_path(root: &Path, abs_path: &str) -> String {
         }
     }
     abs_path.to_string()
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in data {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 缓存键：源版本（generation/编码/大小/行数）+ 计划配置 + 引擎版本。
+pub fn plan_cache_key(source: &SourceFile, layers_key: &str, search_key: &str) -> String {
+    let layers_hash = fnv1a_hex(layers_key.as_bytes());
+    let search_hash = fnv1a_hex(search_key.as_bytes());
+    format!(
+        "engine={ENGINE_VERSION}|gen={}|encoding={}|size={}|lines={}|layers={}|search={}",
+        source.generation,
+        source.encoding,
+        source.size,
+        source.line_count(),
+        layers_hash,
+        search_hash
+    )
+}
+
+pub fn layers_allow_cache(layers: &[LayerSpec]) -> bool {
+    !layers
+        .iter()
+        .any(|layer| layer.enabled && layer.kind == "RELATIVE_TIME_FILTER")
 }
 
 impl Session {
@@ -611,7 +662,9 @@ impl Session {
             std::env::current_dir().unwrap_or_default().join(&raw_path)
         };
         if !resolved.is_file() {
-            return Err(loglayer_core::CoreError::InvalidData(format!("file not found: {file_path}")));
+            return Err(loglayer_core::CoreError::InvalidData(format!(
+                "file not found: {file_path}"
+            )));
         }
         let source_path = resolved.clone();
         let compressed = is_gzip_path(&source_path);
@@ -625,7 +678,8 @@ impl Session {
             resolved.clone()
         };
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let source = SourceFile::open(&read_path, &source_path, compressed, requested_encoding, generation)?;
+        let source =
+            SourceFile::open(&read_path, &source_path, compressed, requested_encoding, generation)?;
         let json_info = detect_json_lines(source.json_sample_lines(200));
         let bookmarks = state.load_bookmarks(&source_path);
         let mtime_ns = fs::metadata(&source_path)
@@ -644,17 +698,17 @@ impl Session {
         #[cfg(not(unix))]
         let (file_dev, file_ino) = (0u64, 0u64);
         let last_size = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
+        let line_count = source.line_count();
         Ok(Session {
             instance_id: uuid_like(generation),
-            source,
+            source: Arc::new(source),
             source_path,
             compressed,
             json_info,
             layers: Vec::new(),
+            layers_json: "[]".into(),
             search_config: None,
-            search_matches: Vec::new(),
-            base_visible: None,
-            visible_indices: None,
+            result: Arc::new(PlanResult::all_visible(line_count)),
             bookmarks,
             revision: 0,
             sequence: 0,
@@ -666,6 +720,10 @@ impl Session {
             last_mtime_ns: mtime_ns,
             file_dev,
             file_ino,
+            job_seq: 0,
+            active_cancel: None,
+            watch_job_seq: 0,
+            watch_cancel: None,
         })
     }
 }
