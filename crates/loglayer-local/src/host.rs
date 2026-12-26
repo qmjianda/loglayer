@@ -2610,6 +2610,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn immediate_reopen_after_close_discards_old_plan_result() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..180_000 {
+            content.push_str(&format!("old line {i} ERROR\n"));
+        }
+        let file = temp_log(&content);
+        let path = file.path().to_str().unwrap().to_string();
+        open_via_host(&host, "f", &path).await;
+        let mut events = host.state().rpc_events.subscribe();
+        let host1 = host.clone();
+        let processing = tokio::spawn(async move {
+            host1
+                .execute(
+                    "req-old",
+                    None,
+                    view_layers(vec![layer_filter("ERROR")], None),
+                    None,
+                )
+                .await
+        });
+        let mut started = false;
+        while let Ok(event) = events.recv().await {
+            if matches!(
+                event.event,
+                loglayer_protocol::RpcEventKind::OperationStarted { .. }
+            ) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started);
+
+        // 关闭后立即重开同一 fileId，旧任务尚未完成
+        let close = host
+            .execute(
+                "req-close",
+                None,
+                RpcCommand::CloseFile { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(close.1, RpcResult::Ack { ok: true }));
+        std::fs::write(&path, "fresh one\nfresh two\n").unwrap();
+        open_via_host(&host, "f", &path).await;
+
+        let old = processing.await.unwrap();
+        assert!(old.is_err(), "旧会话迟到计划结果不得污染立即重开的新会话");
+        assert!(matches!(
+            old.unwrap_err().code,
+            RpcErrorCode::Stale | RpcErrorCode::Cancelled
+        ));
+
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.open_files.len(), 1);
+        assert_eq!(snapshot.open_files[0].line_count, 2);
+        assert_eq!(snapshot.open_files[0].visible_len, 2);
+        assert_eq!(snapshot.open_files[0].match_count, 0);
+        assert!(snapshot.open_files[0].layers.is_empty());
+
+        let (_, result) = host
+            .execute(
+                "read-fresh",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 2,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::VisibleLines { lines } => {
+                let texts: Vec<_> = lines
+                    .rows
+                    .into_iter()
+                    .filter_map(|row| row.map(|r| r.content))
+                    .collect();
+                assert_eq!(texts, vec!["fresh one", "fresh two"]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rapid_close_reopen_cycles_leave_no_stale_sessions() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nbeta\ngamma\n");
+        let path = file.path().to_str().unwrap().to_string();
+        for cycle in 0..25 {
+            open_via_host(&host, "f", &path).await;
+            let res = host
+                .execute(
+                    &format!("close-{cycle}"),
+                    None,
+                    RpcCommand::CloseFile { file_id: "f".into() },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(res.1, RpcResult::Ack { ok: true }));
+            assert!(state.get_session("f").is_none());
+        }
+        let snapshot = host.snapshot().await.unwrap();
+        assert!(snapshot.open_files.is_empty());
+        assert_eq!(state.sessions.lock().unwrap().len(), 0);
+        let error = host
+            .execute(
+                "read-after-close",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::NotFound);
+    }
+
+    #[tokio::test]
     async fn snapshot_serializes_no_absolute_paths() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state);
