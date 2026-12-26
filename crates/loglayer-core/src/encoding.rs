@@ -144,6 +144,110 @@ fn strict_sample_decode(sample: &[u8], encoding: &'static Encoding) -> Option<St
     Some(output)
 }
 
+fn is_han(code: u32) -> bool {
+    (0x4e00..=0x9fff).contains(&code)
+        || (0x3400..=0x4dbf).contains(&code)
+        || (0xf900..=0xfaff).contains(&code)
+        || (0x20000..=0x2ebef).contains(&code)
+}
+
+fn is_cjk_punctuation(code: u32) -> bool {
+    // 仅全角/CJK 标点算常用字符；半角片假名/半角标点（FF61-FFDC）不计入，避免把整段高字节误当合法日文。
+    (0x3000..=0x303f).contains(&code) || (0xff00..=0xff60).contains(&code)
+}
+
+fn is_kana(code: u32) -> bool {
+    (0x3040..=0x30ff).contains(&code)
+}
+
+fn is_small_kana(code: u32) -> bool {
+    matches!(
+        code,
+        0x3041
+            | 0x3043
+            | 0x3045
+            | 0x3047
+            | 0x3049
+            | 0x3063
+            | 0x3065
+            | 0x3067
+            | 0x3069
+            | 0x3083
+            | 0x3085
+            | 0x3087
+            | 0x308e
+            | 0x3095
+            | 0x3096
+            | 0x30a1
+            | 0x30a3
+            | 0x30a5
+            | 0x30a7
+            | 0x30a9
+            | 0x30c3
+            | 0x30e3
+            | 0x30e5
+            | 0x30e7
+            | 0x30ee
+            | 0x30f5
+            | 0x30f6
+    )
+}
+
+fn is_kana_vowel(code: u32) -> bool {
+    matches!(
+        code,
+        0x3042 | 0x3044 | 0x3046 | 0x3048 | 0x304a | 0x30a2 | 0x30a4 | 0x30a6 | 0x30a8 | 0x30aa
+    )
+}
+
+/// 常见韩文音节：用于在短样本候选评分中排除把中文 GBK 字节误解码成随机谚文音节的情况。
+const COMMON_HANGUL: &str = concat!(
+    "가나다라마바사아자차카타파하고구그기도두드디로루르리모무므미보부브비소수스시오우으이",
+    "조주즈지초추츠치코쿠크키토투트티포푸프피호후흐히",
+    "오류로그정보사용자인실패성공시스템서버요청응답문서파일설정시간날짜줄번호",
+    "메시지디버그경고추적연결클라이언트에러중지시작종료완료진행처리결과값데이터",
+    "타입코드함수모듈상태변경감지실행명령입력출력접속해제재시도대기열기본현재",
+    "새로운이전다음마지막최대최소전체부분포함제외검색필터정렬목록항목인덱스행",
+    "라인스레드프로세스메모리디스크네트워크보안권한사용자이름암호토큰세션종료",
+);
+fn is_hangul(code: u32) -> bool {
+    // 仅预组合谚文音节（韩文日志主体）；兼容字母/半角字母不计入，降低误判。
+    (0xac00..=0xd7af).contains(&code)
+}
+
+fn is_common_hangul(ch: char) -> bool {
+    is_hangul(ch as u32) && COMMON_HANGUL.contains(ch)
+}
+
+fn has_gb18030_four_byte_sequence(sample: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < sample.len() {
+        let first = sample[i];
+        if first < 0x80 {
+            i += 1;
+            continue;
+        }
+        if (0x81..=0xfe).contains(&first)
+            && i + 3 < sample.len()
+            && (0x30..=0x39).contains(&sample[i + 1])
+            && (0x81..=0xfe).contains(&sample[i + 2])
+            && (0x30..=0x39).contains(&sample[i + 3])
+        {
+            return true;
+        }
+        i += 2;
+    }
+    false
+}
+
+fn adjust_gb18030(id: &'static str, sample: &[u8]) -> &'static str {
+    if id == "gbk" && has_gb18030_four_byte_sequence(sample) {
+        "gb18030"
+    } else {
+        id
+    }
+}
+
 fn cjk_sample_score(sample: &[u8]) -> Option<&'static str> {
     const CANDIDATES: &[(&str, &Encoding)] = &[
         ("gbk", GBK),
@@ -153,46 +257,66 @@ fn cjk_sample_score(sample: &[u8]) -> Option<&'static str> {
         ("euc-jp", EUC_JP),
         ("euc-kr", EUC_KR),
     ];
-    let mut best: Option<(usize, usize, &'static str)> = None;
+    // 评分：(可信字符数, 日文假名/韩文谚文等特征脚本占比达标, ASCII 外字符数越少越好, 候选优先级)
+    let mut best: Option<((usize, usize, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>), &'static str)> = None;
     for (index, (id, encoding)) in CANDIDATES.iter().enumerate() {
         let Some(text) = strict_sample_decode(sample, encoding) else {
             continue;
         };
         let mut non_ascii = 0usize;
-        let mut cjk = 0usize;
+        let mut expected = 0usize;
+        let mut specific = 0usize;
+        let japanese = matches!(*id, "shift_jis" | "euc-jp");
+        let korean = *id == "euc-kr";
+        let mut prev_kana: Option<u32> = None;
         for ch in text.chars() {
             let code = ch as u32;
-            if code >= 0x80 {
-                non_ascii += 1;
-                if (0x4e00..=0x9fff).contains(&code)
-                    || (0x3400..=0x4dbf).contains(&code)
-                    || (0xf900..=0xfaff).contains(&code)
-                {
-                    cjk += 1;
+            if code < 0x80 {
+                prev_kana = None;
+                continue;
+            }
+            non_ascii += 1;
+            let han_like = is_han(code) || is_cjk_punctuation(code);
+            if japanese && is_kana(code) {
+                // 小假名需跟随非元音假名（拒绝「いゅ」这类错位假名带来的伪日文）
+                let kana_valid = !is_small_kana(code)
+                    || prev_kana
+                        .map(|prev| !is_small_kana(prev) && !is_kana_vowel(prev))
+                        .unwrap_or(false);
+                if kana_valid {
+                    expected += 1;
+                    if !is_cjk_punctuation(code) {
+                        specific += 1;
+                    }
                 }
+                prev_kana = Some(code);
+                continue;
+            }
+            prev_kana = None;
+            if korean && is_common_hangul(ch) {
+                expected += 1;
+                specific += 1;
+            } else if han_like {
+                expected += 1;
             }
         }
-        if non_ascii >= 2 && cjk * 5 >= non_ascii * 4 {
-            let better = match best {
-                None => true,
-                Some((best_cjk, best_non, best_id)) => {
-                    cjk > best_cjk
-                        || (cjk == best_cjk
-                            && (non_ascii < best_non
-                                || (non_ascii == best_non
-                                    && index
-                                        < CANDIDATES
-                                            .iter()
-                                            .position(|(candidate_id, _)| *candidate_id == best_id)
-                                            .unwrap_or(usize::MAX))))
-                }
-            };
-            if better {
-                best = Some((cjk, non_ascii, id));
-            }
+        if non_ascii < 2 || expected * 5 < non_ascii * 4 {
+            continue;
+        }
+        // 日文/韩文文本需有显著比例的特征脚本（>=50%），避免把误判出的少量假名/谚文当作目标语言；
+        // 真实日/韩日志（如「エラー」「오류」）通常远高于该阈值。
+        let specific_marked = usize::from(specific > 0 && specific * 2 >= expected);
+        let score = (
+            expected,
+            specific_marked,
+            std::cmp::Reverse(non_ascii),
+            std::cmp::Reverse(index),
+        );
+        if best.as_ref().map(|(current, _)| score > *current).unwrap_or(true) {
+            best = Some((score, id));
         }
     }
-    best.map(|(_, _, id)| id)
+    best.map(|(_, id)| id)
 }
 
 fn map_detected_encoding(enc: &'static Encoding) -> Option<&'static str> {
@@ -249,20 +373,26 @@ pub fn detect_encoding(sample: &[u8]) -> Detection {
     if let Some(id) = map_detected_encoding(guessed) {
         if matches!(id, "euc-jp" | "shift_jis" | "big5" | "euc-kr") && !assessed {
             if let Some(cjk) = cjk_sample_score(sample) {
-                return Detection { encoding: cjk.into(), source: "detected".into() };
+                return Detection {
+                    encoding: adjust_gb18030(cjk, sample).into(),
+                    source: "detected".into(),
+                };
             }
         }
         if matches!(id, "euc-jp" | "shift_jis") {
             if let Some(cjk) = cjk_sample_score(sample) {
-                if cjk == "gbk" || cjk == "gb18030" {
-                    return Detection { encoding: cjk.into(), source: "detected".into() };
+                if cjk != id {
+                    return Detection {
+                        encoding: adjust_gb18030(cjk, sample).into(),
+                        source: "detected".into(),
+                    };
                 }
             }
         }
         if id == "gbk" && std::str::from_utf8(sample).is_err() {
-            // chardetng 对 GBK 变体可能返回 gbk；保留 gbk，若解码含错误可回退 gb18030。
+            // chardetng 对 GBK 变体可能返回 gbk；保留 gbk，若解码含错误或含 GB18030 四字节序列则回退 gb18030。
             let (_, _, had_errors) = encoding_rs_for(id).decode(sample);
-            if had_errors {
+            if had_errors || has_gb18030_four_byte_sequence(sample) {
                 return Detection { encoding: "gb18030".into(), source: "detected".into() };
             }
         }
@@ -270,7 +400,10 @@ pub fn detect_encoding(sample: &[u8]) -> Detection {
             // chardetng 对短样本常误判为单字节西文编码：优先尝试 CJK 候选，
             // 若解码结果包含 C1 控制字符或替换符，则保留 UTF-8 交给严格校验流程。
             if let Some(cjk) = cjk_sample_score(sample) {
-                return Detection { encoding: cjk.into(), source: "detected".into() };
+                return Detection {
+                    encoding: adjust_gb18030(cjk, sample).into(),
+                    source: "detected".into(),
+                };
             }
             let (text, _, had_errors) = encoding_rs_for(id).decode(sample);
             if had_errors
@@ -281,7 +414,10 @@ pub fn detect_encoding(sample: &[u8]) -> Detection {
                 return Detection { encoding: "utf-8".into(), source: "fallback".into() };
             }
         }
-        return Detection { encoding: id.into(), source: "detected".into() };
+        return Detection {
+            encoding: adjust_gb18030(id, sample).into(),
+            source: "detected".into(),
+        };
     }
     Detection { encoding: "utf-8".into(), source: "fallback".into() }
 }
@@ -338,5 +474,59 @@ mod tests {
         assert!(matches!(det.encoding.as_str(), "gbk" | "gb18030"));
         assert_eq!(decode_bytes(&encoded, "gbk"), "错误 警告 日志 测试 中文 内容");
         let _ = sample;
+    }
+
+    #[test]
+    fn detects_cjk_encodings_across_long_and_short_samples() {
+        let base = "2026-12-14 10:00:00 ERROR 错误 中文搜索 alpha\n2026-12-14 10:00:01 INFO 正常 中文搜索 beta\n";
+        let big5_text = (0..10)
+            .map(|i| format!("2026-12-14 10:00:0{i} 錯誤 中文記錄 使用者登入失敗 {i}\n"))
+            .collect::<String>();
+        assert_eq!(detect_encoding(&BIG5.encode(&big5_text).0).encoding, "big5");
+
+        let sjis_text = (0..10)
+            .map(|i| format!("2026-12-14 10:00:0{i} エラー ログ情報 ユーザーログイン失敗 {i}\n"))
+            .collect::<String>();
+        assert_eq!(
+            detect_encoding(&SHIFT_JIS.encode(&sjis_text).0).encoding,
+            "shift_jis"
+        );
+
+        let eucjp_text = (0..10)
+            .map(|i| format!("2026-12-14 10:00:0{i} エラー ログ情報 ユーザーログイン失敗 {i}\n"))
+            .collect::<String>();
+        assert_eq!(
+            detect_encoding(&EUC_JP.encode(&eucjp_text).0).encoding,
+            "euc-jp"
+        );
+
+        let euckr_text = (0..10)
+            .map(|i| format!("2026-12-14 10:00:0{i} 오류 로그 정보 사용자 로그인 실패 {i}\n"))
+            .collect::<String>();
+        assert_eq!(
+            detect_encoding(&EUC_KR.encode(&euckr_text).0).encoding,
+            "euc-kr"
+        );
+
+        for (text, expected) in [("中文测试\n", "gbk"), ("错误 ERROR\n", "gbk")] {
+            assert_eq!(detect_encoding(&GBK.encode(text).0).encoding, expected, "{text}");
+        }
+        assert_eq!(detect_encoding(&BIG5.encode("中文測試\n").0).encoding, "big5");
+        assert_eq!(
+            detect_encoding(&SHIFT_JIS.encode("エラー\n").0).encoding,
+            "shift_jis"
+        );
+        assert_eq!(detect_encoding(&EUC_KR.encode("오류\n").0).encoding, "euc-kr");
+
+        let gb_text = "2026-12-14 10:00:00 ERROR 错误 𠀀 中文搜索\n2026-12-14 10:00:01 INFO 正常\n";
+        assert_eq!(
+            detect_encoding(&GB18030.encode(gb_text).0).encoding,
+            "gb18030"
+        );
+        assert_eq!(detect_encoding(&GBK.encode(base).0).encoding, "gbk");
+        assert_eq!(
+            detect_encoding(&GBK.encode("错误 警告 日志 测试 中文 内容\n").0).encoding,
+            "gbk"
+        );
     }
 }
