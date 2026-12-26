@@ -1142,9 +1142,9 @@ async fn dispatch_mutation(
                 let mut session = session_arc.lock().unwrap();
                 let mut changed = false;
                 if let Some(idx) = session.valid_bookmark_index(line_index) {
-                    if session.bookmarks.contains_key(&idx) {
-                        session.bookmarks.remove(&idx);
-                        session.bookmark_anchors.remove(&idx);
+                    if let Some(key) = session.bookmark_key_for_line(idx) {
+                        session.bookmarks.remove(&key);
+                        session.bookmark_anchors.remove(&key);
                     } else {
                         let anchor = session.anchor_for_line(idx);
                         session.bookmarks.insert(idx, String::new());
@@ -1224,15 +1224,17 @@ async fn dispatch_mutation(
                 let mut session = session_arc.lock().unwrap();
                 let mut changed = false;
                 if let Some(idx) = session.valid_bookmark_index(line_index) {
-                    if let Some(existing) = session.bookmarks.get_mut(&idx) {
-                        if *existing != comment {
-                            *existing = comment;
-                            changed = true;
-                            state.save_bookmarks(&session.source_path, &session.bookmarks);
-                            state.save_bookmark_anchors(
-                                &session.source_path,
-                                &session.bookmark_anchors,
-                            );
+                    if let Some(key) = session.bookmark_key_for_line(idx) {
+                        if let Some(existing) = session.bookmarks.get_mut(&key) {
+                            if *existing != comment {
+                                *existing = comment;
+                                changed = true;
+                                state.save_bookmarks(&session.source_path, &session.bookmarks);
+                                state.save_bookmark_anchors(
+                                    &session.source_path,
+                                    &session.bookmark_anchors,
+                                );
+                            }
                         }
                     }
                 }
@@ -3533,6 +3535,83 @@ mod tests {
             assert_eq!(dangling_anchor.quote, "needle line");
             assert_eq!(dangling_anchor.quote_hash, anchor.quote_hash);
             assert_eq!(after_replace[0].line_index, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relocated_bookmark_actions_target_resolved_line() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nneedle line\nomega\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        host.execute(
+            "bm-toggle",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // 文件头插入一行后书签锚点重定位到新物理行 2
+        std::fs::write(&path, "header\nalpha\nneedle line\nomega\n").unwrap();
+        host.execute(
+            "bm-watch",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let relocated = bookmarks_via_host(&host).await;
+        assert_eq!(relocated.len(), 1);
+        assert_eq!(relocated[0].line_index, 2);
+        assert!(!relocated[0].anchor.as_ref().unwrap().dangling);
+
+        let (_, updated) = host
+            .execute(
+                "bm-comment",
+                None,
+                RpcCommand::UpdateBookmarkComment {
+                    file_id: "f".into(),
+                    line_index: 2,
+                    comment: "note".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match updated {
+            RpcResult::Bookmarks { bookmarks } => {
+                assert_eq!(bookmarks.len(), 1, "重定位书签更新注释不得新增重复项");
+                assert_eq!(bookmarks[0].line_index, 2);
+                assert_eq!(bookmarks[0].comment, "note");
+            }
+            other => panic!("unexpected bookmark update result: {other:?}"),
+        }
+
+        let (_, toggled) = host
+            .execute(
+                "bm-toggle-resolved",
+                None,
+                RpcCommand::ToggleBookmark {
+                    file_id: "f".into(),
+                    line_index: 2,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match toggled {
+            RpcResult::Bookmarks { bookmarks } => {
+                assert!(bookmarks.is_empty(), "重定位书签应被移除: {bookmarks:?}");
+            }
+            other => panic!("unexpected bookmark toggle result: {other:?}"),
         }
     }
 

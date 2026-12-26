@@ -161,6 +161,38 @@ impl Session {
         (line < self.source.line_count()).then_some(line)
     }
 
+    /// 书签锚点重定位后的实际物理行号；精确/悬空锚点保持原存储行号。
+    fn resolved_bookmark_line(&self, stored_line: u64) -> u64 {
+        let Some(existing) = self.bookmark_anchors.get(&stored_line) else {
+            return stored_line;
+        };
+        let record = anchor_record_from_protocol(existing);
+        match resolve_anchor(self.source.data(), &record) {
+            AnchorResolution::Relocated { byte_start, .. } => self
+                .source
+                .line_of_byte_offset(byte_start)
+                .unwrap_or(stored_line),
+            _ => stored_line,
+        }
+    }
+
+    /// 将调用方给出的当前（可能已重定位）行号映射回书签存储键：先匹配直接键，再查找锚点重定位到该行的键。
+    pub fn bookmark_key_for_line(&self, line_index: u64) -> Option<u64> {
+        if self.bookmarks.contains_key(&line_index) {
+            return Some(line_index);
+        }
+        let line_count = self.source.line_count();
+        let mut keys: Vec<u64> = self
+            .bookmarks
+            .keys()
+            .copied()
+            .filter(|&key| key < line_count)
+            .collect();
+        keys.sort_unstable();
+        keys.into_iter()
+            .find(|&key| self.resolved_bookmark_line(key) == line_index)
+    }
+
     pub fn bookmarks_dto(&self) -> Vec<BookmarkEntry> {
         let data = self.source.data();
         let line_count = self.source.line_count();
@@ -503,12 +535,15 @@ impl Session {
             return -1;
         }
         let line_count = self.source.line_count();
-        let keys: Vec<u64> = self
+        let mut keys: Vec<u64> = self
             .bookmarks
             .keys()
             .copied()
+            .map(|key| self.resolved_bookmark_line(key))
             .filter(|&idx| idx < line_count)
             .collect();
+        keys.sort_unstable();
+        keys.dedup();
         if keys.is_empty() {
             return -1;
         }
