@@ -1,7 +1,7 @@
 //! 类型化 RPC WebSocket 服务（仅本地回环场景）：单连接串行写回、事件序号、
 //! 重连快照与订阅过滤。命令经 `WorkspaceHost` 单写者执行。
 
-use crate::host::{command_is_read_only, WorkspaceHost};
+use crate::host::{command_blocked_in_read_only, WorkspaceHost};
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State as AxState};
@@ -247,7 +247,7 @@ fn handle_request(
         return;
     }
     let policy = state.access_policy();
-    if policy.read_only && !command_is_read_only(&request.command) {
+    if policy.read_only && command_blocked_in_read_only(&request.command) {
         let response = RpcResponse::err(
             request_id.clone(),
             RpcError::unauthorized("read-only mode").with_request_id(&request_id),
@@ -825,6 +825,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_read_only_allows_read_compute_and_blocks_file_export() {
+        let (url, _host, state, server) = start_server().await;
+        let log_file = temp_log("read only alpha\nread only beta\n");
+        let export_path = std::env::temp_dir().join(format!(
+            "loglayer-read-only-export-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&export_path);
+        let mut policy = AccessPolicy::default();
+        policy.read_only = true;
+        state.set_access_policy(policy);
+        let mut conn = Conn::connect(&url).await;
+        let _ = conn.subscribe("sub-ro").await;
+
+        conn.request("ro-snap", RpcCommand::GetSnapshot, None).await;
+        let (_, result) = conn.expect_ok("ro-snap").await;
+        assert!(matches!(result, RpcResult::Snapshot { .. }));
+
+        open_file(&mut conn, "ro-open", "f", &log_file.path().to_string_lossy()).await;
+
+        conn.request(
+            "ro-search",
+            RpcCommand::Search {
+                file_id: "f".into(),
+                query: "read".into(),
+                regex: false,
+                case_sensitive: false,
+                whole_word: false,
+                mode: loglayer_protocol::SearchMode::Highlight,
+            },
+            None,
+        )
+        .await;
+        let _ = conn.expect_ok("ro-search").await;
+
+        conn.request(
+            "ro-export",
+            RpcCommand::ExportLogs {
+                file_id: "f".into(),
+                output_path: export_path.to_string_lossy().to_string(),
+                format: ExportFormat::Txt,
+                include_line_numbers: false,
+            },
+            None,
+        )
+        .await;
+        let error = conn.expect_err("ro-export").await;
+        assert_eq!(error.code, RpcErrorCode::Unauthorized);
+        assert!(!export_path.exists(), "只读模式不得写出导出文件");
+
+        conn.request(
+            "ro-bookmark",
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 0,
+            },
+            None,
+        )
+        .await;
+        let error = conn.expect_err("ro-bookmark").await;
+        assert_eq!(error.code, RpcErrorCode::Unauthorized);
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn ws_token_and_read_only_access_control() {
         let (url, _host, state, server) = start_server().await;
         let mut policy = AccessPolicy::default();
@@ -833,18 +899,19 @@ mod tests {
         let mut conn = Conn::connect(&url).await;
         let _ = conn.subscribe("sub").await;
         conn.request(
-            "denied-open",
-            RpcCommand::OpenFile {
-                file_id: "f".into(),
-                path: "/tmp/x.log".into(),
-                encoding: None,
+            "denied-export",
+            RpcCommand::ExportLogs {
+                file_id: "missing".into(),
+                output_path: "/tmp/loglayer-read-only-denied.txt".into(),
+                format: ExportFormat::Txt,
+                include_line_numbers: false,
             },
             None,
         )
         .await;
-        let error = conn.expect_err("denied-open").await;
+        let error = conn.expect_err("denied-export").await;
         assert_eq!(error.code, RpcErrorCode::Unauthorized);
-        // 读命令仍可用
+        // 只读模式保持读取命令可用
         conn.request("ping", RpcCommand::Ping, None).await;
         let _ = conn.expect_ok("ping").await;
         drop(conn);
