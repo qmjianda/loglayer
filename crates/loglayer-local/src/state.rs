@@ -3,9 +3,9 @@
 use crate::access::AccessPolicy;
 use crate::cache::PlanCache;
 use loglayer_protocol::{
-    BookmarkEntry, FileSnapshot, FileWatchStatus, LayerDto, Principal, RpcEvent, RpcEventKind,
-    SearchConfigDto, SearchMode, SourceId, SourceVersion, WatchState, WorkspaceDescriptor,
-    WorkspaceSnapshot,
+    BookmarkEntry, CacheSourceStats, FileSnapshot, FileWatchStatus, LayerDto, Principal, RpcEvent,
+    RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion, StageTiming, WatchState,
+    WorkspaceDescriptor, WorkspaceSnapshot,
 };
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
@@ -20,6 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub const DEFAULT_CACHE_MB: u64 = 2048;
@@ -477,12 +478,26 @@ pub struct AppState {
     pub pending_cli_paths: Mutex<Vec<String>>,
     pub generation: AtomicU64,
     pub computed_count: AtomicU64,
+    /// 最近阶段耗时（有界历史），用于诊断接口。
+    pub stage_timings: Mutex<Vec<StageTiming>>,
+    /// 各类结果来源统计：memory_hit（内存结果复用）与 computed（原生重算）。
+    pub cache_sources: Mutex<BTreeMap<String, CacheSourceStats>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(256);
         let (rpc_events, _rpc_rx) = broadcast::channel(1024);
+        let mut cache_sources = BTreeMap::new();
+        for key in ["pipeline", "search"] {
+            cache_sources.insert(
+                key.to_string(),
+                CacheSourceStats {
+                    memory_hit: 0,
+                    computed: 0,
+                },
+            );
+        }
         Self {
             sessions: Mutex::new(HashMap::new()),
             workspace_dir: Mutex::new(None),
@@ -498,7 +513,47 @@ impl AppState {
             pending_cli_paths: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
             computed_count: AtomicU64::new(0),
+            stage_timings: Mutex::new(Vec::new()),
+            cache_sources: Mutex::new(cache_sources),
         }
+    }
+
+    /// 记录一次阶段耗时（最近 128 条，避免诊断历史无限增长）。
+    pub fn record_stage_timing(&self, stage: &str, file_id: Option<&str>, elapsed: Duration) {
+        let duration_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let mut timings = self.stage_timings.lock().unwrap();
+        timings.push(StageTiming {
+            stage: stage.to_string(),
+            duration_ms,
+            file_id: file_id.map(str::to_string),
+        });
+        let max_entries = 128;
+        if timings.len() > max_entries {
+            let excess = timings.len() - max_entries;
+            timings.drain(0..excess);
+        }
+    }
+
+    /// 记录一次查询结果来源（内存复用 vs 原生重算）。
+    pub fn record_cache_source(&self, key: &str, memory_hit: bool) {
+        let mut sources = self.cache_sources.lock().unwrap();
+        let entry = sources.entry(key.to_string()).or_insert(CacheSourceStats {
+            memory_hit: 0,
+            computed: 0,
+        });
+        if memory_hit {
+            entry.memory_hit += 1;
+        } else {
+            entry.computed += 1;
+        }
+    }
+
+    pub fn stage_timings_snapshot(&self) -> Vec<StageTiming> {
+        self.stage_timings.lock().unwrap().clone()
+    }
+
+    pub fn cache_sources_snapshot(&self) -> BTreeMap<String, CacheSourceStats> {
+        self.cache_sources.lock().unwrap().clone()
     }
 
     pub fn emit(&self, signal: &str, args: Vec<Value>) {

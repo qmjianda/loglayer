@@ -22,7 +22,7 @@ use loglayer_core::time_index::{
     build_chunk_time_summaries_with_progress, empty_time_summary_cache, TimeSummaryMap,
 };
 use loglayer_protocol::{
-    CacheConfigDto, CacheSourceStats, DiagnosticsReport, DirectoryEntry, EncodingOption,
+    CacheConfigDto, DiagnosticsReport, DirectoryEntry, EncodingOption,
     ExportContentDto, ExportFormat as ProtoExportFormat, FolderLogFile, LineByIndex, LineRow,
     NavigationDirection, ReadyItem, RpcCommand, RpcError, RpcErrorCode, RpcResult, SearchConfigDto,
     SearchMode, SearchPageRow, SessionDiagnostic, VisibleLines, WatchState, WorkerConfigDto,
@@ -61,6 +61,7 @@ enum HostMsg {
         workspace_epoch: u64,
         file_id: String,
         session: Session,
+        duration_ms: u64,
         reply: oneshot::Sender<HostResult>,
     },
     CommitEncoding {
@@ -85,6 +86,7 @@ enum HostMsg {
         plan: Arc<PlanResult>,
         cache_key: Option<String>,
         computed_here: bool,
+        duration_ms: u64,
         cancel: CancelToken,
         reply: oneshot::Sender<HostResult>,
     },
@@ -362,6 +364,7 @@ async fn run_actor(
                 workspace_epoch: open_epoch,
                 file_id,
                 session,
+                duration_ms,
                 reply,
             } => {
                 if open_epoch != workspace_epoch {
@@ -388,6 +391,11 @@ async fn run_actor(
                 if let Some(previous) = previous {
                     cancel_session_jobs(&previous);
                 }
+                state.record_stage_timing(
+                    "index",
+                    Some(&file_id),
+                    std::time::Duration::from_millis(duration_ms),
+                );
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
                     file: snapshot.clone(),
@@ -455,6 +463,7 @@ async fn run_actor(
                 plan,
                 cache_key,
                 computed_here,
+                duration_ms,
                 cancel,
                 reply,
             } => {
@@ -484,6 +493,10 @@ async fn run_actor(
                         .with_context("fileId", &file_id)));
                     continue;
                 }
+                let is_search = search
+                    .as_ref()
+                    .map(|cfg| !cfg.query.is_empty())
+                    .unwrap_or(false);
                 session.layers = layers;
                 session.layers_json = layers_json;
                 session.search_config = search;
@@ -499,6 +512,15 @@ async fn run_actor(
                 if computed_here {
                     state.computed_count.fetch_add(1, Ordering::Relaxed);
                 }
+                state.record_stage_timing(
+                    if is_search { "search" } else { "filter" },
+                    Some(&file_id),
+                    std::time::Duration::from_millis(duration_ms),
+                );
+                state.record_cache_source(
+                    if is_search { "search" } else { "pipeline" },
+                    !computed_here,
+                );
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationStatusChanged {
                     file_id: file_id.clone(),
@@ -666,10 +688,12 @@ async fn dispatch_mutation(
             let job_request_id = request_id.clone();
             tokio::spawn(async move {
                 let file_id_for_open = file_id.clone();
+                let open_started = Instant::now();
                 let joined = tokio::task::spawn_blocking(move || {
                     Session::open(&state_for_job, &file_id_for_open, &path, encoding.as_deref())
                 })
                 .await;
+                let duration_ms = open_started.elapsed().as_millis() as u64;
                 if cancel.is_cancelled() {
                     if let Ok(Ok(session)) = &joined {
                         cleanup_failed_open(session);
@@ -686,6 +710,7 @@ async fn dispatch_mutation(
                                 workspace_epoch: epoch,
                                 file_id,
                                 session,
+                                duration_ms,
                                 reply,
                             })
                             .await;
@@ -1328,6 +1353,7 @@ fn spawn_plan_job(
                     plan,
                     cache_key,
                     computed_here: false,
+                    duration_ms: 0,
                     cancel,
                     reply,
                 })
@@ -1340,6 +1366,7 @@ fn spawn_plan_job(
     let job_request_id = request_id.clone();
     let cancel_for_commit = cancel.clone();
     tokio::spawn(async move {
+        let job_started = Instant::now();
         let source_for_job = source.clone();
         let layers_for_job = layers.clone();
         let search_for_job = search.clone();
@@ -1405,6 +1432,7 @@ fn spawn_plan_job(
         .await;
         match computed {
             Ok(Ok(plan)) => {
+                let duration_ms = job_started.elapsed().as_millis() as u64;
                 let _ = tx
                     .send(HostMsg::CommitPlan {
                         file_id,
@@ -1417,6 +1445,7 @@ fn spawn_plan_job(
                         plan: Arc::new(plan),
                         cache_key,
                         computed_here: true,
+                        duration_ms,
                         cancel: cancel_for_commit.clone(),
                         reply,
                     })
@@ -1667,6 +1696,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                         .with_context("currentRevision", session.revision.to_string()));
                 }
             }
+            let render_started = Instant::now();
             let raw = session.read_visible_lines(start_line, count.max(0) as usize);
             let rows = raw
                 .into_iter()
@@ -1682,6 +1712,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                     }
                 })
                 .collect();
+            state.record_stage_timing("render", Some(&file_id), render_started.elapsed());
             Ok(RpcResult::VisibleLines {
                 lines: VisibleLines {
                     rows,
@@ -1940,47 +1971,41 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
 }
 
 fn build_diagnostics(state: &AppState) -> DiagnosticsReport {
+    // 诊断快照只读已提交状态：各集合短暂加锁后复制，避免与并发打开/关闭/提交互相阻塞或看到中间态。
     let stats = state.plan_cache.lock().unwrap().stats();
-    let computed = state.computed_count.load(Ordering::Relaxed);
-    let mut cache_stats = BTreeMap::new();
-    cache_stats.insert(
-        "pipeline".to_string(),
-        CacheSourceStats {
-            memory_hit: stats.hits,
-            computed,
-        },
-    );
-    cache_stats.insert(
-        "search".to_string(),
-        CacheSourceStats {
-            memory_hit: stats.hits,
-            computed,
-        },
-    );
-    let mut ids: Vec<String> = state.sessions.lock().unwrap().keys().cloned().collect();
-    ids.sort();
-    let mut sessions = Vec::new();
-    for file_id in ids {
-        if let Some(arc) = state.get_session(&file_id) {
-            let session = arc.lock().unwrap();
-            sessions.push(SessionDiagnostic {
-                file_id: file_id.clone(),
-                source_id: session.source_id(),
-                source_version: session.source_version(),
-                session_id: session.instance_id.clone(),
-                revision: session.revision,
-                sequence: session.sequence,
-                visible_len: session.visible_len(),
-                match_count: session.match_len() as u64,
-                encoding: session.source.encoding.clone(),
-                size: session.source.size,
-                watch_state: if session.compressed {
-                    WatchState::Unavailable
-                } else {
-                    WatchState::Ready
-                },
-            });
-        }
+    let cache_stats = state.cache_sources_snapshot();
+    let stage_timings = state.stage_timings_snapshot();
+    let session_arcs: Vec<(String, Arc<Mutex<Session>>)> = {
+        let sessions = state.sessions.lock().unwrap();
+        let mut entries: Vec<_> = sessions
+            .iter()
+            .map(|(file_id, session)| (file_id.clone(), session.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    };
+    let mut sessions = Vec::with_capacity(session_arcs.len());
+    for (file_id, arc) in session_arcs {
+        let Ok(session) = arc.lock() else {
+            continue;
+        };
+        sessions.push(SessionDiagnostic {
+            file_id,
+            source_id: session.source_id(),
+            source_version: session.source_version(),
+            session_id: session.instance_id.clone(),
+            revision: session.revision,
+            sequence: session.sequence,
+            visible_len: session.visible_len(),
+            match_count: session.match_len() as u64,
+            encoding: session.source.encoding.clone(),
+            size: session.source.size,
+            watch_state: if session.compressed {
+                WatchState::Unavailable
+            } else {
+                WatchState::Ready
+            },
+        });
     }
     DiagnosticsReport {
         workspace_revision: state.workspace_revision(),
@@ -1991,7 +2016,7 @@ fn build_diagnostics(state: &AppState) -> DiagnosticsReport {
         cache_capacity_bytes: stats.capacity_bytes,
         cache_evictions: stats.evictions,
         sessions,
-        stage_timings: Vec::new(),
+        stage_timings,
     }
 }
 
@@ -2016,6 +2041,7 @@ fn export_visible(
         ProtoExportFormat::Json => CoreExportFormat::Json,
         ProtoExportFormat::Csv => CoreExportFormat::Csv,
     };
+    let export_started = Instant::now();
     let mut buffer: Vec<u8> = Vec::new();
     let source_file = snapshot.source_stem();
     let options = ExportOptions {
@@ -2023,7 +2049,7 @@ fn export_visible(
         include_line_numbers,
         source_file: &source_file,
     };
-    match write_export(
+    let result = match write_export(
         &mut buffer,
         snapshot.visible_len,
         Some(100_000),
@@ -2048,7 +2074,9 @@ fn export_visible(
             })
         }
         Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
-    }
+    };
+    state.record_stage_timing("export", Some(file_id), export_started.elapsed());
+    result
 }
 
 fn export_logs(
@@ -2065,6 +2093,7 @@ fn export_logs(
         return Err(RpcError::not_found("file is not open").with_context("fileId", file_id));
     };
     let snapshot = session_arc.lock().unwrap().export_snapshot();
+    let export_started = Instant::now();
     let file = fs::File::create(output_path)
         .map_err(|e| RpcError::invalid_input(format!("cannot create export file: {e}")))?;
     let mut writer = std::io::BufWriter::new(file);
@@ -2079,7 +2108,7 @@ fn export_logs(
         include_line_numbers,
         source_file: &source_file,
     };
-    match write_export(
+    let result = match write_export(
         &mut writer,
         snapshot.visible_len,
         None,
@@ -2097,7 +2126,9 @@ fn export_logs(
             }
         }
         Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
-    }
+    };
+    state.record_stage_timing("export", Some(file_id), export_started.elapsed());
+    result
 }
 
 async fn search_workspace_impl(
@@ -2607,6 +2638,208 @@ mod tests {
                 .collect();
             assert!(leftovers.is_empty(), "解压失败不应残留文件: {leftovers:?}");
         }
+    }
+
+    async fn diagnostics_via_host(host: &Arc<WorkspaceHost>) -> DiagnosticsReport {
+        let (_, result) = host
+            .execute("diag", None, RpcCommand::GetDiagnostics, None)
+            .await
+            .unwrap();
+        match result {
+            RpcResult::Diagnostics { report } => report,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_records_stage_timings_and_result_sources() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha one\nbeta two\nalpha three\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let report = diagnostics_via_host(&host).await;
+        assert!(report
+            .stage_timings
+            .iter()
+            .any(|timing| timing.stage == "index" && timing.file_id.as_deref() == Some("f")));
+        assert!(report.cache_stats.contains_key("pipeline"));
+        assert!(report.cache_stats.contains_key("search"));
+
+        // 首次过滤 => 原生重算；相同视图再次同步 => 内存结果复用
+        let command = view_layers(vec![layer_filter("alpha")], None);
+        host.execute("view-1", None, command.clone(), None)
+            .await
+            .unwrap();
+        let after_first = diagnostics_via_host(&host).await;
+        assert_eq!(after_first.cache_stats["pipeline"].computed, 1);
+        assert_eq!(after_first.cache_stats["pipeline"].memory_hit, 0);
+        host.execute("view-2", None, command, None)
+            .await
+            .unwrap();
+        let after_second = diagnostics_via_host(&host).await;
+        assert_eq!(after_second.cache_stats["pipeline"].computed, 1);
+        assert_eq!(after_second.cache_stats["pipeline"].memory_hit, 1);
+        assert!(after_second
+            .stage_timings
+            .iter()
+            .any(|timing| timing.stage == "filter" && timing.file_id.as_deref() == Some("f")));
+
+        // 搜索视图同样分别记录 search 来源与耗时
+        let search_cmd = RpcCommand::ApplyView {
+            file_id: "f".into(),
+            layers: Vec::new(),
+            search: Some(SearchConfigDto {
+                query: "alpha".into(),
+                regex: false,
+                case_sensitive: false,
+                whole_word: false,
+                mode: SearchMode::Highlight,
+            }),
+        };
+        host.execute("search-1", None, search_cmd.clone(), None)
+            .await
+            .unwrap();
+        host.execute("search-2", None, search_cmd, None)
+            .await
+            .unwrap();
+        let after_search = diagnostics_via_host(&host).await;
+        assert_eq!(after_search.cache_stats["search"].computed, 1);
+        assert_eq!(after_search.cache_stats["search"].memory_hit, 1);
+        assert!(after_search
+            .stage_timings
+            .iter()
+            .any(|timing| timing.stage == "search"));
+
+        // 可见行取行 => render 阶段；导出 => export 阶段
+        host.execute(
+            "read-window",
+            None,
+            RpcCommand::ReadVisibleLines {
+                file_id: "f".into(),
+                start_line: 0,
+                count: 2,
+                session_id: None,
+                revision: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        host.execute(
+            "export",
+            None,
+            RpcCommand::ExportVisibleContent {
+                file_id: "f".into(),
+                format: ProtoExportFormat::Txt,
+                include_line_numbers: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let final_report = diagnostics_via_host(&host).await;
+        for stage in ["render", "export"] {
+            assert!(
+                final_report
+                    .stage_timings
+                    .iter()
+                    .any(|timing| timing.stage == stage && timing.file_id.as_deref() == Some("f")),
+                "missing stage {stage}: {:?}",
+                final_report.stage_timings
+            );
+        }
+        assert!(final_report.stage_timings.len() <= 128);
+        let json = serde_json::to_value(&final_report).unwrap();
+        assert!(json.get("workspaceRevision").is_some());
+        assert!(json["cacheStats"]["pipeline"].get("memoryHit").is_some());
+        assert!(json["cacheStats"]["pipeline"].get("computed").is_some());
+    }
+
+    #[tokio::test]
+    async fn diagnostics_snapshot_is_stable_during_concurrent_lifecycle_changes() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("alpha\nbeta\ngamma\n");
+        let path = file.path().to_str().unwrap().to_string();
+
+        let mut workers = Vec::new();
+        for worker in 0..4 {
+            let host = host.clone();
+            let path = path.clone();
+            workers.push(tokio::spawn(async move {
+                for cycle in 0..12 {
+                    let file_id = format!("f{worker}");
+                    let _ = host
+                        .execute(
+                            &format!("open-{worker}-{cycle}"),
+                            None,
+                            RpcCommand::OpenFile {
+                                file_id: file_id.clone(),
+                                path: path.clone(),
+                                encoding: None,
+                            },
+                            None,
+                        )
+                        .await;
+                    let _ = host
+                        .execute(
+                            &format!("view-{worker}-{cycle}"),
+                            None,
+                            RpcCommand::ApplyView {
+                                file_id: file_id.clone(),
+                                layers: vec![layer_filter("alpha")],
+                                search: None,
+                            },
+                            None,
+                        )
+                        .await;
+                    let _ = host
+                        .execute(
+                            &format!("close-{worker}-{cycle}"),
+                            None,
+                            RpcCommand::CloseFile {
+                                file_id: file_id.clone(),
+                            },
+                            None,
+                        )
+                        .await;
+                }
+            }));
+        }
+        let diag_host = host.clone();
+        let diagnostics = tokio::spawn(async move {
+            let mut reports = Vec::new();
+            for i in 0..80 {
+                let (_, result) = diag_host
+                    .execute(&format!("diag-{i}"), None, RpcCommand::GetDiagnostics, None)
+                    .await
+                    .expect("diagnostics must not fail during concurrent lifecycle changes");
+                let RpcResult::Diagnostics { report } = result else {
+                    panic!("unexpected diagnostics result");
+                };
+                serde_json::to_value(&report).expect("diagnostics must be serializable");
+                assert!(report.stage_timings.len() <= 128);
+                assert!(report.cache_stats.contains_key("pipeline"));
+                assert!(report.cache_stats.contains_key("search"));
+                for session in &report.sessions {
+                    assert!(!session.session_id.is_empty());
+                    assert!(!session.source_id.0.is_empty());
+                    assert!(session.watch_state == WatchState::Ready || session.watch_state == WatchState::Unavailable);
+                }
+                reports.push(report);
+            }
+            reports
+        });
+
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        let reports = diagnostics.await.unwrap();
+        assert_eq!(reports.len(), 80);
+        // 结束态稳定可序列化
+        let final_report = diagnostics_via_host(&host).await;
+        assert!(final_report.sessions.is_empty());
     }
 
     #[tokio::test]

@@ -172,6 +172,31 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
             ) : (
               <div className="text-[11px] text-theme-muted">暂无会话数据</div>
             )}
+            {diag && diag.stageTimings.length > 0 && (
+              <div className="mt-2 max-h-40 overflow-y-auto custom-scrollbar">
+                <table className="w-full text-[11px] font-mono">
+                  <thead>
+                    <tr className="text-theme-muted">
+                      <th className="text-left py-1">阶段</th>
+                      <th className="text-left">文件</th>
+                      <th className="text-right">耗时 (ms)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diag.stageTimings
+                      .slice(-16)
+                      .reverse()
+                      .map((timing, index) => (
+                        <tr key={`${timing.stage}-${timing.fileId ?? ''}-${index}`}>
+                          <td className="py-0.5">{timing.stage}</td>
+                          <td className="truncate max-w-[160px]">{timing.fileId ?? '-'}</td>
+                          <td className="text-right">{timing.durationMs}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* per-tab 搜索状态快照 */}
