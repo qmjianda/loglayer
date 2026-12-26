@@ -53,7 +53,8 @@ fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
     let mut decoder = GzDecoder::new(raw);
     {
         let mut out = tmp.as_file();
-        io::copy(&mut decoder, &mut out)?;
+        io::copy(&mut decoder, &mut out)
+            .map_err(|e| CoreError::InvalidData(format!("invalid gzip: {e}")))?;
         out.flush()?;
     }
     tmp.persist(target).map_err(|e| CoreError::Io(e.error))?;

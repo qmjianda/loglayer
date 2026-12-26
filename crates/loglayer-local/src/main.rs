@@ -1,7 +1,9 @@
 mod access;
 mod cache;
 mod export_view;
+mod host;
 mod plan_service;
+mod rpc;
 mod state;
 mod watch;
 
@@ -159,12 +161,16 @@ async fn handle_socket(socket: WebSocket, state: App) {
 
 // ---------------- file operations ----------------
 
-async fn get_platform() -> Json<Value> {
-    Json(json!(std::env::consts::OS
+pub(crate) fn get_platform_name() -> String {
+    std::env::consts::OS
         .chars()
         .next()
         .map(|c| c.to_uppercase().to_string() + &std::env::consts::OS[1..])
-        .unwrap_or_else(|| "Unknown".into())))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+async fn get_platform() -> Json<Value> {
+    Json(json!(get_platform_name()))
 }
 
 async fn get_version() -> Json<Value> {
@@ -402,7 +408,7 @@ async fn cli_open_paths(AxState(state): AxState<App>, Json(body): Json<Value>) -
 
 // ---------------- directory ----------------
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" || raw.starts_with("~/") {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         let rest = raw.trim_start_matches('~').trim_start_matches('/');
@@ -416,7 +422,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
     }
 }
 
-fn list_directory_items(folder_path: &str) -> Vec<Value> {
+pub(crate) fn list_directory_items(folder_path: &str) -> Vec<Value> {
     let path = expand_tilde(folder_path);
     let path = if path.as_os_str().is_empty() {
         PathBuf::from("/")
@@ -481,7 +487,7 @@ async fn list_directory_post(
     .into_response()
 }
 
-fn collect_log_files(folder: &Path, out: &mut Vec<Value>) {
+pub(crate) fn collect_log_files(folder: &Path, out: &mut Vec<Value>) {
     let Ok(entries) = fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1300,7 +1306,7 @@ async fn export_logs(AxState(state): AxState<App>, Json(body): Json<Value>) -> R
 
 // ---------------- workspace search ----------------
 
-fn walk_workspace_files(root: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
+pub(crate) fn walk_workspace_files(root: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
     if out.len() >= max_files {
         return;
     }
@@ -1488,7 +1494,7 @@ async fn diagnostics(AxState(state): AxState<App>) -> Json<Value> {
     }))
 }
 
-fn simple_hash(text: &str) -> String {
+pub(crate) fn simple_hash(text: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in text.as_bytes() {
         hash ^= *b as u64;
@@ -1574,6 +1580,8 @@ async fn main() {
     let state = Arc::new(AppState::new());
     let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
     state.set_access_policy(policy.clone());
+    let workspace_host = host::WorkspaceHost::spawn(state.clone());
+    let rpc_router = rpc::rpc_router(workspace_host.clone());
     if !paths.is_empty() {
         *state.pending_cli_paths.lock().unwrap() = paths.clone();
     }
@@ -1633,7 +1641,8 @@ async fn main() {
             state.clone(),
             access_middleware,
         ))
-        .layer(tower_http::cors::CorsLayer::permissive());
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .merge(rpc_router);
     #[cfg(feature = "embed-frontend")]
     let app = api.fallback(serve_embedded);
 

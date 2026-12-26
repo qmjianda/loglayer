@@ -13,6 +13,7 @@ embed-frontend = []
 
 [dependencies]
 loglayer-core = { path = "../loglayer-core" }
+loglayer-protocol = { path = "../loglayer-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
@@ -24,3 +25,4 @@ getrandom.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-tungstenite = "0.28"

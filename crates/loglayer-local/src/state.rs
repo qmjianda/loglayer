@@ -2,6 +2,11 @@
 
 use crate::access::AccessPolicy;
 use crate::cache::PlanCache;
+use loglayer_protocol::{
+    BookmarkEntry, FileSnapshot, FileWatchStatus, LayerDto, Principal, RpcEvent, RpcEventKind,
+    SearchConfigDto, SearchMode, SourceId, SourceVersion, WatchState, WorkspaceDescriptor,
+    WorkspaceSnapshot,
+};
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
@@ -89,6 +94,136 @@ impl Session {
 
     pub fn file_loaded_json(&self) -> String {
         Value::Object(self.metadata_fields()).to_string()
+    }
+
+    pub fn source_id(&self) -> SourceId {
+        SourceId(format!(
+            "src-{:016x}",
+            fnv1a_hash(self.source_path.to_string_lossy().as_bytes())
+        ))
+    }
+
+    pub fn source_version(&self) -> SourceVersion {
+        let sample = self.source.sample();
+        let mut fp_input = Vec::with_capacity(sample.len() + 32);
+        fp_input.extend_from_slice(sample);
+        fp_input.extend_from_slice(&self.source.size.to_le_bytes());
+        fp_input.extend_from_slice(self.source.encoding.as_bytes());
+        SourceVersion {
+            source_id: self.source_id(),
+            generation: self.generation,
+            size: self.source.size,
+            fingerprint: format!("{:016x}", fnv1a_hash(&fp_input)),
+            encoding: self.source.encoding.clone(),
+            cutoff_bytes: None,
+        }
+    }
+
+    pub fn layers_dto(&self) -> Vec<LayerDto> {
+        if let Ok(value) = serde_json::from_str::<Value>(&self.layers_json) {
+            if let Ok(entries) = serde_json::from_value::<Vec<LayerDto>>(value) {
+                return entries;
+            }
+        }
+        self.layers
+            .iter()
+            .map(|layer| LayerDto {
+                id: layer.id.clone(),
+                kind: layer.kind.clone(),
+                name: layer.name.clone(),
+                enabled: layer.enabled,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: layer
+                    .config
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub fn search_dto(&self) -> Option<SearchConfigDto> {
+        self.search_config.as_ref().map(|cfg| SearchConfigDto {
+            query: cfg.query.clone(),
+            regex: cfg.regex,
+            case_sensitive: cfg.case_sensitive,
+            whole_word: cfg.whole_word,
+            mode: SearchMode::parse(&cfg.mode).unwrap_or_default(),
+        })
+    }
+
+    pub fn bookmarks_dto(&self) -> Vec<BookmarkEntry> {
+        self.bookmarks
+            .iter()
+            .map(|(line, comment)| BookmarkEntry {
+                line_index: *line,
+                comment: comment.clone(),
+                anchor: None,
+            })
+            .collect()
+    }
+
+    pub fn watch_status(&self, file_id: &str) -> FileWatchStatus {
+        let state_label = if self.compressed {
+            WatchState::Unavailable
+        } else {
+            WatchState::Ready
+        };
+        self.watch_status_with_state(file_id, state_label)
+    }
+
+    pub fn watch_status_with_state(&self, file_id: &str, state_label: WatchState) -> FileWatchStatus {
+        FileWatchStatus {
+            file_id: file_id.to_string(),
+            session_id: self.instance_id.clone(),
+            revision: self.revision,
+            sequence: self.sequence,
+            generation: self.watch_generation,
+            appended_total: self.appended_total,
+            state: state_label,
+            change: self.watch_change.clone(),
+            raw_line_count: self.source.line_count(),
+            line_count: self.visible_len(),
+            match_count: self.match_len() as u64,
+            size: self.source.size,
+        }
+    }
+
+    pub fn to_file_snapshot(&self, file_id: &str) -> FileSnapshot {
+        let name = self
+            .source_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FileSnapshot {
+            file_id: file_id.to_string(),
+            source_id: self.source_id(),
+            source_version: self.source_version(),
+            name,
+            size: self.source.size,
+            line_count: self.source.line_count(),
+            visible_len: self.visible_len(),
+            match_count: self.match_len() as u64,
+            encoding: self.source.encoding.clone(),
+            encoding_label: self.source.encoding_label.clone(),
+            encoding_source: self.source.encoding_source.clone(),
+            json_lines: self.json_info.is_json_lines,
+            json_field_paths: self.json_info.field_paths.clone(),
+            json_field_values: self
+                .json_info
+                .field_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            layers: self.layers_dto(),
+            search: self.search_dto(),
+            revision: self.revision,
+            bookmarks: self.bookmarks_dto(),
+            watch: Some(self.watch_status(file_id)),
+        }
     }
 
     pub fn visible_len(&self) -> u64 {
@@ -333,6 +468,10 @@ pub struct AppState {
     pub plan_cache: Mutex<PlanCache>,
     pub access_policy: Mutex<AccessPolicy>,
     pub tx: broadcast::Sender<String>,
+    /// 类型化 RPC 事件广播（带单调 sequence/revision）。
+    pub rpc_events: broadcast::Sender<RpcEvent>,
+    pub workspace_revision: AtomicU64,
+    pub event_sequence: AtomicU64,
     pub pending_cli_paths: Mutex<Vec<String>>,
     pub generation: AtomicU64,
     pub computed_count: AtomicU64,
@@ -341,6 +480,7 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(256);
+        let (rpc_events, _rpc_rx) = broadcast::channel(1024);
         Self {
             sessions: Mutex::new(HashMap::new()),
             workspace_dir: Mutex::new(None),
@@ -350,6 +490,9 @@ impl AppState {
             plan_cache: Mutex::new(PlanCache::new(DEFAULT_CACHE_MB * 1024 * 1024)),
             access_policy: Mutex::new(AccessPolicy::default()),
             tx,
+            rpc_events,
+            workspace_revision: AtomicU64::new(0),
+            event_sequence: AtomicU64::new(0),
             pending_cli_paths: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
             computed_count: AtomicU64::new(0),
@@ -359,6 +502,72 @@ impl AppState {
     pub fn emit(&self, signal: &str, args: Vec<Value>) {
         let msg = json!({"signal": signal, "args": args}).to_string();
         let _ = self.tx.send(msg);
+    }
+
+    pub fn workspace_revision(&self) -> u64 {
+        self.workspace_revision.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_workspace_revision(&self) -> u64 {
+        self.workspace_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn event_sequence(&self) -> u64 {
+        self.event_sequence.load(Ordering::SeqCst)
+    }
+
+    pub fn emit_rpc_event(&self, event: RpcEventKind) -> RpcEvent {
+        let sequence = self.event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let ev = RpcEvent {
+            sequence,
+            workspace_revision: self.workspace_revision(),
+            event,
+        };
+        let _ = self.rpc_events.send(ev.clone());
+        ev
+    }
+
+    pub fn file_snapshot(&self, file_id: &str) -> Option<FileSnapshot> {
+        let arc = self.get_session(file_id)?;
+        let session = arc.lock().unwrap();
+        Some(session.to_file_snapshot(file_id))
+    }
+
+    pub fn workspace_descriptor(&self) -> Option<WorkspaceDescriptor> {
+        let root = self.current_workspace_dir()?;
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "workspace".to_string());
+        Some(WorkspaceDescriptor {
+            id: SourceId(format!(
+                "ws-{:016x}",
+                fnv1a_hash(root.to_string_lossy().as_bytes())
+            )),
+            name,
+            display_root: None,
+        })
+    }
+
+    /// 构造权威快照：仅包含已提交状态与不透明源引用，不含绝对路径。
+    pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
+        let mut ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        ids.sort();
+        let mut open_files = Vec::with_capacity(ids.len());
+        for file_id in ids {
+            if let Some(snapshot) = self.file_snapshot(&file_id) {
+                open_files.push(snapshot);
+            }
+        }
+        WorkspaceSnapshot {
+            workspace_revision: self.workspace_revision(),
+            event_sequence: self.event_sequence(),
+            principal: Principal::local(),
+            workspace: self.workspace_descriptor(),
+            open_files,
+            pending_cli_files: self.pending_cli_paths.lock().unwrap().len(),
+        }
     }
 
     pub fn current_workspace_dir(&self) -> Option<PathBuf> {
@@ -635,13 +844,17 @@ fn to_stored_path(root: &Path, abs_path: &str) -> String {
     abs_path.to_string()
 }
 
-fn fnv1a_hex(data: &[u8]) -> String {
+fn fnv1a_hash(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in data {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{hash:016x}")
+    hash
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    format!("{:016x}", fnv1a_hash(data))
 }
 
 /// 缓存键：源版本（generation/编码/大小/行数）+ 计划配置 + 引擎版本。

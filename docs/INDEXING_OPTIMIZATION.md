@@ -30,5 +30,6 @@
 
 - `TIME_RANGE_FILTER` 首次查询按块并行构建 min/max/解析计数摘要（`time_index.rs`），按源版本/格式缓存在 `Session.time_summaries`；后续区间查询对摘要证明不可能命中的块直接跳过（约 1MiB 块粒度），缺失时间戳行在 `exclude_outside_range=false` 时保守回退扫描。`unix` 正则解析使用静态 `OnceLock` 复用；快速自动解析覆盖时区偏移（`Z`/`+HH:MM`/`+HHMM`）。
 - 导出（任务 2.13）已改为锁外快照 + 约 1024 行窗口流式写入（TXT/JSON/CSV），`/api/export_logs` 峰值内存有界；`/api/export_visible_content` 保留 100,000 行上限返回字符串。
-- 渲染段由引擎计算（任务 2.8）与前端 typed RPC/状态投影（任务 3.x/4.x）仍待实现。
+- 已建立类型化 RPC 协议（`loglayer-protocol` + `ts-rs` 生成前端类型）、单写者 `WorkspaceHost` 命令循环与 `/rpc` WebSocket 服务（重连快照、事件 sequence/revision、取消与过期 revision 拒绝）；前端具备类型化 `rpc/client.ts` 与 `workspaceProjection` 投影 store，仍待把现有 hooks/bridge_client 完全切到新客户端。
+- 渲染段由引擎计算（任务 2.8）与书签内容锚点/内容哈希（任务 3.8/4.6）仍待实现。
 - 1.3GB 正式基准脚本与 CI/nightly 分级（任务 5.1/5.2）部分结果记录在 `docs/BENCHMARKS.md`。
