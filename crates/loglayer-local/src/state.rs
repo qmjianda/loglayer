@@ -1421,6 +1421,57 @@ mod persistence_tests {
     }
 
     #[test]
+    fn source_versions_track_identity_size_fingerprint_and_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = AppState::new();
+        let first = Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        let first_id = first.source_id();
+        let first_version = first.source_version();
+        assert_eq!(first_version.encoding, "utf-8");
+        assert_eq!(first_version.cutoff_bytes, None);
+
+        // 同路径同大小改写：source_id 保持，内容指纹变化产生新版本
+        fs::write(&path, "gamma\ndell\n").unwrap();
+        let rewritten = Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        let rewritten_version = rewritten.source_version();
+        assert_eq!(rewritten.source_id(), first_id);
+        assert_eq!(rewritten_version.size, first_version.size);
+        assert_ne!(rewritten_version.fingerprint, first_version.fingerprint);
+        assert_ne!(rewritten_version, first_version);
+
+        // 追加：大小变化产生新版本
+        fs::write(&path, "gamma\ndelta\nextra\n").unwrap();
+        let appended = Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        assert!(appended.source_version().size > rewritten_version.size);
+        assert_ne!(appended.source_version().fingerprint, rewritten_version.fingerprint);
+
+        // 编码切换与 cutoff 视图进入 SourceVersion
+        let gbk = Session::open(&state, "f", path.to_str().unwrap(), Some("gbk")).unwrap();
+        assert_eq!(gbk.source_version().encoding, "gbk");
+        let cutoff = gbk.source.cutoff_view(5, gbk.source.generation);
+        let version = SourceVersion {
+            source_id: gbk.source_id(),
+            generation: cutoff.generation,
+            size: cutoff.size,
+            fingerprint: format!("{}-cutoff", gbk.source_version().fingerprint),
+            encoding: cutoff.encoding.clone(),
+            cutoff_bytes: cutoff.cutoff_bytes,
+        };
+        assert_eq!(version.cutoff_bytes, Some(5));
+        assert_eq!(cutoff.line_count(), 1);
+
+        // 不同路径/空文件：来源身份不同，空文件版本可用
+        let other_path = dir.path().join("empty.log");
+        fs::write(&other_path, "").unwrap();
+        let empty = Session::open(&state, "e", other_path.to_str().unwrap(), None).unwrap();
+        assert_ne!(empty.source_id(), first_id);
+        assert_eq!(empty.source_version().size, 0);
+        assert_eq!(empty.source.line_count(), 0);
+    }
+
+    #[test]
     fn workspace_doc_roundtrip_survives_restart_and_keeps_backup() {
         let dir = tempfile::tempdir().unwrap();
         let root = workspace_root(&dir);

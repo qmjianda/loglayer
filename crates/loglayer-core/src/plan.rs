@@ -8,6 +8,7 @@ use crate::layers::{
     SearchConfig,
 };
 use crate::time_index::TimeSummaryMap;
+use crate::search::LineMatcher;
 use crate::source::{CoreError, SourceFile};
 use std::sync::Arc;
 
@@ -237,6 +238,87 @@ pub fn extend_plan_append(
     Ok(PlanResult::from_parts(universe, base, matches, search))
 }
 
+
+/// 规范化视图计划：过滤/显示图层与搜索条件的唯一求值入口。
+#[derive(Debug, Clone, Default)]
+pub struct ViewPlan {
+    pub layers: Vec<LayerSpec>,
+    pub search: Option<SearchConfig>,
+}
+
+impl ViewPlan {
+    pub fn new(layers: Vec<LayerSpec>, search: Option<SearchConfig>) -> Self {
+        Self { layers, search }
+    }
+
+    /// 校验搜索表达式/正则等非法配置，失败返回 CoreError（不执行扫描）。
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(search) = &self.search {
+            if !search.query.is_empty() {
+                LineMatcher::compile(
+                    &search.query,
+                    search.regex,
+                    search.case_sensitive,
+                    search.whole_word,
+                    false,
+                )?;
+            }
+        }
+        for layer in &self.layers {
+            if !layer.enabled {
+                continue;
+            }
+            crate::layers::validate_layer(layer)?;
+        }
+        Ok(())
+    }
+
+    /// 稳定的计划键（图层/搜索配置规范化序列化；与源版本组合可作结果缓存键）。
+    pub fn plan_key(&self) -> String {
+        let layers: Vec<serde_json::Value> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                serde_json::json!({
+                    "id": layer.id,
+                    "type": layer.kind,
+                    "enabled": layer.enabled,
+                    "config": layer.config,
+                })
+            })
+            .collect();
+        let search = self.search.as_ref().map(|cfg| {
+            serde_json::json!({
+                "query": cfg.query,
+                "regex": cfg.regex,
+                "caseSensitive": cfg.case_sensitive,
+                "wholeWord": cfg.whole_word,
+                "mode": cfg.mode,
+            })
+        });
+        serde_json::json!({"layers": layers, "search": search}).to_string()
+    }
+
+    pub fn evaluate(
+        &self,
+        source: &SourceFile,
+        cancel: Option<&CancelToken>,
+    ) -> Result<PlanResult, CoreError> {
+        self.validate()?;
+        compute_plan(source, &self.layers, self.search.as_ref(), cancel)
+    }
+
+    pub fn evaluate_with_summaries(
+        &self,
+        source: &SourceFile,
+        cancel: Option<&CancelToken>,
+        summaries: Option<&TimeSummaryMap>,
+    ) -> Result<PlanResult, CoreError> {
+        self.validate()?;
+        compute_plan_with_summaries(source, &self.layers, self.search.as_ref(), cancel, summaries)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +521,72 @@ mod tests {
         token.cancel();
         let err = compute_plan(&source, &layers, None, Some(&token)).unwrap_err();
         assert!(matches!(err, CoreError::Cancelled));
+    }
+}
+
+
+#[cfg(test)]
+mod view_plan_tests {
+    use super::*;
+    use crate::layers::parse_layers;
+    use serde_json::json;
+
+    fn source() -> SourceFile {
+        SourceFile::from_memory(
+            "v.log",
+            b"2026-01-01 INFO alpha\n2026-01-01 ERROR beta\n2026-01-02 ERROR gamma\n".to_vec(),
+            None,
+            1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn view_plan_validates_normalizes_key_and_evaluates_and_conditions() {
+        let layers = parse_layers(&json!([
+            {"id": "f", "type": "FILTER", "name": "f", "enabled": true, "config": {"query": "ERROR"}}
+        ]))
+        .unwrap();
+        let search_cfg = SearchConfig {
+            query: "gamma".into(),
+            regex: false,
+            case_sensitive: true,
+            whole_word: false,
+            mode: "highlight".into(),
+        };
+        let plan = ViewPlan::new(layers.clone(), Some(search_cfg.clone()));
+        let same = ViewPlan::new(layers.clone(), Some(search_cfg.clone()));
+        assert_eq!(plan.plan_key(), same.plan_key());
+        let different_search = ViewPlan::new(
+            layers.clone(),
+            Some(SearchConfig {
+                query: "beta".into(),
+                ..search_cfg
+            }),
+        );
+        assert_ne!(plan.plan_key(), different_search.plan_key());
+        plan.validate().unwrap();
+        let result = plan.evaluate(&source(), None).unwrap();
+        assert_eq!(result.visible_len, 2);
+        assert_eq!(result.matches.count(), 1);
+
+        let bad_search = ViewPlan::new(
+            layers.clone(),
+            Some(SearchConfig {
+                query: "(".into(),
+                regex: true,
+                ..Default::default()
+            }),
+        );
+        assert!(bad_search.validate().is_err());
+        assert!(bad_search.evaluate(&source(), None).is_err());
+        let bad_layer = ViewPlan::new(
+            parse_layers(&json!([
+                {"id": "f", "type": "FILTER", "name": "f", "enabled": true, "config": {"query": "(", "regex": true}}
+            ]))
+            .unwrap(),
+            None,
+        );
+        assert!(bad_layer.evaluate(&source(), None).is_err());
     }
 }

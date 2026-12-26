@@ -354,7 +354,76 @@ pub struct SourceFile {
     pub cutoff_bytes: Option<u64>,
 }
 
+/// 宿主无关字节源抽象：本地文件、内存测试源或未来授权日志源实现该接口。
+pub trait SourceProvider {
+    /// 显示名称（不得强制为宿主绝对路径）。
+    fn name(&self) -> &str;
+    /// 读取当前源字节内容（核心负责索引/编码/版本视图）。
+    fn bytes(&self) -> Result<Vec<u8>, CoreError>;
+}
+
+/// 内存字节源适配器：核心与测试无需文件系统即可运行。
+pub struct MemorySourceProvider {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl MemorySourceProvider {
+    pub fn new(name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            bytes,
+        }
+    }
+}
+
+impl SourceProvider for MemorySourceProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, CoreError> {
+        Ok(self.bytes.clone())
+    }
+}
+
+/// 本地文件字节源适配器（读入字节后复用同一索引/查询语义）。
+pub struct FileSourceProvider {
+    name: String,
+    path: PathBuf,
+}
+
+impl FileSourceProvider {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        Self { name, path }
+    }
+}
+
+impl SourceProvider for FileSourceProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, CoreError> {
+        Ok(std::fs::read(&self.path)?)
+    }
+}
+
 impl SourceFile {
+    /// 从任意字节源构造不可变源版本；空文件/读取边界得到一致的空目录语义。
+    pub fn from_provider(
+        provider: &dyn SourceProvider,
+        requested_encoding: Option<&str>,
+        generation: u64,
+    ) -> Result<Self, CoreError> {
+        Self::from_memory(provider.name(), provider.bytes()?, requested_encoding, generation)
+    }
+
     pub fn open(
         path: &Path,
         source_path: &Path,
@@ -825,5 +894,46 @@ mod tests {
         let src2 = SourceFile::open(f2.path(), f2.path(), false, Some("gbk"), 1).unwrap();
         assert_eq!(src2.line_count(), 2);
         assert_eq!(src2.read_physical(0).unwrap(), "中文");
+    }
+}
+
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn memory_and_file_providers_share_index_semantics_and_empty_boundaries() {
+        let content = b"2026-01-01 INFO alpha\n2026-01-01 ERROR beta\nlast";
+        let memory = MemorySourceProvider::new("mem.log", content.to_vec());
+        let from_mem = SourceFile::from_provider(&memory, None, 1).unwrap();
+        assert_eq!(from_mem.line_count(), 3);
+        assert_eq!(from_mem.read_physical(2).as_deref(), Some("last"));
+        assert_eq!(from_mem.raw_line(3), None);
+        assert_eq!(from_mem.line_byte_range(3), None);
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content).unwrap();
+        file.flush().unwrap();
+        let from_file = SourceFile::from_provider(&FileSourceProvider::new(file.path()), None, 1).unwrap();
+        assert_eq!(from_file.line_count(), from_mem.line_count());
+        assert_eq!(from_file.read_physical(1), from_mem.read_physical(1));
+        assert_eq!(from_file.line_byte_range(1), from_mem.line_byte_range(1));
+
+        let empty = SourceFile::from_provider(
+            &MemorySourceProvider::new("empty.log", Vec::new()),
+            None,
+            2,
+        )
+        .unwrap();
+        assert_eq!(empty.size, 0);
+        assert_eq!(empty.line_count(), 0);
+        assert_eq!(empty.raw_lines().count(), 0);
+        assert!(empty.chunks().is_empty());
+        assert_eq!(empty.read_physical(0), None);
+
+        let missing = FileSourceProvider::new("/definitely/missing/provider.log");
+        assert!(SourceFile::from_provider(&missing, None, 3).is_err());
     }
 }

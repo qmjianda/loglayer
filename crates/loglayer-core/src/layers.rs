@@ -171,6 +171,38 @@ struct RelativeTimeCondition {
     exclude_older: bool,
 }
 
+/// 校验单层配置（不依赖源文件）；表现层类型直接允许。
+pub fn validate_layer(layer: &LayerSpec) -> Result<(), CoreError> {
+    match layer.kind.as_str() {
+        "FILTER" => {
+            let config = &layer.config;
+            let query = str_field(config, "query");
+            if query.is_empty() {
+                return Ok(());
+            }
+            let regex = bool_field(config, "regex", false);
+            let case_sensitive = bool_field(config, "caseSensitive", false);
+            let whole_word = bool_field(config, "wholeWord", false);
+            let invert = bool_field(config, "invert", false);
+            LineMatcher::compile(&query, regex, case_sensitive, whole_word, invert)?;
+            Ok(())
+        }
+        "JSON_FIELD" => {
+            let config = &layer.config;
+            let operator = str_field(config, "operator");
+            if operator == "regex" {
+                let value = str_field(config, "value");
+                if !value.is_empty() {
+                    Regex::new(&value)
+                        .map_err(|error| CoreError::InvalidPattern(error.to_string()))?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<VisibilityCondition>, CoreError> {
     if !layer.enabled {
         return Ok(None);
