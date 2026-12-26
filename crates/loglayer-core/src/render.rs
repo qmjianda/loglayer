@@ -192,7 +192,7 @@ fn text_matcher(config: &Map<String, Value>) -> Option<Regex> {
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn word_boundary_ok(content: &str, start: usize, end: usize) -> bool {
@@ -297,12 +297,15 @@ fn render_level(content: &str, config: &Map<String, Value>) -> (Vec<StyleSegment
             "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "FATAL" => level_default_color(&level),
             _ => fallback,
         };
-        let pattern = format!(r"\b{}\b", regex::escape(&level));
+        let pattern = regex::escape(&level);
         let Ok(re) = RegexBuilder::new(&pattern).case_insensitive(true).build() else {
             continue;
         };
         let token = highlight_style_token(color, 100, false);
         for matched in re.find_iter(content) {
+            if !word_boundary_ok(content, matched.start(), matched.end()) {
+                continue;
+            }
             segments.push(StyleSegment {
                 start: matched.start(),
                 end: matched.end(),

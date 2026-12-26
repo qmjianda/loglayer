@@ -26,7 +26,7 @@ use access::{url_with_token, AccessPolicy};
 use loglayer_core::export::{write_export, ExportFormat, ExportOptions};
 use plan_service::{apply_plan_request, emit_counts, take_session};
 use serde_json::{json, Map, Value};
-use state::{build_registry, build_widgets, AppState, Session};
+use state::{build_registry, build_widgets, parse_render_layers_from_json, AppState, Session};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -764,6 +764,7 @@ async fn sync_decorations(AxState(state): AxState<App>, Json(body): Json<Value>)
         };
         session.layers = layers;
         session.layers_json = layers_json.to_string();
+        session.render_layers = parse_render_layers_from_json(&session.layers_json);
         (session.visible_len(), session.match_len())
     };
     emit_counts(&state, &file_id, visible_len, matches);

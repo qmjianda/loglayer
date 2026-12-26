@@ -101,6 +101,9 @@ export interface LogLine {
   index: number;
   content: string;
   displayContent?: string;
+  /** 引擎计算的可见行渲染段（主题无关 style_token，字节范围） */
+  segments?: Array<{ start: number; end: number; styleToken: string }>;
+  rowStyle?: { backgroundToken?: string | null; colorToken?: string | null } | null;
 }
 
 export interface ProcessedCache {

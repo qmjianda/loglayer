@@ -6,7 +6,9 @@
 //! - 每次成功变更原子提交后递增 `workspace_revision`；事件带单调 `sequence` 与当前 revision。
 
 use crate::cache::CacheStats;
-use crate::state::{layers_allow_cache, plan_cache_key, AppState, Session};
+use crate::state::{
+    layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, Session,
+};
 use crate::watch;
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::is_gzip_path;
@@ -29,7 +31,7 @@ use loglayer_protocol::{
     WorkspaceConfigDto, WorkspaceSearchFile, WorkspaceSearchMatch, WorkspaceSearchResultDto,
     WorkspaceSnapshot, RPC_PROTOCOL_VERSION,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -499,6 +501,7 @@ async fn run_actor(
                     .unwrap_or(false);
                 session.layers = layers;
                 session.layers_json = layers_json;
+                session.render_layers = parse_render_layers_from_json(&session.layers_json);
                 session.search_config = search;
                 session.result = plan.clone();
                 session.active_cancel = None;
@@ -972,6 +975,7 @@ async fn dispatch_mutation(
                 let mut session = session_arc.lock().unwrap();
                 session.layers = parsed_layers;
                 session.layers_json = layers_json;
+                session.render_layers = parse_render_layers_from_json(&session.layers_json);
                 (session.visible_len(), session.match_len() as u64)
             };
             let revision = state.bump_workspace_revision();
@@ -1725,11 +1729,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                     if value.is_null() {
                         None
                     } else {
-                        serde_json::from_value::<LineRow>(json!({
-                            "index": value.get("index").cloned().unwrap_or(Value::Null),
-                            "content": value.get("content").cloned().unwrap_or(Value::Null),
-                        }))
-                        .ok()
+                        serde_json::from_value::<LineRow>(value).ok()
                     }
                 })
                 .collect();
@@ -2791,6 +2791,80 @@ mod tests {
             RpcResult::Bookmarks { bookmarks } => bookmarks,
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_visible_lines_returns_engine_style_tokens_for_visible_rows() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("ERROR alpha\nINFO beta\nERROR gamma\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let layers = vec![
+            loglayer_protocol::LayerDto {
+                id: "hl".into(),
+                kind: "HIGHLIGHT".into(),
+                name: "hl".into(),
+                enabled: true,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: BTreeMap::from([
+                    ("query".to_string(), json!("ERROR")),
+                    ("color".to_string(), json!("#ff0000")),
+                ]),
+            },
+            loglayer_protocol::LayerDto {
+                id: "rt".into(),
+                kind: "ROWTINT".into(),
+                name: "rt".into(),
+                enabled: true,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: BTreeMap::from([
+                    ("query".to_string(), json!("beta")),
+                    ("color".to_string(), json!("#00ff00")),
+                    ("opacity".to_string(), json!(50)),
+                ]),
+            },
+        ];
+        host.execute("apply", None, view_layers(layers, None), None)
+            .await
+            .unwrap();
+        let (_, result) = host
+            .execute(
+                "read",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 3,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::VisibleLines { lines } = result else {
+            panic!("unexpected result");
+        };
+        let row = lines.rows[0].as_ref().unwrap();
+        assert_eq!(row.index, 0);
+        assert_eq!(row.segments.len(), 1);
+        assert_eq!(row.segments[0].start, 0);
+        assert_eq!(row.segments[0].end, 5);
+        assert_eq!(row.segments[0].style_token, "highlight|#ff0000|100|0");
+        let row2 = lines.rows[1].as_ref().unwrap();
+        assert!(row2.segments.is_empty());
+        assert_eq!(
+            row2.row_style
+                .as_ref()
+                .and_then(|style| style.background_token.as_deref()),
+            Some("rowtint|#00ff00|50")
+        );
     }
 
     #[tokio::test]

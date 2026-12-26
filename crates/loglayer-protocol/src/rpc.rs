@@ -236,9 +236,34 @@ pub struct WorkspaceSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[ts(export_to = "rpc/")]
 #[serde(rename_all = "camelCase")]
+pub struct RenderSegment {
+    /// 字节范围 `[start, end)`（UTF-8 内容）。
+    pub start: u64,
+    pub end: u64,
+    pub style_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(rename_all = "camelCase")]
+pub struct RowStyleTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(rename_all = "camelCase")]
 pub struct LineRow {
     pub index: u64,
     pub content: String,
+    /// 引擎按显示规则计算的可见行渲染段（主题无关 style_token；空数组表示无可高亮段）。
+    #[serde(default)]
+    pub segments: Vec<RenderSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_style: Option<RowStyleTokens>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -912,6 +937,8 @@ mod tests {
                     rows: vec![Some(LineRow {
                         index: 10,
                         content: "hello".into(),
+                        segments: Vec::new(),
+                        row_style: None,
                     })],
                     session_id: "sess-1".into(),
                     revision: 3,

@@ -404,9 +404,13 @@ export async function readProcessedLines(
       },
       'visible_lines',
     );
-    return result.lines.rows.map((row) =>
-      row ? { index: row.index, content: row.content } : null,
-    );
+    return result.lines.rows.map((row) => {
+      if (!row) return null;
+      const mapped: Record<string, unknown> = { index: row.index, content: row.content };
+      if (Array.isArray(row.segments)) mapped.segments = row.segments;
+      if (row.rowStyle) mapped.rowStyle = row.rowStyle;
+      return mapped;
+    });
   } catch (error) {
     if (!isSilentError(error)) logger.error('Bridge', 'Failed to read processed lines:', error);
     return [];

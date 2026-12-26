@@ -52,6 +52,8 @@ fn root_types(cfg: &Config, out_dir: &Path) -> Result<(), String> {
     export(WatchState::export_all(cfg))?;
     export(BookmarkEntry::export_all(cfg))?;
     export(LineRow::export_all(cfg))?;
+    export(RenderSegment::export_all(cfg))?;
+    export(RowStyleTokens::export_all(cfg))?;
     export(VisibleLines::export_all(cfg))?;
     export(LineByIndex::export_all(cfg))?;
     export(SearchPageRow::export_all(cfg))?;

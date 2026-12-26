@@ -233,6 +233,7 @@ pub async fn apply_plan_request(
         }
         session.layers = layers;
         session.layers_json = layers_json;
+        session.render_layers = crate::state::parse_render_layers_from_json(&session.layers_json);
         session.search_config = search;
         session.result = plan.clone();
         session.active_cancel = None;

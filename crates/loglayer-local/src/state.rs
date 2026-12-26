@@ -13,6 +13,7 @@ use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
 use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
 use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
+use loglayer_core::render::RenderLayer;
 use loglayer_core::source::SourceFile;
 use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
 use serde_json::{json, Value};
@@ -50,6 +51,8 @@ pub struct Session {
     pub json_info: JsonLinesInfo,
     pub layers: Vec<LayerSpec>,
     pub layers_json: String,
+    /// 显示规则解析后的渲染层（与 layers_json 同步，仅对可见行求值）。
+    pub render_layers: Vec<RenderLayer>,
     pub search_config: Option<SearchConfig>,
     pub result: Arc<PlanResult>,
     pub time_summaries: TimeSummaryCache,
@@ -388,7 +391,7 @@ impl Session {
                         if need_transform {
                             text = transform_content(&text, &self.layers);
                         }
-                        out.push(json!({"index": physical, "content": text}));
+                        out.push(self.rendered_line_json(physical, text));
                     }
                     None => out.push(Value::Null),
                 }
@@ -405,13 +408,51 @@ impl Session {
                         if need_transform {
                             text = transform_content(&text, &self.layers);
                         }
-                        out.push(json!({"index": physical, "content": text}));
+                        out.push(self.rendered_line_json(physical, text));
                     }
                     None => out.push(Value::Null),
                 }
             }
         }
         out
+    }
+
+    fn rendered_line_json(&self, physical: u64, text: String) -> Value {
+        let rendered = loglayer_core::render::render_line_content(
+            physical,
+            &text,
+            &self.render_layers,
+            self.json_info.is_json_lines,
+        );
+        let segments: Vec<Value> = rendered
+            .segments
+            .into_iter()
+            .map(|segment| {
+                json!({
+                    "start": segment.start,
+                    "end": segment.end,
+                    "styleToken": segment.style_token,
+                })
+            })
+            .collect();
+        let mut row = json!({
+            "index": physical,
+            "content": text,
+            "segments": segments,
+        });
+        if let Some(style) = rendered.row_style {
+            let mut style_obj = serde_json::Map::new();
+            if let Some(token) = style.background_token {
+                style_obj.insert("backgroundToken".into(), json!(token));
+            }
+            if let Some(token) = style.color_token {
+                style_obj.insert("colorToken".into(), json!(token));
+            }
+            if !style_obj.is_empty() {
+                row["rowStyle"] = Value::Object(style_obj);
+            }
+        }
+        row
     }
 
     pub fn read_lines_by_indices(&self, indices: &[u64]) -> Vec<Value> {
@@ -1204,6 +1245,13 @@ pub fn plan_cache_key(source: &SourceFile, layers_key: &str, search_key: &str) -
     )
 }
 
+pub fn parse_render_layers_from_json(layers_json: &str) -> Vec<RenderLayer> {
+    serde_json::from_str::<Value>(layers_json)
+        .ok()
+        .and_then(|value| loglayer_core::render::parse_render_layers(&value).ok())
+        .unwrap_or_default()
+}
+
 pub fn layers_allow_cache(layers: &[LayerSpec]) -> bool {
     !layers
         .iter()
@@ -1275,6 +1323,7 @@ impl Session {
             json_info,
             layers: Vec::new(),
             layers_json: "[]".into(),
+            render_layers: Vec::new(),
             search_config: None,
             result: Arc::new(PlanResult::all_visible(line_count)),
             time_summaries: empty_time_summary_cache(),
