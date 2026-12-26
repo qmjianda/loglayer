@@ -12,7 +12,7 @@
 | 1.3GB 参考基准 | `native_bench` 记录见 `docs/BENCHMARKS.md` | 索引 184–211ms、RssAnon 5.1–5.9MiB、窗口 p99 0.15–0.17ms、搜索 53–55ms、首次时间过滤 455–460ms、二次 46–47ms |
 | 前端类型/静态检查 | `npx tsc --noEmit`、`npm run lint`、`npm run format:check`、`npm run protocol:check` | 通过 |
 | 前端构建 | `npm run build` | 通过 |
-| 前端单测 | `npm test` | 最后完整运行结果见下方更新；此前 718 passed，修复悬空徽标字号后相关 6 passed |
+| 前端单测 | `npm test` | 116 files / 721 tests passed |
 | light Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and not heavy" -q` | 64 passed, 5 deselected |
 | heavy 1.3GB Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and heavy" -q` | 5 passed, 64 deselected |
 | 单二进制（内嵌前端）冒烟 | `cargo build --release -p loglayer-local --features embed-frontend && node scripts/smoke.mjs target/release/loglayer` | OK（内嵌资源 + `/rpc` 打开/时间过滤/搜索/书签/导出） |
