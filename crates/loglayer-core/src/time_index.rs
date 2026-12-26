@@ -317,6 +317,45 @@ mod tests {
     }
 
     #[test]
+    fn fast_timestamp_extraction_accepts_whitespace_runs_and_resyncs_after_digit_prefix() {
+        use crate::time_index::parse_time_for_filter;
+        let base = crate::time::parse_datetime_text("2024-01-15 10:30:45").unwrap();
+        let with_ms = base + chrono::Duration::milliseconds(123);
+        for line in [
+            "2024-01-15  10:30:45 INFO double space",
+            "2024-01-15\t10:30:45 INFO tab separator",
+        ] {
+            assert_eq!(parse_time_for_filter(line, "auto"), Some(base), "{line}");
+            assert_eq!(parse_time_for_filter(line, "standard"), Some(base), "{line}");
+        }
+        assert_eq!(
+            parse_time_for_filter("2024-01-15   10:30:45.123 INFO ms", "standard"),
+            Some(with_ms)
+        );
+        assert_eq!(
+            parse_time_for_filter("2024-01-15   10:30:45.123 INFO ms", "auto"),
+            Some(with_ms)
+        );
+        assert_eq!(
+            parse_time_for_filter("01/15/2024   10:30:45 INFO us spaces", "auto"),
+            Some(base)
+        );
+        // 与内置正则/旧实现一致的未锚定匹配：数字前缀不应吞掉后续合法时间戳并降级为 1900 时间。
+        assert_eq!(
+            parse_time_for_filter("12024-01-15 10:30:45 INFO adjacent digit", "auto"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_time_for_filter("12024-01-15 10:30:45 INFO adjacent digit", "standard"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_time_for_filter("12024-01-15T10:30:45Z INFO adjacent digit", "iso"),
+            Some(base)
+        );
+    }
+
+    #[test]
     fn cancelled_summary_build_returns_error() {
         let src = source_of("2024-01-15 10:00:00 a\n");
         let token = CancelToken::new();
