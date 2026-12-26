@@ -535,8 +535,15 @@ impl Session {
     }
 }
 
+/// 进行中的异步打开任务：用于 `CloseFile`/重复打开时取消并阻止迟到提交。
+pub struct PendingOpen {
+    pub request_id: String,
+    pub cancel: CancelToken,
+}
+
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    pub pending_opens: Mutex<HashMap<String, PendingOpen>>,
     pub workspace_dir: Mutex<Option<PathBuf>>,
     pub workspaces: Mutex<HashMap<PathBuf, WorkspaceDoc>>,
     pub cache_size_mb: Mutex<u64>,
@@ -573,6 +580,7 @@ impl AppState {
         }
         Self {
             sessions: Mutex::new(HashMap::new()),
+            pending_opens: Mutex::new(HashMap::new()),
             workspace_dir: Mutex::new(None),
             workspaces: Mutex::new(HashMap::new()),
             cache_size_mb: Mutex::new(DEFAULT_CACHE_MB),
