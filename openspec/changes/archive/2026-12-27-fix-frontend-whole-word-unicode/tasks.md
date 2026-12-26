@@ -12,5 +12,5 @@
 ## 3. 验证
 
 - [x] 3.1 `npx vitest run frontend/src/rendering/registry.test.ts`：29 passed。
-- [ ] 3.2 前端 tsc/lint/format/protocol/build 全通过，Rust `cargo test --workspace`/`cargo check --workspace` 通过，`openspec-cn validate --strict` 通过。
-- [ ] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.2 前端 tsc/lint/format/protocol/build 全通过，Rust `cargo test --workspace`/`cargo check --workspace` 通过，`openspec-cn validate --strict` 通过。
+- [x] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
