@@ -1339,6 +1339,15 @@ async fn dispatch_mutation(
             let mut opened_snapshots = Vec::new();
             let mut workspace_opened = false;
             for raw_path in pending {
+                if !state.path_allowed(&raw_path) {
+                    eprintln!("[CLI] Path outside allowed roots: {raw_path}");
+                    results.push(ReadyItem {
+                        path: raw_path,
+                        file_id: String::new(),
+                        ok: false,
+                    });
+                    continue;
+                }
                 let resolved = crate::expand_tilde(&raw_path);
                 let path = resolved.to_string_lossy().to_string();
                 if resolved.is_dir() {
@@ -4665,5 +4674,61 @@ mod tests {
             }
             other => panic!("unexpected empty bookmark result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cli_paths_outside_allowed_roots_are_skipped_by_ready() {
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let allowed_file = allowed.path().join("app.log");
+        let outside_file = outside.path().join("secret.log");
+        std::fs::write(&allowed_file, "allowed line\n").unwrap();
+        std::fs::write(&outside_file, "outside secret\n").unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut policy = crate::access::AccessPolicy::default();
+        policy.allowed_roots = vec![std::fs::canonicalize(allowed.path()).unwrap()];
+        state.set_access_policy(policy);
+        let host = WorkspaceHost::spawn(state.clone());
+        host.execute(
+            "cli-paths",
+            None,
+            RpcCommand::CliOpenPaths {
+                paths: vec![
+                    allowed_file.to_string_lossy().to_string(),
+                    outside_file.to_string_lossy().to_string(),
+                    outside.path().to_string_lossy().to_string(),
+                ],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, ready) = host
+            .execute("cli-ready", None, RpcCommand::Ready, None)
+            .await
+            .unwrap();
+        match ready {
+            RpcResult::Ready { results } => {
+                assert_eq!(results.len(), 3);
+                assert!(results[0].ok, "白名单内文件应正常打开: {results:?}");
+                assert!(!results[1].ok, "白名单外文件必须跳过: {results:?}");
+                assert!(!results[2].ok, "白名单外目录必须跳过: {results:?}");
+            }
+            other => panic!("unexpected ready result: {other:?}"),
+        }
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.open_files.len(), 1, "仅白名单内文件可打开");
+        assert_eq!(snapshot.open_files[0].name, "app.log");
+        assert_ne!(
+            state.current_workspace_dir().as_deref(),
+            Some(outside.path()),
+            "白名单外目录不得切换工作区"
+        );
+        assert_eq!(
+            state.current_workspace_dir().as_deref(),
+            Some(allowed.path()),
+            "打开白名单内文件后工作区应为其父目录"
+        );
     }
 }
