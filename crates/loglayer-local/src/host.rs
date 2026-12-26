@@ -8,7 +8,8 @@
 use crate::cache::CacheStats;
 use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
 use crate::state::{
-    layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, Session,
+    layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, PendingOpen,
+    Session,
 };
 use crate::watch;
 use loglayer_core::cancel::CancelToken;
@@ -63,6 +64,7 @@ enum HostMsg {
     },
     CommitOpen {
         workspace_epoch: u64,
+        open_request_id: String,
         file_id: String,
         session: Session,
         duration_ms: u64,
@@ -430,11 +432,29 @@ async fn run_actor(
             }
             HostMsg::CommitOpen {
                 workspace_epoch: open_epoch,
+                open_request_id,
                 file_id,
                 session,
                 duration_ms,
                 reply,
             } => {
+                let pending_matches = {
+                    let mut pending = state.pending_opens.lock().unwrap();
+                    let matches = pending
+                        .get(&file_id)
+                        .map(|entry| entry.request_id == open_request_id)
+                        .unwrap_or(false);
+                    if matches {
+                        pending.remove(&file_id);
+                    }
+                    matches
+                };
+                if !pending_matches {
+                    cleanup_failed_open(&session);
+                    let _ = reply.send(Err(RpcError::cancelled("open cancelled")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
                 if open_epoch != workspace_epoch {
                     cleanup_failed_open(&session);
                     let _ = reply.send(Err(RpcError::stale(
@@ -774,7 +794,10 @@ async fn dispatch_mutation(
             };
             let path = resolved_path.to_string_lossy().to_string();
             let epoch = *workspace_epoch;
+            let open_request_id = request_id.clone();
+            let open_cancel = register_pending_open(state, &file_id, &open_request_id);
             let state_for_job = state.clone();
+            let state_for_pending = state.clone();
             let tx = host_tx.clone();
             let job_request_id = request_id.clone();
             tokio::spawn(async move {
@@ -785,10 +808,11 @@ async fn dispatch_mutation(
                 })
                 .await;
                 let duration_ms = open_started.elapsed().as_millis() as u64;
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || open_cancel.is_cancelled() {
                     if let Ok(Ok(session)) = &joined {
                         cleanup_failed_open(session);
                     }
+                    clear_pending_open(&state_for_pending, &file_id, &open_request_id);
                     let _ = reply.send(Err(RpcError::cancelled("cancelled")
                         .with_request_id(&job_request_id)
                         .with_context("fileId", &file_id)));
@@ -799,6 +823,7 @@ async fn dispatch_mutation(
                         let _ = tx
                             .send(HostMsg::CommitOpen {
                                 workspace_epoch: epoch,
+                                open_request_id,
                                 file_id,
                                 session,
                                 duration_ms,
@@ -807,10 +832,12 @@ async fn dispatch_mutation(
                             .await;
                     }
                     Ok(Err(error)) => {
+                        clear_pending_open(&state_for_pending, &file_id, &open_request_id);
                         let _ = reply.send(Err(map_core_error(error, &job_request_id)
                             .with_context("fileId", &file_id)));
                     }
                     Err(error) => {
+                        clear_pending_open(&state_for_pending, &file_id, &open_request_id);
                         let _ = reply.send(Err(RpcError::internal(format!(
                             "open job failed: {error}"
                         ))
@@ -820,6 +847,16 @@ async fn dispatch_mutation(
             });
         }
         RpcCommand::CloseFile { file_id } => {
+            let pending_cancelled = {
+                let mut pending = state.pending_opens.lock().unwrap();
+                match pending.remove(&file_id) {
+                    Some(entry) => {
+                        entry.cancel.cancel();
+                        true
+                    }
+                    None => false,
+                }
+            };
             let removed = take_session_cancel(state, &file_id);
             if removed.is_some() {
                 let revision = state.bump_workspace_revision();
@@ -827,6 +864,11 @@ async fn dispatch_mutation(
                     file_id: file_id.clone(),
                 });
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            } else if pending_cancelled {
+                let _ = reply.send(Ok((
+                    state.workspace_revision(),
+                    RpcResult::Ack { ok: true },
+                )));
             } else {
                 let _ = reply.send(Ok((
                     state.workspace_revision(),
@@ -2490,6 +2532,32 @@ fn take_session_cancel(state: &AppState, file_id: &str) -> Option<Arc<Mutex<Sess
     removed
 }
 
+fn register_pending_open(state: &AppState, file_id: &str, request_id: &str) -> CancelToken {
+    let token = CancelToken::new();
+    let mut pending = state.pending_opens.lock().unwrap();
+    if let Some(previous) = pending.insert(
+        file_id.to_string(),
+        PendingOpen {
+            request_id: request_id.to_string(),
+            cancel: token.clone(),
+        },
+    ) {
+        previous.cancel.cancel();
+    }
+    token
+}
+
+fn clear_pending_open(state: &AppState, file_id: &str, request_id: &str) {
+    let mut pending = state.pending_opens.lock().unwrap();
+    let matches = pending
+        .get(file_id)
+        .map(|entry| entry.request_id == request_id)
+        .unwrap_or(false);
+    if matches {
+        pending.remove(file_id);
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -2782,6 +2850,56 @@ mod tests {
         assert_eq!(snapshot.open_files[0].visible_len, 150_000);
         assert_eq!(snapshot.open_files[0].match_count, 0);
         assert_eq!(snapshot.open_files[0].layers[0].config["query"], json!("beta"));
+    }
+
+    #[tokio::test]
+    async fn close_while_open_in_flight_cancels_and_does_not_commit() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..500_000 {
+            content.push_str(&format!(
+                "2024-01-15 10:00:00 INFO line {i} payload payload payload\n"
+            ));
+        }
+        let file = temp_log(&content);
+        let path = file.path().to_string_lossy().to_string();
+        let host_clone = host.clone();
+        let open_task = tokio::spawn(async move {
+            host_clone
+                .execute(
+                    "open-pending",
+                    None,
+                    RpcCommand::OpenFile {
+                        file_id: "f".into(),
+                        path,
+                        encoding: None,
+                    },
+                    None,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let close = host
+            .execute(
+                "close-pending",
+                None,
+                RpcCommand::CloseFile { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(close.1, RpcResult::Ack { ok: true }),
+            "关闭待打开文件应被接受: {close:?}"
+        );
+        let result = open_task.await.unwrap();
+        assert!(result.is_err(), "关闭后打开任务不得提交: {result:?}");
+        let snapshot = host.snapshot().await.unwrap();
+        assert!(
+            snapshot.open_files.is_empty(),
+            "关闭待打开文件后不得出现在打开列表"
+        );
     }
 
     #[tokio::test]
