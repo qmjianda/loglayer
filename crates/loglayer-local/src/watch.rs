@@ -335,6 +335,8 @@ mod tests {
         assert!(refresh.plan.visible.as_ref().unwrap().contains(old_lines - 1));
     }
 
+    // Windows 上已映射文件不能被截断/改写（ERROR_USER_MAPPED_FILE），该用例仅 Unix 验证原地重写/截断/替换。
+    #[cfg(unix)]
     #[test]
     fn rewrite_truncate_and_replace_detect_changes() {
         let file = big_lines_file(true);

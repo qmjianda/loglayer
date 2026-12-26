@@ -1422,6 +1422,8 @@ mod persistence_tests {
         let first_version = first.source_version();
         assert_eq!(first_version.encoding, "utf-8");
         assert_eq!(first_version.cutoff_bytes, None);
+        // Windows 上映射中的文件不能截断改写，先释放旧会话的 mmap 再改写。
+        drop(first);
 
         // 同路径同大小改写：source_id 保持，内容指纹变化产生新版本
         fs::write(&path, "gamma\ndell\n").unwrap();
@@ -1431,6 +1433,8 @@ mod persistence_tests {
         assert_eq!(rewritten_version.size, first_version.size);
         assert_ne!(rewritten_version.fingerprint, first_version.fingerprint);
         assert_ne!(rewritten_version, first_version);
+        // Windows 上映射中的文件不能截断改写，先释放旧会话的 mmap 再追加。
+        drop(rewritten);
 
         // 追加：大小变化产生新版本
         fs::write(&path, "gamma\ndelta\nextra\n").unwrap();

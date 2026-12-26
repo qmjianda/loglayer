@@ -3088,21 +3088,28 @@ mod tests {
         assert_eq!(after_append[0].line_index, 1);
 
         // 替换原内容：引文不匹配 => 悬空但保留原记录/引文/哈希与注释数据
-        std::fs::write(file.path(), "alpha\ncompletely different\nomega\n").unwrap();
-        host.execute(
-            "watch-replace",
-            None,
-            RpcCommand::CheckFileWatch { file_id: "f".into() },
-            None,
-        )
-        .await
-        .unwrap();
-        let after_replace = bookmarks_via_host(&host).await;
-        let dangling_anchor = after_replace[0].anchor.as_ref().unwrap();
-        assert!(dangling_anchor.dangling, "replaced content must mark bookmark dangling");
-        assert_eq!(dangling_anchor.quote, "needle line");
-        assert_eq!(dangling_anchor.quote_hash, anchor.quote_hash);
-        assert_eq!(after_replace[0].line_index, 1);
+        // Windows 上已映射文件不能被截断改写（ERROR_USER_MAPPED_FILE），原地替换仅 Unix 验证。
+        #[cfg(unix)]
+        {
+            std::fs::write(file.path(), "alpha\ncompletely different\nomega\n").unwrap();
+            host.execute(
+                "watch-replace",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+            let after_replace = bookmarks_via_host(&host).await;
+            let dangling_anchor = after_replace[0].anchor.as_ref().unwrap();
+            assert!(
+                dangling_anchor.dangling,
+                "replaced content must mark bookmark dangling"
+            );
+            assert_eq!(dangling_anchor.quote, "needle line");
+            assert_eq!(dangling_anchor.quote_hash, anchor.quote_hash);
+            assert_eq!(after_replace[0].line_index, 1);
+        }
     }
 
     #[tokio::test]
@@ -3277,8 +3284,10 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(close.1, RpcResult::Ack { ok: true }));
-        std::fs::write(&path, "fresh one\nfresh two\n").unwrap();
-        open_via_host(&host, "f", &path).await;
+        // Windows 上旧任务仍持有旧文件 mmap，不能截断改写原路径；用新文件在同一 fileId 下立即重开，验证旧任务结果同样被丢弃。
+        let fresh = temp_log("fresh one\nfresh two\n");
+        let fresh_path = fresh.path().to_string_lossy().to_string();
+        open_via_host(&host, "f", &fresh_path).await;
 
         let old = processing.await.unwrap();
         assert!(old.is_err(), "旧会话迟到计划结果不得污染立即重开的新会话");
