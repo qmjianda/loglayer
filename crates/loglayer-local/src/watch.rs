@@ -154,7 +154,7 @@ pub fn compute_refresh(
     cancel: &CancelToken,
 ) -> Result<WatchRefresh, CoreError> {
     let identity_changed = meta.dev != snapshot.file_dev || meta.ino != snapshot.file_ino;
-    let change = if identity_changed {
+    let mut change = if identity_changed {
         "replace"
     } else if meta.size < snapshot.last_size {
         "truncate"
@@ -176,6 +176,11 @@ pub fn compute_refresh(
                 incremental_used = true;
                 touched_last = touched;
                 source
+            }
+            Err(CoreError::AppendConflict(_)) => {
+                // 旧前缀被改写（同 inode copytruncate/原地重写且更大）：按重写全量重建，不计为新增行。
+                change = "rewrite";
+                open_full(snapshot, new_generation)?
             }
             Err(_) => open_full(snapshot, new_generation)?,
         }
@@ -369,6 +374,38 @@ mod tests {
         let replaced = compute_refresh(&snapshot, meta, 104, &CancelToken::new()).unwrap();
         assert_eq!(replaced.change, "replace");
         assert_eq!(replaced.source.size, 12);
+    }
+
+    // 同 inode 前缀被改写且新文件更大（copytruncate / 原地重写）：不得把新字节接到旧索引上。
+    #[cfg(unix)]
+    #[test]
+    fn larger_same_inode_rewrite_rebuilds_instead_of_appending_stale_index() {
+        let file = big_lines_file(true);
+        let snapshot = open_with_plan(&file, json!([]), None);
+        let old_size = snapshot.last_size;
+        let mut replacement = String::new();
+        while replacement.len() <= old_size as usize + 4096 {
+            replacement.push_str("REPLACED copytruncate new content\n");
+        }
+        std::fs::write(file.path(), &replacement).unwrap();
+        let meta = read_meta(&file.path()).unwrap();
+        assert!(meta.size > old_size);
+        let refresh = compute_refresh(&snapshot, meta, 120, &CancelToken::new()).unwrap();
+        assert_eq!(
+            refresh.change, "rewrite",
+            "前缀被改写的更大同 inode 文件不得按追加处理"
+        );
+        let full_source = SourceFile::open(file.path(), file.path(), false, None, 121).unwrap();
+        assert_eq!(refresh.source.line_count(), full_source.line_count());
+        assert_eq!(
+            refresh.source.read_physical_trimmed(0).as_deref(),
+            Some("REPLACED copytruncate new content")
+        );
+        let full_plan =
+            compute_plan(&refresh.source, &snapshot.layers, snapshot.search_config.as_ref(), None)
+                .unwrap();
+        assert_eq!(refresh.plan.visible_len, full_plan.visible_len);
+        assert_eq!(refresh.plan.matches.to_vec(), full_plan.matches.to_vec());
     }
 
     #[test]

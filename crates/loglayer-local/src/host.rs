@@ -300,7 +300,8 @@ fn map_core_error(error: CoreError, request_id: &str) -> RpcError {
         CoreError::Cancelled => (RpcErrorCode::Cancelled, "cancelled".to_string()),
         CoreError::InvalidData(msg)
         | CoreError::InvalidPattern(msg)
-        | CoreError::InvalidEncoding(msg) => (RpcErrorCode::InvalidInput, msg.clone()),
+        | CoreError::InvalidEncoding(msg)
+        | CoreError::AppendConflict(msg) => (RpcErrorCode::InvalidInput, msg.clone()),
         CoreError::Io(err) => {
             let msg = err.to_string();
             let lower = msg.to_lowercase();

@@ -21,6 +21,8 @@ pub enum CoreError {
     InvalidData(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("append conflict: {0}")]
+    AppendConflict(String),
     #[error("invalid log file")]
     InvalidLog(Box<crate::text_validation::TextInspection>),
 }
@@ -339,6 +341,30 @@ enum Backing {
     Empty,
 }
 
+/// 源内容采样指纹：≤512KiB 全量哈希；大文件取首尾 16KiB + 均匀 32 个 16KiB 窗口。
+/// 用于在跨版本增量追加前确认旧前缀未被原地改写（同 inode copytruncate 等）。
+fn content_fingerprint(data: &[u8]) -> String {
+    use crate::sha256::Sha256;
+    let mut hasher = Sha256::new();
+    let len = data.len();
+    if len <= 512 * 1024 {
+        hasher.update(data);
+    } else {
+        let window = 16 * 1024;
+        hasher.update(&data[..window]);
+        hasher.update(&data[len - window..]);
+        let slots = 32usize;
+        for slot in 1..slots {
+            let center = len * slot / slots;
+            let start = center
+                .saturating_sub(window / 2)
+                .min(len.saturating_sub(window));
+            hasher.update(&data[start..start + window]);
+        }
+    }
+    hasher.finalize_hex()
+}
+
 /// 不可变源版本：mmap/内存字节 + 编码 + 稀疏块行目录。
 pub struct SourceFile {
     pub path: PathBuf,
@@ -352,6 +378,8 @@ pub struct SourceFile {
     backing: Backing,
     pub index: LineIndex,
     pub generation: u64,
+    /// 打开时记录的内容采样指纹（用于增量追加前校验旧前缀未被原地改写）。
+    content_fingerprint: String,
     /// 绑定的截止字节偏移；Some 时忽略该偏移之后的追加内容。
     pub cutoff_bytes: Option<u64>,
 }
@@ -446,6 +474,7 @@ impl SourceFile {
             .map_err(CoreError::InvalidEncoding)?;
         let sp: EncodingSpec = encoding::spec(&detection.encoding);
         let index = LineIndex::build(data, &detection.encoding);
+        let content_fingerprint = content_fingerprint(data);
         Ok(Self {
             path: path.to_path_buf(),
             source_path: source_path.to_path_buf(),
@@ -460,6 +489,7 @@ impl SourceFile {
             },
             index,
             generation,
+            content_fingerprint,
             cutoff_bytes: None,
         })
     }
@@ -478,6 +508,7 @@ impl SourceFile {
         let index = LineIndex::build(&bytes, &detection.encoding);
         let size = bytes.len() as u64;
         let path = PathBuf::from(name);
+        let content_fingerprint = content_fingerprint(&bytes);
         let backing = if bytes.is_empty() {
             Backing::Empty
         } else {
@@ -494,6 +525,7 @@ impl SourceFile {
             backing,
             index,
             generation,
+            content_fingerprint,
             cutoff_bytes: None,
         })
     }
@@ -504,6 +536,7 @@ impl SourceFile {
         let prefix = &self.data()[..effective];
         let index = LineIndex::build(prefix, &self.encoding);
         let sp = encoding::spec(&self.encoding);
+        let content_fingerprint = content_fingerprint(prefix);
         let backing = match &self.backing {
             Backing::Mmap(mmap) => Backing::Mmap(mmap.clone()),
             Backing::Memory(bytes) => Backing::Memory(bytes.clone()),
@@ -520,6 +553,7 @@ impl SourceFile {
             backing,
             index,
             generation,
+            content_fingerprint,
             cutoff_bytes: Some(effective as u64),
         }
     }
@@ -650,10 +684,18 @@ impl SourceFile {
         }
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         let data: &[u8] = &mmap[..];
+        // 仅当旧前缀内容未改写（采样指纹一致）时才允许增量扩展；同 inode 的 copytruncate/原地重写（即使更大）必须重建。
+        let old_len = usize::try_from(old.size).unwrap_or(usize::MAX);
+        if old_len > data.len() || content_fingerprint(&data[..old_len]) != old.content_fingerprint {
+            return Err(CoreError::AppendConflict(
+                "file prefix changed since previous version".into(),
+            ));
+        }
         let sp = encoding::spec(&old.encoding);
         let index = LineIndex::extend(&old.index, old.data(), data, &old.encoding);
         let touched_last_line =
             old.line_count() > 0 && !old.data().ends_with(old.index.line_break);
+        let content_fingerprint = content_fingerprint(data);
         let source = Self {
             path: old.path.clone(),
             source_path: old.source_path.clone(),
@@ -665,6 +707,7 @@ impl SourceFile {
             backing: Backing::Mmap(Arc::new(mmap)),
             index,
             generation,
+            content_fingerprint,
             cutoff_bytes: None,
         };
         Ok((source, touched_last_line))
@@ -937,5 +980,30 @@ mod provider_tests {
 
         let missing = FileSourceProvider::new("/definitely/missing/provider.log");
         assert!(SourceFile::from_provider(&missing, None, 3).is_err());
+    }
+
+    // Windows 上已映射文件不能被截断改写（ERROR_USER_MAPPED_FILE），该路径仅 Unix 可复现。
+    #[cfg(unix)]
+    #[test]
+    fn incremental_open_rejects_in_place_rewritten_prefix() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut original = String::new();
+        while original.len() < 80_000 {
+            original.push_str("2026-01-01 INFO original line payload\n");
+        }
+        file.write_all(original.as_bytes()).unwrap();
+        file.flush().unwrap();
+        let old = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+
+        // 同 inode 截断并原地写入更大且不同的内容（copytruncate）：旧映射内容随之变化，必须用打开时指纹拒绝增量。
+        let mut replacement = String::new();
+        while replacement.len() < original.len() + 4096 {
+            replacement.push_str("REPLACED copytruncate line\n");
+        }
+        std::fs::write(file.path(), &replacement).unwrap();
+        let error = SourceFile::open_incremental(&old, None, 2)
+            .err()
+            .expect("rewritten prefix must be rejected");
+        assert!(matches!(error, CoreError::AppendConflict(_)), "{error:?}");
     }
 }
