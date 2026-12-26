@@ -366,21 +366,28 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
             };
             let start_text = str_field(c, "start");
             let end_text = str_field(c, "end");
-            if pattern.is_empty() || format.is_empty() || (start_text.trim().is_empty() && end_text.trim().is_empty()) {
+            let has_start = !start_text.trim().is_empty();
+            let has_end = !end_text.trim().is_empty();
+            if pattern.is_empty() || format.is_empty() || (!has_start && !has_end) {
                 return Ok(None);
             }
             let pattern_re = Regex::new(&pattern)
                 .map_err(|e| CoreError::InvalidPattern(e.to_string()))?;
-            let start = if start_text.trim().is_empty() {
-                None
-            } else {
+            let start = if has_start {
                 parse_with_format(&start_text, &format)
-            };
-            let end = if end_text.trim().is_empty() {
-                None
             } else {
-                parse_with_format(&end_text, &format)
+                None
             };
+            let end = if has_end {
+                parse_with_format(&end_text, &format)
+            } else {
+                None
+            };
+            // 旧 TimeRangeMatcher 语义：任一边界解析失败则整体不做时间过滤，
+            // 不得只按另一个有效边界裁剪结果。
+            if (has_start && start.is_none()) || (has_end && end.is_none()) {
+                return Ok(None);
+            }
             if start.is_none() && end.is_none() {
                 return Ok(Some(VisibilityCondition::TimeRangeCustom(TimeRangeCustomCondition {
                     pattern: pattern_re,
@@ -1376,6 +1383,44 @@ mod tests {
             compute_base_visible(&level_src, &empty_levels).unwrap().unwrap(),
             Vec::<u64>::new(),
             "显式空 levels 数组必须隐藏全部行"
+        );
+    }
+
+    #[test]
+    fn time_range_custom_format_is_strict_and_invalid_bound_keeps_all_rows() {
+        // 旧 Python TimeRangeMatcher：
+        // 1) format 严格按 strptime 匹配（不自动接受 T 分隔/小数秒/时区候选或通用回退）；
+        // 2) 任一边界解析失败 => 整个图层不做时间过滤。
+        let content = "2024-01-15 11:00:00 valid\n2024-01-15T11:00:00 iso-separator\n2024-01-15 11:00:00.500 fraction\n";
+        let src = source_of(content, None);
+        let strict = vec![layer(
+            "TIME_RANGE",
+            serde_json::json!({
+                "pattern": r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)",
+                "format": "%Y-%m-%d %H:%M:%S",
+                "start": "2024-01-15 10:00:00",
+                "end": ""
+            }),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &strict).unwrap().unwrap(),
+            vec![0],
+            "TIME_RANGE 自定义格式必须严格匹配，分隔符/小数秒不符的行应排除"
+        );
+
+        let bound_content = "2024-01-15 09:00:00 early\n2024-01-15 11:00:00 late\n";
+        let src = source_of(bound_content, None);
+        let invalid_end = vec![layer(
+            "TIME_RANGE",
+            serde_json::json!({
+                "start": "2024-01-15 10:00:00",
+                "end": "not-a-timestamp"
+            }),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &invalid_end).unwrap(),
+            None,
+            "任一边界解析失败时 TIME_RANGE 应整体 no-op（无有效条件层保留所有行），不得只按有效边界裁剪"
         );
     }
 

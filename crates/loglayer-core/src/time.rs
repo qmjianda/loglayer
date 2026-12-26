@@ -130,31 +130,76 @@ pub fn parse_unix_text(text: &str) -> Option<NaiveDateTime> {
     DateTime::from_timestamp(secs, nanos).map(|dt| dt.naive_utc())
 }
 
+/// 将 Python strptime 格式中的 `%z`/`%f` 差异转换为 chrono 可严格解析的格式。
+/// 返回 (chrono 格式, 小数分隔符是否需要从逗号替换为点)。
+fn translate_python_format(fmt: &str) -> (String, bool) {
+    let mut translated = fmt.to_string();
+    let mut comma_fraction = false;
+    if translated.contains(",%f") {
+        translated = translated.replace(",%f", "%.f");
+        comma_fraction = true;
+    }
+    translated = translated.replace(".%f", "%.f");
+    // Python `%z` 接受 `Z` 与 +HHMM/+HH:MM；chrono 需 `%#z` 才接受 `Z`。
+    // 跳过转义 `%%`，避免把字面量 `%z` 当指令改写。
+    let mut out = String::with_capacity(translated.len() + 4);
+    let mut chars = translated.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('%') => {
+                out.push_str("%%");
+                chars.next();
+            }
+            Some('z') => {
+                out.push_str("%#z");
+                chars.next();
+            }
+            _ => out.push('%'),
+        }
+    }
+    (out, comma_fraction)
+}
+
+fn parse_translated_datetime(text: &str, fmt: &str) -> Option<NaiveDateTime> {
+    if let Ok(dt) = DateTime::parse_from_str(text, fmt) {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(text, fmt) {
+        return Some(dt);
+    }
+    None
+}
+
 pub fn parse_with_format(text: &str, format: &str) -> Option<NaiveDateTime> {
     let fmt = format.trim();
-    if fmt.is_empty() || fmt == "unix" {
-        return parse_unix_text(text).or_else(|| parse_datetime_text(text));
+    let text = text.trim();
+    if fmt.is_empty() || text.is_empty() {
+        return None;
     }
-    let cleaned = text.trim().replace(',', ".");
-    let mut candidates: Vec<String> = vec![fmt.to_string()];
-    if !fmt.contains("%f") {
-        if cleaned.contains('.') {
-            candidates.push(fmt.replace("%S", "%S%.f"));
-        }
+    // 与旧 TimeRangeMatcher/strptime 语义一致：自定义格式严格匹配，
+    // 不自动追加小数秒/时区候选，也不在格式失败后回退到通用自动解析。
+    if fmt == "unix" || fmt == "%s" {
+        return parse_unix_text(text);
     }
-    if !fmt.contains("%z") {
-        let with_z: Vec<String> = candidates.iter().map(|f| format!("{f}%z")).collect();
-        candidates.extend(with_z);
+    let (chrono_fmt, comma_fraction) = translate_python_format(fmt);
+    if !comma_fraction {
+        return parse_translated_datetime(text, &chrono_fmt);
     }
-    for cand in &candidates {
-        if let Ok(dt) = DateTime::parse_from_str(&cleaned, cand) {
-            return Some(dt.naive_utc());
-        }
-        if let Ok(dt) = NaiveDateTime::parse_from_str(&cleaned, cand) {
+    // Python 格式 `,%f` 只接受逗号小数；转换为 chrono `%.f` 后逐个把候选逗号换成点。
+    for (idx, _) in text.match_indices(',') {
+        let mut candidate = String::with_capacity(text.len());
+        candidate.push_str(&text[..idx]);
+        candidate.push('.');
+        candidate.push_str(&text[idx + 1..]);
+        if let Some(dt) = parse_translated_datetime(&candidate, &chrono_fmt) {
             return Some(dt);
         }
     }
-    parse_datetime_text(&cleaned)
+    None
 }
 
 
@@ -437,6 +482,38 @@ mod tests {
         assert_eq!(parse_unix_text("1705314645"), Some(base));
         assert_eq!(parse_unix_text("1705314645123"), Some(base + Duration::milliseconds(123)));
         assert_eq!(parse_datetime_text("2024-01-15T18:30:45+08:00"), Some(base));
+    }
+
+    #[test]
+    fn parse_with_format_is_strict_without_generic_fallback() {
+        let base = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 45)
+            .unwrap();
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45", "%Y-%m-%d %H:%M:%S"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15T10:30:45", "%Y-%m-%d %H:%M:%S"),
+            None,
+            "自定义格式不得接受分隔符不符的 ISO 时间"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45.500", "%Y-%m-%d %H:%M:%S"),
+            None,
+            "自定义格式不得自动放宽小数秒"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45,500", "%Y-%m-%d %H:%M:%S,%f"),
+            Some(base + Duration::milliseconds(500)),
+            "显式逗号小数格式应保留"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15T10:30:45Z", "%Y-%m-%dT%H:%M:%S%z"),
+            Some(base),
+            "显式 %z 格式解析 Z 时区"
+        );
     }
 
     #[test]
