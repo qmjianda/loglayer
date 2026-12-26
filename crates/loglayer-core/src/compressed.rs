@@ -1,7 +1,7 @@
 //! gzip 日志解压到受管工作区缓存（源文件不修改；失败清理临时文件）。
 
 use crate::source::CoreError;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
         .suffix(".log")
         .tempfile_in(parent)?;
     let raw = File::open(source)?;
-    let mut decoder = GzDecoder::new(raw);
+    let mut decoder = MultiGzDecoder::new(raw);
     {
         let mut out = tmp.as_file();
         io::copy(&mut decoder, &mut out)
@@ -131,5 +131,20 @@ mod tests {
         let bad = tmp.path().join("bad.log.gz");
         fs::write(&bad, b"not-gzip").unwrap();
         assert!(materialize_gzip(&bad, Some(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn decompresses_concatenated_gzip_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gz_path = tmp.path().join("multi.log.gz");
+        let mut bytes = Vec::new();
+        for member in [b"member1 line\n".as_slice(), b"member2 line\n".as_slice()] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(member).unwrap();
+            bytes.extend_from_slice(&enc.finish().unwrap());
+        }
+        fs::write(&gz_path, bytes).unwrap();
+        let target = materialize_gzip(&gz_path, Some(tmp.path())).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"member1 line\nmember2 line\n");
     }
 }
