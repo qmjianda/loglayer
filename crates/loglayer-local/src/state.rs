@@ -1543,6 +1543,40 @@ impl Session {
     }
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Some(out)
+}
+
+fn raw_hex_if_non_utf8(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes)
+        .is_err()
+        .then(|| encode_hex(bytes))
+}
+
+fn raw_bytes_from_protocol(hex: &Option<String>, fallback: &str) -> Vec<u8> {
+    hex.as_deref()
+        .and_then(decode_hex)
+        .unwrap_or_else(|| fallback.as_bytes().to_vec())
+}
+
 fn anchor_protocol_from_record(
     source_id: &SourceId,
     source_version: &SourceVersion,
@@ -1558,6 +1592,9 @@ fn anchor_protocol_from_record(
         quote: record.quote.clone(),
         context_before: record.context_before.clone(),
         context_after: record.context_after.clone(),
+        quote_raw_hex: raw_hex_if_non_utf8(&record.quote_raw),
+        context_before_raw_hex: raw_hex_if_non_utf8(&record.context_before_raw),
+        context_after_raw_hex: raw_hex_if_non_utf8(&record.context_after_raw),
         dangling,
     }
 }
@@ -1570,6 +1607,15 @@ fn anchor_record_from_protocol(anchor: &ContentAnchor) -> AnchorRecord {
         quote: anchor.quote.clone(),
         context_before: anchor.context_before.clone(),
         context_after: anchor.context_after.clone(),
+        quote_raw: raw_bytes_from_protocol(&anchor.quote_raw_hex, &anchor.quote),
+        context_before_raw: raw_bytes_from_protocol(
+            &anchor.context_before_raw_hex,
+            &anchor.context_before,
+        ),
+        context_after_raw: raw_bytes_from_protocol(
+            &anchor.context_after_raw_hex,
+            &anchor.context_after,
+        ),
     }
 }
 

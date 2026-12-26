@@ -3859,6 +3859,83 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_bookmark_anchor_relocates_after_head_insert_and_restart() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gbk.log");
+        let gbk = loglayer_core::encoding::encoding_rs_for("gbk");
+        let encode = |text: &str| gbk.encode(text).0.into_owned();
+        let body = encode("2026-01-01 错误 第一行\n2026-01-01 警告 目标中文行\n2026-01-01 信息 末行\n");
+        std::fs::write(&path, &body).unwrap();
+
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        let (_, info) = host
+            .execute(
+                "info-gbk",
+                None,
+                RpcCommand::GetFileInfo { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match info {
+            RpcResult::FileInfo { file } => assert_eq!(file.encoding, "gbk"),
+            other => panic!("unexpected info: {other:?}"),
+        }
+        host.execute(
+            "bm-toggle-gbk",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let before = bookmarks_via_host(&host).await;
+        assert_eq!(before.len(), 1);
+        let before_anchor = before[0].anchor.as_ref().unwrap();
+        assert!(
+            before_anchor.quote_raw_hex.is_some(),
+            "非 UTF-8 引文应持久化原始字节十六进制: {before_anchor:?}"
+        );
+
+        // 文件头插入一行（GBK）：书签锚点应按原始字节与上下文重定位到新物理行 2
+        let mut combined = encode("2026-01-01 信息 头部插入\n");
+        combined.extend_from_slice(&body);
+        std::fs::write(&path, combined).unwrap();
+        host.execute(
+            "bm-watch-gbk",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after = bookmarks_via_host(&host).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].line_index, 2,
+            "GBK 日志文件头插入后书签应重定位到新行号"
+        );
+        let after_anchor = after[0].anchor.as_ref().unwrap();
+        assert!(!after_anchor.dangling, "非 UTF-8 引文不应误判悬空");
+        assert_eq!(after_anchor.quote_hash, before_anchor.quote_hash);
+
+        // 重启宿主从工作区文档恢复锚点后仍能按原始字节重定位
+        let restarted = Arc::new(AppState::new());
+        let restarted_host = WorkspaceHost::spawn(restarted);
+        open_via_host(&restarted_host, "f", path.to_str().unwrap()).await;
+        let reloaded = bookmarks_via_host(&restarted_host).await;
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].line_index, 2);
+        assert!(!reloaded[0].anchor.as_ref().unwrap().dangling);
+    }
+
     #[tokio::test]
     async fn bookmark_anchor_persists_without_paths_and_survives_restart() {
         let workspace = tempfile::tempdir().unwrap();

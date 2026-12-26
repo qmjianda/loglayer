@@ -16,6 +16,11 @@ pub struct AnchorRecord {
     pub quote: String,
     pub context_before: String,
     pub context_after: String,
+    /// 引文/上下文的原始字节（非 UTF-8 源如 GBK/UTF-16 重定位必须使用原始字节，
+    /// 不能使用有损 `quote`/`context_*` 文本；旧协议锚点缺省回退对应文本字节）。
+    pub quote_raw: Vec<u8>,
+    pub context_before_raw: Vec<u8>,
+    pub context_after_raw: Vec<u8>,
 }
 
 /// 锚点解析结果：精确命中、重定位或悬空。
@@ -65,13 +70,10 @@ pub fn content_hash(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn context_around(data: &[u8], start: usize, end: usize) -> (String, String) {
+fn context_slices(data: &[u8], start: usize, end: usize) -> (&[u8], &[u8]) {
     let before_start = start.saturating_sub(ANCHOR_CONTEXT_BYTES);
     let after_end = (end + ANCHOR_CONTEXT_BYTES).min(data.len());
-    (
-        String::from_utf8_lossy(&data[before_start..start]).into_owned(),
-        String::from_utf8_lossy(&data[end..after_end]).into_owned(),
-    )
+    (&data[before_start..start], &data[end..after_end])
 }
 
 /// 从字节范围创建锚点；范围越界返回 None。
@@ -82,14 +84,17 @@ pub fn anchor_for_range(data: &[u8], byte_start: u64, byte_end: u64) -> Option<A
         return None;
     }
     let quote_bytes = &data[start..end];
-    let (context_before, context_after) = context_around(data, start, end);
+    let (before_raw, after_raw) = context_slices(data, start, end);
     Some(AnchorRecord {
         byte_start,
         byte_end,
         quote_hash: content_hash(quote_bytes),
         quote: String::from_utf8_lossy(quote_bytes).into_owned(),
-        context_before,
-        context_after,
+        context_before: String::from_utf8_lossy(before_raw).into_owned(),
+        context_after: String::from_utf8_lossy(after_raw).into_owned(),
+        quote_raw: quote_bytes.to_vec(),
+        context_before_raw: before_raw.to_vec(),
+        context_after_raw: after_raw.to_vec(),
     })
 }
 
@@ -123,10 +128,24 @@ pub fn resolve_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
         }
     }
 
-    let needle = anchor.quote.as_bytes();
+    let needle: &[u8] = if anchor.quote_raw.is_empty() {
+        anchor.quote.as_bytes()
+    } else {
+        anchor.quote_raw.as_slice()
+    };
     if needle.is_empty() || needle.len() > data.len() {
         return AnchorResolution::Dangling;
     }
+    let expected_before: &[u8] = if anchor.context_before_raw.is_empty() {
+        anchor.context_before.as_bytes()
+    } else {
+        anchor.context_before_raw.as_slice()
+    };
+    let expected_after: &[u8] = if anchor.context_after_raw.is_empty() {
+        anchor.context_after.as_bytes()
+    } else {
+        anchor.context_after_raw.as_slice()
+    };
 
     let mut best: Option<(u8, usize)> = None;
     let mut tied = false;
@@ -139,12 +158,12 @@ pub fn resolve_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
             break;
         }
         let end = pos + needle.len();
-        let (before, after) = context_around(data, pos, end);
+        let (before, after) = context_slices(data, pos, end);
         let mut score = 0u8;
-        if !anchor.context_before.is_empty() && before == anchor.context_before {
+        if !expected_before.is_empty() && before == expected_before {
             score += 1;
         }
-        if !anchor.context_after.is_empty() && after == anchor.context_after {
+        if !expected_after.is_empty() && after == expected_after {
             score += 1;
         }
         match best {
@@ -332,6 +351,43 @@ mod tests {
         assert_eq!(
             resolve_anchor(ambiguous, &anchor),
             AnchorResolution::Dangling
+        );
+    }
+
+    #[test]
+    fn non_utf8_anchor_relocates_using_raw_quote_and_context() {
+        // 非 UTF-8 源（如 GBK 中文字节）：引文/上下文含非法 UTF-8 字节，重定位必须基于原始字节哈希与原始上下文。
+        let raw_line = b"\x81\x82\xc4\xe3\xba\xc3"; // 非法 UTF-8 的原始字节行
+        let original = b"prefixX\n\x81\x82\xc4\xe3\xba\xc3\nmiddle\nprefixY\n\x81\x82\xc4\xe3\xba\xc3\nomega\n";
+        let second_start = original
+            .windows(raw_line.len())
+            .enumerate()
+            .filter(|(_, window)| *window == raw_line.as_slice())
+            .nth(1)
+            .map(|(index, _)| index)
+            .unwrap();
+        let anchor = anchor_for_range(
+            original,
+            second_start as u64,
+            (second_start + raw_line.len()) as u64,
+        )
+        .unwrap();
+        assert_eq!(resolve_anchor(original, &anchor), AnchorResolution::Exact {
+            byte_start: second_start as u64,
+            byte_end: (second_start + raw_line.len()) as u64,
+        });
+
+        let mut inserted = b"HEADER_START\nnew first line\n".to_vec();
+        inserted.extend_from_slice(original);
+        let expected_start = second_start + (inserted.len() - original.len());
+        let expected_end = expected_start + raw_line.len();
+        assert_eq!(
+            resolve_anchor(&inserted, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected_start as u64,
+                byte_end: expected_end as u64,
+            },
+            "非 UTF-8 引文应能按原始字节与上下文重定位到第二次出现的行"
         );
     }
 

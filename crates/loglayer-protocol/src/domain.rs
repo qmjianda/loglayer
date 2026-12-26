@@ -41,6 +41,13 @@ pub struct ContentAnchor {
     pub context_before: String,
     #[serde(default)]
     pub context_after: String,
+    /// 非 UTF-8 引文/上下文的原始字节十六进制（UTF-8 源省略；旧锚点缺省回退文本字节）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_raw_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_before_raw_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_after_raw_hex: Option<String>,
     /// 内容被替换且引文/上下文无法重定位时标记悬空；保留原记录与注释。
     #[serde(default)]
     pub dangling: bool,
@@ -137,6 +144,9 @@ mod domain_tests {
             quote: "needle".into(),
             context_before: "before".into(),
             context_after: "after".into(),
+            quote_raw_hex: None,
+            context_before_raw_hex: None,
+            context_after_raw_hex: None,
             dangling: false,
         };
         let evidence = EvidenceExcerpt {

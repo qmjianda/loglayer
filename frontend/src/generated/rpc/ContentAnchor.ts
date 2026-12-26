@@ -7,6 +7,10 @@ import type { SourceVersion } from "./SourceVersion";
  */
 export type ContentAnchor = { sourceId: SourceId, sourceVersion: SourceVersion, byteStart: number, byteEnd: number, quoteHash: string, quote: string, contextBefore: string, contextAfter: string, 
 /**
+ * 非 UTF-8 引文/上下文的原始字节十六进制（UTF-8 源省略；旧锚点缺省回退文本字节）。
+ */
+quoteRawHex?: string | null, contextBeforeRawHex?: string | null, contextAfterRawHex?: string | null, 
+/**
  * 内容被替换且引文/上下文无法重定位时标记悬空；保留原记录与注释。
  */
 dangling: boolean, };
