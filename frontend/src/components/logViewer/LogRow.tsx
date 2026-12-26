@@ -93,6 +93,34 @@ function mergeHighlights(
   return segments;
 }
 
+/** 计算原始文本区间在 showWhitespace 展开后的显示长度（tab 展开为两个 UTF-16 单元，其余 1:1）。 */
+function expandedLength(content: string, start: number, end: number): number {
+  let length = 0;
+  for (let i = start; i < end && i < content.length; i += 1) {
+    length += content.charCodeAt(i) === 9 ? 2 : 1;
+  }
+  return length;
+}
+
+/** 将原始内容坐标的高亮段映射到空白展开后的显示坐标，避免 tab 之后的段错位。 */
+function mapSegmentsToDisplay(content: string, segments: HighlightSegment[]): HighlightSegment[] {
+  if (segments.length === 0 || !content.includes('\t')) return segments;
+  const mapped: HighlightSegment[] = [];
+  let rawCursor = 0;
+  let displayCursor = 0;
+  for (const segment of segments) {
+    if (segment.start > rawCursor) {
+      displayCursor += expandedLength(content, rawCursor, segment.start);
+      rawCursor = segment.start;
+    }
+    const start = displayCursor;
+    displayCursor += expandedLength(content, segment.start, segment.end);
+    rawCursor = Math.max(rawCursor, segment.end);
+    mapped.push({ ...segment, start, end: displayCursor });
+  }
+  return mapped;
+}
+
 /**
  * LogRow - 单个日志行的 DOM 渲染组件。
  *
@@ -172,10 +200,16 @@ export const LogRow: React.FC<LogRowProps> = memo(
       return renderLayers(layerPlan.types, content, layerPlan.configs, layerPlan.signature);
     }, [layerPlan, content, engineSegments, engineRowStyle?.backgroundToken]);
 
-    const segments = useMemo(() => {
+    const rawSegments = useMemo(() => {
       const layerHighlights = (layerResult.segments || []).filter((h) => !h.isSearch);
-      return mergeHighlights([...layerHighlights, ...searchSegments], displayContent.length);
-    }, [layerResult.segments, searchSegments, displayContent.length]);
+      // 高亮段始终基于原始内容坐标；空白展开只影响最终显示坐标（见下方映射）。
+      return mergeHighlights([...layerHighlights, ...searchSegments], content.length);
+    }, [layerResult.segments, searchSegments, content.length]);
+
+    const segments = useMemo(
+      () => (showWhitespace ? mapSegmentsToDisplay(content, rawSegments) : rawSegments),
+      [content, rawSegments, showWhitespace],
+    );
 
     const rowBackground = isHighlighted
       ? colors.HIGHLIGHT_LINE
