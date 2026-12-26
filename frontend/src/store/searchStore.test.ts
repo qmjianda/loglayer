@@ -185,3 +185,25 @@ describe('请求序号与过期结果失效（search-debounce 验收）', () => 
     expect(isStalePipelineResult(tab)).toBe(false);
   });
 });
+
+describe('per-tab 已派发查询词协调', () => {
+  it('首次派发视为新查询，相同查询重复派发不视为新查询，切回保留', () => {
+    const store = useSearchStore.getState();
+    store.ensureTab('p1');
+    store.ensureTab('p2');
+
+    expect(store.markQueryDispatched('p1', 'ERROR')).toBe(true);
+    expect(useSearchStore.getState().tabs['p1'].lastDispatchedQuery).toBe('ERROR');
+    expect(store.markQueryDispatched('p1', 'ERROR')).toBe(false);
+    expect(store.markQueryDispatched('p1', 'WARN')).toBe(true);
+    expect(useSearchStore.getState().tabs['p2'].lastDispatchedQuery).toBeNull();
+  });
+
+  it('清空查询相对原查询视为新查询', () => {
+    const store = useSearchStore.getState();
+    store.ensureTab('p1');
+    store.markQueryDispatched('p1', 'ERROR');
+    expect(store.markQueryDispatched('p1', '')).toBe(true);
+    expect(store.markQueryDispatched('p1', '')).toBe(false);
+  });
+});

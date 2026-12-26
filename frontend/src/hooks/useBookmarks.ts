@@ -1,5 +1,5 @@
 import { logger } from '../utils/logger';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   getBookmarks,
   toggleBookmark as apiToggleBookmark,
@@ -8,6 +8,7 @@ import {
   getLinesByIndices,
   physicalToVisualIndex,
 } from '../bridge_client';
+import { beginRequest, isRequestCurrent, useRequestScope } from '../store/requestScope';
 
 export interface BookmarkPreview {
   index: number;
@@ -34,20 +35,13 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   // Internal trigger for refreshes
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  // 记录当前请求对应的 fileId，防止旧文件的异步响应覆盖新文件状态
-  const fileIdRef = useRef<string | null>(activeFileId);
-  const generationRef = useRef(fileGeneration);
-  fileIdRef.current = activeFileId;
-  generationRef.current = fileGeneration;
-  // 同一文件可能因 refreshTrigger 连续发起多次请求，用单调序号丢弃迟到响应。
-  const requestSeqRef = useRef(0);
+  // 请求新鲜度：文件/代次切换或卸载时让旧请求立即过期；同文件刷新按最新请求生效。
+  useRequestScope('bookmarks', `${activeFileId ?? ''}|${fileGeneration}`);
+  useRequestScope('bookmarks-jump', activeFileId ?? '');
 
   const fetchBookmarks = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    const isCurrent = () =>
-      requestSeqRef.current === seq &&
-      fileIdRef.current === activeFileId &&
-      generationRef.current === fileGeneration;
+    const token = beginRequest('bookmarks');
+    const isCurrent = () => isRequestCurrent(token);
 
     if (!activeFileId) {
       setBookmarks({});
@@ -104,7 +98,6 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   }, [activeFileId, fileGeneration]);
 
   useEffect(() => {
-    fileIdRef.current = activeFileId;
     fetchBookmarks();
   }, [fetchBookmarks, refreshTrigger]);
 
@@ -194,10 +187,10 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   const jumpTo = useCallback(
     async (lineIndex: number, onJump: (visualIdx: number) => void) => {
       if (!activeFileId) return;
-      const requestedFileId = activeFileId;
-      const visualIdx = await physicalToVisualIndex(requestedFileId, lineIndex);
-      // 等待期间已切换文件：丢弃旧文件跳转结果，避免滚动到新文件错误行
-      if (fileIdRef.current !== requestedFileId) return;
+      const token = beginRequest('bookmarks-jump');
+      const visualIdx = await physicalToVisualIndex(activeFileId, lineIndex);
+      // 等待期间已切换文件/卸载：丢弃旧文件跳转结果，避免滚动到新文件错误行
+      if (!isRequestCurrent(token)) return;
       onJump(visualIdx);
     },
     [activeFileId],

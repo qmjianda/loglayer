@@ -1,6 +1,13 @@
 import { logger } from '../utils/logger';
 import { useState, useEffect } from 'react';
 import { getUiWidgets, getWidgetData } from '../bridge_client';
+import {
+  beginRequest,
+  bindRequestContext,
+  invalidateRequestScope,
+  isRequestCurrent,
+  useRequestScope,
+} from '../store/requestScope';
 
 export type WidgetSlot = 'sidebar' | 'inspector' | 'statusbar' | 'editor_toolbar';
 
@@ -55,44 +62,50 @@ export const usePluginWidgets = (role: WidgetSlot) => {
   const [widgets, setWidgets] = useState<UIWidgetInfo[]>([]);
   const [widgetData, setWidgetData] = useState<Record<string, UIWidgetData>>({});
 
-  useEffect(() => {
-    let cancelled = false;
+  const listScope = `plugin-widgets:list:${role}`;
+  useRequestScope(listScope, role);
+  const widgetsKey = widgets.map((widget) => widget.type).join('|');
+  // 每个 widget 的数据请求按当前挂件集合上下文协调，切换角色/列表或卸载后旧结果过期。
+  widgets.forEach((widget) =>
+    bindRequestContext(`plugin-widgets:data:${role}:${widget.type}`, widgetsKey),
+  );
 
+  useEffect(() => {
+    const token = beginRequest(listScope);
     const fetchWidgets = async () => {
       try {
         const raw = (await getUiWidgets()) as Array<Record<string, unknown>>;
+        if (!isRequestCurrent(token)) return;
         const normalized = raw
           .map(normalizeWidgetInfo)
           .filter((w): w is UIWidgetInfo => w !== null && w.slot === role);
-        if (!cancelled) setWidgets(normalized);
+        setWidgets(normalized);
       } catch (e) {
-        logger.error('PluginWidgets', 'Failed to fetch widgets:', e);
+        if (isRequestCurrent(token)) logger.error('PluginWidgets', 'Failed to fetch widgets:', e);
       }
     };
 
     fetchWidgets();
-    return () => {
-      cancelled = true;
-    };
-  }, [role]);
+  }, [role, listScope]);
 
   useEffect(() => {
-    let cancelled = false;
     const timers: number[] = [];
+    const scopes: string[] = [];
 
     widgets.forEach((widget) => {
       if (!Number.isFinite(widget.refresh_interval) || widget.refresh_interval <= 0) return;
-      let requestSeq = 0;
+      const scope = `plugin-widgets:data:${role}:${widget.type}`;
+      scopes.push(scope);
 
       const fetchOnce = async () => {
-        const seq = ++requestSeq;
+        const token = beginRequest(scope, widgetsKey);
         try {
           const raw = await getWidgetData(widget.type);
           // 忽略卸载/组件切换后及乱序返回的旧响应
-          if (cancelled || seq !== requestSeq) return;
+          if (!isRequestCurrent(token)) return;
           setWidgetData((prev) => ({ ...prev, [widget.type]: normalizeWidgetData(raw) }));
         } catch (e) {
-          if (!cancelled) {
+          if (isRequestCurrent(token)) {
             logger.error('PluginWidgets', `Failed to fetch data for ${widget.type}:`, e);
           }
         }
@@ -104,10 +117,10 @@ export const usePluginWidgets = (role: WidgetSlot) => {
     });
 
     return () => {
-      cancelled = true;
       timers.forEach((t) => clearInterval(t));
+      scopes.forEach((scope) => invalidateRequestScope(scope));
     };
-  }, [widgets]);
+  }, [widgets, role, widgetsKey]);
 
   return { widgets, widgetData };
 };
