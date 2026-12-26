@@ -246,8 +246,13 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
             Ok(Some(VisibilityCondition::Range { start, end }))
         }
         "JSON_FIELD" => {
-            let field = str_field(c, "field");
-            let operator = str_field(c, "operator");
+            let field = str_field(c, "field").trim().to_string();
+            let raw_operator = str_field(c, "operator");
+            let operator = if raw_operator.is_empty() {
+                "equals".to_string()
+            } else {
+                raw_operator
+            };
             let value = str_field(c, "value");
             let ignore_case = bool_field(c, "ignoreCase", false);
             let active = !field.is_empty()
@@ -433,7 +438,7 @@ fn json_field_matches(cond: &JsonFieldCondition, active: bool, content: &str) ->
                 Value::Null => target.eq_ignore_ascii_case("null"),
                 Value::Number(n) => n
                     .as_f64()
-                    .zip(target.parse::<f64>().ok())
+                    .zip(target.trim().parse::<f64>().ok())
                     .map(|(a, b)| a == b)
                     .unwrap_or(false),
                 _ => false,
@@ -1194,6 +1199,72 @@ mod tests {
             serde_json::json!({"start_time":"2024-01-15 10:30:00","end_time":"","time_format":"auto"}),
         )];
         assert_eq!(compute_base_visible(&time_src, &layers).unwrap().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn json_field_config_normalizes_field_and_numeric_values() {
+        let src = source_of(
+            "{\"v\":1,\"level\":\"INFO\"}\n{\"v\":2,\"level\":\"WARN\"}\n",
+            None,
+        );
+        let padded = vec![layer(
+            "JSON_FIELD",
+            serde_json::json!({"field":" level ","operator":"equals","value":"INFO"}),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &padded).unwrap().unwrap(),
+            vec![0],
+            "字段路径首尾空白应按 trim 后路径解析"
+        );
+
+        let numeric = vec![layer(
+            "JSON_FIELD",
+            serde_json::json!({"field":"v","operator":"equals","value":" 1 "}),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &numeric).unwrap().unwrap(),
+            vec![0],
+            "数值 equals 输入首尾空白应与高亮数值语义一致"
+        );
+
+        let default_operator = vec![layer(
+            "JSON_FIELD",
+            serde_json::json!({"field":"level","value":"INFO"}),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &default_operator).unwrap().unwrap(),
+            vec![0],
+            "缺省/空 operator 应按 equals 处理，与高亮/旧实现一致"
+        );
+
+        let blank = vec![layer(
+            "JSON_FIELD",
+            serde_json::json!({"field":"   ","operator":"equals","value":"x"}),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &blank).unwrap().unwrap(),
+            vec![0, 1],
+            "纯空白字段应视为未激活"
+        );
+
+        let render_layers = crate::render::parse_render_layers(&serde_json::json!([{
+            "id": "jf",
+            "type": "JSON_FIELD_HIGHLIGHT",
+            "name": "jf",
+            "enabled": true,
+            "config": {"field":"v","operator":"equals","value":" 1 "}
+        }]))
+        .unwrap();
+        let rendered = crate::render::render_line_content(
+            0,
+            "{\"v\":1,\"level\":\"INFO\"}",
+            &render_layers,
+            false,
+        );
+        assert!(
+            rendered.row_style.is_some(),
+            "高亮数值 equals 已 trim 空白，过滤必须保持一致"
+        );
     }
 
     #[test]
