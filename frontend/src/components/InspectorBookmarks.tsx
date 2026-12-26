@@ -51,7 +51,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                     {danglingBookmarks[idx] && (
                       <span
                         title="原内容已变化，锚点悬空"
-                        className="text-[10px] px-1 py-0.5 rounded bg-theme-danger/15 text-theme-danger border border-theme-danger/30"
+                        className="text-[11px] px-1 py-0.5 rounded bg-theme-danger/15 text-theme-danger border border-theme-danger/30"
                       >
                         悬空
                       </span>
