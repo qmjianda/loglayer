@@ -1,7 +1,7 @@
 //! 块级时间摘要与时间戳解析：供时间范围过滤跳过不可能命中的字节块，并复用跨查询摘要。
 
 use crate::cancel::{CancelToken, ProgressCallback};
-use crate::source::{CoreError, SourceFile};
+use crate::source::{ChunkRange, CoreError, SourceFile};
 use crate::time::{extract_auto_timestamp_fast, parse_unix_text};
 use chrono::NaiveDateTime;
 use rayon::prelude::*;
@@ -93,6 +93,46 @@ pub fn build_chunk_time_summaries(
     build_chunk_time_summaries_with_progress(source, format_key, cancel, None)
 }
 
+fn summarize_range(
+    source: &SourceFile,
+    range: &ChunkRange<'_>,
+    format: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<BlockTimeSummary, CoreError> {
+    let lb = source.index.line_break;
+    let mut summary = BlockTimeSummary {
+        line_start: range.line_start,
+        line_end: range.line_end,
+        min_ts: None,
+        max_ts: None,
+        parsed_lines: 0,
+        total_lines: 0,
+    };
+    let mut counter = 0usize;
+    for (_, raw) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
+        if let Some(token) = cancel {
+            if counter % 4096 == 0 {
+                token.check()?;
+            }
+        }
+        counter += 1;
+        summary.total_lines += 1;
+        let content = source.decode_cow(raw);
+        if let Some(ts) = parse_time_for_filter(&content, format) {
+            summary.parsed_lines += 1;
+            summary.min_ts = Some(match summary.min_ts {
+                Some(current) => current.min(ts),
+                None => ts,
+            });
+            summary.max_ts = Some(match summary.max_ts {
+                Some(current) => current.max(ts),
+                None => ts,
+            });
+        }
+    }
+    Ok(summary)
+}
+
 pub fn build_chunk_time_summaries_with_progress(
     source: &SourceFile,
     format_key: &str,
@@ -106,56 +146,76 @@ pub fn build_chunk_time_summaries_with_progress(
         "unix" => "unix",
         _ => "auto",
     };
-    let lb = source.index.line_break;
     let ranges = source.chunk_ranges_from(0);
     let total_chunks = ranges.len().max(1) as f32;
     let completed = std::sync::atomic::AtomicUsize::new(0);
     let built: Result<Vec<BlockTimeSummary>, CoreError> = crate::parallel::install(|| {
         ranges
-        .par_iter()
-        .map(|range| {
-            if let Some(token) = cancel {
-                token.check()?;
-            }
-            let mut summary = BlockTimeSummary {
-                line_start: range.line_start,
-                line_end: range.line_end,
-                min_ts: None,
-                max_ts: None,
-                parsed_lines: 0,
-                total_lines: 0,
-            };
-            let mut counter = 0usize;
-            for (_, raw) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
+            .par_iter()
+            .map(|range| {
                 if let Some(token) = cancel {
-                    if counter % 4096 == 0 {
-                        token.check()?;
-                    }
+                    token.check()?;
                 }
-                counter += 1;
-                summary.total_lines += 1;
-                let content = source.decode_cow(raw);
-                if let Some(ts) = parse_time_for_filter(&content, format) {
-                    summary.parsed_lines += 1;
-                    summary.min_ts = Some(match summary.min_ts {
-                        Some(current) => current.min(ts),
-                        None => ts,
-                    });
-                    summary.max_ts = Some(match summary.max_ts {
-                        Some(current) => current.max(ts),
-                        None => ts,
-                    });
+                let summary = summarize_range(source, range, format, cancel)?;
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Some(callback) = progress {
+                    callback((done as f32 / total_chunks).min(1.0));
                 }
-            }
-            let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if let Some(callback) = progress {
-                callback((done as f32 / total_chunks).min(1.0));
-            }
-            Ok(summary)
-        })
-        .collect()
+                Ok(summary)
+            })
+            .collect()
     });
     let mut summaries = built?;
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    summaries.sort_by_key(|item| item.line_start);
+    Ok(summaries)
+}
+
+/// 追加版本上延续已有块时间摘要：保留旧末块之前的块，只重算旧末块（其字节尾部可能增长）及之后的新块；
+/// 结果与全量构建一致，无法确认前缀对齐时回退全量构建。
+pub fn extend_chunk_time_summaries(
+    existing: &[BlockTimeSummary],
+    source: &SourceFile,
+    format_key: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<BlockTimeSummary>, CoreError> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let format = match format_key {
+        "unix" => "unix",
+        _ => "auto",
+    };
+    let ranges = source.chunk_ranges_from(0);
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    if existing.len() > ranges.len() || existing.is_empty() {
+        return build_chunk_time_summaries(source, format_key, cancel);
+    }
+    let start_block = existing.len().saturating_sub(1).min(ranges.len() - 1);
+    if existing[..start_block]
+        .iter()
+        .zip(ranges.iter())
+        .any(|(summary, range)| summary.line_start != range.line_start)
+    {
+        return build_chunk_time_summaries(source, format_key, cancel);
+    }
+    let tail = crate::parallel::install(|| {
+        ranges[start_block..]
+            .par_iter()
+            .map(|range| {
+                if let Some(token) = cancel {
+                    token.check()?;
+                }
+                summarize_range(source, range, format, cancel)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut summaries = existing[..start_block].to_vec();
+    summaries.extend(tail);
     if let Some(token) = cancel {
         token.check()?;
     }
