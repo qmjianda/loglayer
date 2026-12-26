@@ -35,6 +35,25 @@ describe('InspectorFileHeader', () => {
     expect(screen.queryByText(/ERROR/)).toBeNull();
   });
 
+  it('已转换文件展示“已转换”与来源文件', () => {
+    render(
+      <InspectorFileHeader
+        activeFile={{
+          ...activeFile,
+          name: 'converted-x.log',
+          path: '/logs/.loglayer/converted/converted-x.log',
+          isConverted: true,
+          convertedFrom: {
+            sourcePath: '/logs/original-bad.log',
+            sourceName: 'original-bad.log',
+            policyId: 'replace-invalid-nul-v1',
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText('已转换 · 来源 original-bad.log')).toBeTruthy();
+  });
+
   it('点击复制按钮复制完整路径并给出成功状态', async () => {
     copyTextWithFeedback.mockResolvedValue(true);
     render(<InspectorFileHeader activeFile={activeFile} />);

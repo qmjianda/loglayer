@@ -15,6 +15,7 @@ import {
 
 vi.mock('../bridge_client', () => ({
   openFile: vi.fn().mockResolvedValue(true),
+  openFileDetailed: undefined,
   closeFile: vi.fn().mockResolvedValue(undefined),
   selectFiles: vi.fn().mockResolvedValue([]),
   selectFolder: vi.fn().mockResolvedValue(''),

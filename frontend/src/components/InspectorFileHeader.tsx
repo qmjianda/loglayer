@@ -41,6 +41,16 @@ export const InspectorFileHeader: React.FC<InspectorFileHeaderProps> = ({ active
       >
         {activeFile.name}
       </span>
+      {activeFile.isConverted && activeFile.convertedFrom && (
+        <span
+          className="shrink-0 rounded bg-theme-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-theme-warning"
+          title={`由转换副本打开，来源：${activeFile.convertedFrom.sourcePath}`}
+        >
+          已转换 · 来源{' '}
+          {activeFile.convertedFrom.sourceName ||
+            activeFile.convertedFrom.sourcePath.split(/[\\/]/).pop()}
+        </span>
+      )}
       {activeFile.path && (
         <>
           <span
