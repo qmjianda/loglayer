@@ -18,6 +18,7 @@ export type { FileSnapshot } from './FileSnapshot';
 export type { FileWatchStatus } from './FileWatchStatus';
 export type { FolderLogFile } from './FolderLogFile';
 export type { LayerDto } from './LayerDto';
+export type { LayerStatsDto } from './LayerStatsDto';
 export type { LineByIndex } from './LineByIndex';
 export type { LineRow } from './LineRow';
 export type { NavigationDirection } from './NavigationDirection';

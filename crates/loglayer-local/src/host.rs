@@ -28,9 +28,10 @@ use loglayer_core::time_index::{
 };
 use loglayer_protocol::{
     CacheConfigDto, DiagnosticsReport, DirectoryEntry, EncodingOption,
-    ExportContentDto, ExportFormat as ProtoExportFormat, FolderLogFile, LineByIndex, LineRow,
-    NavigationDirection, ReadyItem, RpcCommand, RpcError, RpcErrorCode, RpcResult, SearchConfigDto,
-    SearchMode, SearchPageRow, SessionDiagnostic, VisibleLines, WatchState, WorkerConfigDto,
+    ExportContentDto, ExportFormat as ProtoExportFormat, FolderLogFile, LayerStatsDto, LineByIndex,
+    LineRow, NavigationDirection, ReadyItem, RpcCommand, RpcError, RpcErrorCode, RpcResult,
+    SearchConfigDto, SearchMode, SearchPageRow, SessionDiagnostic, VisibleLines, WatchState,
+    WorkerConfigDto,
     WorkspaceConfigDto, WorkspaceSearchFile, WorkspaceSearchMatch, WorkspaceSearchResultDto,
     WorkspaceSnapshot, RPC_PROTOCOL_VERSION,
 };
@@ -550,6 +551,7 @@ async fn run_actor(
                     local_path,
                 });
                 emit_counts_events(&state, &file_id, visible_len, match_count, revision);
+                spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
             }
             HostMsg::CommitPlan {
@@ -634,6 +636,7 @@ async fn run_actor(
                     match_count,
                     revision,
                 });
+                spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
             }
             HostMsg::CommitWatch {
@@ -678,6 +681,7 @@ async fn run_actor(
                     status: status.clone(),
                 });
                 emit_counts_events(&state, &file_id, visible_len, match_count, revision);
+                spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::FileWatch { status })));
             }
         }
@@ -698,7 +702,63 @@ fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_c
     });
 }
 
-/// 校验访问白名单并返回展开 `~` 后的实际路径：判定与执行必须使用同一路径。
+/// 提交视图/装饰层/源变化后异步重算图层统计并发布 `StatsFinished`；
+/// `stats_seq` 栅栏确保过期任务结果不覆盖新状态。
+fn spawn_stats_job(state: &Arc<AppState>, file_id: String, session_arc: Arc<Mutex<Session>>) {
+    let Some(current_arc) = state.get_session(&file_id) else {
+        return;
+    };
+    if !Arc::ptr_eq(&current_arc, &session_arc) {
+        return;
+    }
+    let (stats_seq, source, layers, search) = {
+        let mut session = session_arc.lock().unwrap();
+        session.stats_seq += 1;
+        (
+            session.stats_seq,
+            session.source.clone(),
+            session.layers.clone(),
+            session.search_config.clone(),
+        )
+    };
+    let state_for_job = state.clone();
+    tokio::spawn(async move {
+        let computed = tokio::task::spawn_blocking(move || {
+            loglayer_core::stats::compute_layer_stats(&source, &layers, search.as_ref())
+        })
+        .await;
+        let Ok(stats) = computed else {
+            return;
+        };
+        let Some(current_arc) = state_for_job.get_session(&file_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&current_arc, &session_arc) {
+            return;
+        }
+        if current_arc.lock().unwrap().stats_seq != stats_seq {
+            return;
+        }
+        let stats = stats
+            .into_iter()
+            .map(|(id, item)| {
+                (
+                    id,
+                    LayerStatsDto {
+                        count: item.count,
+                        distribution: item.distribution,
+                    },
+                )
+            })
+            .collect();
+        state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::StatsFinished {
+            file_id,
+            stats,
+        });
+    });
+}
+
+/// 校验访问白名单并返回展开 `~` 后的实际路径：判定与执行必须使用同一路径。/// 校验访问白名单并返回展开 `~` 后的实际路径：判定与执行必须使用同一路径。
 fn resolve_allowed_path(state: &AppState, raw: &str) -> Result<PathBuf, RpcError> {
     if !state.path_allowed(raw) {
         return Err(RpcError::unauthorized("path is outside allowed roots"));
@@ -1135,6 +1195,7 @@ async fn dispatch_mutation(
             };
             let revision = state.bump_workspace_revision();
             emit_counts_events(state, &file_id, visible_len, match_count, revision);
+            spawn_stats_job(state, file_id.clone(), session_arc.clone());
             let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
         }
         RpcCommand::ToggleBookmark {
@@ -3196,6 +3257,110 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn wait_stats_event(
+        events: &mut tokio::sync::broadcast::Receiver<loglayer_protocol::RpcEvent>,
+        file_id: &str,
+    ) -> BTreeMap<String, LayerStatsDto> {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("等待 statsFinished 超时")
+                .expect("事件通道关闭");
+            if let loglayer_protocol::RpcEventKind::StatsFinished {
+                file_id: event_file,
+                stats,
+            } = event.event
+            {
+                if event_file == file_id {
+                    return stats;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stats_events_follow_applied_view_and_decorations() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log(
+            "ERROR Database Timeout\nERROR Database\nINFO Database\nERROR Timeout\nERROR Other\n",
+        );
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+
+        let highlight = loglayer_protocol::LayerDto {
+            id: "l2".into(),
+            kind: "HIGHLIGHT".into(),
+            name: "Database".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([("query".to_string(), json!("Database"))]),
+        };
+        let (_, applied) = host
+            .execute(
+                "stats-view",
+                None,
+                view_layers(
+                    vec![layer_filter("ERROR"), highlight],
+                    Some(SearchConfigDto {
+                        query: "Database".into(),
+                        regex: false,
+                        case_sensitive: false,
+                        whole_word: false,
+                        mode: SearchMode::Highlight,
+                    }),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied, RpcResult::Ack { ok: true }));
+        let stats = wait_stats_event(&mut events, "f").await;
+        assert_eq!(stats.get("l1").map(|s| s.count), Some(4));
+        assert_eq!(stats.get("l2").map(|s| s.count), Some(2));
+        assert_eq!(stats.get("search").map(|s| s.count), Some(3));
+        assert_eq!(stats["l1"].distribution.len(), 20);
+
+        let decoration = loglayer_protocol::LayerDto {
+            id: "h2".into(),
+            kind: "HIGHLIGHT".into(),
+            name: "Timeout".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([("query".to_string(), json!("Timeout"))]),
+        };
+        let (_, decorated) = host
+            .execute(
+                "stats-deco",
+                None,
+                RpcCommand::SetDecorations {
+                    file_id: "f".into(),
+                    layers: vec![decoration],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(decorated, RpcResult::Ack { ok: true }));
+        let next = wait_stats_event(&mut events, "f").await;
+        assert!(
+            !next.contains_key("l1") && !next.contains_key("l2"),
+            "装饰层同步后统计不得保留已移除图层: {next:?}"
+        );
+        assert_eq!(next.get("h2").map(|s| s.count), Some(2));
+        assert_eq!(
+            next.get("search").map(|s| s.count),
+            Some(3),
+            "当前搜索统计应随图层统计一并刷新"
+        );
+    }
+
     #[tokio::test]
     async fn watch_refresh_publishes_updating_state_then_ready() {
         let state = Arc::new(AppState::new());

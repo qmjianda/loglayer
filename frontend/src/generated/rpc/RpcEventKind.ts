@@ -2,6 +2,7 @@
 import type { BookmarkEntry } from "./BookmarkEntry";
 import type { FileSnapshot } from "./FileSnapshot";
 import type { FileWatchStatus } from "./FileWatchStatus";
+import type { LayerStatsDto } from "./LayerStatsDto";
 import type { RpcError } from "./RpcError";
 import type { WorkspaceDescriptor } from "./WorkspaceDescriptor";
 import type { WorkspaceSnapshot } from "./WorkspaceSnapshot";
@@ -10,4 +11,4 @@ export type RpcEventKind = { "kind": "fileLoaded", file: FileSnapshot,
 /**
  * 本地 UI 事件专用：仅用于打开后的本地会话/CLI 路径映射，不作为可共享领域字段。
  */
-localPath?: string | null, } | { "kind": "fileClosed", fileId: string, } | { "kind": "pipelineFinished", fileId: string, visibleLen: number, matchCount: number, revision: number, } | { "kind": "operationStarted", fileId: string, operation: string, } | { "kind": "operationProgress", fileId: string, operation: string, percent: number, } | { "kind": "operationError", fileId: string, operation: string, error: RpcError, } | { "kind": "operationStatusChanged", fileId: string, status: string, percent: number, } | { "kind": "fileWatchUpdated", status: FileWatchStatus, } | { "kind": "workspaceOpened", workspace: WorkspaceDescriptor, localPath?: string | null, } | { "kind": "pendingFilesCount", count: number, } | { "kind": "bookmarksChanged", fileId: string, bookmarks: Array<BookmarkEntry>, } | { "kind": "workspaceChanged", snapshot: WorkspaceSnapshot, };
+localPath?: string | null, } | { "kind": "fileClosed", fileId: string, } | { "kind": "pipelineFinished", fileId: string, visibleLen: number, matchCount: number, revision: number, } | { "kind": "statsFinished", fileId: string, stats: { [key in string]: LayerStatsDto }, } | { "kind": "operationStarted", fileId: string, operation: string, } | { "kind": "operationProgress", fileId: string, operation: string, percent: number, } | { "kind": "operationError", fileId: string, operation: string, error: RpcError, } | { "kind": "operationStatusChanged", fileId: string, status: string, percent: number, } | { "kind": "fileWatchUpdated", status: FileWatchStatus, } | { "kind": "workspaceOpened", workspace: WorkspaceDescriptor, localPath?: string | null, } | { "kind": "pendingFilesCount", count: number, } | { "kind": "bookmarksChanged", fileId: string, bookmarks: Array<BookmarkEntry>, } | { "kind": "workspaceChanged", snapshot: WorkspaceSnapshot, };

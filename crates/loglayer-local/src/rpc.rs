@@ -56,6 +56,7 @@ fn event_file_id(event: &RpcEventKind) -> Option<&str> {
         RpcEventKind::FileLoaded { file, .. } => Some(&file.file_id),
         RpcEventKind::FileClosed { file_id }
         | RpcEventKind::PipelineFinished { file_id, .. }
+        | RpcEventKind::StatsFinished { file_id, .. }
         | RpcEventKind::OperationStarted { file_id, .. }
         | RpcEventKind::OperationProgress { file_id, .. }
         | RpcEventKind::OperationError { file_id, .. }

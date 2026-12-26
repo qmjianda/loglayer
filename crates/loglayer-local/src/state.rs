@@ -77,6 +77,8 @@ pub struct Session {
     pub file_ino: u64,
     /// 会话内请求栅栏：新查询递增并取消旧任务，提交时校验。
     pub job_seq: u64,
+    /// 统计任务栅栏：视图/装饰层/源变化时递增，过期统计结果丢弃。
+    pub stats_seq: u64,
     pub active_cancel: Option<CancelToken>,
     pub watch_job_seq: u64,
     pub watch_cancel: Option<CancelToken>,
@@ -1538,6 +1540,7 @@ impl Session {
             file_dev,
             file_ino,
             job_seq: 0,
+            stats_seq: 0,
             active_cancel: None,
             watch_job_seq: 0,
             watch_cancel: None,

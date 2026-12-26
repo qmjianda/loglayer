@@ -115,6 +115,7 @@ describe('类型化 RPC 桥接适配', () => {
 
     const fileLoaded = vi.fn();
     const pipelineFinished = vi.fn();
+    const statsFinished = vi.fn();
     const operationStarted = vi.fn();
     const operationProgress = vi.fn();
     const operationError = vi.fn();
@@ -124,6 +125,7 @@ describe('类型化 RPC 桥接适配', () => {
     const pendingFilesCount = vi.fn();
     api.fileLoaded.connect(fileLoaded);
     api.pipelineFinished.connect(pipelineFinished);
+    api.statsFinished.connect(statsFinished);
     api.operationStarted.connect(operationStarted);
     api.operationProgress.connect(operationProgress);
     api.operationError.connect(operationError);
@@ -158,6 +160,20 @@ describe('类型化 RPC 桥接适配', () => {
       event: { kind: 'pipelineFinished', fileId: 'f1', visibleLen: 2, matchCount: 1, revision: 1 },
     });
     expect(pipelineFinished).toHaveBeenCalledWith('f1', 2, 1);
+
+    emitEvent(socket, {
+      sequence: 5.5,
+      workspaceRevision: 5,
+      event: {
+        kind: 'statsFinished',
+        fileId: 'f1',
+        stats: { l1: { count: 2, distribution: [1, 0.5] } },
+      },
+    });
+    expect(statsFinished).toHaveBeenCalledWith(
+      'f1',
+      JSON.stringify({ l1: { count: 2, distribution: [1, 0.5] } }),
+    );
 
     emitEvent(socket, {
       sequence: 6,
