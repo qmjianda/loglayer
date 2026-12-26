@@ -13,5 +13,5 @@
 ## 3. 验证
 
 - [x] 3.1 Linux `cargo test --workspace` 通过（本地新测试通过；Windows 分支由 CI windows-latest 编译与测试验证）。
-- [ ] 3.2 `cargo test --workspace`、`cargo check --workspace`、`openspec-cn validate --strict` 通过（含 Windows CI）。
-- [ ] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.2 `cargo test --workspace`、`cargo check --workspace`、`openspec-cn validate --strict` 通过（含 Windows CI）。
+- [x] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。

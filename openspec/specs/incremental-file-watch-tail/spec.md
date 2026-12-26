@@ -174,3 +174,17 @@
 - **WHEN** 已打开文件被替换为大小相同、mtime 与原文件相同但 inode 不同的新文件（内容不同）
 - **THEN** `CheckFileWatch` 后读取的行内容为新文件内容，且 `watch.change == "replace"`
 - **AND** 若大小/mtime/身份均未变化，快速路径仍返回 unchanged 且不重建源
+
+### Requirement: 文件身份在所有受支持平台可用
+
+文件监视基准/比较与非法日志转换快照 MUST 获取平台文件身份：Unix 使用 `dev/ino`，Windows MUST 使用稳定的文件创建时间（`creation_time`）映射到 `file_dev`（`file_ino` 可为 0）；只有目标平台不提供身份能力时才允许回退零值。Windows 上同路径替换必须能够基于身份变化被识别。
+
+#### Scenario: Windows 文件身份非零
+
+- **WHEN** 在 Windows 上对临时文件调用 `watch::read_meta` 或 `text_validation::file_identity`
+- **THEN** 返回的 `dev`（创建时间）非零
+
+#### Scenario: 监视基准与刷新身份一致
+
+- **WHEN** Windows 上打开文件（`Session::open`）后调用 `CheckFileWatch` 读取同一文件
+- **THEN** 会话 `file_dev` 与 `read_meta` 返回的创建时间一致，身份未变且大小/mtime 未变时走未变化快速路径
