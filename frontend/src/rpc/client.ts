@@ -18,6 +18,7 @@ import type {
   RpcRequest,
   RpcResult,
   ServerMessage,
+  TextInspectionDto,
   WorkspaceSnapshot,
 } from '../generated/rpc';
 
@@ -31,6 +32,7 @@ export interface RpcClientErrorDetails {
   requestId?: string;
   method?: string;
   context?: Record<string, string>;
+  inspection?: TextInspectionDto;
   cause?: unknown;
 }
 
@@ -40,6 +42,7 @@ export class RpcClientError extends Error {
   readonly requestId?: string;
   readonly method?: string;
   readonly context?: Record<string, string>;
+  readonly inspection?: TextInspectionDto;
 
   constructor(kind: RpcClientErrorKind, message: string, details: RpcClientErrorDetails = {}) {
     super(message);
@@ -49,6 +52,7 @@ export class RpcClientError extends Error {
     this.requestId = details.requestId;
     this.method = details.method;
     this.context = details.context;
+    this.inspection = details.inspection;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 
@@ -129,6 +133,9 @@ const RPC_ERROR_CODES: ReadonlySet<string> = new Set([
   'conflict',
   'unauthorized',
   'internal',
+  'invalid_text_file',
+  'encoding_mismatch',
+  'binary_file',
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -161,6 +168,7 @@ function classifyServerError(error: RpcError, requestId?: string, method?: strin
     requestId: error.requestId ?? requestId,
     method,
     context: error.context,
+    inspection: error.inspection ?? undefined,
   };
   if (error.code === 'cancelled') {
     return new RpcClientError('cancelled', error.message, details);

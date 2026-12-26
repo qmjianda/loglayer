@@ -2,6 +2,7 @@
 
 use crate::access::AccessPolicy;
 use crate::cache::PlanCache;
+use crate::conversion::{converted_from_to_dto, ConversionService};
 use loglayer_protocol::{
     BookmarkEntry, CacheSourceStats, ContentAnchor, FileSnapshot, FileWatchStatus, LayerDto,
     Principal, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion,
@@ -15,6 +16,7 @@ use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
 use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
 use loglayer_core::render::RenderLayer;
 use loglayer_core::source::SourceFile;
+use loglayer_core::text_validation::{self, ConvertedFromMetadata};
 use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -48,6 +50,7 @@ pub struct Session {
     pub source: Arc<SourceFile>,
     pub source_path: PathBuf,
     pub compressed: bool,
+    pub converted_from: Option<ConvertedFromMetadata>,
     pub json_info: JsonLinesInfo,
     pub layers: Vec<LayerSpec>,
     pub layers_json: String,
@@ -259,6 +262,10 @@ impl Session {
             revision: self.revision,
             bookmarks: self.bookmarks_dto(),
             watch: Some(self.watch_status(file_id)),
+            converted_from: self
+                .converted_from
+                .as_ref()
+                .map(converted_from_to_dto),
         }
     }
 
@@ -541,6 +548,8 @@ pub struct AppState {
     pub stage_timings: Mutex<Vec<StageTiming>>,
     /// 各类结果来源统计：memory_hit（内存结果复用）与 computed（原生重算）。
     pub cache_sources: Mutex<BTreeMap<String, CacheSourceStats>>,
+    /// 非法日志转换后台操作（有界队列与取消/清理）。
+    pub conversions: ConversionService,
 }
 
 impl AppState {
@@ -572,6 +581,7 @@ impl AppState {
             computed_count: AtomicU64::new(0),
             stage_timings: Mutex::new(Vec::new()),
             cache_sources: Mutex::new(cache_sources),
+            conversions: ConversionService::new(),
         }
     }
 
@@ -876,7 +886,7 @@ impl AppState {
         Self::empty_doc()
     }
 
-    fn persist_doc(root: &Path, doc: &WorkspaceDoc) {
+    fn persist_doc(root: &Path, doc: &WorkspaceDoc) -> bool {
         let path = Self::doc_path(root);
         // 仅将有效且无需修复的上一版文档轮换为备份，避免坏数据覆盖备份。
         if let Ok(existing) = fs::read_to_string(&path) {
@@ -884,7 +894,7 @@ impl AppState {
                 let _ = Self::write_atomic(&Self::backup_path(root), &existing);
             }
         }
-        let _ = Self::write_doc_file(root, doc);
+        Self::write_doc_file(root, doc)
     }
 
     pub fn with_workspace<F, R>(&self, folder_path: Option<&str>, f: F) -> Option<R>
@@ -897,8 +907,11 @@ impl AppState {
             .entry(root.clone())
             .or_insert_with(|| Self::load_doc(&root));
         let result = f(doc, &root);
-        Self::persist_doc(&root, doc);
-        Some(result)
+        if Self::persist_doc(&root, doc) {
+            Some(result)
+        } else {
+            None
+        }
     }
 
     /// 只读访问某工作区根对应的文档（不修改当前 workspace_dir，也不触发写盘）。
@@ -1240,9 +1253,33 @@ impl Session {
         } else {
             resolved.clone()
         };
+        let inspection = match text_validation::validate_log_file(&read_path, requested_encoding) {
+            Ok(value) => value,
+            Err(text_validation::ValidationError::Io(error)) => {
+                return Err(loglayer_core::CoreError::Io(error))
+            }
+            Err(text_validation::ValidationError::Cancelled) => {
+                return Err(loglayer_core::CoreError::Cancelled)
+            }
+            Err(text_validation::ValidationError::UnsupportedEncoding(message)) => {
+                return Err(loglayer_core::CoreError::InvalidEncoding(message))
+            }
+        };
+        if inspection.status != "valid" {
+            return Err(loglayer_core::CoreError::InvalidLog(Box::new(inspection)));
+        }
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let source =
-            SourceFile::open(&read_path, &source_path, compressed, requested_encoding, generation)?;
+        let mut source = SourceFile::open(
+            &read_path,
+            &source_path,
+            compressed,
+            Some(inspection.encoding.as_str()),
+            generation,
+        )?;
+        if let Some(encoding_source) = inspection.encoding_source.as_deref() {
+            source.encoding_source = encoding_source.to_string();
+        }
+        let converted_from = text_validation::converted_metadata_for(&source_path);
         let json_info = detect_json_lines(source.json_sample_lines(200));
         let bookmark_root = state
             .current_workspace_dir()
@@ -1273,6 +1310,7 @@ impl Session {
             source: Arc::new(source),
             source_path,
             compressed,
+            converted_from,
             json_info,
             layers: Vec::new(),
             layers_json: "[]".into(),

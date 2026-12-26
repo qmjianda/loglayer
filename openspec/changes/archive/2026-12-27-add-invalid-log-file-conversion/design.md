@@ -95,3 +95,12 @@ LogLayer 已支持 UTF-8、GBK、GB18030、Big5、Shift_JIS、EUC-JP、EUC-KR、
 ## Open Questions
 
 无。实时追加中首次出现非法字节的处理已明确不在本变更范围内。
+
+
+## 重写分支（Rust 原生宿主 + 类型化 RPC）落地映射（2026-12-27）
+
+- 后端校验/转换：`crates/loglayer-core/src/text_validation.rs`（严格流式/分块扫描、编码候选、二进制阈值、受管目录与原子发布、记录解析）；`crates/loglayer-core/src/sha256.rs`（无额外依赖 SHA-256）。
+- 宿主接口：`convert_invalid_log` / `inspect_text_file` / `get_invalid_log_conversion` / `cancel_invalid_log_conversion` 走类型化 `/rpc`；`open_file` / `set_file_encoding` 返回带 `inspection` 的 `RpcError`（`invalid_text_file`/`encoding_mismatch`/`binary_file`）；只读模式阻断转换/取消，允许只读检查；白名单校验在宿主执行。后台操作见 `crates/loglayer-local/src/conversion.rs`（有界队列 8、取消、清理）。
+- 前端：`bridge_client.ts` 的 `openFileDetailed`/`setFileEncodingDetailed`/`inspectTextFile`/`fetchEncodings`/`startInvalidLogConversion`/`getInvalidLogConversion`/`cancelInvalidLogConversion` 经单一 `RpcClient`；UI 复用 `InvalidLogFileDialog` 与 `useFileManagement` 打开流程，`FileSnapshot.convertedFrom` 传入 `FileLoaded` 事件用于来源追溯。
+- CLI：`crates/loglayer-local/src/main.rs` 对非交互传入的非法文件预检并打印 `[CLI] Invalid log file: ... (<code>)` 后非零退出，不启动服务/不转换。
+- 文档与测试：`docs/INVALID_LOG_FILE_CONVERSION.md` 更新为 Rust/RPC 行为与测试追踪；`tests/unit` 旧 Python 测试删除并迁移到 core/local 单测、组件单测与 `tests/e2e/test_invalid_log_conversion.py`。

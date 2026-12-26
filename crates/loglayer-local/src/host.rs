@@ -6,6 +6,7 @@
 //! - 每次成功变更原子提交后递增 `workspace_revision`；事件带单调 `sequence` 与当前 revision。
 
 use crate::cache::CacheStats;
+use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
 use crate::state::{
     layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, Session,
 };
@@ -20,6 +21,7 @@ use loglayer_core::layers::{
 use loglayer_core::plan::{compute_plan_with_summaries_and_progress, PlanResult};
 use loglayer_core::search::LineMatcher;
 use loglayer_core::source::{CoreError, SourceFile};
+use loglayer_core::text_validation::{self, TextInspection, ValidationError};
 use loglayer_core::time_index::{
     build_chunk_time_summaries_with_progress, empty_time_summary_cache, TimeSummaryMap,
 };
@@ -256,10 +258,44 @@ pub(crate) fn command_is_read_only(command: &RpcCommand) -> bool {
             | RpcCommand::SetCacheConfig { .. }
             | RpcCommand::ClearCache
             | RpcCommand::SetWorkerConfig { .. }
+            | RpcCommand::ConvertInvalidLog { .. }
+            | RpcCommand::CancelInvalidLogConversion { .. }
     )
 }
 
+fn invalid_log_rpc_error(inspection: &TextInspection, request_id: &str) -> RpcError {
+    let (code, message, code_text) = match inspection.status.as_str() {
+        "encoding_mismatch" => (
+            RpcErrorCode::EncodingMismatch,
+            "encoding mismatch",
+            "encoding_mismatch",
+        ),
+        "binary" => (RpcErrorCode::BinaryFile, "binary file", "binary_file"),
+        _ => (RpcErrorCode::InvalidTextFile, "invalid text file", "invalid_text_file"),
+    };
+    RpcError::new(code, message)
+        .with_request_id(request_id)
+        .with_context("code", code_text)
+        .with_context("status", inspection.status.clone())
+        .with_inspection(inspection_to_dto(inspection))
+}
+
+fn validation_error_to_core(error: ValidationError) -> CoreError {
+    match error {
+        ValidationError::Io(err) => CoreError::Io(err),
+        ValidationError::Cancelled => CoreError::Cancelled,
+        ValidationError::UnsupportedEncoding(message) => CoreError::InvalidEncoding(message),
+    }
+}
+
+fn map_validation_error(error: ValidationError, request_id: &str) -> RpcError {
+    map_core_error(validation_error_to_core(error), request_id)
+}
+
 fn map_core_error(error: CoreError, request_id: &str) -> RpcError {
+    if let CoreError::InvalidLog(inspection) = &error {
+        return invalid_log_rpc_error(inspection, request_id);
+    }
     let (code, message) = match &error {
         CoreError::Cancelled => (RpcErrorCode::Cancelled, "cancelled".to_string()),
         CoreError::InvalidData(msg)
@@ -280,6 +316,7 @@ fn map_core_error(error: CoreError, request_id: &str) -> RpcError {
                 (RpcErrorCode::Internal, msg)
             }
         }
+        CoreError::InvalidLog(_) => unreachable!(),
     };
     RpcError::new(code, message).with_request_id(request_id)
 }
@@ -796,7 +833,7 @@ async fn dispatch_mutation(
             let state_for_job = state.clone();
             let tx = host_tx.clone();
             let job_request_id = request_id.clone();
-            let requested = if encoding.is_empty() {
+            let requested = if encoding.is_empty() || encoding == "auto" {
                 None
             } else {
                 Some(encoding)
@@ -810,13 +847,24 @@ async fn dispatch_mutation(
                     if let Some(prev) = state_for_job.get_session(&file_id_for_job) {
                         let _ = prev;
                     }
-                    let new_source = SourceFile::open(
+                    let inspection = text_validation::validate_log_file(
+                        &source.path,
+                        requested.as_deref(),
+                    )
+                    .map_err(validation_error_to_core)?;
+                    if inspection.status != "valid" {
+                        return Err(CoreError::InvalidLog(Box::new(inspection)));
+                    }
+                    let mut new_source = SourceFile::open(
                         &source.path,
                         &source.source_path,
                         source.compressed,
-                        requested.as_deref(),
+                        Some(inspection.encoding.as_str()),
                         new_generation,
                     )?;
+                    if let Some(encoding_source) = inspection.encoding_source.as_deref() {
+                        new_source.encoding_source = encoding_source.to_string();
+                    }
                     let plan = compute_plan_with_summaries_and_progress(
                         &new_source,
                         &layers_for_job,
@@ -1302,6 +1350,69 @@ async fn dispatch_mutation(
             }
             let _ = reply.send(Ok((revision, RpcResult::Ready { results })));
         }
+        RpcCommand::ConvertInvalidLog {
+            path,
+            encoding,
+            policy_id,
+            snapshot,
+        } => {
+            if !state.path_allowed(&path) {
+                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                    .with_request_id(&request_id)));
+                return;
+            }
+            let resolved = crate::expand_tilde(&path);
+            let source_path = resolved.to_string_lossy().to_string();
+            let core_snapshot = snapshot_dto_to_core(&snapshot);
+            match state.conversions.submit(
+                None,
+                source_path,
+                core_snapshot,
+                encoding,
+                policy_id,
+            ) {
+                Ok(operation) => {
+                    let revision = state.bump_workspace_revision();
+                    let _ = reply.send(Ok((
+                        revision,
+                        RpcResult::ConversionStarted { operation },
+                    )));
+                }
+                Err((code, message)) => {
+                    let rpc_code = if code == "conversion_queue_full" {
+                        RpcErrorCode::Unavailable
+                    } else if code == "invalid_snapshot" {
+                        RpcErrorCode::InvalidInput
+                    } else {
+                        RpcErrorCode::InvalidInput
+                    };
+                    let error = RpcError::new(rpc_code, message)
+                        .with_request_id(&request_id)
+                        .with_context("code", code);
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
+        RpcCommand::CancelInvalidLogConversion { operation_id } => {
+            match state.conversions.cancel(&operation_id) {
+                Some(operation) => {
+                    let revision = state.bump_workspace_revision();
+                    let _ = reply.send(Ok((
+                        revision,
+                        RpcResult::ConversionOperation {
+                            operation: Some(operation),
+                        },
+                    )));
+                }
+                None => {
+                    let _ = reply.send(Err(RpcError::not_found(
+                        "conversion operation not found",
+                    )
+                    .with_request_id(&request_id)
+                    .with_context("operationId", &operation_id)));
+                }
+            }
+        }
         RpcCommand::CheckFileWatch { file_id } => {
             spawn_watch_job(state, host_tx, request_id, file_id, cancel, reply);
         }
@@ -1695,6 +1806,33 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                 .collect();
             Ok(RpcResult::EncodingOptions { encodings })
         }
+        RpcCommand::InspectTextFile { path, encoding } => {
+            if !state.path_allowed(&path) {
+                return Err(RpcError::unauthorized("path is outside allowed roots"));
+            }
+            let resolved = crate::expand_tilde(&path);
+            let joined = tokio::task::spawn_blocking(move || {
+                text_validation::inspect_log_file(&resolved, encoding.as_deref(), None)
+            })
+            .await
+            .map_err(|error| RpcError::internal(format!("inspect job failed: {error}")))?;
+            match joined {
+                Ok(inspection) => Ok(RpcResult::TextInspection {
+                    inspection: inspection_to_dto(&inspection),
+                }),
+                Err(error) => Err(map_validation_error(error, "")),
+            }
+        }
+        RpcCommand::GetInvalidLogConversion { operation_id } => state
+            .conversions
+            .get(&operation_id)
+            .map(|operation| RpcResult::ConversionOperation {
+                operation: Some(operation),
+            })
+            .ok_or_else(|| {
+                RpcError::not_found("conversion operation not found")
+                    .with_context("operationId", &operation_id)
+            }),
         RpcCommand::ReadVisibleLines {
             file_id,
             start_line,
@@ -3236,5 +3374,334 @@ mod tests {
         let path = file.path().to_string_lossy().to_string();
         assert!(!text.contains(&path), "快照不应包含绝对路径: {text}");
         assert!(text.contains("\"sourceId\":\"src-"));
+    }
+
+    #[tokio::test]
+    async fn invalid_log_open_conversion_and_derived_traceability() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.log");
+        std::fs::write(&bad, b"ERROR bad \x81\x00 byte\nINFO normal line\n").unwrap();
+        let bad_path = bad.to_string_lossy().to_string();
+        let before = host.snapshot().await.unwrap();
+
+        let error = host
+            .execute(
+                "open-bad",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "bad".into(),
+                    path: bad_path.clone(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidTextFile);
+        let inspection = error.inspection.expect("invalid log error must carry inspection");
+        assert_eq!(inspection.status, "invalid_text");
+        assert!(inspection.convertible);
+        assert_eq!(inspection.invalid_bytes, 1);
+        assert_eq!(inspection.nul_count, 1);
+        let after = host.snapshot().await.unwrap();
+        assert_eq!(after.workspace_revision, before.workspace_revision);
+        assert!(after.open_files.is_empty());
+        assert!(state.current_workspace_dir().is_none());
+        assert!(!dir.path().join(".loglayer").exists());
+
+        let (_, inspected) = host
+            .execute(
+                "inspect-bad",
+                None,
+                RpcCommand::InspectTextFile {
+                    path: bad_path.clone(),
+                    encoding: Some("utf-8".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::TextInspection { inspection } = inspected else {
+            panic!("unexpected inspect result");
+        };
+        assert_eq!(inspection.status, "invalid_text");
+        let snap_dto = inspection.snapshot.clone().expect("snapshot");
+        let (_, started) = host
+            .execute(
+                "convert-bad",
+                None,
+                RpcCommand::ConvertInvalidLog {
+                    path: bad_path.clone(),
+                    encoding: Some("utf-8".into()),
+                    policy_id: "replace-invalid-nul-v1".into(),
+                    snapshot: snap_dto.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::ConversionStarted { operation } = started else {
+            panic!("unexpected start result");
+        };
+        let op_id = operation.operation_id;
+        let mut finished = None;
+        for _ in 0..200 {
+            let (_, current) = host
+                .execute(
+                    "poll-convert",
+                    None,
+                    RpcCommand::GetInvalidLogConversion {
+                        operation_id: op_id.clone(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let RpcResult::ConversionOperation { operation: Some(op) } = current else {
+                panic!("missing operation");
+            };
+            if op.status == "succeeded" || op.status == "failed" || op.status == "cancelled" {
+                finished = Some(op);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let finished = finished.expect("conversion did not finish");
+        assert_eq!(finished.status, "succeeded", "error: {:?}", finished.error);
+        let result = finished.result.expect("conversion result");
+        let output_path = result.output_path.expect("outputPath");
+        let output_bytes = std::fs::read(&output_path).unwrap();
+        assert!(!output_bytes.contains(&0));
+        let output_text = String::from_utf8(output_bytes).unwrap();
+        assert!(output_text.contains('\u{FFFD}'));
+        assert!(output_text.contains('\u{2400}'));
+        assert_eq!(
+            std::fs::read(&bad).unwrap(),
+            b"ERROR bad \x81\x00 byte\nINFO normal line\n"
+        );
+
+        let (_, opened) = host
+            .execute(
+                "open-derived",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "derived".into(),
+                    path: output_path.clone(),
+                    encoding: Some("utf-8".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::FileInfo { file } = opened else {
+            panic!("unexpected derived open result");
+        };
+        let converted = file.converted_from.expect("converted metadata");
+        assert!(converted.source_path.ends_with("bad.log"));
+        assert_eq!(converted.policy_id.as_deref(), Some("replace-invalid-nul-v1"));
+        assert_eq!(converted.replacements.get("invalidBytes"), Some(&1));
+        assert_eq!(converted.replacements.get("nulCount"), Some(&1));
+
+        let (_, lines) = host
+            .execute(
+                "derived-lines",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "derived".into(),
+                    indices: vec![0, 1],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::LinesByIndices { rows } = lines else {
+            panic!("unexpected lines result");
+        };
+        assert!(rows[0].text.contains("bad \u{FFFD}\u{2400} byte"));
+        assert_eq!(rows[1].text, "INFO normal line");
+    }
+
+    #[tokio::test]
+    async fn encoding_switch_rejects_invalid_target_and_preserves_session() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gbk.log");
+        let gbk: [u8; 31] = [
+            180, 237, 206, 243, 200, 213, 214, 190, 188, 199, 194, 188, 32, 214, 208, 206, 196,
+            196, 218, 200, 221, 32, 181, 199, 194, 188, 202, 167, 176, 220, 10,
+        ];
+        std::fs::write(&path, &gbk).unwrap();
+        open_via_host(&host, "gbk", path.to_str().unwrap()).await;
+        let error = host
+            .execute(
+                "switch-wrong",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "gbk".into(),
+                    encoding: "utf-8".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::EncodingMismatch);
+        let inspection = error.inspection.expect("inspection");
+        assert_eq!(inspection.status, "encoding_mismatch");
+        assert_eq!(inspection.recommended_encoding.as_deref(), Some("gbk"));
+        let snap = state.file_snapshot("gbk").unwrap();
+        assert_eq!(snap.encoding, "gbk");
+        let (_, lines) = host
+            .execute(
+                "read-gbk",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "gbk".into(),
+                    indices: vec![0],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::LinesByIndices { rows } = lines else {
+            panic!("unexpected lines result");
+        };
+        assert!(rows[0].text.contains("错误日志记录 中文内容 登录失败"));
+
+        let (_, switched) = host
+            .execute(
+                "switch-auto",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "gbk".into(),
+                    encoding: "auto".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(switched, RpcResult::Ack { ok: true }));
+        assert_eq!(state.file_snapshot("gbk").unwrap().encoding, "gbk");
+    }
+
+    #[tokio::test]
+    async fn unavailable_workspace_degrades_open_and_conversion_fallback() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".loglayer"), b"blocked").unwrap();
+        let valid = dir.path().join("ok.log");
+        std::fs::write(&valid, b"alpha\nbeta\n").unwrap();
+        open_via_host(&host, "ok", valid.to_str().unwrap()).await;
+
+        let put = host
+            .execute(
+                "put-state",
+                None,
+                RpcCommand::PutWorkspaceState {
+                    folder_path: Some(dir.path().to_string_lossy().to_string()),
+                    key: "layout".into(),
+                    value: "x".into(),
+                },
+                None,
+            )
+            .await;
+        assert!(put.is_err() || matches!(put.unwrap().1, RpcResult::Ack { ok: false }));
+
+        let bad = dir.path().join("bad.log");
+        std::fs::write(&bad, b"ERROR bad \x81\n").unwrap();
+        let (_, inspected) = host
+            .execute(
+                "inspect-fallback",
+                None,
+                RpcCommand::InspectTextFile {
+                    path: bad.to_string_lossy().to_string(),
+                    encoding: Some("utf-8".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::TextInspection { inspection } = inspected else {
+            panic!("unexpected inspection");
+        };
+        let (_, started) = host
+            .execute(
+                "convert-fallback",
+                None,
+                RpcCommand::ConvertInvalidLog {
+                    path: bad.to_string_lossy().to_string(),
+                    encoding: Some("utf-8".into()),
+                    policy_id: "replace-invalid-nul-v1".into(),
+                    snapshot: inspection.snapshot.unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::ConversionStarted { operation } = started else {
+            panic!("unexpected start result");
+        };
+        let mut output = None;
+        for _ in 0..200 {
+            let (_, current) = host
+                .execute(
+                    "poll-fallback",
+                    None,
+                    RpcCommand::GetInvalidLogConversion {
+                        operation_id: operation.operation_id.clone(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let RpcResult::ConversionOperation { operation: Some(op) } = current else {
+                panic!("missing op");
+            };
+            if op.status == "succeeded" {
+                output = op.result.and_then(|r| r.output_path);
+                break;
+            }
+            if op.status == "failed" || op.status == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let output = output.expect("fallback conversion should succeed");
+        let resolved_dir = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(!std::path::Path::new(&output).starts_with(&resolved_dir));
+        assert!(std::path::Path::new(&output).is_file());
+        let _ = std::fs::remove_file(&output);
+        let _ = std::fs::remove_file(format!("{output}.json"));
+    }
+
+    #[test]
+    fn read_only_classifies_invalid_log_commands() {
+        assert!(command_is_read_only(&RpcCommand::InspectTextFile {
+            path: "/tmp/a.log".into(),
+            encoding: None,
+        }));
+        assert!(command_is_read_only(&RpcCommand::GetInvalidLogConversion {
+            operation_id: "conv-1".into(),
+        }));
+        assert!(!command_is_read_only(&RpcCommand::ConvertInvalidLog {
+            path: "/tmp/a.log".into(),
+            encoding: None,
+            policy_id: "replace-invalid-nul-v1".into(),
+            snapshot: loglayer_protocol::TextInspectionSnapshotDto {
+                path: "/tmp/a.log".into(),
+                device: 0,
+                inode: 0,
+                size: 0,
+                mtime_ms: 0,
+                cutoff_byte: 0,
+                sha256: "a".repeat(64),
+            },
+        }));
+        assert!(!command_is_read_only(&RpcCommand::CancelInvalidLogConversion {
+            operation_id: "conv-1".into(),
+        }));
     }
 }

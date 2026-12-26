@@ -1,5 +1,6 @@
 mod access;
 mod cache;
+mod conversion;
 mod export_view;
 mod host;
 mod rpc;
@@ -259,6 +260,29 @@ async fn main() {
         }
     }
     let _ = loglayer_core::parallel::configure_worker_limit(4);
+    loglayer_core::text_validation::cleanup_startup_conversions();
+    for raw in &paths {
+        let expanded = expand_tilde(raw);
+        if !expanded.is_file() || expanded.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gz")).unwrap_or(false) {
+            continue;
+        }
+        match loglayer_core::text_validation::validate_log_file(&expanded, None) {
+            Ok(inspection) if inspection.status == "valid" => {}
+            Ok(inspection) => {
+                let code = match inspection.status.as_str() {
+                    "binary" => "binary_file",
+                    "encoding_mismatch" => "encoding_mismatch",
+                    _ => "invalid_text_file",
+                };
+                eprintln!("[CLI] Invalid log file: {} ({code})", raw);
+                std::process::exit(1);
+            }
+            Err(error) => {
+                eprintln!("[CLI] Invalid log file: {} ({error})", raw);
+                std::process::exit(1);
+            }
+        }
+    }
     let state = Arc::new(AppState::new());
     let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
     state.set_access_policy(policy.clone());

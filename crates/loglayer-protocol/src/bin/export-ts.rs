@@ -69,6 +69,12 @@ fn root_types(cfg: &Config, out_dir: &Path) -> Result<(), String> {
     export(CacheSourceStats::export_all(cfg))?;
     export(SourceId::export_all(cfg))?;
     export(PrincipalKind::export_all(cfg))?;
+    export(crate::invalid_log::TextInspectionSnapshotDto::export_all(cfg))?;
+    export(crate::invalid_log::ConversionPolicyDto::export_all(cfg))?;
+    export(crate::invalid_log::TextInspectionDto::export_all(cfg))?;
+    export(crate::invalid_log::ConversionResultDto::export_all(cfg))?;
+    export(crate::invalid_log::ConversionOperationDto::export_all(cfg))?;
+    export(crate::invalid_log::ConvertedFromDto::export_all(cfg))?;
     export(RevisionEnvelope::<SourceId>::export_all(cfg))?;
     Ok(())
 }

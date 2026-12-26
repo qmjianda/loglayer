@@ -208,6 +208,8 @@ pub struct FileSnapshot {
     pub bookmarks: Vec<BookmarkEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<FileWatchStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_from: Option<crate::invalid_log::ConvertedFromDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -507,6 +509,24 @@ pub enum RpcCommand {
     HasNativeDialogs,
     GetPlatform,
     GetEncodings,
+    InspectTextFile {
+        path: String,
+        #[serde(default)]
+        encoding: Option<String>,
+    },
+    ConvertInvalidLog {
+        path: String,
+        #[serde(default)]
+        encoding: Option<String>,
+        policy_id: String,
+        snapshot: crate::invalid_log::TextInspectionSnapshotDto,
+    },
+    GetInvalidLogConversion {
+        operation_id: String,
+    },
+    CancelInvalidLogConversion {
+        operation_id: String,
+    },
     ApplyView {
         file_id: String,
         layers: Vec<LayerDto>,
@@ -738,6 +758,15 @@ pub enum RpcResult {
     },
     Diagnostics {
         report: DiagnosticsReport,
+    },
+    TextInspection {
+        inspection: crate::invalid_log::TextInspectionDto,
+    },
+    ConversionStarted {
+        operation: crate::invalid_log::ConversionOperationDto,
+    },
+    ConversionOperation {
+        operation: Option<crate::invalid_log::ConversionOperationDto>,
     },
     Ready {
         results: Vec<ReadyItem>,

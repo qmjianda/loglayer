@@ -12,6 +12,8 @@ pub mod parallel;
 pub mod plan;
 pub mod render;
 pub mod search;
+pub mod sha256;
+pub mod text_validation;
 pub mod source;
 pub mod time;
 pub mod time_index;

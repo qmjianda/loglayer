@@ -21,6 +21,8 @@ pub enum CoreError {
     InvalidData(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("invalid log file")]
+    InvalidLog(Box<crate::text_validation::TextInspection>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

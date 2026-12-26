@@ -18,7 +18,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
   const viewportHeightRef = useRef(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
-  const [scrollbarWidth, setScrollbarWidth] = useState(0);
   const [windowStart, setWindowStart] = useState(0);
 
   // 同步 viewportHeight 到 ref，供原生 scroll 监听读取
@@ -31,7 +30,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     if (!el) return;
     const h = el.clientHeight;
     if (h > 0) setViewportHeight(h);
-    setScrollbarWidth(Math.max(0, el.offsetWidth - el.clientWidth));
   }, []);
 
   // === 尺寸监听：useLayoutEffect 同步测量确保 viewportHeight 立即可用 ===
@@ -153,7 +151,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     scrollTop: clampedScrollTop,
     setScrollTop,
     viewportHeight,
-    scrollbarWidth,
     measureViewport,
     windowStart,
     setWindowStart,

@@ -6,17 +6,17 @@
 
 | 门禁 | 命令 | 结果 |
 | --- | --- | --- |
-| Rust 单测 + 协议 + 语义对拍 | `cargo test --workspace` | 核心 53 + 对拍 6 + local 42 + protocol 10 = 111 全通过 |
+| Rust 单测 + 协议 + 语义对拍 | `cargo test --workspace` | 核心 63 + 对拍 6 + local 46 + protocol 10 = 125 全通过 |
 | 语义对拍 harness | `cargo test -p loglayer-core --test parity_harness` | 6 passed（搜索/过滤/时间/JSON/编码/渲染，0 diff） |
 | 性能小 fixture 门禁 | `cargo run --release --quiet -p loglayer-core --example perf_gate` | pass=true（见 `docs/bench-baseline.json`） |
 | 1.3GB 参考基准 | `native_bench` 记录见 `docs/BENCHMARKS.md` | 索引 184–211ms、RssAnon 5.1–5.9MiB、窗口 p99 0.15–0.17ms、搜索 53–55ms、首次时间过滤 455–460ms、二次 46–47ms |
 | 前端类型/静态检查 | `npx tsc --noEmit`、`npm run lint`、`npm run format:check`、`npm run protocol:check` | 通过 |
 | 前端构建 | `npm run build` | 通过 |
-| 前端单测 | `npm test` | 119 files / 735 tests passed |
-| light Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and not heavy" -q` | 64 passed, 6 deselected |
-| heavy 1.3GB Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and heavy" -q` | 6 passed, 64 deselected |
+| 前端单测 | `npm test` | 123 files / 775 tests passed |
+| light Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and not heavy" -q` | 68 passed, 6 deselected |
+| heavy 1.3GB Playwright E2E | `python3 -m pytest tests/e2e -m "e2e and heavy" -q` | 6 passed, 68 deselected |
 | 单二进制（内嵌前端）冒烟 | `cargo build --release -p loglayer-local --features embed-frontend && node scripts/smoke.mjs target/release/loglayer` | OK（内嵌资源 + `/rpc` 打开/时间过滤/搜索/书签/导出） |
-| 变更校验/版本同步 | `openspec-cn validate rewrite-local-engine-preserve-ui --strict`、`python3 tools/release.py --check` | 通过 / 版本一致 0.4.0 |
+| 变更校验/版本同步 | `openspec-cn validate rewrite-local-engine-preserve-ui --strict`、`python3 tools/release.py --check` | 通过 / 版本一致 0.5.0 |
 
 说明：heavy E2E 首轮暴露“大文件打开时首次 syncAll 早于宿主提交 → not_found 控制台错误”，已在 `bridge_client.ts` 静默跳过并补单测（`bridge_client.test.ts`），重跑 5/5 通过。
 
@@ -52,6 +52,20 @@
 - 变更校验：`openspec-cn validate rewrite-local-engine-preserve-ui --strict`、`python3 tools/release.py --check` 通过；`fix-logviewer-scroll-geometry` 已归档（`openspec/changes/archive/2026-12-26-fix-logviewer-scroll-geometry/`），主规范新增 `openspec/specs/log-viewer-scroll-ergonomics/spec.md`。
 - 手动验证：用户已确认最新 release 的滚动/滚动条/单一进度条效果无问题。
 
+## 主线 0.5.0 合并与能力移植（2026-12-27）
+
+- 合并 `main`（`9eda5af`，0.5.0）到重写分支（合并提交 `84223c9`）：保留主线历史；旧 Python 后端/旧单元测试删除；`AGENTS.md` 保留重写分支 Rust 规范并合入主线「AI 开发者评估基准」与用户本地「版本发布标准」；未跟踪的 `openspec/changes/add-team-log-investigation-workflow/` 原样保留；版本同步为 `0.5.0`（`tools/release.py --check` 通过）。
+- **非法日志确认与转换移植到原生宿主 + 类型化 RPC**：
+  - 核心：`crates/loglayer-core/src/text_validation.rs` 实现严格多编码解码校验、`valid/encoding_mismatch/invalid_text/binary` 分类、二进制阈值、`replace-invalid-nul-v1` 流式转换、受管目录/权限/原子发布、快照绑定与转换记录解析；`sha256.rs` 提供无额外依赖 SHA-256；编码检测补齐短 GBK 中文样本（CJK 候选打分）与避免误把非法 UTF-8 判为单字节西文编码。
+  - 协议/宿主：`crates/loglayer-protocol/src/invalid_log.rs` 与 `RpcError.inspection` 承载结构化检查；新增 `inspect_text_file`（只读）、`convert_invalid_log`/`get_invalid_log_conversion`/`cancel_invalid_log_conversion`（有界队列 8、取消清理、只读模式阻断写命令、白名单校验）；`open_file`/`set_file_encoding` 校验失败返回 `invalid_text_file`/`encoding_mismatch`/`binary_file` 且无会话/工作区副作用；`FileSnapshot.convertedFrom` 追溯派生来源；CLI 非交互非法文件打印错误并非零退出。
+  - 前端：复用 `InvalidLogFileDialog`/`useFileManagement`，`bridge_client.ts` 适配类型化 RPC 的详细打开/编码切换/检查/转换 API；派生文件展示“已转换 · 来源”并在重开后从记录恢复；相关组件/客户端单测全部通过。
+  - 归档主线变更：`add-invalid-log-file-conversion` → `openspec/specs/invalid-log-file-conversion/spec.md`；`fix-readonly-workspace-large-file-open` → 更新 `loading-skeletons`、`log-viewer-rendering`、`workspace-persistence` 主规范；`docs/INVALID_LOG_FILE_CONVERSION.md` 更新为 Rust/RPC 行为与测试追踪。
+- **只读/进度/标尺能力适配**：
+  - 工作区不可写：`AppState::with_workspace` 仅在成功落盘时返回成功；写入失败降级安全默认值；`Session::open` 校验/打开失败不修改工作区；转换回退受管临时目录；host 单测覆盖。
+  - 索引进度：单写者宿主只在打开/索引完成后提交 `FileLoaded` 与会话；提交前无会话可发 `pipelineFinished`；前端保留 `indexingFileIdsRef` 守卫。
+  - Overview Ruler/滚动：明确采用自绘 `VirtualScrollbar`（44px 最小滑块、拖动/轨道点击全量定位）+ 仅标记 Ruler 独立列替代旧原生滚动条/标尺覆盖方案；移除不再使用的 `computeRulerGeometry`/`rulerPointerYToScrollTop`/`scrollbarWidth` 残留。
+- 最终复跑：`cargo test --workspace` 125 passed；`perf_gate` pass=true；`npm test` 123 files / 775 tests passed；light E2E 68 passed（6 deselected）；heavy E2E 6 passed（68 deselected，含 2026-12-27 移植后 1.3GB 全量严格校验路径）；`npx tsc --noEmit`、ESLint、Prettier、`npm run protocol:check`、`npm run build`、release 内嵌前端冒烟通过。
+
 ## UI 手动测试清单（人工验收时执行）
 
 自动化（Vitest 721 + light E2E 64 + heavy E2E 5）已覆盖下列路径；发布前在目标桌面环境用内嵌前端二进制再做一次人工冒烟：
@@ -65,7 +79,6 @@
 
 ## 未完成 / 后续
 
-1. **任务 6.5 合并切换**：全部门禁已绿、人工验证通过；合并前需处理主线差异：
-   - `main` 已前进到 0.5.0，含当前分支未包含的提交（`bbc5601` 非法日志文件确认与转换、`7c9f8fa` 只读工作区大文件打开与概览标尺交互、`985fc06` AI 开发者评估基准文档等），直接合并会覆盖/丢失这些功能与文档。
-   - 主工作区 `/mnt/d/Project/loglayer` 有未提交 `AGENTS.md`（版本发布标准）改动及未跟踪 `openspec/changes/add-team-log-investigation-workflow/`，未触碰；需确认保留方式。
-   - 上述决策后再合并 `main`、补齐/移植需保留的 0.5.0 能力，切回主线并归档 `rewrite-local-engine-preserve-ui`。
+1. **任务 6.5 合并切换（剩余动作）**：0.5.0 功能/文档已合并并移植、全部自动化门禁已绿；本分支已完成非法日志转换、只读/进度/标尺适配并归档主线两个变更。
+   - 主工作区 `/mnt/d/Project/loglayer` 仍处于旧 `main`（9eda5af）且保留用户未提交 `AGENTS.md` 修改与未跟踪 `openspec/changes/add-team-log-investigation-workflow/`（内容已原样进入本分支，待切换）。
+   - 需同步 `main` 到本分支提交、切换主工作区并归档 `rewrite-local-engine-preserve-ui`（不能在未确认主工作区清理方式前贸然覆盖其工作树）。

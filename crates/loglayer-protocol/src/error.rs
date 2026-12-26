@@ -1,5 +1,6 @@
 //! 结构化错误分类：客户端按分类展示错误、静默丢弃过期或取消结果。
 
+use crate::invalid_log::TextInspectionDto;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use ts_rs::TS;
@@ -16,6 +17,9 @@ pub enum RpcErrorCode {
     Conflict,
     Unauthorized,
     Internal,
+    InvalidTextFile,
+    EncodingMismatch,
+    BinaryFile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -28,6 +32,8 @@ pub struct RpcError {
     pub request_id: Option<String>,
     #[serde(default)]
     pub context: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<TextInspectionDto>,
 }
 
 impl RpcError {
@@ -37,6 +43,7 @@ impl RpcError {
             message: message.into(),
             request_id: None,
             context: BTreeMap::new(),
+            inspection: None,
         }
     }
 
@@ -79,6 +86,11 @@ impl RpcError {
 
     pub fn with_context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.context.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_inspection(mut self, inspection: TextInspectionDto) -> Self {
+        self.inspection = Some(inspection);
         self
     }
 

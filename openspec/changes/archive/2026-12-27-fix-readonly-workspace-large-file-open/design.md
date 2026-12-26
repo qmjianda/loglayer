@@ -52,3 +52,11 @@
   - `frontend/src/utils/viewerGeometry.test.ts`：ruler 几何与指针映射纯函数（0 行、普通文件、30M 缩放文件、边界夹取）。
   - `frontend/src/components/LogViewer.ruler.test.tsx`：mock 容器宽度 500/clientWidth 490 → ruler `right: 10px`，非 `pointer-events: none`；pointerdown 到中部/底部把容器 `scrollTop` 映射到物理全量范围。
 - 实现后运行：pytest 相关单测、frontend vitest、tsc/eslint/build；手动/Playwright 验证大文件索引进度持续可见与 ruler 拖拽可达底部。
+
+
+## 重写分支（Rust 原生宿主）落地映射（2026-12-27）
+
+- **工作区不可写降级**：`AppState::with_workspace` 仅在文档成功原子落盘时返回成功；`put_workspace_state`/`put_workspace_files` 写作失败返回失败/错误，读取降级为空默认值；`Session::open` 与校验失败不修改工作区/会话；测试见 `crates/loglayer-local/src/host.rs::unavailable_workspace_degrades_open_and_conversion_fallback`、`encoding_switch_rejects_invalid_target_and_preserves_session`。
+- **索引进度隔离**：重写宿主 `OpenFile` 仅在阻塞打开/索引完成后提交 `FileLoaded` 与快照；提交前 `apply_view` 找不到会话不会发出 `pipelineFinished`；前端保留 `indexingFileIdsRef` 守卫忽略提前信号（`App.tsx`）；测试见 `host.rs::intermediate_state_is_invisible_until_open_commits`。
+- **Overview Ruler / 滚动定位**：以自绘 `VirtualScrollbar`（44px 最小滑块、拖动/轨道点击、ARIA）替代原生滚动条拖动方案，满足大文件全量定位；Overview Ruler 仅在存在标记时渲染于滚动条左侧独立列，移除其滚动位置指示与指针拦截（原 `LogViewer.ruler.test.tsx` 由 `LogViewer.scrollbars.test.tsx`、`VirtualScrollbar.test.tsx`、`tests/e2e/test_large_scroll_ergonomics.py` 替代）。
+- **验证命令**：`cargo test --workspace`、`npm test`、`python3 -m pytest tests/e2e -m "e2e and not heavy" -q`、heavy `tests/e2e/test_large_scroll_ergonomics.py`、`npm run build`。

@@ -2,10 +2,12 @@
 
 mod domain;
 mod error;
+pub mod invalid_log;
 mod rpc;
 
 pub use domain::*;
 pub use error::*;
+pub use invalid_log::*;
 pub use rpc::*;
 
 /// 协议版本：客户端与服务端握手时校验；结构不兼容变更必须递增。
@@ -22,6 +24,7 @@ mod tests {
             message: "bad".into(),
             request_id: Some("r1".into()),
             context: std::collections::BTreeMap::new(),
+            inspection: None,
         };
         let json = serde_json::to_string(&err).unwrap();
         let back: RpcError = serde_json::from_str(&json).unwrap();

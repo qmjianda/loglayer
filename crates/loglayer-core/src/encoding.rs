@@ -59,7 +59,7 @@ pub fn spec(encoding: &str) -> EncodingSpec {
     *SUPPORTED_ENCODINGS.iter().find(|s| s.id == id).unwrap()
 }
 
-fn encoding_rs_for(id: &str) -> &'static Encoding {
+pub fn encoding_rs_for(id: &str) -> &'static Encoding {
     match id {
         "utf-8" => UTF_8,
         "utf-16-le" => UTF_16LE,
@@ -133,6 +133,68 @@ fn detect_utf16_without_bom(sample: &[u8]) -> Option<&'static str> {
     None
 }
 
+
+fn strict_sample_decode(sample: &[u8], encoding: &'static Encoding) -> Option<String> {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut output = String::with_capacity(sample.len() * 3 + 32);
+    let (_, _, replaced) = decoder.decode_to_string(sample, &mut output, false);
+    if replaced {
+        return None;
+    }
+    Some(output)
+}
+
+fn cjk_sample_score(sample: &[u8]) -> Option<&'static str> {
+    const CANDIDATES: &[(&str, &Encoding)] = &[
+        ("gbk", GBK),
+        ("gb18030", GB18030),
+        ("big5", BIG5),
+        ("shift_jis", SHIFT_JIS),
+        ("euc-jp", EUC_JP),
+        ("euc-kr", EUC_KR),
+    ];
+    let mut best: Option<(usize, usize, &'static str)> = None;
+    for (index, (id, encoding)) in CANDIDATES.iter().enumerate() {
+        let Some(text) = strict_sample_decode(sample, encoding) else {
+            continue;
+        };
+        let mut non_ascii = 0usize;
+        let mut cjk = 0usize;
+        for ch in text.chars() {
+            let code = ch as u32;
+            if code >= 0x80 {
+                non_ascii += 1;
+                if (0x4e00..=0x9fff).contains(&code)
+                    || (0x3400..=0x4dbf).contains(&code)
+                    || (0xf900..=0xfaff).contains(&code)
+                {
+                    cjk += 1;
+                }
+            }
+        }
+        if non_ascii >= 2 && cjk * 5 >= non_ascii * 4 {
+            let better = match best {
+                None => true,
+                Some((best_cjk, best_non, best_id)) => {
+                    cjk > best_cjk
+                        || (cjk == best_cjk
+                            && (non_ascii < best_non
+                                || (non_ascii == best_non
+                                    && index
+                                        < CANDIDATES
+                                            .iter()
+                                            .position(|(candidate_id, _)| *candidate_id == best_id)
+                                            .unwrap_or(usize::MAX))))
+                }
+            };
+            if better {
+                best = Some((cjk, non_ascii, id));
+            }
+        }
+    }
+    best.map(|(_, _, id)| id)
+}
+
 fn map_detected_encoding(enc: &'static Encoding) -> Option<&'static str> {
     let name = enc.name().to_lowercase();
     if name.contains("gbk") {
@@ -183,13 +245,40 @@ pub fn detect_encoding(sample: &[u8]) -> Detection {
     }
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(sample, true);
-    let guessed = detector.guess(None, true);
+    let (guessed, assessed) = detector.guess_assess(None, true);
     if let Some(id) = map_detected_encoding(guessed) {
+        if matches!(id, "euc-jp" | "shift_jis" | "big5" | "euc-kr") && !assessed {
+            if let Some(cjk) = cjk_sample_score(sample) {
+                return Detection { encoding: cjk.into(), source: "detected".into() };
+            }
+        }
+        if matches!(id, "euc-jp" | "shift_jis") {
+            if let Some(cjk) = cjk_sample_score(sample) {
+                if cjk == "gbk" || cjk == "gb18030" {
+                    return Detection { encoding: cjk.into(), source: "detected".into() };
+                }
+            }
+        }
         if id == "gbk" && std::str::from_utf8(sample).is_err() {
             // chardetng 对 GBK 变体可能返回 gbk；保留 gbk，若解码含错误可回退 gb18030。
             let (_, _, had_errors) = encoding_rs_for(id).decode(sample);
             if had_errors {
                 return Detection { encoding: "gb18030".into(), source: "detected".into() };
+            }
+        }
+        if id == "windows-1252" || id == "windows-1251" {
+            // chardetng 对短样本常误判为单字节西文编码：优先尝试 CJK 候选，
+            // 若解码结果包含 C1 控制字符或替换符，则保留 UTF-8 交给严格校验流程。
+            if let Some(cjk) = cjk_sample_score(sample) {
+                return Detection { encoding: cjk.into(), source: "detected".into() };
+            }
+            let (text, _, had_errors) = encoding_rs_for(id).decode(sample);
+            if had_errors
+                || text
+                    .chars()
+                    .any(|ch| ('\u{80}'..='\u{9f}').contains(&ch))
+            {
+                return Detection { encoding: "utf-8".into(), source: "fallback".into() };
             }
         }
         return Detection { encoding: id.into(), source: "detected".into() };
@@ -224,6 +313,21 @@ mod tests {
         assert_eq!(detect_encoding(b"\xff\xfea\0b\0").encoding, "utf-16-le");
         assert_eq!(detect_encoding(b"\xfe\xff\0a\0b").encoding, "utf-16-be");
         assert_eq!(detect_encoding(b"a\0b\0c\0").encoding, "utf-16-le");
+    }
+
+    #[test]
+    fn gbk_short_sample_detection() {
+        let bytes: [u8; 31] = [
+            180, 237, 206, 243, 200, 213, 214, 190, 188, 199, 194, 188, 32, 214, 208, 206, 196,
+            196, 218, 200, 221, 32, 181, 199, 194, 188, 202, 167, 176, 220, 10,
+        ];
+        let det = detect_encoding(&bytes);
+        let phrase = GBK
+            .encode("2026-12-26 10:00:00 ERROR 数据库连接失败\n")
+            .0
+            .into_owned();
+        assert_eq!(detect_encoding(&phrase).encoding, "gbk");
+        assert_eq!(det.encoding, "gbk");
     }
 
     #[test]

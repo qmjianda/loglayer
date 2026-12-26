@@ -52,3 +52,11 @@
 - [x] 7.1 运行并通过相关后端单测/接口测试、前端单测（typecheck/vitest）、Playwright e2e 新增场景及现有编码/文件打开/搜索回归。
 - [x] 7.2 运行 `python3 -m pytest tests/unit/`、`ruff check backend tests`、`npx tsc --noEmit`、`npm run lint`、`npm run format:check`（按仓库门槛全部通过；必要时跑完整 pytest）。
 - [x] 7.3 对抗式自查：验证路径白名单与符号链接/TOCTOU、并发打开取消、源版本摘要、预览转义、只读模式、磁盘满/清理、跨平台换行与 UTF-16、错误结构版本兼容；修复发现项后重跑步骤 7.1–7.2。
+
+
+## 8. 重写分支适配（2026-12-27）
+
+- [x] 8.1 在 `loglayer-core` 落地 `text_validation`/`sha256` 与严格扫描/转换/受管发布/记录读取
+- [x] 8.2 在 `loglayer-protocol`/`loglayer-local` 落地类型化 RPC、`RpcError.inspection`、转换后台服务、只读/白名单/CLI 门禁与派生来源元数据
+- [x] 8.3 适配前端 `bridge_client` 与既有 `InvalidLogFileDialog`/`useFileManagement` 流程，更新组件/客户端单测
+- [x] 8.4 更新 `docs/INVALID_LOG_FILE_CONVERSION.md` 与 `tests/e2e/test_invalid_log_conversion.py` 为类型化 RPC/真实界面流程并运行回归

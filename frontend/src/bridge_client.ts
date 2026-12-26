@@ -18,15 +18,29 @@ import { useWorkspaceProjection } from './store/workspaceProjection';
 import type { FileBridgeAPI, LayerRegistryEntry, LogLayer } from './types';
 import type {
   BookmarkEntry,
+  ConversionOperationDto,
   ExportFormat,
   FileSnapshot,
   LayerDto,
   RpcCommand,
+  RpcErrorCode,
   RpcEvent,
   RpcResult,
   SearchConfigDto,
+  TextInspectionDto,
   WorkspaceConfigDto,
 } from './generated/rpc';
+import {
+  normalizeConversionOperation,
+  normalizeOpenFileResult,
+  normalizeStartConversionResult,
+  normalizeTextInspection,
+  type ConversionOperation,
+  type EncodingOption,
+  type OpenFileDetailedResult,
+  type StartConversionResult,
+  type TextInspection as UiTextInspection,
+} from './utils/invalidLogFile';
 
 export type ConnectionState = RpcConnectionState;
 
@@ -183,7 +197,31 @@ function fileLoadedInfo(file: FileSnapshot, localPath?: string | null) {
     jsonLines: file.jsonLines,
     jsonFieldPaths: file.jsonFieldPaths,
     jsonFieldValues: file.jsonFieldValues,
+    isConverted: Boolean(file.convertedFrom),
+    convertedFrom: file.convertedFrom ?? undefined,
   };
+}
+
+function mapDetailedErrorCode(code?: RpcErrorCode): string | null {
+  switch (code) {
+    case 'invalid_text_file':
+      return 'invalid_text_file';
+    case 'encoding_mismatch':
+      return 'encoding_mismatch';
+    case 'binary_file':
+      return 'binary_file';
+    default:
+      return null;
+  }
+}
+
+function toConversionDto(operation: ConversionOperationDto | null): ConversionOperation | null {
+  if (!operation) return null;
+  return normalizeConversionOperation(operation);
+}
+
+function toInspection(value: TextInspectionDto): UiTextInspection | null {
+  return normalizeTextInspection(value);
 }
 
 function toWorkspaceConfigDto(config: WorkspaceConfig): WorkspaceConfigDto {
@@ -768,6 +806,34 @@ export async function openFile(fileId: string, path: string): Promise<boolean> {
   }
 }
 
+export async function openFileDetailed(
+  fileId: string,
+  path: string,
+  encoding?: string,
+): Promise<OpenFileDetailedResult> {
+  try {
+    await callAndPick({ kind: 'open_file', fileId, path, encoding: encoding ?? null }, 'file_info');
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof RpcClientError) {
+      const code = mapDetailedErrorCode(error.code);
+      if (code) {
+        const inspection = error.inspection ? toInspection(error.inspection) : null;
+        return {
+          ok: false,
+          code,
+          status: inspection?.status,
+          inspection: inspection ?? undefined,
+        };
+      }
+      if (isSilentError(error) || error.code === 'invalid_input' || error.code === 'not_found') {
+        return { ok: false, code: 'open_failed' };
+      }
+    }
+    throw error;
+  }
+}
+
 export async function getOpenFileIds(): Promise<string[] | null> {
   try {
     const result = await callAndPick({ kind: 'list_open_files' }, 'open_files');
@@ -785,6 +851,124 @@ export async function setFileEncoding(fileId: string, encoding: string): Promise
   } catch (error) {
     if (!isSilentError(error)) logger.error('Bridge', 'setFileEncoding error:', error);
     return false;
+  }
+}
+
+export async function setFileEncodingDetailed(
+  fileId: string,
+  encoding: string,
+): Promise<OpenFileDetailedResult> {
+  try {
+    const result = await callAndPick({ kind: 'set_file_encoding', fileId, encoding }, 'ack');
+    return { ok: result.ok };
+  } catch (error) {
+    if (error instanceof RpcClientError) {
+      const code = mapDetailedErrorCode(error.code);
+      if (code) {
+        const inspection = error.inspection ? toInspection(error.inspection) : null;
+        return {
+          ok: false,
+          code,
+          status: inspection?.status,
+          inspection: inspection ?? undefined,
+        };
+      }
+      if (error.code === 'not_found') return { ok: false, code: 'file_not_found' };
+      if (error.code === 'invalid_input') return { ok: false, code: 'unsupported_encoding' };
+      if (isSilentError(error)) return { ok: false, code: 'cancelled' };
+    }
+    throw error;
+  }
+}
+
+export async function inspectTextFile(path: string, encoding?: string): Promise<UiTextInspection> {
+  const result = await callAndPick(
+    { kind: 'inspect_text_file', path, encoding: encoding ?? null },
+    'text_inspection',
+  );
+  const normalized = normalizeTextInspection(result.inspection);
+  if (!normalized) {
+    throw new RpcClientError('protocol_error', 'invalid text inspection response', {
+      method: 'inspect_text_file',
+    });
+  }
+  return normalized;
+}
+
+export async function fetchEncodings(): Promise<EncodingOption[]> {
+  const result = await callAndPick({ kind: 'get_encodings' }, 'encoding_options');
+  return result.encodings;
+}
+
+export async function startInvalidLogConversion(
+  path: string,
+  inspection: UiTextInspection,
+  policyId: string,
+): Promise<StartConversionResult> {
+  if (!inspection.snapshot) {
+    return { ok: false, code: 'invalid_snapshot' };
+  }
+  try {
+    const result = await callAndPick(
+      {
+        kind: 'convert_invalid_log',
+        path,
+        encoding: inspection.encoding,
+        policyId,
+        snapshot: {
+          path: inspection.snapshot.path,
+          device: inspection.snapshot.device,
+          inode: inspection.snapshot.inode,
+          size: inspection.snapshot.size,
+          mtimeMs: inspection.snapshot.mtimeMs,
+          cutoffByte: inspection.snapshot.cutoffByte,
+          sha256: inspection.snapshot.sha256,
+        },
+      },
+      'conversion_started',
+    );
+    return normalizeStartConversionResult({ ok: true, operation: result.operation });
+  } catch (error) {
+    if (error instanceof RpcClientError) {
+      const code =
+        error.context?.code ??
+        (error.code === 'unauthorized'
+          ? 'read_only'
+          : error.code === 'unavailable'
+            ? 'unavailable'
+            : 'start_failed');
+      return { ok: false, code, status: error.context?.status };
+    }
+    throw error;
+  }
+}
+
+export async function getInvalidLogConversion(operationId: string): Promise<ConversionOperation> {
+  const result = await callAndPick(
+    { kind: 'get_invalid_log_conversion', operationId },
+    'conversion_operation',
+  );
+  const operation = toConversionDto(result.operation);
+  if (!operation) {
+    throw new RpcClientError('protocol_error', 'conversion operation not found', {
+      method: 'get_invalid_log_conversion',
+    });
+  }
+  return operation;
+}
+
+export async function cancelInvalidLogConversion(
+  operationId: string,
+): Promise<ConversionOperation | null> {
+  try {
+    const result = await callAndPick(
+      { kind: 'cancel_invalid_log_conversion', operationId },
+      'conversion_operation',
+    );
+    return toConversionDto(result.operation);
+  } catch (error) {
+    if (error instanceof RpcClientError && error.code === 'not_found') return null;
+    throw error;
   }
 }
 

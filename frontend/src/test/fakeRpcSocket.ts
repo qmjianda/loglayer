@@ -1,4 +1,10 @@
-import type { ClientMessage, RpcResult, ServerMessage } from '../generated/rpc';
+import type {
+  ClientMessage,
+  RpcErrorCode,
+  RpcResult,
+  ServerMessage,
+  TextInspectionDto,
+} from '../generated/rpc';
 
 /** 测试用可编程 WebSocket：记录发送帧并按 handler 自动回复类型化 RPC 帧。 */
 export class FakeRpcSocket {
@@ -64,23 +70,16 @@ export class FakeRpcSocket {
 
   respondError(
     requestId: string,
-    code:
-      | 'invalid_input'
-      | 'not_found'
-      | 'unavailable'
-      | 'cancelled'
-      | 'stale'
-      | 'conflict'
-      | 'unauthorized'
-      | 'internal',
+    code: RpcErrorCode,
     message = 'error',
     context: Record<string, string> = {},
+    inspection?: TextInspectionDto,
   ): void {
     this.emit({
       type: 'response',
       status: 'err',
       requestId,
-      error: { code, message, requestId, context },
+      error: { code, message, requestId, context, ...(inspection ? { inspection } : {}) },
     });
   }
 }
