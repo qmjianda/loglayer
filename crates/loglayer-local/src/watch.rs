@@ -9,6 +9,7 @@ use loglayer_core::plan::{
 };
 use loglayer_core::source::{CoreError, SourceFile};
 use loglayer_core::time_index::empty_time_summary_cache;
+use loglayer_protocol::WatchState;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -117,6 +118,7 @@ pub fn try_commit_refresh(
     session.source = source;
     session.json_info = json_info;
     session.result = plan;
+    session.watch_state = WatchState::Ready;
     // 纯追加保留并增量扩展块时间摘要；touched_last_line/截断/替换/重写清空缓存（旧规范口径）。
     if change == "append" && !touched_last_line {
         let cache = session.time_summaries.clone();

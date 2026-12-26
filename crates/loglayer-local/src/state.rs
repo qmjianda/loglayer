@@ -69,6 +69,7 @@ pub struct Session {
     pub generation: u64,
     pub watch_generation: u64,
     pub appended_total: u64,
+    pub watch_state: WatchState,
     pub watch_change: String,
     pub last_size: u64,
     pub last_mtime_ns: i128,
@@ -221,7 +222,7 @@ impl Session {
         let state_label = if self.compressed {
             WatchState::Unavailable
         } else {
-            WatchState::Ready
+            self.watch_state
         };
         self.watch_status_with_state(file_id, state_label)
     }
@@ -1418,6 +1419,11 @@ impl Session {
             generation,
             watch_generation: 0,
             appended_total: 0,
+            watch_state: if compressed {
+                WatchState::Unavailable
+            } else {
+                WatchState::Ready
+            },
             watch_change: "unchanged".into(),
             last_size,
             last_mtime_ns: mtime_ns,

@@ -522,6 +522,11 @@ async fn run_actor(
                 session.json_info = json_info;
                 session.result = Arc::new(plan);
                 session.time_summaries = empty_time_summary_cache();
+                session.watch_state = if session.compressed {
+                    WatchState::Unavailable
+                } else {
+                    WatchState::Ready
+                };
                 session.generation = new_generation;
                 session.revision += 1;
                 session.sequence += 1;
@@ -1741,14 +1746,26 @@ fn spawn_watch_job(
         let meta = match watch::read_meta(&snapshot.source_path) {
             Ok(meta) => meta,
             Err(_) => {
-                let status = state_for_job
-                    .get_session(&file_id)
-                    .map(|arc| {
-                        arc.lock()
-                            .unwrap()
-                            .watch_status_with_state(&file_id, WatchState::Unavailable)
-                    })
-                    .unwrap_or_else(|| unavailable_watch_status(&file_id, &snapshot));
+                let status = match state_for_job.get_session(&file_id) {
+                    Some(arc) => {
+                        let mut session = arc.lock().unwrap();
+                        let same_source = session.instance_id == snapshot.instance_id
+                            && session.generation == snapshot.generation
+                            && session.last_size == snapshot.last_size
+                            && session.last_mtime_ns == snapshot.last_mtime_ns;
+                        if same_source && session.watch_state != WatchState::Unavailable {
+                            session.watch_state = WatchState::Unavailable;
+                            session.revision += 1;
+                            session.sequence += 1;
+                        }
+                        if same_source {
+                            session.watch_status_with_state(&file_id, WatchState::Unavailable)
+                        } else {
+                            session.watch_status(&file_id)
+                        }
+                    }
+                    None => unavailable_watch_status(&file_id, &snapshot),
+                };
                 let revision = state_for_job.workspace_revision();
                 state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
                     status: status.clone(),
@@ -1765,7 +1782,20 @@ fn spawn_watch_job(
         if meta.size == snapshot.last_size && meta.mtime_ns == snapshot.last_mtime_ns {
             let status = state_for_job
                 .get_session(&file_id)
-                .map(|arc| arc.lock().unwrap().watch_status(&file_id))
+                .map(|arc| {
+                    let mut session = arc.lock().unwrap();
+                    if session.instance_id == snapshot.instance_id
+                        && session.generation == snapshot.generation
+                        && session.last_size == snapshot.last_size
+                        && session.last_mtime_ns == snapshot.last_mtime_ns
+                        && session.watch_state != WatchState::Ready
+                    {
+                        session.watch_state = WatchState::Ready;
+                        session.revision += 1;
+                        session.sequence += 1;
+                    }
+                    session.watch_status(&file_id)
+                })
                 .unwrap_or_else(|| unavailable_watch_status(&file_id, &snapshot));
             let revision = state_for_job.workspace_revision();
             let _ = reply.send(Ok((
@@ -2265,7 +2295,7 @@ fn build_diagnostics(state: &AppState) -> DiagnosticsReport {
             watch_state: if session.compressed {
                 WatchState::Unavailable
             } else {
-                WatchState::Ready
+                session.watch_state
             },
         });
     }
@@ -3000,6 +3030,84 @@ mod tests {
         assert!(late.is_err(), "late open after workspace switch must be rejected");
         assert_eq!(late.unwrap_err().code, RpcErrorCode::Stale);
         assert!(host.snapshot().await.unwrap().open_files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_unavailable_state_persists_until_file_recovers() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+
+        std::fs::remove_file(&path).unwrap();
+        let (_, missing) = host
+            .execute(
+                "watch-missing",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match missing {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Unavailable);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let (_, info) = host
+            .execute(
+                "info-missing",
+                None,
+                RpcCommand::GetFileInfo { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match info {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(
+                    file.watch.expect("file watch status").state,
+                    WatchState::Unavailable,
+                    "不可访问状态必须持久化在会话快照中"
+                );
+            }
+            other => panic!("unexpected info result: {other:?}"),
+        }
+
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let (_, restored) = host
+            .execute(
+                "watch-restored",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match restored {
+            RpcResult::FileWatch { status } => assert_eq!(status.state, WatchState::Ready),
+            other => panic!("unexpected restored watch result: {other:?}"),
+        }
+        let (_, info2) = host
+            .execute(
+                "info-restored",
+                None,
+                RpcCommand::GetFileInfo { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match info2 {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(file.watch.expect("file watch status").state, WatchState::Ready);
+                assert_eq!(file.line_count, 3);
+            }
+            other => panic!("unexpected info result: {other:?}"),
+        }
     }
 
     #[tokio::test]
