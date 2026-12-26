@@ -152,12 +152,22 @@ impl Session {
         ))
     }
 
+    pub fn valid_bookmark_index(&self, line_index: i64) -> Option<u64> {
+        if line_index < 0 {
+            return None;
+        }
+        let line = line_index as u64;
+        (line < self.source.line_count()).then_some(line)
+    }
+
     pub fn bookmarks_dto(&self) -> Vec<BookmarkEntry> {
         let data = self.source.data();
+        let line_count = self.source.line_count();
         let source_id = self.source_id();
         let source_version = self.source_version();
         self.bookmarks
             .iter()
+            .filter(|(line, _)| **line < line_count)
             .map(|(line, comment)| {
                 let mut resolved_line = *line;
                 let anchor = match self.bookmark_anchors.get(line) {
