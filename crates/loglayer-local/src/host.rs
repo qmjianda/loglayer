@@ -3256,7 +3256,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     async fn wait_stats_event(
         events: &mut tokio::sync::broadcast::Receiver<loglayer_protocol::RpcEvent>,
         file_id: &str,
@@ -3361,6 +3360,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn watch_refresh_publishes_updating_state_then_ready() {
         let state = Arc::new(AppState::new());
