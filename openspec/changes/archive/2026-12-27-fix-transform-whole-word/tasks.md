@@ -12,5 +12,5 @@
 ## 3. 验证
 
 - [x] 3.1 新测试覆盖标点首尾、词内不替换、CJK/全角、捕获组引用并通过。
-- [ ] 3.2 `cargo test --workspace`、`cargo check --workspace`、`perf_gate`、`openspec-cn validate --strict` 通过。
-- [ ] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.2 `cargo test --workspace`、`cargo check --workspace`、`perf_gate`、`openspec-cn validate --strict` 通过。
+- [x] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
