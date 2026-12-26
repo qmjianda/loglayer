@@ -1748,30 +1748,36 @@ fn spawn_watch_job(
         let meta = match watch::read_meta(&snapshot.source_path) {
             Ok(meta) => meta,
             Err(_) => {
-                let status = match state_for_job.get_session(&file_id) {
+                let (status, changed) = match state_for_job.get_session(&file_id) {
                     Some(arc) => {
                         let mut session = arc.lock().unwrap();
                         let same_source = session.instance_id == snapshot.instance_id
                             && session.generation == snapshot.generation
                             && session.last_size == snapshot.last_size
                             && session.last_mtime_ns == snapshot.last_mtime_ns;
+                        let mut changed = false;
                         if same_source && session.watch_state != WatchState::Unavailable {
                             session.watch_state = WatchState::Unavailable;
                             session.revision += 1;
                             session.sequence += 1;
+                            changed = true;
                         }
-                        if same_source {
+                        let status = if same_source {
                             session.watch_status_with_state(&file_id, WatchState::Unavailable)
                         } else {
                             session.watch_status(&file_id)
-                        }
+                        };
+                        (status, changed)
                     }
-                    None => unavailable_watch_status(&file_id, &snapshot),
+                    None => (unavailable_watch_status(&file_id, &snapshot), false),
                 };
                 let revision = state_for_job.workspace_revision();
-                state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
-                    status: status.clone(),
-                });
+                // 仅在监视状态实际变化时广播，避免重复轮询产生同状态冗余事件。
+                if changed {
+                    state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
+                        status: status.clone(),
+                    });
+                }
                 let _ = reply.send(Ok((
                     revision,
                     RpcResult::FileWatch {
@@ -1786,24 +1792,34 @@ fn spawn_watch_job(
             && meta.dev == snapshot.file_dev
             && meta.ino == snapshot.file_ino
         {
-            let status = state_for_job
+            let (status, changed) = state_for_job
                 .get_session(&file_id)
                 .map(|arc| {
                     let mut session = arc.lock().unwrap();
+                    let mut changed = false;
                     if session.instance_id == snapshot.instance_id
                         && session.generation == snapshot.generation
                         && session.last_size == snapshot.last_size
                         && session.last_mtime_ns == snapshot.last_mtime_ns
+                        && session.file_dev == snapshot.file_dev
+                        && session.file_ino == snapshot.file_ino
                         && session.watch_state != WatchState::Ready
                     {
                         session.watch_state = WatchState::Ready;
                         session.revision += 1;
                         session.sequence += 1;
+                        changed = true;
                     }
-                    session.watch_status(&file_id)
+                    (session.watch_status(&file_id), changed)
                 })
-                .unwrap_or_else(|| unavailable_watch_status(&file_id, &snapshot));
+                .unwrap_or_else(|| (unavailable_watch_status(&file_id, &snapshot), false));
             let revision = state_for_job.workspace_revision();
+            // 元数据未变的快速路径恢复（unavailable -> ready）同样是状态变化，必须通知订阅者。
+            if changed {
+                state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
+                    status: status.clone(),
+                });
+            }
             let _ = reply.send(Ok((
                 revision,
                 RpcResult::FileWatch {
@@ -3114,6 +3130,111 @@ mod tests {
             }
             other => panic!("unexpected info result: {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_status_transitions_emit_events_without_duplicates() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let hidden = dir.path().join("app.log.hidden");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+
+        // 重命名移走文件（元数据不再可读）：ready -> unavailable 必须发一次事件
+        std::fs::rename(&path, &hidden).unwrap();
+        let (_, missing) = host
+            .execute(
+                "watch-missing-1",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match missing {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Unavailable);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let mut first = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                first.push(status);
+            }
+        }
+        assert_eq!(
+            first.len(),
+            1,
+            "ready->unavailable 状态变化必须发恰好一次 FileWatchUpdated: {first:?}"
+        );
+        assert_eq!(first[0].state, WatchState::Unavailable);
+
+        // 仍不可访问再次检查：状态未变化，不得重复广播事件
+        let (_, still_missing) = host
+            .execute(
+                "watch-missing-2",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match still_missing {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Unavailable);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let mut duplicates = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                duplicates.push(status);
+            }
+        }
+        assert!(
+            duplicates.is_empty(),
+            "相邻两次 unavailable 不应重复发事件: {duplicates:?}"
+        );
+
+        // 原样移回（inode/size/mtime 不变）：走未变化快速路径恢复 ready，也必须发事件
+        std::fs::rename(&hidden, &path).unwrap();
+        let (_, recovered) = host
+            .execute(
+                "watch-recovered",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match recovered {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Ready);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let mut ready_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                ready_events.push(status);
+            }
+        }
+        assert_eq!(
+            ready_events.len(),
+            1,
+            "unavailable->ready 快速路径恢复必须发恰好一次 FileWatchUpdated: {ready_events:?}"
+        );
+        assert_eq!(ready_events[0].state, WatchState::Ready);
+        assert!(
+            ready_events[0].revision > first[0].revision
+                && ready_events[0].sequence > first[0].sequence,
+            "恢复事件必须携带递增的 session revision/sequence"
+        );
     }
 
     #[cfg(unix)]
