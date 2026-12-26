@@ -587,6 +587,272 @@ pub fn compute_base_visible_bitmap_with_summaries_and_progress(
     )
 }
 
+enum ReplacementPart {
+    Literal(String),
+    Group(String),
+}
+
+fn parse_replacement_parts(template: &str) -> Vec<ReplacementPart> {
+    fn flush(parts: &mut Vec<ReplacementPart>, literal: &mut String) {
+        if !literal.is_empty() {
+            parts.push(ReplacementPart::Literal(std::mem::take(literal)));
+        }
+    }
+    let chars: Vec<char> = template.chars().collect();
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '$' {
+            if i + 1 < chars.len() && chars[i + 1] == '$' {
+                literal.push('$');
+                i += 2;
+                continue;
+            }
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                if let Some(rel_end) = chars[i + 2..].iter().position(|&c| c == '}') {
+                    let name: String = chars[i + 2..i + 2 + rel_end].iter().collect();
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        flush(&mut parts, &mut literal);
+                        parts.push(ReplacementPart::Group(name));
+                        i += 2 + rel_end + 1;
+                        continue;
+                    }
+                }
+                literal.push('$');
+                i += 1;
+                continue;
+            }
+            if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && chars[end].is_ascii_digit() {
+                    end += 1;
+                }
+                flush(&mut parts, &mut literal);
+                parts.push(ReplacementPart::Group(
+                    chars[start..end].iter().collect(),
+                ));
+                i = end;
+                continue;
+            }
+            literal.push('$');
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '\\' {
+                literal.push('\\');
+                i += 2;
+                continue;
+            }
+            if next == 'g' && i + 2 < chars.len() && chars[i + 2] == '<' {
+                if let Some(rel_end) = chars[i + 3..].iter().position(|&c| c == '>') {
+                    let name: String = chars[i + 3..i + 3 + rel_end].iter().collect();
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        flush(&mut parts, &mut literal);
+                        parts.push(ReplacementPart::Group(name));
+                        i += 3 + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            if next.is_ascii_digit() && next != '0' {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && chars[end].is_ascii_digit() {
+                    end += 1;
+                }
+                flush(&mut parts, &mut literal);
+                parts.push(ReplacementPart::Group(
+                    chars[start..end].iter().collect(),
+                ));
+                i = end;
+                continue;
+            }
+            literal.push('\\');
+            i += 1;
+            continue;
+        }
+        literal.push(ch);
+        i += 1;
+    }
+    flush(&mut parts, &mut literal);
+    parts
+}
+
+/// 把 `$1`/`${1}`/`$0`/`$$` 与 Python `\1`/`\g<1>` 统一规范化为 Rust regex 替换语法；
+/// 引用不存在的捕获组时返回 None（旧行为为原样返回不替换）。
+fn normalize_replacement(template: &str, regex: &Regex) -> Option<String> {
+    let mut out = String::new();
+    for part in parse_replacement_parts(template) {
+        match part {
+            ReplacementPart::Literal(text) => {
+                for ch in text.chars() {
+                    if ch == '$' {
+                        out.push_str("$$");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+            ReplacementPart::Group(name) => {
+                let exists = if name.chars().all(|c| c.is_ascii_digit()) {
+                    name.parse::<usize>()
+                        .ok()
+                        .filter(|&index| index < regex.captures_len())
+                        .is_some()
+                } else {
+                    regex.capture_names().flatten().any(|candidate| candidate == name)
+                };
+                if !exists {
+                    return None;
+                }
+                out.push_str("${");
+                out.push_str(&name);
+                out.push('}');
+            }
+        }
+    }
+    Some(out)
+}
+
+struct CompiledTransform {
+    regex: Option<Regex>,
+    replacement: String,
+}
+
+impl CompiledTransform {
+    fn compile(layer: &LayerSpec) -> Option<Self> {
+        if !layer.enabled {
+            return None;
+        }
+        let (pattern_regex, template) = if layer.kind == "TRANSFORM" || layer.kind == "REPLACE" {
+            let find = str_field(&layer.config, "find");
+            if find.is_empty() {
+                return None;
+            }
+            let mut pattern = if bool_field(&layer.config, "regex", false) {
+                find
+            } else {
+                regex::escape(&find)
+            };
+            if bool_field(&layer.config, "wholeWord", false) {
+                pattern = format!(r"\b(?:{pattern})\b");
+            }
+            let case_insensitive = !bool_field(&layer.config, "caseSensitive", false);
+            let regex = RegexBuilder::new(&pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .ok()?;
+            (regex, str_field(&layer.config, "replace"))
+        } else if layer.kind == "demo.basics:anonymize" {
+            let regex = Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").ok()?;
+            (regex, "[MASKED]".into())
+        } else {
+            return None;
+        };
+        let replacement = normalize_replacement(&template, &pattern_regex)?;
+        Some(Self {
+            regex: Some(pattern_regex),
+            replacement,
+        })
+    }
+
+    fn apply(&self, content: &str) -> String {
+        match &self.regex {
+            Some(regex) => regex.replace_all(content, self.replacement.as_str()).into_owned(),
+            None => content.to_string(),
+        }
+    }
+}
+
+enum OrderedStep {
+    Transform(CompiledTransform),
+    Condition(VisibilityCondition),
+}
+
+fn ordered_line_visible(steps: &[OrderedStep], content: &str, line_number: i64) -> bool {
+    let mut current: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(content);
+    for step in steps {
+        match step {
+            OrderedStep::Transform(transform) => {
+                current = std::borrow::Cow::Owned(transform.apply(&current));
+            }
+            OrderedStep::Condition(condition) => {
+                if !eval_condition(condition, &current, line_number) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 存在「TRANSFORM 在前、过滤条件在后」时按图层顺序逐行执行变换与判定。
+fn compute_ordered_visible_bitmap(
+    source: &SourceFile,
+    steps: &[OrderedStep],
+    from_line: u64,
+    cancel: Option<&CancelToken>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<Option<LineBitmap>, CoreError> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let universe = source.line_count();
+    let start_line = from_line.min(universe);
+    let lb = source.index.line_break;
+    let ranges = source.chunk_ranges_from(start_line);
+    let total_chunks = ranges.len().max(1) as f32;
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = crate::parallel::install(|| {
+        ranges
+            .par_iter()
+            .map(|range| {
+                if let Some(token) = cancel {
+                    token.check()?;
+                }
+                let chunk_lines = range.line_end.saturating_sub(range.line_start);
+                let mut words = vec![0u64; (chunk_lines as usize).div_ceil(64)];
+                let mut visited = 0usize;
+                for (idx, raw) in SourceFile::chunk_iter(range.bytes, range.line_start, lb) {
+                    if let Some(token) = cancel {
+                        if visited % 4096 == 0 && idx >= start_line {
+                            token.check()?;
+                        }
+                    }
+                    visited += 1;
+                    if idx < start_line {
+                        continue;
+                    }
+                    let content = source.decode_cow(raw);
+                    if ordered_line_visible(steps, &content, idx as i64 + 1) {
+                        let local = (idx - range.line_start) as usize;
+                        words[local / 64] |= 1u64 << (local % 64);
+                    }
+                }
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Some(callback) = progress {
+                    callback((done as f32 / total_chunks).min(1.0));
+                }
+                Ok((range.line_start, words))
+            })
+            .collect()
+    });
+    let chunks = per_chunk?;
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    Ok(Some(LineBitmap::from_chunk_bits(universe, chunks)))
+}
+
 fn compute_base_visible_bitmap_observed(
     source: &SourceFile,
     layers: &[LayerSpec],
@@ -595,12 +861,32 @@ fn compute_base_visible_bitmap_observed(
     time_summaries: Option<&TimeSummaryMap>,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<Option<LineBitmap>, CoreError> {
-    let mut conditions = Vec::new();
+    let mut steps: Vec<OrderedStep> = Vec::new();
+    let mut ordered_needed = false;
+    let mut seen_transform = false;
     for layer in layers {
-        if let Some(cond) = compile_condition(layer, source)? {
-            conditions.push(cond);
+        if let Some(transform) = CompiledTransform::compile(layer) {
+            seen_transform = true;
+            steps.push(OrderedStep::Transform(transform));
+            continue;
+        }
+        if let Some(condition) = compile_condition(layer, source)? {
+            if seen_transform {
+                ordered_needed = true;
+            }
+            steps.push(OrderedStep::Condition(condition));
         }
     }
+    if ordered_needed {
+        return compute_ordered_visible_bitmap(source, &steps, from_line, cancel, progress);
+    }
+    let conditions: Vec<VisibilityCondition> = steps
+        .into_iter()
+        .filter_map(|step| match step {
+            OrderedStep::Condition(condition) => Some(condition),
+            OrderedStep::Transform(_) => None,
+        })
+        .collect();
     if conditions.is_empty() {
         return Ok(None);
     }
@@ -767,32 +1053,8 @@ pub fn compute_search_matches(
 pub fn transform_content(content: &str, layers: &[LayerSpec]) -> String {
     let mut current = content.to_string();
     for layer in layers {
-        if !layer.enabled {
-            continue;
-        }
-        if layer.kind == "TRANSFORM" || layer.kind == "REPLACE" {
-            let find = str_field(&layer.config, "find");
-            let replace = str_field(&layer.config, "replace");
-            if find.is_empty() {
-                continue;
-            }
-            let raw_pattern = if bool_field(&layer.config, "find_regex", false) {
-                find
-            } else {
-                regex::escape(&find)
-            };
-            let mut pattern = raw_pattern;
-            if bool_field(&layer.config, "find_wholeWord", false) {
-                pattern = format!(r"\b(?:{pattern})\b");
-            }
-            let flags = !bool_field(&layer.config, "find_caseSensitive", false);
-            if let Ok(re) = RegexBuilder::new(&pattern).case_insensitive(flags).build() {
-                current = re.replace_all(&current, replace.as_str()).into_owned();
-            }
-        } else if layer.kind == "demo.basics:anonymize" {
-            if let Ok(re) = Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b") {
-                current = re.replace_all(&current, "[MASKED]").into_owned();
-            }
+        if let Some(transform) = CompiledTransform::compile(layer) {
+            current = transform.apply(&current);
         }
     }
     current
@@ -945,9 +1207,161 @@ mod tests {
     }
 
     #[test]
+    fn transform_content_respects_switches_and_capture_references() {
+        let run = |config: serde_json::Value, content: &str| {
+            transform_content(content, &[layer("TRANSFORM", config)])
+        };
+        assert_eq!(
+            run(serde_json::json!({"find":"a.b","replace":"X"}), "axb a.b"),
+            "axb X"
+        );
+        assert_eq!(
+            run(serde_json::json!({"find":"[x]","replace":"Y"}), "a [x] b"),
+            "a Y b"
+        );
+        assert_eq!(
+            run(serde_json::json!({"find":"foo","replace":"X"}), "FOO foo"),
+            "X X"
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"foo","replace":"X","caseSensitive":true}),
+                "FOO foo"
+            ),
+            "FOO X"
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"cat","replace":"X","wholeWord":true}),
+                "cat scatter"
+            ),
+            "X scatter"
+        );
+        assert_eq!(
+            run(serde_json::json!({"find":"cat","replace":"X"}), "cat scatter"),
+            "X sXter"
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"id=(\\d+)","replace":"uid=$1","regex":true}),
+                "id=42 ok"
+            ),
+            "uid=42 ok"
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"(\\w+)=(\\d+)","replace":"${2}:$0","regex":true}),
+                "key=7"
+            ),
+            "7:key=7"
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"id=(\\d+)","replace":"$$$1","regex":true}),
+                "id=42"
+            ),
+            "$42"
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"(\\d+)","replace":"<\\g<1>>","regex":true}),
+                "v12"
+            ),
+            "v<12>"
+        );
+        // 非法正则 / 引用不存在的捕获组：原样返回不替换
+        assert_eq!(
+            run(serde_json::json!({"find":"[","replace":"X","regex":true}), "unchanged ["),
+            "unchanged ["
+        );
+        assert_eq!(
+            run(
+                serde_json::json!({"find":"(a)","replace":"$9","regex":true}),
+                "a"
+            ),
+            "a"
+        );
+    }
+
+    #[test]
     fn encoding_decodes_lines() {
         let bytes = b"a\nb\n";
         assert_eq!(decode_bytes(bytes, "utf-8"), "a\nb\n");
+    }
+
+    #[test]
+    fn transforms_before_filters_use_transformed_content_in_order() {
+        use crate::plan::compute_plan;
+        fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
+            match &plan.visible {
+                Some(bitmap) => bitmap.to_vec(),
+                None => (0..plan.universe).collect(),
+            }
+        }
+        let transform = |find: &str, replace: &str| {
+            layer(
+                "TRANSFORM",
+                serde_json::json!({
+                    "find": find,
+                    "replace": replace,
+                    "regex": false,
+                    "caseSensitive": true,
+                    "wholeWord": false
+                }),
+            )
+        };
+        let filter = |query: &str| {
+            layer(
+                "FILTER",
+                serde_json::json!({
+                    "query": query,
+                    "regex": false,
+                    "caseSensitive": false,
+                    "wholeWord": false
+                }),
+            )
+        };
+
+        let src = source_of("SECRET alpha\nother\nMASKED already\n", None);
+        let plan = compute_plan(
+            &src,
+            &[transform("SECRET", "MASKED"), filter("MASKED")],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(visible(&plan), vec![0, 2], "TRANSFORM 之后的 FILTER 应检查转换后文本");
+
+        let src_order = source_of("SECRET alpha\nMASKED already\nother\n", None);
+        let plan_order = compute_plan(
+            &src_order,
+            &[filter("MASKED"), transform("SECRET", "MASKED")],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(visible(&plan_order), vec![1], "TRANSFORM 之前的 FILTER 检查原始文本");
+
+        let src_inter = source_of("A one\nB two\nC three\n", None);
+        let plan_inter = compute_plan(
+            &src_inter,
+            &[
+                transform("A", "B"),
+                filter("B"),
+                transform("B", "C"),
+                filter("C"),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(visible(&plan_inter), vec![0, 1], "多段交错 transform/filter 按顺序生效");
+
+        let src_level = source_of("FAIL x\nINFO y\n", None);
+        let level = layer("LEVEL", serde_json::json!({"levels":["ERROR"]}));
+        let plan_level =
+            compute_plan(&src_level, &[transform("FAIL", "ERROR"), level], None, None).unwrap();
+        assert_eq!(visible(&plan_level), vec![0], "TRANSFORM 之后的 LEVEL 检查转换后文本");
     }
 
     #[test]
