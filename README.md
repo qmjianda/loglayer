@@ -94,7 +94,7 @@ See [DEPLOY.md](DEPLOY.md) for security, build, and release details.
 | Processing | Time Range Filter | auto/Unix timestamp range |
 | Processing | Relative Time Filter | last N minutes/hours/days anchored at latest or now |
 | Transform | Replace / Transform | regex or literal replacement for displayed/exported text; source stays unchanged |
-| Rendering | Highlight / Row Tint | frontend renderer rules; theme tokens applied separately |
+| Rendering | Highlight / Row Tint | 引擎按可见行计算段与主题无关 `style_token`，前端仅映射主题 CSS |
 | System | Bookmarks | gutter marks, comments, export |
 
 See [docs/LAYER_DEV_GUIDE.md](docs/LAYER_DEV_GUIDE.md) and [docs/INDEXING_OPTIMIZATION.md](docs/INDEXING_OPTIMIZATION.md).
@@ -102,25 +102,28 @@ See [docs/LAYER_DEV_GUIDE.md](docs/LAYER_DEV_GUIDE.md) and [docs/INDEXING_OPTIMI
 ### Development checks
 
 ```bash
-cargo test --workspace       # Rust engine/host tests
+npm run verify               # 统一验证入口（cargo test + protocol + tsc/lint/format + vitest + build）
+cargo test --workspace       # Rust engine/host/protocol tests + semantic parity harness
 npm run build                # tsc + vite build
-npm run lint                 # ESLint
-npm run format:check         # Prettier
 npm test                     # Vitest
 npm run e2e                  # Playwright light E2E (Rust host + Vite; requires pytest/playwright)
 npm run e2e -- --heavy       # 1.3GB heavy E2E (requires tests/logs/large_test.log)
+node scripts/smoke.mjs target/release/loglayer  # 单二进制冒烟（UI + RPC 打开/时间过滤/搜索/书签/导出）
+
+# 性能门禁（输出 JSON，预算超限非 0 退出）
+cargo run --release --quiet -p loglayer-core --example perf_gate
 ```
 
 Install E2E test tooling with `python3 -m pip install pytest playwright requests && python3 -m playwright install chromium`.
-Generate the heavy fixture with `python3 scripts/gen_big_file.py tests/logs/large_test.log`.
+Generate heavy fixtures with `python3 scripts/gen_big_file.py tests/logs/large_test.log` and
+`python3 scripts/gen_dense_fixture.py /tmp/loglayer_dense_1300.log 1.3`.
 
 ### API overview
 
-The native host keeps the REST/WebSocket compatibility surface used by the current UI
-(`/api/open_file`, `/api/close_file`, `/api/sync_all`, `/api/sync_layers`, `/api/sync_decorations`,
-`/api/read_processed_lines`, `/api/search_ripgrep`, `/api/search_workspace`, bookmarks, watch,
-export, cache/worker config, `/api/diagnostics`, `/api/get_layer_registry`, `/api/get_ui_widgets`,
-`/ws` signals). Typed RPC and a frontend state-projection layer are planned next.
+前端通过单一类型化 WebSocket RPC 端点 `/rpc` 连接单写者宿主（`loglayer-protocol` 为单一协议源，
+`ts-rs` 生成前端类型）；命令/响应/事件/取消/订阅均带 revision/sequence，`WorkspaceSnapshot` 与事件
+投影为前端单一状态层。宿主保留 `/api/*` 与 `/ws` 兼容路由仅供旧测试/脚本使用，将在清理任务中移除。
+健康检查与版本：`/api/version`、`/api/platform`；诊断包含阶段耗时与内存结果复用/重算统计。
 
 ### Benchmarks
 
