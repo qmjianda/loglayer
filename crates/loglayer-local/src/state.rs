@@ -702,6 +702,14 @@ impl AppState {
         }
     }
 
+    /// 只读解析工作区根：按 folder_path 定位但不切换/不设置当前 workspace_dir。
+    fn workspace_root_for_read(&self, folder_path: Option<&str>) -> Option<PathBuf> {
+        if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
+            return Some(PathBuf::from(fp));
+        }
+        self.current_workspace_dir()
+    }
+
     pub fn workspace_root_for(&self, folder_path: Option<&str>) -> Option<PathBuf> {
         if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
             let root = PathBuf::from(fp);
@@ -870,11 +878,11 @@ impl AppState {
                             return doc;
                         }
                     }
-                    // 无可用备份：隔离坏文件并回退空文档，不阻断启动。
-                    let _ = fs::write(&path, "")
-                        .and_then(|_| fs::remove_file(&path));
+                    // 无可用备份：隔离坏文件并回退空文档，不阻断启动（写回清洗后的空文档与既有恢复语义一致）。
                     Self::quarantine_raw(root, text);
-                    return Self::empty_doc();
+                    let empty = Self::empty_doc();
+                    let _ = Self::write_doc_file(root, &empty);
+                    return empty;
                 }
             }
         }
@@ -927,10 +935,10 @@ impl AppState {
     }
 
     pub fn get_workspace_state(&self, key: &str, folder_path: Option<&str>) -> String {
-        self.with_workspace(folder_path, |doc, _| {
-            doc.kv.get(key).cloned().unwrap_or_default()
-        })
-        .unwrap_or_default()
+        let Some(root) = self.workspace_root_for_read(folder_path) else {
+            return String::new();
+        };
+        self.read_workspace_doc(&root, |doc| doc.kv.get(key).cloned().unwrap_or_default())
     }
 
     pub fn put_workspace_state(&self, folder_path: Option<&str>, key: &str, value: &str) -> bool {
@@ -942,8 +950,10 @@ impl AppState {
     }
 
     pub fn get_workspace_files(&self, folder_path: Option<&str>) -> Vec<Value> {
-        self.with_workspace(folder_path, |doc, _| doc.files.clone())
-            .unwrap_or_default()
+        let Some(root) = self.workspace_root_for_read(folder_path) else {
+            return Vec::new();
+        };
+        self.read_workspace_doc(&root, |doc| doc.files.clone())
     }
 
     pub fn put_workspace_files(&self, folder_path: Option<&str>, files: Vec<Value>) -> bool {
@@ -1036,10 +1046,10 @@ impl AppState {
     }
 
     pub fn load_workspace_config(&self, folder_path: &str) -> String {
-        if self.workspace_root_for(Some(folder_path)).is_none() {
+        let Some(root) = self.workspace_root_for_read(Some(folder_path)) else {
             return String::new();
-        }
-        self.with_workspace(Some(folder_path), |doc, _| {
+        };
+        self.read_workspace_doc(&root, |doc| {
             if doc.files.is_empty() {
                 return String::new();
             }
@@ -1056,7 +1066,6 @@ impl AppState {
             });
             value.to_string()
         })
-        .unwrap_or_default()
     }
 
     pub fn bookmark_key(root: Option<&Path>, source_path: &Path) -> String {
@@ -1657,6 +1666,34 @@ mod persistence_tests {
             );
         }
         assert!(!doc_dir(&dir).join("workspace.json.tmp").exists());
+    }
+
+    #[test]
+    fn workspace_read_apis_do_not_create_or_rewrite_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("missing", Some(&root)), "");
+        assert!(
+            !dir.path().join(".loglayer").exists(),
+            "只读状态查询不得创建 .loglayer/workspace.json"
+        );
+        assert!(
+            state.current_workspace_dir().is_none(),
+            "按 folder_path 读取不得切换当前工作区上下文"
+        );
+
+        let writer = AppState::new();
+        assert!(writer.put_workspace_state(Some(&root), "k", "v"));
+        let doc_path = dir.path().join(".loglayer").join("workspace.json");
+        let backup_path = dir.path().join(".loglayer").join("workspace.bak.json");
+        let before = fs::read(&doc_path).unwrap();
+        assert!(!backup_path.exists());
+        assert_eq!(writer.get_workspace_state("k", Some(&root)), "v");
+        let _ = writer.get_workspace_files(Some(&root));
+        let _ = writer.load_workspace_config(&root);
+        assert_eq!(fs::read(&doc_path).unwrap(), before, "读接口不得重写 workspace.json");
+        assert!(!backup_path.exists(), "读接口不得轮换/写入备份文件");
     }
 }
 
