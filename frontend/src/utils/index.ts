@@ -4,8 +4,6 @@
  * 提取重复的逻辑，提高代码复用性和可测试性。
  */
 
-import { apiFetch } from './auth';
-
 /**
  * 从完整路径中提取文件/文件夹名称
  * @param path 完整路径（支持 Windows 和 Unix 风格）
@@ -99,43 +97,4 @@ export function debounce<T extends (...args: any[]) => any>(
       fn(...args);
     }, delay);
   };
-}
-
-/**
- * 获取后端服务 URL
- * @returns 后端 URL 字符串
- */
-export function getBackendUrl(): string {
-  if (typeof window !== 'undefined') {
-    const isDev = window.location.port === '3000';
-    if (isDev) {
-      return 'http://127.0.0.1:12345';
-    }
-    return window.location.protocol + '//' + window.location.host;
-  }
-  return '';
-}
-
-/**
- * 通用 fetch JSON 函数
- * @param endpoint API 端点
- * @param method HTTP 方法
- * @param body 请求体（可选）
- * @returns 解析后的 JSON 数据
- */
-export async function fetchJson<T>(
-  endpoint: string,
-  method: string = 'GET',
-  body?: any,
-): Promise<T> {
-  const BACKEND_URL = getBackendUrl();
-  const res = await apiFetch(`${BACKEND_URL}${endpoint}`, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) {
-    throw new Error(`API Error: ${res.status}`);
-  }
-  return res.json();
 }

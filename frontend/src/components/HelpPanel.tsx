@@ -218,16 +218,16 @@ export const HelpPanel: React.FC = () => {
             </h3>
             <div className="text-xs text-theme-secondary space-y-2 leading-relaxed">
               <p>
-                LogLayer 由本地 Rust 单二进制宿主提供内嵌前端与 REST/WebSocket 服务。默认地址为
+                LogLayer 由本地 Rust 单二进制宿主提供内嵌前端与类型化 WebSocket RPC 服务。默认地址为
                 <code className="text-theme-warning mx-1">http://127.0.0.1:12345</code>
                 ，开发前端地址为
                 <code className="text-theme-warning mx-1">http://127.0.0.1:3000</code>。
               </p>
               <p>
-                REST 接口基路径为
-                <code className="text-theme-warning mx-1">/api</code>；实时信号使用
-                <code className="text-theme-warning mx-1">/ws</code>；诊断信息位于
-                <code className="text-theme-warning mx-1">/api/diagnostics</code>。
+                类型化 RPC 端点为
+                <code className="text-theme-warning mx-1">/rpc</code>；诊断快照可通过 RPC
+                <code className="text-theme-warning mx-1">get_diagnostics</code> 查询，或按
+                <code className="text-theme-warning mx-1">Ctrl/Cmd+Shift+D</code> 打开诊断浮层。
               </p>
               <p className="text-theme-warning/80">
                 默认服务只监听本机。使用 <code className="mx-1">--host 0.0.0.0</code>{' '}
