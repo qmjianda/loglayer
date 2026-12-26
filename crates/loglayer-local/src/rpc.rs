@@ -53,7 +53,7 @@ struct SubscriptionState {
 
 fn event_file_id(event: &RpcEventKind) -> Option<&str> {
     match event {
-        RpcEventKind::FileLoaded { file } => Some(&file.file_id),
+        RpcEventKind::FileLoaded { file, .. } => Some(&file.file_id),
         RpcEventKind::FileClosed { file_id }
         | RpcEventKind::PipelineFinished { file_id, .. }
         | RpcEventKind::OperationStarted { file_id, .. }
@@ -535,7 +535,7 @@ mod tests {
         let path = file.path().to_string_lossy().to_string();
         open_file(&mut conn, "open-1", "f1", &path).await;
         let event = conn
-            .wait_event(|e| matches!(e, RpcEventKind::FileLoaded { file } if file.file_id == "f1"))
+            .wait_event(|e| matches!(e, RpcEventKind::FileLoaded { file, .. } if file.file_id == "f1"))
             .await;
         assert!(event.sequence >= 1);
 

@@ -1,9 +1,9 @@
 /**
- * DebugOverlay - 诊断浮层（Phase 3, 3.5）
+ * DebugOverlay - 诊断浮层
  *
  * Ctrl+Shift+D 开关。展示：
- * - 缓存命中统计（内存/SQLite/计算，来源可区分）
- * - 各文件管线阶段耗时（filter/search/total ms）
+ * - 缓存命中统计（内存复用/原生重算，来源可区分）
+ * - 已打开文件的会话摘要与阶段耗时
  * - per-tab 搜索状态快照（词/配置/rank/匹配数）
  * 仅挂载时渲染，关闭不残留 DOM，不影响主界面。
  */
@@ -11,30 +11,14 @@ import React, { useState, useEffect, useCallback } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useDialogFocusReturn } from '../hooks/useDialogFocusReturn';
 import { useSearchStore, selectActiveTab } from '../store/searchStore';
-import { apiFetch } from '../utils/auth';
-
-interface CacheStats {
-  pipeline: { memory_hit: number; sqlite_hit: number; computed: number };
-  search: { memory_hit: number; sqlite_hit: number; computed: number };
-}
-
-interface SessionInfo {
-  path: string;
-  timing: { filter_ms?: number; search_ms?: number; total_ms?: number };
-  matches: number;
-  visible: number | null;
-}
-
-interface Diagnostics {
-  cache_stats: CacheStats;
-  sessions: Record<string, SessionInfo>;
-}
+import { getDiagnostics } from '../bridge_client';
+import type { DiagnosticsReport } from '../generated/rpc';
 
 export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> = ({
   visible,
   onClose,
 }) => {
-  const [diag, setDiag] = useState<Diagnostics | null>(null);
+  const [diag, setDiag] = useState<DiagnosticsReport | null>(null);
   const [events, setEvents] = useState<string[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const { captureReturnFocus, handleCloseAutoFocus } = useDialogFocusReturn();
@@ -46,12 +30,9 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const resp = await apiFetch('/api/diagnostics');
-      if (resp.ok) {
-        const data = await resp.json();
-        setDiag(data);
-      }
-    } catch (e) {
+      const result = await getDiagnostics();
+      setDiag(result.report);
+    } catch {
       // 忽略（诊断数据不可用时保持现状）
     } finally {
       setRefreshing(false);
@@ -77,7 +58,7 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
 
   if (!visible) return null;
 
-  const stats = diag?.cache_stats;
+  const stats = diag?.cacheStats;
   const pipeline = stats?.pipeline;
   const search = stats?.search;
 
@@ -129,38 +110,30 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
                   <tr className="text-theme-muted">
                     <th className="text-left py-1">缓存</th>
                     <th className="text-right">内存命中</th>
-                    <th className="text-right">SQLite命中</th>
-                    <th className="text-right">实际计算</th>
+                    <th className="text-right">原生重算</th>
                     <th className="text-right">命中率</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td className="py-0.5">pipeline</td>
-                    <td className="text-right">{pipeline?.memory_hit ?? 0}</td>
-                    <td className="text-right">{pipeline?.sqlite_hit ?? 0}</td>
-                    <td className="text-right">{pipeline?.computed ?? 0}</td>
-                    <td className="text-right text-theme-success">
-                      {(() => {
-                        const hit = (pipeline?.memory_hit ?? 0) + (pipeline?.sqlite_hit ?? 0);
-                        const total = hit + (pipeline?.computed ?? 0);
-                        return total > 0 ? `${Math.round((hit / total) * 100)}%` : '-';
-                      })()}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-0.5">search</td>
-                    <td className="text-right">{search?.memory_hit ?? 0}</td>
-                    <td className="text-right">{search?.sqlite_hit ?? 0}</td>
-                    <td className="text-right">{search?.computed ?? 0}</td>
-                    <td className="text-right text-theme-success">
-                      {(() => {
-                        const hit = (search?.memory_hit ?? 0) + (search?.sqlite_hit ?? 0);
-                        const total = hit + (search?.computed ?? 0);
-                        return total > 0 ? `${Math.round((hit / total) * 100)}%` : '-';
-                      })()}
-                    </td>
-                  </tr>
+                  {[
+                    ['pipeline', pipeline],
+                    ['search', search],
+                  ].map(([label, item]) => {
+                    const entry = item as { memoryHit: number; computed: number } | undefined;
+                    const hit = entry?.memoryHit ?? 0;
+                    const computed = entry?.computed ?? 0;
+                    const total = hit + computed;
+                    return (
+                      <tr key={label as string}>
+                        <td className="py-0.5">{label as string}</td>
+                        <td className="text-right">{hit}</td>
+                        <td className="text-right">{computed}</td>
+                        <td className="text-right text-theme-success">
+                          {total > 0 ? `${Math.round((hit / total) * 100)}%` : '-'}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             ) : (
@@ -168,36 +141,36 @@ export const DebugOverlay: React.FC<{ visible: boolean; onClose: () => void }> =
             )}
           </div>
 
-          {/* 管线阶段耗时 */}
+          {/* 会话摘要与阶段耗时 */}
           <div className="mb-4">
-            <div className="text-[11px] opacity-50 uppercase font-bold mb-2">管线阶段耗时 (ms)</div>
-            {diag && Object.entries(diag.sessions).length > 0 ? (
+            <div className="text-[11px] opacity-50 uppercase font-bold mb-2">
+              管线阶段耗时 / 会话 (ms)
+            </div>
+            {diag && diag.sessions.length > 0 ? (
               <table className="w-full text-[11px] font-mono">
                 <thead>
                   <tr className="text-theme-muted">
                     <th className="text-left py-1">文件</th>
-                    <th className="text-right">过滤</th>
-                    <th className="text-right">搜索</th>
-                    <th className="text-right">总计</th>
+                    <th className="text-right">可见行</th>
                     <th className="text-right">匹配</th>
+                    <th className="text-left">状态</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {Object.entries(diag.sessions).map(([fid, s]) => (
-                    <tr key={fid}>
-                      <td className="py-0.5 truncate max-w-[200px]" title={s.path}>
-                        {s.path.split('/').pop()}
+                  {diag.sessions.map((session) => (
+                    <tr key={session.fileId}>
+                      <td className="py-0.5 truncate max-w-[200px]" title={session.sessionId}>
+                        {session.fileId}
                       </td>
-                      <td className="text-right">{s.timing?.filter_ms ?? '-'}</td>
-                      <td className="text-right">{s.timing?.search_ms ?? '-'}</td>
-                      <td className="text-right">{s.timing?.total_ms ?? '-'}</td>
-                      <td className="text-right">{s.matches}</td>
+                      <td className="text-right">{session.visibleLen}</td>
+                      <td className="text-right">{session.matchCount}</td>
+                      <td>{session.watchState}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             ) : (
-              <div className="text-[11px] text-theme-muted">暂无管线数据</div>
+              <div className="text-[11px] text-theme-muted">暂无会话数据</div>
             )}
           </div>
 

@@ -234,6 +234,7 @@ pub(crate) fn command_is_read_only(command: &RpcCommand) -> bool {
         RpcCommand::GetSnapshot
             | RpcCommand::Ready
             | RpcCommand::CliOpenPaths { .. }
+            | RpcCommand::OpenWorkspace { .. }
             | RpcCommand::OpenFile { .. }
             | RpcCommand::CloseFile { .. }
             | RpcCommand::SetFileEncoding { .. }
@@ -378,6 +379,7 @@ async fn run_actor(
                     .unwrap_or_else(|| PathBuf::from("."));
                 state.set_workspace_dir(source_parent);
                 let snapshot = session.to_file_snapshot(&file_id);
+                let local_path = Some(session.source_path.to_string_lossy().to_string());
                 let previous = state
                     .sessions
                     .lock()
@@ -389,6 +391,7 @@ async fn run_actor(
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
                     file: snapshot.clone(),
+                    local_path,
                 });
                 let _ = reply.send(Ok((revision, RpcResult::FileInfo { file: snapshot })));
             }
@@ -428,6 +431,7 @@ async fn run_actor(
                 session.sequence += 1;
                 session.active_cancel = None;
                 let snapshot = session.to_file_snapshot(&file_id);
+                let local_path = Some(session.source_path.to_string_lossy().to_string());
                 let visible_len = session.visible_len();
                 let match_count = session.match_len() as u64;
                 drop(session);
@@ -435,6 +439,7 @@ async fn run_actor(
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
                     file: snapshot,
+                    local_path,
                 });
                 emit_counts_events(&state, &file_id, visible_len, match_count, revision);
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
@@ -570,26 +575,37 @@ fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_c
     });
 }
 
-fn maybe_workspace_switch(
-    state: &AppState,
-    folder_path: Option<&str>,
-    workspace_epoch: &mut u64,
-) {
+/// 仅同步工作区目录上下文（供按 folder_path 的文档读写使用），不视为工作区切换，
+/// 不递增 epoch/不发 workspaceOpened 事件；避免打开新目录文件时误清理当前 UI 会话。
+fn sync_workspace_context(state: &AppState, folder_path: Option<&str>) {
     let Some(folder) = folder_path.filter(|s| !s.trim().is_empty()) else {
         return;
     };
-    let old = state.current_workspace_dir();
-    let new = PathBuf::from(folder);
-    if old.as_ref() != Some(&new) {
-        *workspace_epoch += 1;
-        state.workspace_root_for(Some(folder));
-        state.bump_workspace_revision();
-        if let Some(descriptor) = state.workspace_descriptor() {
-            state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceOpened {
-                workspace: descriptor,
-            });
-        }
+    state.workspace_root_for(Some(folder));
+}
+
+/// 显式切换工作区：递增 epoch（丢弃切换前在途 open 提交）并通知订阅者。
+fn switch_workspace(
+    state: &AppState,
+    folder_path: &str,
+    workspace_epoch: &mut u64,
+) -> Result<u64, RpcError> {
+    if folder_path.trim().is_empty() {
+        return Err(RpcError::invalid_input("folderPath is required"));
     }
+    if !state.path_allowed(folder_path) {
+        return Err(RpcError::unauthorized("path is outside allowed roots"));
+    }
+    *workspace_epoch += 1;
+    state.workspace_root_for(Some(folder_path));
+    let revision = state.bump_workspace_revision();
+    if let Some(descriptor) = state.workspace_descriptor() {
+        state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceOpened {
+            workspace: descriptor,
+            local_path: Some(folder_path.to_string()),
+        });
+    }
+    Ok(revision)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,6 +632,16 @@ async fn dispatch_mutation(
         RpcCommand::GetSnapshot => {
             let (revision, result) = snapshot_with_revision(state);
             let _ = reply.send(Ok((revision, result)));
+        }
+        RpcCommand::OpenWorkspace { folder_path } => {
+            match switch_workspace(state, &folder_path, workspace_epoch) {
+                Ok(revision) => {
+                    let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                }
+            }
         }
         RpcCommand::OpenFile {
             file_id,
@@ -1050,7 +1076,7 @@ async fn dispatch_mutation(
                     return;
                 }
             }
-            maybe_workspace_switch(state, folder_path.as_deref(), workspace_epoch);
+            sync_workspace_context(state, folder_path.as_deref());
             let ok = state.put_workspace_state(folder_path.as_deref(), &key, &value);
             if ok {
                 let revision = state.bump_workspace_revision();
@@ -1071,7 +1097,7 @@ async fn dispatch_mutation(
                     return;
                 }
             }
-            maybe_workspace_switch(state, folder_path.as_deref(), workspace_epoch);
+            sync_workspace_context(state, folder_path.as_deref());
             let ok = state.put_workspace_files(folder_path.as_deref(), files);
             if ok {
                 let revision = state.bump_workspace_revision();
@@ -1089,7 +1115,7 @@ async fn dispatch_mutation(
                     return;
                 }
             }
-            maybe_workspace_switch(state, folder_path.as_deref(), workspace_epoch);
+            sync_workspace_context(state, folder_path.as_deref());
             let ok = state.remove_workspace_file(folder_path.as_deref(), &path);
             if ok {
                 let revision = state.bump_workspace_revision();
@@ -1105,7 +1131,7 @@ async fn dispatch_mutation(
                     .with_request_id(&request_id)));
                 return;
             }
-            maybe_workspace_switch(state, Some(&folder_path), workspace_epoch);
+            sync_workspace_context(state, Some(&folder_path));
             let config_json = serde_json::to_string(&config).unwrap_or_else(|_| "{}".into());
             let ok = state.save_workspace_config(&folder_path, &config_json);
             if ok {
@@ -1182,12 +1208,13 @@ async fn dispatch_mutation(
                             state.set_workspace_dir(parent.to_path_buf());
                         }
                         let snapshot = session.to_file_snapshot(&file_id);
+                        let local_path = Some(session.source_path.to_string_lossy().to_string());
                         state
                             .sessions
                             .lock()
                             .unwrap()
                             .insert(file_id.clone(), Arc::new(Mutex::new(session)));
-                        opened_snapshots.push(snapshot);
+                        opened_snapshots.push((snapshot, local_path));
                         results.push(ReadyItem {
                             path,
                             file_id,
@@ -1208,14 +1235,19 @@ async fn dispatch_mutation(
             };
             if workspace_opened {
                 if let Some(descriptor) = state.workspace_descriptor() {
+                    let local_path = state
+                        .current_workspace_dir()
+                        .map(|dir| dir.to_string_lossy().to_string());
                     state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceOpened {
                         workspace: descriptor,
+                        local_path,
                     });
                 }
             }
-            for snapshot in opened_snapshots {
+            for (snapshot, local_path) in opened_snapshots {
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
                     file: snapshot,
+                    local_path,
                 });
             }
             let _ = reply.send(Ok((revision, RpcResult::Ready { results })));
@@ -2528,10 +2560,8 @@ mod tests {
             .execute(
                 "switch-ws",
                 None,
-                RpcCommand::PutWorkspaceState {
-                    folder_path: Some(workspace_dir.path().to_string_lossy().to_string()),
-                    key: "layout".into(),
-                    value: "{}".into(),
+                RpcCommand::OpenWorkspace {
+                    folder_path: workspace_dir.path().to_string_lossy().to_string(),
                 },
                 None,
             )

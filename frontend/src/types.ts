@@ -112,85 +112,8 @@ export interface ProcessedCache {
 // --- Bridge Interface ---
 
 export interface FileBridgeAPI {
-  // File operations
-  open_file(fileId: string, path: string): Promise<boolean>;
-  get_open_file_ids(): Promise<string[]>;
-  set_file_encoding(fileId: string, encoding: string): Promise<boolean>;
-  close_file(fileId: string): Promise<void>;
-  select_files(): Promise<string>;
-  select_folder(): Promise<string>;
-  list_logs_in_folder(folderPath: string): Promise<string>;
-  list_directory(folderPath: string): Promise<string>;
-  save_workspace_config(folderPath: string, configJson: string): Promise<boolean>;
-  load_workspace_config(folderPath: string): Promise<string>;
-  get_workspace_state(key: string, folderPath?: string): Promise<string>;
-  put_workspace_state(folderPath: string, key: string, value: string): Promise<boolean>;
-  get_workspace_files(folderPath?: string): Promise<unknown[]>;
-  put_workspace_files(folderPath: string, files: unknown[]): Promise<boolean>;
-  remove_workspace_file(folderPath: string, path: string): Promise<boolean>;
+  // 握手：等待连接与订阅快照后通知宿主就绪
   ready(): Promise<void>;
-
-  // Bookmark operations
-  toggle_bookmark(fileId: string, lineIndex: number): Promise<Record<number, string>>;
-  get_bookmarks(fileId: string): Promise<Record<number, string>>;
-  clear_bookmarks(fileId: string): Promise<Record<number, string>>;
-  update_bookmark_comment(
-    fileId: string,
-    lineIndex: number,
-    comment: string,
-  ): Promise<Record<number, string>>;
-  get_nearest_bookmark_index(
-    fileId: string,
-    currentIndex: number,
-    direction: string,
-  ): Promise<number>;
-  get_lines_by_indices(fileId: string, indices: number[]): Promise<string>;
-  physical_to_visual_index(fileId: string, physicalIndex: number): Promise<number>;
-
-  // Pipeline operations
-  sync_layers(fileId: string, layersJson: string): Promise<boolean>;
-  sync_all(
-    fileId: string,
-    layersJson: string,
-    searchJson: string,
-    signal?: AbortSignal,
-  ): Promise<boolean>;
-  sync_decorations(fileId: string, layersJson: string): Promise<boolean>;
-  read_processed_lines(
-    fileId: string,
-    start: number,
-    count: number,
-    sessionId?: string,
-    revision?: number,
-  ): Promise<string>;
-
-  // Platform operations
-  has_native_dialogs(): Promise<boolean>;
-
-  // Search operations
-  search_ripgrep(
-    fileId: string,
-    query: string,
-    regex: boolean,
-    caseSensitive: boolean,
-    wholeWord?: boolean,
-    mode?: 'highlight' | 'filter',
-  ): Promise<boolean>;
-  get_search_match_index(fileId: string, rank: number): Promise<number>;
-  get_nearest_search_rank(fileId: string, currentIndex: number, direction: string): Promise<number>;
-  get_search_matches_range(fileId: string, startRank: number, count: number): Promise<string>;
-  get_search_results_page(fileId: string, startRank: number, count: number): Promise<string>;
-
-  // Registry operations
-  get_layer_registry(): Promise<string>;
-  reload_plugins(): Promise<boolean>;
-  get_platform_info(): Promise<string>;
-  get_log_level_stats(fileId: string): Promise<Record<string, number>>;
-
-  // Cache operations
-  get_cache_config(): Promise<{ cacheSizeMB: number; totalBytes: number; fileCount: number }>;
-  set_cache_config(cacheSizeMB: number): Promise<boolean>;
-  clear_cache(): Promise<boolean>;
 
   // Signals
   reconnected: {
@@ -198,8 +121,10 @@ export interface FileBridgeAPI {
     disconnect: (cb: () => void) => void;
   };
   fileLoaded: {
-    connect: (cb: (fileId: string, payloadJson: string) => void) => void;
-    disconnect: (cb: (fileId: string, payloadJson: string) => void) => void;
+    connect: (cb: (fileId: string, payloadJson: string | Record<string, unknown>) => void) => void;
+    disconnect: (
+      cb: (fileId: string, payloadJson: string | Record<string, unknown>) => void,
+    ) => void;
   };
   fileWatchUpdated?: {
     connect: (cb: (status: import('./hooks/useFileWatch').FileWatchStatus) => void) => void;

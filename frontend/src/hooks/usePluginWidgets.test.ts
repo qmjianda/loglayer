@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook } from '@testing-library/react';
 import { isKnownSlot, usePluginWidgets } from './usePluginWidgets';
+
+const bridgeMock = vi.hoisted(() => ({
+  getUiWidgets: vi.fn(),
+  getWidgetData: vi.fn(),
+}));
+
+vi.mock('../bridge_client', () => bridgeMock);
 
 describe('plugin widget slots', () => {
   it('accepts only fixed slots', () => {
@@ -33,22 +40,15 @@ describe('usePluginWidgets 轮询健壮性', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    vi.unstubAllGlobals();
+    bridgeMock.getUiWidgets.mockReset();
+    bridgeMock.getWidgetData.mockReset();
   });
 
   it('间隔非有限数时不轮询（NaN/Infinity）', async () => {
     vi.useFakeTimers();
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
-      const fetchMock = vi.fn((url: string) => {
-        if (url.includes('get_ui_widgets')) {
-          return Promise.resolve({
-            ok: true,
-            json: async () => [widget({ refresh_interval: bad })],
-          });
-        }
-        return Promise.resolve({ ok: true, json: async () => ({ text: 'data' }) });
-      });
-      vi.stubGlobal('fetch', fetchMock);
+      bridgeMock.getUiWidgets.mockResolvedValue([widget({ refresh_interval: bad })]);
+      bridgeMock.getWidgetData.mockResolvedValue({ text: 'data' });
       const { unmount } = renderHook(() => usePluginWidgets('statusbar'));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
@@ -56,23 +56,24 @@ describe('usePluginWidgets 轮询健壮性', () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1000);
       });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(bridgeMock.getUiWidgets).toHaveBeenCalledTimes(1);
+      expect(bridgeMock.getWidgetData).not.toHaveBeenCalled();
+      bridgeMock.getUiWidgets.mockReset();
+      bridgeMock.getWidgetData.mockReset();
       unmount();
     }
   });
 
   it('慢请求乱序返回时保留最新请求结果', async () => {
     vi.useFakeTimers();
-    const resolvers: Array<(data: unknown) => void> = [];
-    const fetchMock = vi.fn((url: string) => {
-      if (url.includes('get_ui_widgets')) {
-        return Promise.resolve({ ok: true, json: async () => [widget()] });
-      }
-      return new Promise((resolve) => {
-        resolvers.push((data) => resolve({ ok: true, json: async () => data }));
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
+    const resolvers: Array<(data: Record<string, unknown>) => void> = [];
+    bridgeMock.getUiWidgets.mockResolvedValue([widget()]);
+    bridgeMock.getWidgetData.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push((data) => resolve(data));
+        }),
+    );
     const { result, unmount } = renderHook(() => usePluginWidgets('statusbar'));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);

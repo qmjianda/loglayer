@@ -9,8 +9,7 @@ export function useLayerRegistry() {
 
   const refresh = async () => {
     try {
-      const json = await getLayerRegistry();
-      const data: LayerRegistryEntry[] = JSON.parse(json);
+      const data: LayerRegistryEntry[] = await getLayerRegistry();
       const map: Record<string, LayerRegistryEntry> = {};
       data.forEach((entry) => {
         map[entry.type] = entry;

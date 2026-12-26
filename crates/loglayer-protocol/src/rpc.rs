@@ -464,6 +464,7 @@ pub enum RpcCommand {
     GetSnapshot,
     Ready,
     CliOpenPaths { paths: Vec<String> },
+    OpenWorkspace { folder_path: String },
     OpenFile {
         file_id: String,
         path: String,
@@ -774,7 +775,12 @@ pub enum RpcResponse {
 #[ts(export_to = "rpc/")]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RpcEventKind {
-    FileLoaded { file: FileSnapshot },
+    FileLoaded {
+        file: FileSnapshot,
+        /// 本地 UI 事件专用：仅用于打开后的本地会话/CLI 路径映射，不作为可共享领域字段。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_path: Option<String>,
+    },
     FileClosed { file_id: String },
     PipelineFinished {
         file_id: String,
@@ -799,7 +805,11 @@ pub enum RpcEventKind {
         percent: u32,
     },
     FileWatchUpdated { status: FileWatchStatus },
-    WorkspaceOpened { workspace: WorkspaceDescriptor },
+    WorkspaceOpened {
+        workspace: WorkspaceDescriptor,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_path: Option<String>,
+    },
     PendingFilesCount { count: usize },
     BookmarksChanged {
         file_id: String,

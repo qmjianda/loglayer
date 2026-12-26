@@ -1,6 +1,6 @@
 import { logger } from '../utils/logger';
 import { useState, useEffect } from 'react';
-import { apiFetch } from '../utils/auth';
+import { getUiWidgets, getWidgetData } from '../bridge_client';
 
 export type WidgetSlot = 'sidebar' | 'inspector' | 'statusbar' | 'editor_toolbar';
 
@@ -51,8 +51,6 @@ export interface WidgetRenderOutput {
 
 export type WidgetRenderer = (input: WidgetRenderInput) => WidgetRenderOutput;
 
-const BACKEND_URL = '';
-
 export const usePluginWidgets = (role: WidgetSlot) => {
   const [widgets, setWidgets] = useState<UIWidgetInfo[]>([]);
   const [widgetData, setWidgetData] = useState<Record<string, UIWidgetData>>({});
@@ -62,9 +60,7 @@ export const usePluginWidgets = (role: WidgetSlot) => {
 
     const fetchWidgets = async () => {
       try {
-        const res = await apiFetch(`${BACKEND_URL}/api/get_ui_widgets`);
-        if (!res.ok) return;
-        const raw: Array<Record<string, unknown>> = await res.json();
+        const raw = (await getUiWidgets()) as Array<Record<string, unknown>>;
         const normalized = raw
           .map(normalizeWidgetInfo)
           .filter((w): w is UIWidgetInfo => w !== null && w.slot === role);
@@ -91,11 +87,7 @@ export const usePluginWidgets = (role: WidgetSlot) => {
       const fetchOnce = async () => {
         const seq = ++requestSeq;
         try {
-          const res = await apiFetch(
-            `${BACKEND_URL}/api/get_widget_data?type_id=${encodeURIComponent(widget.type)}`,
-          );
-          if (!res.ok) return;
-          const raw: Record<string, unknown> = await res.json();
+          const raw = await getWidgetData(widget.type);
           // 忽略卸载/组件切换后及乱序返回的旧响应
           if (cancelled || seq !== requestSeq) return;
           setWidgetData((prev) => ({ ...prev, [widget.type]: normalizeWidgetData(raw) }));
