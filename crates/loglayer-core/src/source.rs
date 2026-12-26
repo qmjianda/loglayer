@@ -5,7 +5,7 @@ use memchr::memchr;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const BLOCK_BYTES: u64 = 1024 * 1024;
 
@@ -380,6 +380,8 @@ pub struct SourceFile {
     pub generation: u64,
     /// 打开时记录的内容采样指纹（用于增量追加前校验旧前缀未被原地改写）。
     content_fingerprint: String,
+    /// 全文件最大可解析时间戳缓存（`RELATIVE_TIME_FILTER anchor=latest` 复用，随版本重建/增量延续）。
+    latest_timestamp: OnceLock<Option<chrono::NaiveDateTime>>,
     /// 绑定的截止字节偏移；Some 时忽略该偏移之后的追加内容。
     pub cutoff_bytes: Option<u64>,
 }
@@ -490,6 +492,7 @@ impl SourceFile {
             index,
             generation,
             content_fingerprint,
+            latest_timestamp: OnceLock::new(),
             cutoff_bytes: None,
         })
     }
@@ -526,6 +529,7 @@ impl SourceFile {
             index,
             generation,
             content_fingerprint,
+            latest_timestamp: OnceLock::new(),
             cutoff_bytes: None,
         })
     }
@@ -554,6 +558,7 @@ impl SourceFile {
             index,
             generation,
             content_fingerprint,
+            latest_timestamp: OnceLock::new(),
             cutoff_bytes: Some(effective as u64),
         }
     }
@@ -576,6 +581,22 @@ impl SourceFile {
         &self.data()[..limit]
     }
 
+    /// 全文件最大可解析时间戳（auto 格式）；结果按源版本缓存，增量追加只扫描后缀行延续。
+    pub fn latest_timestamp(&self) -> Option<chrono::NaiveDateTime> {
+        *self.latest_timestamp.get_or_init(|| {
+            let mut latest: Option<chrono::NaiveDateTime> = None;
+            for (_, bytes) in self.raw_lines() {
+                let text = self.decode_cow(bytes);
+                if let Some(ts) = crate::time_index::parse_time_for_filter(&text, "auto") {
+                    if latest.map(|value| ts > value).unwrap_or(true) {
+                        latest = Some(ts);
+                    }
+                }
+            }
+            latest
+        })
+    }
+
     pub fn reindex_with_encoding(&mut self, requested: Option<&str>) -> Result<(), CoreError> {
         let detection = encoding::resolve_encoding(requested, self.sample())
             .map_err(CoreError::InvalidEncoding)?;
@@ -584,6 +605,7 @@ impl SourceFile {
         self.encoding = detection.encoding;
         self.encoding_label = sp.label.to_string();
         self.encoding_source = detection.source;
+        self.latest_timestamp = OnceLock::new();
         Ok(())
     }
 
@@ -708,8 +730,34 @@ impl SourceFile {
             index,
             generation,
             content_fingerprint,
+            latest_timestamp: OnceLock::new(),
             cutoff_bytes: None,
         };
+        // 旧版本已缓存最大时间戳时，只扫描新增/被补全的后缀行增量延续缓存。
+        if let Some(old_latest) = old.latest_timestamp.get() {
+            let mut latest = *old_latest;
+            let start_line = if touched_last_line {
+                old.line_count().saturating_sub(1)
+            } else {
+                old.line_count()
+            };
+            let lines = if start_line == 0 {
+                Some(RawLineIter::from_start(&source.index, source.data()))
+            } else {
+                RawLineIter::from_line(&source.index, source.data(), start_line)
+            };
+            if let Some(mut lines) = lines {
+                while let Some((_, bytes)) = lines.next() {
+                    let text = source.decode_cow(bytes);
+                    if let Some(ts) = crate::time_index::parse_time_for_filter(&text, "auto") {
+                        if latest.map(|value| ts > value).unwrap_or(true) {
+                            latest = Some(ts);
+                        }
+                    }
+                }
+            }
+            let _ = source.latest_timestamp.set(latest);
+        }
         Ok((source, touched_last_line))
     }
 
@@ -980,6 +1028,68 @@ mod provider_tests {
 
         let missing = FileSourceProvider::new("/definitely/missing/provider.log");
         assert!(SourceFile::from_provider(&missing, None, 3).is_err());
+    }
+
+    #[test]
+    fn latest_timestamp_cache_survives_incremental_append_and_tracks_touched_last_line() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let first_line = b"2026-01-01 10:00:00 alpha\n";
+        file.write_all(first_line)
+            .unwrap();
+        file.write_all(b"2026-01-01 11:00:00 beta\nplain last line")
+            .unwrap();
+        file.flush().unwrap();
+        let old = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+        assert_eq!(
+            old.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 11:00:00")
+        );
+        assert_eq!(
+            old.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 11:00:00"),
+            "重复调用命中缓存且结果一致"
+        );
+        // cutoff 视图只统计前缀行，不继承完整文件缓存
+        let cutoff = old.cutoff_view(first_line.len() as u64, 9);
+        assert_eq!(
+            cutoff.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 10:00:00")
+        );
+
+        // 补全原末行（无换行）并写入更晚时间戳 → touched_last_line + 增量缓存更新
+        {
+            use std::io::Write;
+            let mut handle = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap();
+            handle.write_all(b" 2026-01-01 12:30:00").unwrap();
+            handle.flush().unwrap();
+        }
+        let (appended, touched) = SourceFile::open_incremental(&old, None, 2).unwrap();
+        assert!(touched);
+        assert_eq!(
+            appended.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 12:30:00")
+        );
+
+        // 追加更早时间戳的新行 → 最大时间戳保持
+        {
+            use std::io::Write;
+            let mut handle = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap();
+            handle
+                .write_all(b"\n2026-01-01 08:00:00 older appended\n")
+                .unwrap();
+            handle.flush().unwrap();
+        }
+        let (newer, _touched2) = SourceFile::open_incremental(&appended, None, 3).unwrap();
+        assert_eq!(
+            newer.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 12:30:00")
+        );
     }
 
     // Windows 上已映射文件不能被截断改写（ERROR_USER_MAPPED_FILE），该路径仅 Unix 可复现。

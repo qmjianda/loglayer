@@ -2493,6 +2493,57 @@ mod tests {
         assert!(matches!(result, RpcResult::FileInfo { .. }));
     }
 
+    fn relative_latest_layer(value: &str) -> loglayer_protocol::LayerDto {
+        loglayer_protocol::LayerDto {
+            id: "rt".into(),
+            kind: "RELATIVE_TIME_FILTER".into(),
+            name: "relative-latest".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([
+                ("unit".to_string(), json!("hours")),
+                ("value".to_string(), json!(value)),
+                ("anchor".to_string(), json!("latest")),
+                ("exclude_older".to_string(), json!(true)),
+            ]),
+        }
+    }
+
+    #[tokio::test]
+    async fn relative_time_latest_reuses_cached_plan_for_same_source_version() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log(
+            "2026-01-01 10:00:00 INFO older line\n2026-01-01 12:00:00 ERROR latest line\n",
+        );
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let command = view_layers(vec![relative_latest_layer("1")], None);
+        host.execute("rt-view-1", None, command.clone(), None)
+            .await
+            .unwrap();
+        let snapshot = host.snapshot().await.unwrap();
+        let visible = snapshot
+            .open_files
+            .iter()
+            .find(|f| f.file_id == "f")
+            .map(|f| f.visible_len)
+            .unwrap_or(0);
+        assert_eq!(visible, 1, "anchor=latest 最近 1 小时：10:00 旧行隐藏，12:00 最新行可见");
+        host.execute("rt-view-2", None, command, None)
+            .await
+            .unwrap();
+        let diag = diagnostics_via_host(&host).await;
+        assert_eq!(
+            diag.cache_stats["pipeline"].computed, 1,
+            "anchor=latest 相对时间过滤对同一源版本应可复用计划缓存"
+        );
+        assert_eq!(diag.cache_stats["pipeline"].memory_hit, 1);
+    }
+
     fn layer_filter(query: &str) -> loglayer_protocol::LayerDto {
         loglayer_protocol::LayerDto {
             id: "l1".into(),
