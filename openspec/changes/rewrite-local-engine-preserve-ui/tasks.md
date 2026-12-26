@@ -59,7 +59,7 @@
 
 - [x] 6.1 移除 Python 后端、FastAPI 路由、`FileBridge`/workers、`ripgrep` 二进制依赖并更新构建脚本（验证：干净环境构建只需 Rust 工具链与前端构建；仓库内旧后端引用检查为空）。
 - [ ] 6.2 移除 SQLite 缓存/旧 workspace 存储路径与旧 REST/WS 客户端代码并清理死代码/死依赖（验证：静态检查/构建通过，无旧 `cache.db`/`bridge_client` REST 路径残留）。
-- [ ] 6.3 完成单二进制分发与本地运行：静态资源内嵌、CLI 参数保持现有入口（打开路径/端口/回环）、Linux/Windows 构建冒烟（验证：从干净目录运行二进制可打开 UI 并完成打开/搜索/时间过滤/书签/导出 smoke；仅监听回环）。
+- [x] 6.3 完成单二进制分发与本地运行：静态资源内嵌、CLI 参数保持现有入口（打开路径/端口/回环）、Linux/Windows 构建冒烟（验证：从干净目录运行二进制可打开 UI 并完成打开/搜索/时间过滤/书签/导出 smoke；仅监听回环）。
 - [x] 6.4 更新 README/AGENTS/docs/设计系统相关说明与发布脚本，删除过时缓存/Worker/ripgrep 说明，补充性能与已知限制（验证：文档命令可执行；版本/依赖/CI 配置一致；`openspec-cn validate rewrite-local-engine-preserve-ui --strict` 通过）。
 - [ ] 6.5 执行最终验收：全量测试/回归、故障注入、1.3GB 基准与 UI 手动测试清单；确认团队扩展缝测试通过且未引入团队功能（验证：验收报告与日志存档，全部门禁绿后合并切换）。
 
