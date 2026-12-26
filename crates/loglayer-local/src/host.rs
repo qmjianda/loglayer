@@ -1259,6 +1259,7 @@ async fn dispatch_mutation(
             for session in sessions {
                 if let Ok(mut guard) = session.lock() {
                     guard.time_summaries = empty_time_summary_cache();
+                    guard.level_stats_cache = None;
                 }
             }
             let revision = state.bump_workspace_revision();
@@ -1985,26 +1986,33 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let Some(session_arc) = state.get_session(&file_id) else {
                 return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
             };
-            let session = session_arc.lock().unwrap();
-            let levels = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL"];
-            let mut counts: BTreeMap<String, u64> =
-                levels.iter().map(|l| (l.to_string(), 0)).collect();
-            let re = regex::RegexBuilder::new(r"\b(ERROR|WARN|INFO|DEBUG|TRACE|FATAL)\b")
-                .case_insensitive(true)
-                .build()
-                .unwrap();
-            for (_, bytes) in session.source.raw_lines() {
-                let text = session.source.decode_line(bytes);
-                if let Some(caps) = re.captures(&text) {
-                    if let Some(m) = caps.get(1) {
-                        let level = m.as_str().to_uppercase();
-                        if let Some(v) = counts.get_mut(&level) {
-                            *v += 1;
-                        }
+            // 缓存按源版本命中；重算在会话锁外（阻塞线程池）执行，避免整文件扫描阻塞可见行读取。
+            let (source, source_key) = {
+                let session = session_arc.lock().unwrap();
+                let source_key = (session.source.generation, session.source.size);
+                if let Some((cached_key, stats)) = &session.level_stats_cache {
+                    if *cached_key == source_key {
+                        state.record_cache_source("level_stats", true);
+                        return Ok(RpcResult::LogLevelStats {
+                            stats: stats.clone(),
+                        });
                     }
                 }
+                (session.source.clone(), source_key)
+            };
+            let stats = tokio::task::spawn_blocking(move || {
+                loglayer_core::layers::count_log_levels(&source)
+            })
+            .await
+            .map_err(|error| RpcError::internal(format!("level stats job failed: {error}")))?;
+            state.record_cache_source("level_stats", false);
+            {
+                let mut session = session_arc.lock().unwrap();
+                if (session.source.generation, session.source.size) == source_key {
+                    session.level_stats_cache = Some((source_key, stats.clone()));
+                }
             }
-            Ok(RpcResult::LogLevelStats { stats: counts })
+            Ok(RpcResult::LogLevelStats { stats })
         }
         RpcCommand::GetWorkspaceState { key, folder_path } => {
             if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -3684,6 +3692,106 @@ mod tests {
         assert!(std::path::Path::new(&output).is_file());
         let _ = std::fs::remove_file(&output);
         let _ = std::fs::remove_file(format!("{output}.json"));
+    }
+
+    async fn level_stats_via_host(host: &Arc<WorkspaceHost>, file_id: &str) -> BTreeMap<String, u64> {
+        let (_, result) = host
+            .execute(
+                "stats",
+                None,
+                RpcCommand::GetLogLevelStats {
+                    file_id: file_id.into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::LogLevelStats { stats } => stats,
+            other => panic!("unexpected level stats result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn log_level_stats_uses_highest_priority_and_caches_by_source_version() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log(
+            "WARN slow then ERROR boom\nERROR ERROR repeated\nfatal lower case\nINFO ok\nDEBUG trace TRACE\nplain line\n",
+        );
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let stats = level_stats_via_host(&host, "f").await;
+        assert_eq!(
+            stats.get("ERROR"),
+            Some(&2),
+            "WARN+ERROR 行计入 ERROR，重复 ERROR 只计一次: {stats:?}"
+        );
+        assert_eq!(stats.get("WARN"), Some(&0), "每行只计最高优先级: {stats:?}");
+        assert_eq!(stats.get("FATAL"), Some(&1));
+        assert_eq!(stats.get("INFO"), Some(&1));
+        assert_eq!(stats.get("DEBUG"), Some(&1));
+        assert_eq!(stats.get("TRACE"), Some(&0));
+
+        let first = state.cache_sources_snapshot();
+        let entry = first
+            .get("level_stats")
+            .expect("诊断必须包含 level_stats 缓存来源统计");
+        assert_eq!((entry.memory_hit, entry.computed), (0, 1));
+
+        let cached = level_stats_via_host(&host, "f").await;
+        assert_eq!(cached, stats);
+        let second = state.cache_sources_snapshot();
+        let entry = second.get("level_stats").unwrap();
+        assert_eq!(
+            (entry.memory_hit, entry.computed),
+            (1, 1),
+            "同版本重复请求必须命中缓存不重扫"
+        );
+
+        // 追加后版本变化 → 重新统计并包含新增行
+        {
+            use std::io::Write as _;
+            let mut handle = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap();
+            handle.write_all(b"FATAL appended failure\n").unwrap();
+            handle.flush().unwrap();
+        }
+        host.execute(
+            "stats-watch",
+            None,
+            RpcCommand::CheckFileWatch {
+                file_id: "f".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_append = level_stats_via_host(&host, "f").await;
+        assert_eq!(after_append.get("FATAL"), Some(&2));
+        let third = state.cache_sources_snapshot();
+        let entry = third.get("level_stats").unwrap();
+        assert_eq!(
+            (entry.memory_hit, entry.computed),
+            (1, 2),
+            "版本变化必须失效重算"
+        );
+
+        // 清理缓存后必须重新计算
+        host.execute("stats-clear", None, RpcCommand::ClearCache, None)
+            .await
+            .unwrap();
+        let after_clear = level_stats_via_host(&host, "f").await;
+        assert_eq!(after_clear, after_append);
+        let fourth = state.cache_sources_snapshot();
+        let entry = fourth.get("level_stats").unwrap();
+        assert_eq!(
+            (entry.memory_hit, entry.computed),
+            (1, 3),
+            "ClearCache 必须清空级别统计缓存"
+        );
     }
 
     #[test]

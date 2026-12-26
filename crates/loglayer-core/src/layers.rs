@@ -830,6 +830,43 @@ pub fn layer_stats_map(layers: &[LayerSpec]) -> BTreeMap<String, (u64, Vec<u64>)
     map
 }
 
+/// 单次扫描统计日志级别：每行只计入最高优先级级别（FATAL > ERROR > WARN > INFO > DEBUG > TRACE），
+/// 识别大小写不敏感，仅按词边界匹配级别 token。
+pub fn count_log_levels(source: &SourceFile) -> BTreeMap<String, u64> {
+    const LEVELS: [&str; 6] = ["FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+    let mut counts: BTreeMap<String, u64> = LEVELS.iter().map(|l| (l.to_string(), 0)).collect();
+    let Ok(regex) = RegexBuilder::new(r"\b(FATAL|ERROR|WARN|INFO|DEBUG|TRACE)\b")
+        .case_insensitive(true)
+        .build()
+    else {
+        return counts;
+    };
+    for (_, bytes) in source.raw_lines() {
+        let text = source.decode_cow(bytes);
+        let mut best: Option<usize> = None;
+        for caps in regex.captures_iter(text.as_ref()) {
+            let token = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            if let Some(rank) = LEVELS
+                .iter()
+                .position(|level| token.eq_ignore_ascii_case(level))
+            {
+                if best.map(|current| rank < current).unwrap_or(true) {
+                    best = Some(rank);
+                    if rank == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(rank) = best {
+            if let Some(count) = counts.get_mut(LEVELS[rank]) {
+                *count += 1;
+            }
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +937,21 @@ mod tests {
     fn encoding_decodes_lines() {
         let bytes = b"a\nb\n";
         assert_eq!(decode_bytes(bytes, "utf-8"), "a\nb\n");
+    }
+
+    #[test]
+    fn level_stats_use_highest_priority_per_line() {
+        let source = source_of(
+            "WARN slow then ERROR boom\nERROR ERROR repeated\nfatal lower case\nINFO ok\nDEBUG trace TRACE\nplain line\n",
+            None,
+        );
+        let counts = count_log_levels(&source);
+        assert_eq!(counts["ERROR"], 2);
+        assert_eq!(counts["WARN"], 0);
+        assert_eq!(counts["FATAL"], 1);
+        assert_eq!(counts["INFO"], 1);
+        assert_eq!(counts["DEBUG"], 1);
+        assert_eq!(counts["TRACE"], 0);
+        assert_eq!(counts.values().sum::<u64>(), 5);
     }
 }
