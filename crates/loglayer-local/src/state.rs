@@ -355,23 +355,19 @@ impl Session {
         }
         let end = (start + count as u64).min(total);
         let expected = (end - start) as usize;
-        let need_transform = self.layers.iter().any(|l| {
-            l.enabled
-                && matches!(
-                    l.kind.as_str(),
-                    "TRANSFORM" | "REPLACE" | "demo.basics:anonymize"
-                )
-        });
         let mut out: Vec<Value> = Vec::with_capacity(expected);
         if self.result.visible.is_none() {
-            let mut window = self.source.read_physical_window(start, expected);
-            for (offset, content) in window.drain(..).enumerate() {
+            let window = self.source.read_physical_window(start, expected);
+            for (offset, content) in window.into_iter().enumerate() {
                 let physical = start + offset as u64;
                 match content {
-                    Some(mut text) => {
-                        if need_transform {
-                            text = transform_content(&text, &self.layers);
-                        }
+                    Some(raw) => {
+                        let text = format_view_line(
+                            &raw,
+                            &self.layers,
+                            RENDER_LINE_MAX_BYTES,
+                            true,
+                        );
                         out.push(self.rendered_line_json(physical, text));
                     }
                     None => out.push(Value::Null),
@@ -384,13 +380,14 @@ impl Session {
                     out.push(Value::Null);
                     continue;
                 };
-                match self.source.read_physical(physical) {
-                    Some(mut text) => {
-                        if need_transform {
-                            text = transform_content(&text, &self.layers);
-                        }
-                        out.push(self.rendered_line_json(physical, text));
-                    }
+                match view_line_text(
+                    &self.source,
+                    &self.layers,
+                    physical,
+                    RENDER_LINE_MAX_BYTES,
+                    true,
+                ) {
+                    Some(text) => out.push(self.rendered_line_json(physical, text)),
                     None => out.push(Value::Null),
                 }
             }
@@ -439,13 +436,13 @@ impl Session {
     pub fn read_lines_by_indices(&self, indices: &[u64]) -> Vec<Value> {
         let mut out = Vec::new();
         for &idx in indices.iter().take(100) {
-            if let Some(text) = self.source.read_physical_trimmed(idx) {
-                let text = if idx < self.source.line_count() {
-                    transform_content(&text, &self.layers)
-                } else {
-                    text
-                };
-                let text: String = text.chars().take(200).collect();
+            if let Some(text) = view_line_text(
+                &self.source,
+                &self.layers,
+                idx,
+                PREVIEW_LINE_MAX_BYTES,
+                false,
+            ) {
                 out.push(json!({"index": idx, "text": text}));
             }
         }
@@ -472,17 +469,14 @@ impl Session {
                     }
                 }
             };
-            let content = if !hidden {
-                self.source
-                    .read_physical(physical)
-                    .map(|t| transform_content(&t, &self.layers))
-                    .unwrap_or_default()
-            } else {
-                self.source
-                    .read_physical_trimmed(physical)
-                    .map(|t| transform_content(&t, &self.layers))
-                    .unwrap_or_default()
-            };
+            let content = view_line_text(
+                &self.source,
+                &self.layers,
+                physical,
+                RENDER_LINE_MAX_BYTES,
+                true,
+            )
+            .unwrap_or_default();
             rows.push(json!({
                 "rank": rank,
                 "visualIndex": visual,
@@ -1237,6 +1231,44 @@ pub fn layers_allow_cache(layers: &[LayerSpec]) -> bool {
             && layer.kind == "RELATIVE_TIME_FILTER"
             && layer.config.get("anchor").and_then(|v| v.as_str()) != Some("latest")
     })
+}
+
+const TRUNCATED_LINE_MARKER: &str = "... [truncated]";
+pub(crate) const RENDER_LINE_MAX_BYTES: usize = 10_000;
+pub(crate) const PREVIEW_LINE_MAX_BYTES: usize = 200;
+
+/// 统一行读取展示语义：移除 CR（行内 LF 替换为空格），按字节上限截断（仅渲染/导出追截断标记），再应用 Transform。
+pub(crate) fn format_view_line(
+    raw: &str,
+    layers: &[LayerSpec],
+    max_bytes: usize,
+    mark_truncated: bool,
+) -> String {
+    let cleaned = raw.replace('\r', "").replace('\n', " ");
+    let (mut content, truncated) = if cleaned.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        (cleaned[..end].to_string(), true)
+    } else {
+        (cleaned, false)
+    };
+    if mark_truncated && truncated {
+        content.push_str(TRUNCATED_LINE_MARKER);
+    }
+    transform_content(&content, layers)
+}
+
+pub(crate) fn view_line_text(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+    physical: u64,
+    max_bytes: usize,
+    mark_truncated: bool,
+) -> Option<String> {
+    let raw = source.read_physical(physical)?;
+    Some(format_view_line(&raw, layers, max_bytes, mark_truncated))
 }
 
 impl Session {

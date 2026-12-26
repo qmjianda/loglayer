@@ -1,8 +1,10 @@
 //! 导出视图快照：在会话锁内取不可变源/结果/图层快照，随后锁外流式读取窗口。
 
-use crate::state::Session;
+use crate::state::{
+    format_view_line, view_line_text, Session, RENDER_LINE_MAX_BYTES,
+};
 use loglayer_core::bitmap::LineBitmap;
-use loglayer_core::layers::{transform_content, LayerSpec};
+use loglayer_core::layers::LayerSpec;
 use loglayer_core::source::SourceFile;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,24 +43,20 @@ impl ExportSnapshot {
         }
         let end = (visual_start + count as u64).min(self.visible_len);
         let expected = (end - visual_start) as usize;
-        let need_transform = self.layers.iter().any(|layer| {
-            layer.enabled
-                && matches!(
-                    layer.kind.as_str(),
-                    "TRANSFORM" | "REPLACE" | "demo.basics:anonymize"
-                )
-        });
         let mut out = Vec::with_capacity(expected);
         match &self.visible {
             None => {
                 let window = self.source.read_physical_window(visual_start, expected);
                 for (offset, maybe_content) in window.into_iter().enumerate() {
-                    let Some(mut content) = maybe_content else {
+                    let Some(raw) = maybe_content else {
                         continue;
                     };
-                    if need_transform {
-                        content = transform_content(&content, &self.layers);
-                    }
+                    let content = format_view_line(
+                        &raw,
+                        &self.layers,
+                        RENDER_LINE_MAX_BYTES,
+                        true,
+                    );
                     out.push((visual_start + offset as u64, content));
                 }
             }
@@ -67,12 +65,15 @@ impl ExportSnapshot {
                     let Some(physical) = visible.select(visual) else {
                         continue;
                     };
-                    let Some(mut content) = self.source.read_physical(physical) else {
+                    let Some(content) = view_line_text(
+                        &self.source,
+                        &self.layers,
+                        physical,
+                        RENDER_LINE_MAX_BYTES,
+                        true,
+                    ) else {
                         continue;
                     };
-                    if need_transform {
-                        content = transform_content(&content, &self.layers);
-                    }
                     out.push((physical, content));
                 }
             }
@@ -200,5 +201,72 @@ mod tests {
         assert!(csv.starts_with("line_number,original_index,content\n"));
         assert_eq!(csv.lines().count(), 3);
         let _ = Mutex::new(());
+    }
+
+    #[test]
+    fn line_content_contract_strips_crlf_truncates_render_and_limits_preview_bytes() {
+        let long = "x".repeat(12_000);
+        let cjk = "中".repeat(100);
+        let content = format!("{long}\r\nsecret short\r\n{cjk}\r\n");
+        let layers = json!([{
+            "id": "t",
+            "type": "TRANSFORM",
+            "name": "r",
+            "enabled": true,
+            "config": {"find": "secret", "replace": "***", "regex": false, "caseSensitive": false, "wholeWord": false}
+        }]);
+        let search = Some(SearchConfig {
+            query: "secret".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: "highlight".into(),
+        });
+        let session = open_with_plan(&content, layers, search);
+
+        let rows = session.read_visible_lines(0, 3);
+        let contents: Vec<String> = rows
+            .iter()
+            .map(|v| v["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            contents[0],
+            format!("{}... [truncated]", "x".repeat(10_000)),
+            "渲染行必须在 10000 字节处截断并追加标记"
+        );
+        assert_eq!(contents[1], "*** short", "CRLF 的 \\r 必须移除且应用 Transform");
+        assert_eq!(contents[2], cjk, "未超长的多字节行不得截断");
+        assert!(
+            contents.iter().all(|c| !c.contains('\r') && !c.contains('\n')),
+            "渲染行内容不得包含 CR/LF: {contents:?}"
+        );
+
+        let preview = session.read_lines_by_indices(&[0, 1, 2]);
+        assert_eq!(preview[0]["text"], "x".repeat(200));
+        assert_eq!(preview[1]["text"], "*** short");
+        assert_eq!(
+            preview[2]["text"],
+            "中".repeat(66),
+            "书签预览最多读取 200 字节且不追加截断标记"
+        );
+        assert!(preview
+            .iter()
+            .all(|v| v["text"].as_str().unwrap().len() <= 200));
+        assert!(preview
+            .iter()
+            .all(|v| !v["text"].as_str().unwrap().contains('\r')));
+
+        let page = session.search_results_page(0, 5);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0]["content"], "*** short");
+        assert!(!page[0]["content"].as_str().unwrap().contains('\r'));
+
+        let snapshot = session.export_snapshot();
+        let exported: Vec<String> = snapshot
+            .rows_window(0, 3)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(exported, contents, "导出与渲染读取语义一致");
     }
 }
