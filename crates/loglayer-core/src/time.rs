@@ -179,28 +179,52 @@ fn fast_parse_date_time_at(
     allow_tz: bool,
 ) -> Option<NaiveDateTime> {
     let b = line.as_bytes();
-    if i + 19 > b.len() {
+    if i + 10 > b.len() {
         return None;
     }
     let y = digit_at(b, i, 4)?;
-    let sep = b[i + 10];
-    if b[i + 4] != b'-' || b[i + 7] != b'-' || (sep != b' ' && sep != b'T') {
+    if b[i + 4] != b'-' || b[i + 7] != b'-' {
         return None;
-    }
-    if let Some(required) = required_sep {
-        if sep != required {
-            return None;
-        }
     }
     let mo = digit_at(b, i + 5, 2)?;
     let d = digit_at(b, i + 8, 2)?;
-    if b[i + 13] != b':' || b[i + 16] != b':' {
+    let mut pos = i + 10;
+    // 日期/时间分隔符：旧实现标准格式正则允许任意空白（`\s+`），ISO 模式仅接受 `T`。
+    match required_sep {
+        Some(b'T') => {
+            if b.get(pos) != Some(&b'T') {
+                return None;
+            }
+            pos += 1;
+        }
+        Some(b' ') => {
+            if !b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                return None;
+            }
+            while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                pos += 1;
+            }
+        }
+        None => {
+            if b.get(pos) == Some(&b'T') {
+                pos += 1;
+            } else if b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                    pos += 1;
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    }
+    if pos + 8 > b.len() || b[pos + 2] != b':' || b[pos + 5] != b':' {
         return None;
     }
-    let h = digit_at(b, i + 11, 2)?;
-    let mi = digit_at(b, i + 14, 2)?;
-    let sec = digit_at(b, i + 17, 2)?;
-    let mut pos = i + 19;
+    let h = digit_at(b, pos, 2)?;
+    let mi = digit_at(b, pos + 3, 2)?;
+    let sec = digit_at(b, pos + 6, 2)?;
+    pos += 8;
     let mut nanos = 0u32;
     if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
         pos += 1;
@@ -247,19 +271,27 @@ fn fast_parse_date_time_at(
 
 fn fast_parse_us_at(line: &str, i: usize) -> Option<NaiveDateTime> {
     let b = line.as_bytes();
-    if i + 19 > b.len() || b[i + 2] != b'/' || b[i + 5] != b'/' || b[i + 10] != b' ' {
-        return None;
-    }
-    if b[i + 13] != b':' || b[i + 16] != b':' {
+    if i + 10 > b.len() || b[i + 2] != b'/' || b[i + 5] != b'/' {
         return None;
     }
     let mo = digit_at(b, i, 2)?;
     let d = digit_at(b, i + 3, 2)?;
     let y = digit_at(b, i + 6, 4)?;
-    let h = digit_at(b, i + 11, 2)?;
-    let mi = digit_at(b, i + 14, 2)?;
-    let sec = digit_at(b, i + 17, 2)?;
     let date = NaiveDate::from_ymd_opt(y as i32, mo, d)?;
+    let mut pos = i + 10;
+    // US 格式同样允许日期与时间之间任意空白（旧正则 `\s+`）。
+    if !b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    if pos + 8 > b.len() || b[pos + 2] != b':' || b[pos + 5] != b':' {
+        return None;
+    }
+    let h = digit_at(b, pos, 2)?;
+    let mi = digit_at(b, pos + 3, 2)?;
+    let sec = digit_at(b, pos + 6, 2)?;
     Some(date.and_hms_opt(h, mi, sec)?)
 }
 
@@ -287,8 +319,9 @@ pub fn extract_iso_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
         while i < b.len() && b[i].is_ascii_digit() {
             i += 1;
         }
-        if i - start == 4 {
-            if let Some(dt) = fast_parse_date_time_at(line, start, Some(b'T'), true) {
+        // 与内置正则的未锚定匹配一致：年份可从较长数字串尾部开始（如 `12024-01-15T...`）。
+        if i - start >= 4 && b.get(i) == Some(&b'-') {
+            if let Some(dt) = fast_parse_date_time_at(line, i - 4, Some(b'T'), true) {
                 return Some(dt);
             }
         }
@@ -310,8 +343,8 @@ pub fn extract_standard_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
         while i < b.len() && b[i].is_ascii_digit() {
             i += 1;
         }
-        if i - start == 4 {
-            if let Some(dt) = fast_parse_date_time_at(line, start, Some(b' '), false) {
+        if i - start >= 4 && b.get(i) == Some(&b'-') {
+            if let Some(dt) = fast_parse_date_time_at(line, i - 4, Some(b' '), false) {
                 return Some(dt);
             }
         }
@@ -334,28 +367,29 @@ pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
         while i < b.len() && b[i].is_ascii_digit() {
             i += 1;
         }
-        let run_len = i - run_start;
+        let run_end = i;
+        let run_len = run_end - run_start;
         if run_len == 10 || run_len == 13 {
             let before_ok = run_start == 0 || !b[run_start - 1].is_ascii_digit();
-            let after_ok = i >= b.len() || !b[i].is_ascii_digit();
-            if before_ok && after_ok {
-                if unix_candidate.is_none() {
-                    unix_candidate = parse_unix_text(&line[run_start..i]);
-                }
+            let after_ok = run_end >= b.len() || !b[run_end].is_ascii_digit();
+            if before_ok && after_ok && unix_candidate.is_none() {
+                unix_candidate = parse_unix_text(&line[run_start..run_end]);
             }
         }
-        if let Some(dt) = fast_parse_date_time_at(line, run_start, None, true) {
-            return Some(dt);
+        // 未锚定匹配：合法日期/时间可从较长数字串尾部开始，避免被前缀数字吞掉后降级为时间-only。
+        if run_len >= 4 && b.get(run_end) == Some(&b'-') {
+            if let Some(dt) = fast_parse_date_time_at(line, run_end - 4, None, true) {
+                return Some(dt);
+            }
         }
-        if let Some(dt) = fast_parse_us_at(line, run_start) {
-            return Some(dt);
+        if run_len >= 2 && b.get(run_end) == Some(&b'/') {
+            if let Some(dt) = fast_parse_us_at(line, run_end - 2) {
+                return Some(dt);
+            }
         }
-        if time_only.is_none() && run_len == 2 {
-            let before_ok = run_start == 0 || !b[run_start - 1].is_ascii_digit();
-            if before_ok {
-                if let Some(dt) = fast_parse_time_only_at(line, run_start) {
-                    time_only = Some(dt);
-                }
+        if time_only.is_none() && run_len >= 2 && b.get(run_end) == Some(&b':') {
+            if let Some(dt) = fast_parse_time_only_at(line, run_end - 2) {
+                time_only = Some(dt);
             }
         }
     }
