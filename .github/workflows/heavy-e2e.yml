@@ -60,5 +60,10 @@ jobs:
       - name: Generate 1.3GB large log
         run: python scripts/gen_big_file.py tests/logs/large_test.log
 
+      - name: Generate 1.3GB dense fixture and run perf gate
+        run: |
+          python scripts/gen_dense_fixture.py /tmp/loglayer_dense_1300.log 1.3
+          cargo run --release --quiet -p loglayer-core --example perf_gate -- --full /tmp/loglayer_dense_1300.log
+
       - name: Run heavy e2e
         run: npm run e2e -- --heavy

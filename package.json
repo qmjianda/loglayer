@@ -23,7 +23,8 @@
     "changelog": "git-cliff -o CHANGELOG.md",
     "changelog:unreleased": "git-cliff --unreleased -o CHANGELOG.md",
     "e2e": "bash scripts/e2e.sh",
-    "e2e:env": "bash scripts/e2e-env-check.sh"
+    "e2e:env": "bash scripts/e2e-env-check.sh",
+    "verify": "bash scripts/verify.sh"
   },
   "dependencies": {
     "@radix-ui/react-context-menu": "^2.2.16",

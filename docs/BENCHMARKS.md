@@ -103,3 +103,17 @@ cargo test --workspace                 # 引擎位图/增量目录/计划/缓存
 npm run e2e                            # light Playwright E2E（Rust 宿主 + Vite）
 npm run e2e -- --heavy                 # heavy 1.3GB E2E（需大 fixture 与足够内存）
 ```
+
+## 性能门禁（确定性小 fixture / 1.3GB）
+
+```bash
+# CI 小 fixture 门禁（输出 JSON，任一预算超限非 0 退出）
+cargo run --release --quiet -p loglayer-core --example perf_gate
+
+# 1.3GB dense fixture 门禁（nightly/手动）
+python3 scripts/gen_dense_fixture.py /tmp/loglayer_dense_1300.log 1.3
+cargo run --release --quiet -p loglayer-core --example perf_gate -- --full /tmp/loglayer_dense_1300.log
+```
+
+- 首次小 fixture 基线 JSON 见 `docs/bench-baseline.json`。
+- 统一本地验证入口：`npm run verify`（执行 Rust/pytest 全套检查、协议生成校验、tsc、lint、格式、Vitest 与前端构建）。

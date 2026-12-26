@@ -68,6 +68,9 @@ jobs:
       - name: Cargo tests
         run: cargo test --workspace
 
+      - name: Performance gate (deterministic small fixture)
+        run: cargo run --release --quiet -p loglayer-core --example perf_gate
+
       - name: Build frontend + embedded single binary
         run: |
           npm ci
