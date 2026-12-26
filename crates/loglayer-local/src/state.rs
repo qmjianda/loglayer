@@ -1305,17 +1305,25 @@ impl Session {
         let target_workspace = state
             .current_workspace_dir()
             .unwrap_or_else(|| source_path.parent().unwrap_or(Path::new(".")).to_path_buf());
+        let target_loglayer_existed = target_workspace.join(".loglayer").exists();
         let read_path = if compressed {
             materialize_gzip(&source_path, Some(&target_workspace))?
         } else {
             resolved.clone()
         };
-        // 合法 gzip 解压后校验/编码/索引失败时同样清理受管解压缓存，避免残留派生文件。
+        // 合法 gzip 解压后校验/编码/索引失败时同样清理受管解压缓存与新建的空 .loglayer 目录，避免残留派生文件。
         let cleanup_read_path = |path: &Path| {
             if compressed {
                 let _ = fs::remove_file(path);
                 if let Some(parent) = path.parent() {
                     let _ = fs::remove_dir(parent);
+                    if !target_loglayer_existed {
+                        if let Some(root) = parent.parent().filter(|dir| {
+                            dir.file_name().and_then(|name| name.to_str()) == Some(".loglayer")
+                        }) {
+                            let _ = fs::remove_dir(root);
+                        }
+                    }
                 }
             }
         };
