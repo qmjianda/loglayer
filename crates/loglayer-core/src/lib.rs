@@ -8,6 +8,7 @@ pub mod encoding;
 pub mod export;
 pub mod json_data;
 pub mod layers;
+pub mod parallel;
 pub mod plan;
 pub mod render;
 pub mod search;

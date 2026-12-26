@@ -1213,9 +1213,16 @@ async fn dispatch_mutation(
             let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
         }
         RpcCommand::SetWorkerConfig { max_workers } => {
-            *state.max_workers.lock().unwrap() = max_workers.clamp(1, 32);
-            let revision = state.bump_workspace_revision();
-            let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            match loglayer_core::parallel::configure_worker_limit(max_workers) {
+                Ok(workers) => {
+                    *state.max_workers.lock().unwrap() = workers;
+                    let revision = state.bump_workspace_revision();
+                    let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(map_core_error(error, &request_id)));
+                }
+            }
         }
         RpcCommand::CliOpenPaths { paths } => {
             *state.pending_cli_paths.lock().unwrap() = paths;
@@ -2784,6 +2791,36 @@ mod tests {
             RpcResult::Bookmarks { bookmarks } => bookmarks,
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn worker_config_roundtrip_maps_to_engine_parallel_budget() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, ack) = host
+            .execute(
+                "set-workers",
+                None,
+                RpcCommand::SetWorkerConfig { max_workers: 2 },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ack, RpcResult::Ack { ok: true }));
+        let (_, result) = host
+            .execute("get-workers", None, RpcCommand::GetWorkerConfig, None)
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkerConfig { config } => {
+                assert_eq!(config.max_workers, 2);
+                assert!(config.cpu_count >= 1);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        assert_eq!(loglayer_core::parallel::current_worker_limit(), 2);
+        // 恢复默认并行度，避免影响同进程其他测试的资源预期
+        let _ = loglayer_core::parallel::configure_worker_limit(4);
     }
 
     #[tokio::test]

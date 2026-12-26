@@ -597,7 +597,8 @@ fn compute_base_visible_bitmap_observed(
     };
     let total_chunks = ranges.len().max(1) as f32;
     let completed = std::sync::atomic::AtomicUsize::new(0);
-    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
+    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = crate::parallel::install(|| {
+        ranges
         .par_iter()
         .enumerate()
         .map(|(chunk_index, range)| {
@@ -640,7 +641,8 @@ fn compute_base_visible_bitmap_observed(
             }
             Ok((range.line_start, words))
         })
-        .collect();
+        .collect()
+    });
     let chunks = per_chunk?;
     if let Some(token) = cancel {
         token.check()?;

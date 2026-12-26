@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { useSettings, AppSettings } from '../hooks/useSettings';
 import { useDialogFocusReturn } from '../hooks/useDialogFocusReturn';
-import { clearCache, setCacheConfig } from '../bridge_client';
+import { clearCache, setCacheConfig, setWorkerConfig } from '../bridge_client';
 import { showToast } from './common/Toast';
 
 interface SettingsPanelProps {
@@ -47,6 +47,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         Object.entries(localSettings) as [keyof AppSettings, AppSettings[keyof AppSettings]][]
       ).forEach(([key, value]) => globalUpdate(key, value));
       setCacheConfig(localSettings.cacheSizeMB);
+      setWorkerConfig(localSettings.maxWorkers);
       setLocalSettings(null);
     }
     showToast('设置已保存', 'success');
@@ -284,6 +285,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     >
                       清空缓存
                     </button>
+                  </Section>
+
+                  <Section title="并发">
+                    <NumberInput
+                      label="并发线程数"
+                      value={currentSettings.maxWorkers}
+                      min={1}
+                      max={32}
+                      unit="线程"
+                      description="扫描与查询并行线程上限（映射引擎并行预算）"
+                      onChange={(v) => handleChange('maxWorkers', v)}
+                    />
                   </Section>
 
                   <Section title="重置">

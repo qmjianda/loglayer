@@ -79,6 +79,7 @@ describe('useSettings 持久化边界', () => {
         lineHeight: 0,
         searchHistoryLimit: 9999,
         cacheSizeMB: 1,
+        maxWorkers: 0,
         debugMode: 1,
       }),
     );
@@ -89,6 +90,7 @@ describe('useSettings 持久化边界', () => {
     expect(settings.lineHeight).toBe(14);
     expect(settings.searchHistoryLimit).toBe(200);
     expect(settings.cacheSizeMB).toBe(128);
+    expect(settings.maxWorkers).toBe(1);
     expect(settings.debugMode).toBe(false);
   });
 

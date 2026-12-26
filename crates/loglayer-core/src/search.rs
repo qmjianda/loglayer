@@ -137,7 +137,8 @@ pub fn search_lines_bitmap_with_progress(
     let ranges = source.chunk_ranges_from(from_line);
     let total_chunks = ranges.len().max(1) as f32;
     let completed = std::sync::atomic::AtomicUsize::new(0);
-    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = ranges
+    let per_chunk: Result<Vec<(u64, Vec<u64>)>, CoreError> = crate::parallel::install(|| {
+        ranges
         .par_iter()
         .map(|range| {
             if let Some(token) = cancel {
@@ -213,7 +214,8 @@ pub fn search_lines_bitmap_with_progress(
             }
             Ok((range.line_start, words))
         })
-        .collect();
+        .collect()
+    });
     let chunks = per_chunk?;
     if let Some(token) = cancel {
         token.check()?;

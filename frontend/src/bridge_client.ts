@@ -539,6 +539,34 @@ export interface CacheConfig {
   fileCount: number;
 }
 
+export interface WorkerConfig {
+  maxWorkers: number;
+  cpuCount: number;
+}
+
+export async function getWorkerConfig(): Promise<WorkerConfig | null> {
+  try {
+    const result = await callAndPick({ kind: 'get_worker_config' }, 'worker_config');
+    return {
+      maxWorkers: result.config.maxWorkers,
+      cpuCount: result.config.cpuCount,
+    };
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'get_worker_config error:', error);
+    return null;
+  }
+}
+
+export async function setWorkerConfig(maxWorkers: number): Promise<boolean> {
+  try {
+    const result = await callAndPick({ kind: 'set_worker_config', maxWorkers }, 'ack');
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'set_worker_config error:', error);
+    return false;
+  }
+}
+
 export async function getCacheConfig(): Promise<CacheConfig | null> {
   try {
     const result = await callAndPick({ kind: 'get_cache_config' }, 'cache_config');

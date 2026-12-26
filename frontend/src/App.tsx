@@ -31,6 +31,7 @@ import {
   getNearestBookmarkIndex,
   getLinesByIndices,
   setCacheConfig,
+  setWorkerConfig,
   removeWorkspaceFile,
   physicalToVisualIndex,
 } from './bridge_client';
@@ -233,10 +234,13 @@ const AppContent: React.FC = () => {
     }
   }, [settings.searchRegexDefault, settings.searchCaseSensitiveDefault]);
 
-  // 同步缓存大小配置到后端（启动时让持久化设置生效）
+  // 同步缓存大小与并发预算到后端（启动时让持久化设置生效）
   useEffect(() => {
     setCacheConfig(settings.cacheSizeMB);
   }, [settings.cacheSizeMB]);
+  useEffect(() => {
+    setWorkerConfig(settings.maxWorkers);
+  }, [settings.maxWorkers]);
 
   // ===== UI 状态控制 (UI State) =====
   // 处理各种面板显隐、滚动定位、进度条、工作区根目录等。

@@ -1577,6 +1577,7 @@ async fn main() {
             _ => paths.push(arg),
         }
     }
+    let _ = loglayer_core::parallel::configure_worker_limit(4);
     let state = Arc::new(AppState::new());
     let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
     state.set_access_policy(policy.clone());

@@ -110,7 +110,8 @@ pub fn build_chunk_time_summaries_with_progress(
     let ranges = source.chunk_ranges_from(0);
     let total_chunks = ranges.len().max(1) as f32;
     let completed = std::sync::atomic::AtomicUsize::new(0);
-    let built: Result<Vec<BlockTimeSummary>, CoreError> = ranges
+    let built: Result<Vec<BlockTimeSummary>, CoreError> = crate::parallel::install(|| {
+        ranges
         .par_iter()
         .map(|range| {
             if let Some(token) = cancel {
@@ -152,7 +153,8 @@ pub fn build_chunk_time_summaries_with_progress(
             }
             Ok(summary)
         })
-        .collect();
+        .collect()
+    });
     let mut summaries = built?;
     if let Some(token) = cancel {
         token.check()?;
