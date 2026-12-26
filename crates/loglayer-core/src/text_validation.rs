@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const INSPECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONVERSION_SCHEMA_VERSION: u32 = 1;
@@ -1680,12 +1680,14 @@ fn resolve_managed_dir(source_path: &Path) -> Option<PathBuf> {
             if let Ok(canonical_primary) = fs::canonicalize(&primary) {
                 if canonical_primary == expected {
                     let _ = set_dir_permissions(&primary);
+                    cleanup_conversion_dir(&primary, Duration::from_secs(3600));
                     return Some(primary);
                 }
             }
         }
     } else if fs::create_dir_all(&primary).is_ok() {
         let _ = set_dir_permissions(&primary);
+        cleanup_conversion_dir(&primary, Duration::from_secs(3600));
         return Some(primary);
     }
     None
@@ -1708,6 +1710,7 @@ pub fn resolve_conversion_output_dir(source_path: &Path) -> Result<PathBuf, Conv
     let fallback = fallback_conversion_dir();
     fs::create_dir_all(&fallback)?;
     let _ = set_dir_permissions(&fallback);
+    cleanup_conversion_dir(&fallback, Duration::from_secs(3600));
     Ok(fallback)
 }
 
@@ -2041,27 +2044,52 @@ pub fn convert_log_file_snapshot(
     result
 }
 
-pub fn cleanup_startup_conversions() {
-    let fallback = fallback_conversion_dir();
-    if let Ok(entries) = fs::read_dir(&fallback) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            if name.starts_with(".tmp-") {
+/// 清理受管转换目录内的陈旧 `.tmp-*` 与孤立派生/记录文件（mtime 早于 max_age；max_age 为零时全部清理）。
+fn cleanup_conversion_dir(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let is_older = |path: &Path| -> bool {
+        if max_age.is_zero() {
+            return true;
+        }
+        fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .map(|age| age >= max_age)
+            .unwrap_or(false)
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if name.starts_with(".tmp-") {
+            if is_older(&path) {
                 let _ = fs::remove_file(&path);
-            } else if name.starts_with("converted-") && name.ends_with(".log") {
-                let record = path.with_file_name(format!("{name}.json"));
-                if !record.is_file() {
-                    let _ = fs::remove_file(&path);
-                }
-            } else if name.starts_with("converted-") && name.ends_with(".log.json") {
-                let derived = path.with_file_name(name.trim_end_matches(".json"));
-                if !derived.is_file() {
-                    let _ = fs::remove_file(&path);
-                }
+            }
+        } else if name.starts_with("converted-") && name.ends_with(".log") {
+            if !is_older(&path) {
+                continue;
+            }
+            let record = path.with_file_name(format!("{name}.json"));
+            if !record.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        } else if name.starts_with("converted-") && name.ends_with(".log.json") {
+            if !is_older(&path) {
+                continue;
+            }
+            let derived = path.with_file_name(name.trim_end_matches(".json"));
+            if !derived.is_file() {
+                let _ = fs::remove_file(&path);
             }
         }
     }
+}
+
+pub fn cleanup_startup_conversions() {
+    let fallback = fallback_conversion_dir();
+    cleanup_conversion_dir(&fallback, Duration::ZERO);
 }
 
 /// 读取派生文件旁的转换记录并映射为前端展示的元数据（来源追溯）。
@@ -2451,6 +2479,59 @@ mod tests {
         let more = encoding_rs::GBK.encode("继续正常日志 第二行\n").0.into_owned();
         gbk.extend_from_slice(&more);
         assert_stream_matches_whole("gbk", &gbk, "gbk", false);
+    }
+
+    #[test]
+    fn managed_conversion_cleanup_removes_stale_temps_and_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(7200);
+        let write_file = |name: &str, old: bool| -> PathBuf {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            if old {
+                let file = OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_times(
+                    std::fs::FileTimes::new().set_modified(old_time),
+                )
+                .unwrap();
+            }
+            path
+        };
+        let stale_tmp = write_file(".tmp-stale.log", true);
+        let fresh_tmp = write_file(".tmp-fresh.log", false);
+        let orphan_derived = write_file("converted-1-old.log", true);
+        let paired_derived = write_file("converted-2-pair.log", true);
+        let paired_record = write_file("converted-2-pair.log.json", true);
+        let orphan_record = write_file("converted-3-old.log.json", true);
+
+        cleanup_conversion_dir(dir.path(), Duration::from_secs(3600));
+        assert!(!stale_tmp.exists(), "陈旧 .tmp-* 应被清理");
+        assert!(fresh_tmp.exists(), "未超龄的活动 .tmp-* 不应被清理");
+        assert!(!orphan_derived.exists(), "无记录的孤立派生文件应被清理");
+        assert!(paired_derived.exists() && paired_record.exists(), "成对记录/派生文件应保留");
+        assert!(!orphan_record.exists(), "无派生文件的孤立记录应被清理");
+
+        // max_age=0（启动清理语义）连新鲜临时文件也清理
+        cleanup_conversion_dir(dir.path(), Duration::ZERO);
+        assert!(!fresh_tmp.exists());
+
+        // 工作区主目录在解析输出目录时同样清理陈旧临时文件
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("app.log");
+        std::fs::write(&source_path, b"x").unwrap();
+        let primary = source_dir.path().join(".loglayer").join("converted");
+        std::fs::create_dir_all(&primary).unwrap();
+        let stale_primary = primary.join(".tmp-workspace.log");
+        std::fs::write(&stale_primary, b"x").unwrap();
+        let file = OpenOptions::new().write(true).open(&stale_primary).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+        let resolved = resolve_conversion_output_dir(&source_path).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(resolved).unwrap(),
+            std::fs::canonicalize(&primary).unwrap()
+        );
+        assert!(!stale_primary.exists(), "工作区 .loglayer/converted 的陈旧临时文件应被清理");
     }
 
     #[test]
