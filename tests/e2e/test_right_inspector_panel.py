@@ -51,6 +51,28 @@ def _wait_text(page, text, timeout=15000):
     page.wait_for_selector(f":text-is('{text}')", timeout=timeout)
 
 
+def _wait_bookmark_total(page, expected: int, timeout_ms: int = 10000):
+    """等待后端所有打开会话的书签总数达到期望值。
+
+    书签 UI 为乐观更新，DOM 先于 RPC 持久化；e2e 用例结束时会清理工作区并关闭
+    会话，若不等待后端落定，仍在途的 toggle/close 顺序竞态会把旧书签留给后续用例。
+    """
+    attempts = max(1, timeout_ms // 100)
+    for _ in range(attempts):
+        diag = helpers.rpc_one(page, {"kind": "get_diagnostics"})
+        sessions = diag.get("report", {}).get("sessions", []) if isinstance(diag, dict) else []
+        total = 0
+        for session in sessions:
+            res = helpers.rpc_one(
+                page, {"kind": "get_bookmarks", "fileId": session["fileId"]}
+            )
+            total += len(res.get("bookmarks") or [])
+        if sessions and total == expected:
+            return
+        page.wait_for_timeout(100)
+    raise AssertionError(f"后端书签总数未达到期望值 {expected}")
+
+
 def test_inspector_empty_state(page):
     """R1 空态：无激活文件时操作台显示空态提示。"""
     # 若 backend CLI 预加载了大日志（large_test.log 存在），跳过空态断言
@@ -222,16 +244,18 @@ def test_inspector_bookmarks(page, two_log_files, frontend_errors):
 
     # 在日志视图行号区点击第一行 → 添加书签
     page.locator('[data-logviewer="true"]:visible .log-row-gutter').first.click(force=True)
-    # 书签区出现 #1 条目
+    # 书签区出现 #1 条目，并等待后端持久化完成再做后续操作
     page.wait_for_selector(':text-is("#1")', timeout=10000)
+    _wait_bookmark_total(page, 1)
 
     # 点击书签条目跳转（无错误即可）
     page.locator(':text-is("#1")').first.click(force=True)
     page.wait_for_timeout(800)
 
-    # 删除书签（条目内删除按钮）
+    # 删除书签（条目内删除按钮），等待后端清空避免结束清理与在途 RPC 竞态
     page.locator('button[title="删除书签"]').first.click(force=True)
     page.wait_for_selector(':text-is("暂无书签。点击行号区域可添加。")', timeout=10000)
+    _wait_bookmark_total(page, 0)
 
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 

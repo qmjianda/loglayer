@@ -143,7 +143,7 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
   };
 
   // 正则语法校验：常见输入错误在输入侧即时反馈，避免与"0 个匹配"混淆。
-  // 注：后端 ripgrep 语法与 JS 存在少量差异，本校验只覆盖 JS 可判定的语法错误。
+  // 注：后端 Rust 正则语法与 JS 存在少量差异，本校验只覆盖 JS 可判定的语法错误。
   const isRegexInvalid = useMemo(() => {
     if (!config.regex || query.trim().length === 0) return false;
     try {

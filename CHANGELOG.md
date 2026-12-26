@@ -2,7 +2,11 @@
 
 本仓库采用 Conventional Commits 风格提交前缀（Feat:/Fix:/Perf:/Refactor:/Docs: 等）。
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
-package.json / backend/loglayer/__init__.py 手工同步。
+package.json / Cargo.toml / AGENTS 版本信息通过 `python3 tools/release.py` 同步。
+
+## [Unreleased]
+
+- 重写本地引擎合并主线 0.5.0：保留非法日志确认/转换、只读工作区降级、AI 开发基准与发布标准文档；类型化 RPC 落地与自绘滚动条替代旧标尺交互。
 
 ## [0.5.0] - 2026-12-26
 

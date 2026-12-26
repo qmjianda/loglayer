@@ -22,8 +22,14 @@ import requests
 from playwright.sync_api import sync_playwright
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BACKEND_CMD = [sys.executable, "-m", "loglayer.cli", "--no-browser"]
-os.environ["PYTHONPATH"] = os.pathsep.join([os.path.join(PROJECT_ROOT, "backend"), os.environ.get("PYTHONPATH", "")])
+BACKEND_CMD = [
+    os.environ.get(
+        "LOGLAYER_BACKEND_BIN", os.path.join(PROJECT_ROOT, "target", "debug", "loglayer")
+    ),
+    "--no-browser",
+    "--port",
+    "12345",
+]
 BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = 12345
 VITE_PORT = 3000
@@ -33,7 +39,7 @@ APP_URL = f"http://{BACKEND_HOST}:{VITE_PORT}/"
 LARGE_LOG = os.path.join(PROJECT_ROOT, "tests", "logs", "large_test.log")
 
 # 后端就绪探针端点
-READY_ENDPOINT = f"http://{BACKEND_HOST}:{BACKEND_PORT}/api/platform"
+READY_ENDPOINT = f"http://{BACKEND_HOST}:{BACKEND_PORT}/health"
 
 # 复用已有实例的开关：LOGLAYER_E2E_REUSE=1 时跳过杀进程/重启，直接探测复用
 REUSE_ENV = "LOGLAYER_E2E_REUSE"
@@ -143,7 +149,7 @@ def kill_existing_servers():
             print(f"[e2e] Killing existing server on port {port}: pid={pid}")
             _kill_process_tree(pid)
     # 兜底：明确按命令行匹配（可能未绑定端口但进程存在）
-    for name in ("loglayer.cli", "vite --port", "vite/bin/vite.js"):
+    for name in ("target/debug/loglayer", "target/release/loglayer", "vite --port", "vite/bin/vite.js"):
         try:
             out = subprocess.run(
                 ["pgrep", "-f", name],
@@ -358,39 +364,35 @@ def browser():
 
 
 def _reset_backend_workspace() -> None:
-    """关闭所有后端会话并清空当前工作区布局/文件历史。
+    """关闭所有后端会话并清空当前测试打开目录的工作区布局/文件历史。
 
     e2e 共用同一个 session 级 backend；工作区布局/打开文件如果跨测试残留，
     后续测试会恢复出多余面板（find widget/日志行定位随之失配）。
+    通过 /rpc 单写者命令清理，不依赖已移除的旧 REST 兼容路由。
     """
-    base = f"http://{BACKEND_HOST}:{BACKEND_PORT}"
+    from . import helpers
+
+    dirs = sorted(d for d in helpers.OPENED_DIRS if os.path.isdir(d))
+    helpers.OPENED_DIRS.clear()
+    cmd = [
+        "node",
+        os.path.join(PROJECT_ROOT, "tests", "e2e", "rpc_reset.mjs"),
+        "--port",
+        str(BACKEND_PORT),
+    ]
+    for folder in dirs:
+        cmd.extend(["--dir", folder])
     try:
-        diag = requests.get(f"{base}/api/diagnostics", timeout=2).json()
+        subprocess.run(
+            cmd,
+            cwd=PROJECT_ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
     except Exception:
-        return
-    sessions = diag.get("sessions", {})
-    for file_id in list(sessions):
-        try:
-            requests.post(f"{base}/api/close_file", json={"file_id": file_id}, timeout=2)
-        except Exception:
-            pass
-    for info in sessions.values():
-        folder = os.path.dirname(info.get("path") or "")
-        if not folder:
-            continue
-        try:
-            requests.put(
-                f"{base}/api/workspace/state",
-                json={"folder_path": folder, "key": "layout", "value": ""},
-                timeout=2,
-            )
-            requests.put(
-                f"{base}/api/workspace/files",
-                json={"folder_path": folder, "files": []},
-                timeout=2,
-            )
-        except Exception:
-            pass
+        pass
 
 
 @pytest.fixture(autouse=True)

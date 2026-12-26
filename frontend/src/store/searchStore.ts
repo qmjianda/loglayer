@@ -26,6 +26,8 @@ export interface TabSearchState {
   requestSeq: number;
   /** 已应用结果的请求序号：应用结果时推进至当前 requestSeq（D6） */
   consumedSeq: number;
+  /** 最近一次已派发到后端的防抖查询词（per-tab，切换 tab 不重置导航位置） */
+  lastDispatchedQuery: string | null;
 }
 
 export interface SearchStore {
@@ -45,6 +47,8 @@ export interface SearchStore {
   bumpSearchSeq: (panelId: string) => void;
   /** 应用搜索结果：consumedSeq 推进至当前 requestSeq */
   markSearchConsumed: (panelId: string) => void;
+  /** 记录已派发的防抖查询词；返回是否为新查询（首次派发视为新查询）。 */
+  markQueryDispatched: (panelId: string, query: string) => boolean;
   clearSearch: (panelId: string) => void;
   getTabState: (panelId: string) => TabSearchState;
 }
@@ -67,6 +71,7 @@ function defaultTabState(): TabSearchState {
     focusRequest: 0,
     requestSeq: 0,
     consumedSeq: 0,
+    lastDispatchedQuery: null,
   };
 }
 
@@ -190,6 +195,25 @@ export const useSearchStore = create<SearchStore>()((set, get) => ({
         },
       };
     }),
+
+  markQueryDispatched: (panelId, query) => {
+    const tab = get().tabs[panelId];
+    if (!tab) return true;
+    const isNew = tab.lastDispatchedQuery !== query;
+    if (isNew) {
+      set((state) => {
+        const current = state.tabs[panelId];
+        if (!current) return state;
+        return {
+          tabs: {
+            ...state.tabs,
+            [panelId]: { ...current, lastDispatchedQuery: query },
+          },
+        };
+      });
+    }
+    return isNew;
+  },
 
   clearSearch: (panelId) =>
     set((state) => {

@@ -195,6 +195,53 @@ html {
   background: var(--fg-muted);
 }
 
+::-webkit-scrollbar-corner {
+  background: var(--bg-primary);
+}
+
+/* 日志视图：Chromium 下隐藏原生纵向滚动条（保留原生横向），由右侧自绘滚动条替代；
+   非 WebKit 浏览器回退原生滚动条，自绘组件隐藏，Ruler 仍位于独立列不遮挡。 */
+.log-viewer-custom-scrollbar {
+  display: none;
+}
+
+@supports selector(::-webkit-scrollbar) {
+  .log-viewer-scroller::-webkit-scrollbar {
+    width: 0;
+    height: 10px;
+  }
+
+  .log-viewer-custom-scrollbar {
+    display: block;
+  }
+}
+
+.log-viewer-scrollbar {
+  flex-shrink: 0;
+  align-self: flex-start;
+  position: relative;
+  width: 14px;
+  background: var(--bg-primary);
+  border-left: 1px solid var(--border-subtle);
+  user-select: none;
+  touch-action: none;
+}
+
+.log-viewer-scrollbar-thumb {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  border-radius: 9999px;
+  background: var(--border-default);
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.log-viewer-scrollbar-thumb:hover,
+.log-viewer-scrollbar-thumb[data-dragging='true'] {
+  background: var(--fg-muted);
+}
+
 /* ============================================
    Animations
    ============================================ */

@@ -12,7 +12,6 @@ find widget per-tab 化 e2e 测试（单面板行为，非分屏）。
 import json
 import os
 import tempfile
-import urllib.parse
 
 import pytest
 
@@ -220,26 +219,23 @@ def _workspace_dir_of(paths):
 
 
 def _fetch_layout(page, folder_path):
-    raw = page.evaluate(
-        """async (fp) => {
-            const r = await fetch(`/api/workspace/state?key=layout&folder_path=${encodeURIComponent(fp)}`);
-            return await r.json();
-        }""",
-        folder_path,
+    result = helpers.rpc_one(
+        page,
+        {"kind": "get_workspace_state", "key": "layout", "folderPath": folder_path},
     )
+    raw = result.get("value") if result.get("kind") == "workspace_value" else None
     return json.loads(raw) if raw else None
 
 
 def _put_layout(page, folder_path, layout_json):
-    page.evaluate(
-        """async ({ fp, value }) => {
-            await fetch('/api/workspace/state', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ folder_path: fp, key: 'layout', value }),
-            });
-        }""",
-        {"fp": folder_path, "value": json.dumps(layout_json)},
+    helpers.rpc_one(
+        page,
+        {
+            "kind": "put_workspace_state",
+            "folderPath": folder_path,
+            "key": "layout",
+            "value": json.dumps(layout_json),
+        },
     )
 
 

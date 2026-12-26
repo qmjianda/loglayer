@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getBackendUrl } from '../utils';
-import { apiFetch } from '../utils/auth';
-import { initBridge } from '../bridge_client';
+import { checkFileWatch, initBridge } from '../bridge_client';
 
 export interface FileWatchStatus {
   fileId: string;
@@ -72,15 +70,10 @@ export function useFileWatch(
       setWatched((prev) => ({ ...prev, [id]: true }));
       const poll = async () => {
         try {
-          const response = await apiFetch(`${getBackendUrl()}/api/check_file_watch`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ file_id: id }),
-            signal: controller.signal,
-          });
-          const data = (await response.json()) as FileWatchStatus;
+          const response = await checkFileWatch(id, controller.signal);
           if (controller.signal.aborted) return;
-          if (!response.ok || data.fileId !== id) throw new Error('Watch unavailable');
+          const data = response.status as FileWatchStatus;
+          if (data.fileId !== id) throw new Error('Watch unavailable');
           accept(data, true);
         } catch {
           if (!controller.signal.aborted) {

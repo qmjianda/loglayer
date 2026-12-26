@@ -43,4 +43,20 @@ describe('InspectorBookmarks 键盘可访问性', () => {
     expect(onToggleBookmark).toHaveBeenCalledWith(5);
     expect(onJumpToBookmark).not.toHaveBeenCalled();
   });
+
+  it('悬空锚点书签展示悬空提示并保留跳转/注释', () => {
+    const onJumpToBookmark = vi.fn();
+    render(
+      <InspectorBookmarks
+        {...baseProps}
+        danglingBookmarks={{ 5: true }}
+        onJumpToBookmark={onJumpToBookmark}
+      />,
+    );
+
+    expect(screen.getByText('悬空')).toBeTruthy();
+    expect(screen.getByText('检查超时')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /#6/ }));
+    expect(onJumpToBookmark).toHaveBeenCalledWith(5);
+  });
 });

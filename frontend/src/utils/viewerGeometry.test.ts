@@ -1,49 +1,86 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BOTTOM_BLANK_RATIO,
   MAX_SCROLL_HEIGHT,
   computeRenderWindow,
-  computeRulerGeometry,
   computeScrollGeometry,
-  rulerPointerYToScrollTop,
 } from './viewerGeometry';
 
-describe('computeScrollGeometry 缩放几何', () => {
-  it('0 行文件不产生滚动范围', () => {
-    const geometry = computeScrollGeometry(0, 20, 500, 0, 100);
+describe('computeScrollGeometry 缩放几何与显式底部留白', () => {
+  it('0 行文件不产生滚动范围与留白', () => {
+    const geometry = computeScrollGeometry(0, 20, 500, 0);
 
     expect(geometry.realTotalHeight).toBe(0);
     expect(geometry.useScaling).toBe(false);
+    expect(geometry.bottomBlank).toBe(0);
+    expect(geometry.virtualTotalHeight).toBe(500);
     expect(geometry.maxPhysicalScroll).toBe(0);
     expect(geometry.maxLogicalScroll).toBe(0);
     expect(geometry.logicalScrollTop).toBe(0);
   });
 
-  it('普通文件物理 scrollTop 等于逻辑 scrollTop', () => {
-    const geometry = computeScrollGeometry(100, 20, 500, 300, 100);
+  it('短文件（内容不超过视口）不追加底部留白', () => {
+    const geometry = computeScrollGeometry(10, 20, 500, 0);
+
+    expect(geometry.realTotalHeight).toBe(200);
+    expect(geometry.bottomBlank).toBe(0);
+    expect(geometry.maxPhysicalScroll).toBe(0);
+    expect(geometry.maxLogicalScroll).toBe(0);
+  });
+
+  it('普通可滚动文件追加半屏底部留白，物理/逻辑范围一致', () => {
+    const viewportHeight = 500;
+    const geometry = computeScrollGeometry(100, 20, viewportHeight, 300);
+    const expectedBlank = Math.round(viewportHeight * BOTTOM_BLANK_RATIO);
 
     expect(geometry.realTotalHeight).toBe(2000);
     expect(geometry.useScaling).toBe(false);
-    expect(geometry.maxPhysicalScroll).toBe(1600);
-    expect(geometry.maxLogicalScroll).toBe(1500);
+    expect(geometry.bottomBlank).toBe(expectedBlank);
+    expect(geometry.virtualTotalHeight).toBe(2000 + expectedBlank);
+    expect(geometry.maxPhysicalScroll).toBe(2000 + expectedBlank - viewportHeight);
+    expect(geometry.maxLogicalScroll).toBe(2000 + expectedBlank - viewportHeight);
     expect(geometry.logicalScrollTop).toBe(300);
   });
 
-  it('超过 30M px 时按比例映射逻辑 scrollTop', () => {
+  it('超过 30M px 时按比例映射且物理范围包含缩放后的底部留白', () => {
     const totalLines = 3_000_000;
     const lineHeight = 20;
     const viewportHeight = 800;
     const scrollTop = 15_000_000;
-    const geometry = computeScrollGeometry(totalLines, lineHeight, viewportHeight, scrollTop, 100);
+    const geometry = computeScrollGeometry(totalLines, lineHeight, viewportHeight, scrollTop);
+    const realTotalHeight = 60_000_000;
+    const expectedBlank = Math.round(viewportHeight * BOTTOM_BLANK_RATIO);
+    const expectedPhysicalBlank = (expectedBlank * MAX_SCROLL_HEIGHT) / realTotalHeight;
+    const expectedVirtualHeight = Math.ceil(MAX_SCROLL_HEIGHT + expectedPhysicalBlank);
 
     expect(MAX_SCROLL_HEIGHT).toBe(30_000_000);
-    expect(geometry.realTotalHeight).toBe(60_000_000);
+    expect(geometry.realTotalHeight).toBe(realTotalHeight);
     expect(geometry.useScaling).toBe(true);
-    expect(geometry.maxPhysicalScroll).toBe(MAX_SCROLL_HEIGHT + 100 - viewportHeight);
-    expect(geometry.maxLogicalScroll).toBe(60_000_000 - viewportHeight);
+    expect(geometry.bottomBlank).toBe(expectedBlank);
+    expect(geometry.virtualTotalHeight).toBe(expectedVirtualHeight);
+    expect(geometry.maxPhysicalScroll).toBe(expectedVirtualHeight - viewportHeight);
+    expect(geometry.maxLogicalScroll).toBe(realTotalHeight + expectedBlank - viewportHeight);
     expect(geometry.logicalScrollTop).toBeCloseTo(
       (scrollTop / geometry.maxPhysicalScroll) * geometry.maxLogicalScroll,
       6,
     );
+  });
+
+  it('22.9M 行滚到底时最后一行停在底部留白上方而非被裁切', () => {
+    const totalLines = 22_919_353;
+    const lineHeight = 20;
+    const viewportHeight = 667;
+    const realTotalHeight = totalLines * lineHeight;
+    const geometry = computeScrollGeometry(totalLines, lineHeight, viewportHeight, 1e12);
+
+    expect(geometry.useScaling).toBe(true);
+    expect(geometry.scrollTop).toBe(geometry.maxPhysicalScroll);
+    expect(geometry.logicalScrollTop).toBeCloseTo(geometry.maxLogicalScroll, 6);
+
+    // 最后一行底边相对视口顶部的屏幕位置 = realTotalHeight - logicalScrollTop
+    const lastRowBottom = realTotalHeight - geometry.logicalScrollTop;
+    expect(lastRowBottom).toBeCloseTo(viewportHeight - geometry.bottomBlank, 6);
+    expect(lastRowBottom).toBeGreaterThan(0);
   });
 });
 
@@ -77,47 +114,5 @@ describe('computeRenderWindow 渲染窗口', () => {
     expect(window.windowBuffer).toBe(50);
     expect(window.windowSize).toBe(140);
     expect(window.desiredWindowStart).toBe(499_950);
-  });
-});
-
-describe('computeRulerGeometry / rulerPointerYToScrollTop 标尺几何', () => {
-  it('空文件与零视口返回零几何', () => {
-    expect(computeRulerGeometry(0, 0, 0, 0)).toEqual({ thumbHeight: 0, thumbTop: 0 });
-    expect(computeRulerGeometry(100, 0, 500, 0)).toEqual({ thumbHeight: 0, thumbTop: 0 });
-    expect(rulerPointerYToScrollTop(100, 0, 5, 1000)).toBe(0);
-    expect(rulerPointerYToScrollTop(100, 500, 5, 0)).toBe(0);
-  });
-
-  it('普通文件指示条按物理滚动比例移动', () => {
-    const geo = computeRulerGeometry(800, 1600, 500, 2000);
-
-    expect(geo.thumbHeight).toBe(125);
-    expect(geo.thumbTop).toBeCloseTo(187.5, 6);
-  });
-
-  it('超大缩放文件指示条到达底部且不低于最小高度', () => {
-    const maxPhysical = MAX_SCROLL_HEIGHT + 100 - 800;
-    const realTotal = 3_000_000 * 20;
-    expect(computeRulerGeometry(0, maxPhysical, 800, realTotal).thumbTop).toBe(0);
-
-    const bottom = computeRulerGeometry(maxPhysical, maxPhysical, 800, realTotal);
-    expect(bottom.thumbHeight).toBe(5);
-    expect(bottom.thumbTop).toBe(795);
-  });
-
-  it('越界 scrollTop 被夹取', () => {
-    const geo = computeRulerGeometry(99999, 1600, 500, 2000);
-    expect(geo.thumbTop).toBe(500 - geo.thumbHeight);
-    expect(computeRulerGeometry(-50, 1600, 500, 2000).thumbTop).toBe(0);
-  });
-
-  it('指针位置映射全量滚动范围且中心跟随', () => {
-    expect(rulerPointerYToScrollTop(0, 500, 125, 1600)).toBe(0);
-    expect(rulerPointerYToScrollTop(250, 500, 125, 1600)).toBeCloseTo(800, 6);
-    expect(rulerPointerYToScrollTop(500, 500, 125, 1600)).toBeCloseTo(1600, 6);
-
-    const maxPhysical = MAX_SCROLL_HEIGHT + 100 - 800;
-    expect(rulerPointerYToScrollTop(0, 800, 5, maxPhysical)).toBe(0);
-    expect(rulerPointerYToScrollTop(800, 800, 5, maxPhysical)).toBe(maxPhysical);
   });
 });

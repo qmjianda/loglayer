@@ -2,7 +2,7 @@
 Phase 3 功能 e2e 测试（3.1/3.4/3.5）：Search View 结果列表、可观测诊断、Debug overlay。
 
 覆盖：
-1. /api/diagnostics 返回缓存命中统计与管线阶段耗时（3.4）
+1. RPC get_diagnostics 返回缓存命中统计与阶段耗时（3.4）
 2. Ctrl+Shift+D 开关 Debug overlay（3.5），展示缓存统计/面板状态
 3. Search View（view.search）渲染结果列表并可跳转（3.1）
 
@@ -31,37 +31,28 @@ def small_log_path():
 
 
 def test_diagnostics_api(page, small_log_path, servers):
-    """/api/diagnostics 返回缓存统计与 session 计时（3.4）。"""
+    """RPC get_diagnostics 返回缓存统计与 session 计时（3.4）。"""
     # 打开文件触发管线
     helpers.open_file_via_picker(page, small_log_path, timeout=60000)
     page.wait_for_selector(".log-row", timeout=60000)
-    # 等待管线运行：轮询 diagnostics 直到出现 session 计时
-    page.wait_for_function(
-        """async () => {
-            try {
-                const r = await fetch('/api/diagnostics');
-                const d = await r.json();
-                return d && d.sessions && Object.keys(d.sessions).length > 0;
-            } catch { return false; }
-        }""",
-        timeout=30000,
-    )
+    report = None
+    for _ in range(40):
+        result = helpers.rpc_one(page, {"kind": "get_diagnostics"})
+        candidate = result.get("report") if result.get("kind") == "diagnostics" else None
+        if candidate and candidate.get("sessions"):
+            report = candidate
+            break
+        page.wait_for_timeout(500)
 
-    resp = page.evaluate(
-        """async () => {
-            const r = await fetch('/api/diagnostics');
-            return r.ok ? await r.json() : null;
-        }"""
-    )
-    assert resp is not None, "/api/diagnostics 不可用"
-    assert "cache_stats" in resp, "缺少 cache_stats"
-    assert "pipeline" in resp["cache_stats"], "缺少 pipeline 统计"
-    assert "search" in resp["cache_stats"], "缺少 search 统计"
-    assert "sessions" in resp, "缺少 sessions"
-    for stat in ("memory_hit", "sqlite_hit", "computed"):
-        assert stat in resp["cache_stats"]["pipeline"], f"pipeline 缺 {stat}"
-    print("PASS: /api/diagnostics 返回缓存命中统计与 sessions")
-
+    assert report is not None, "get_diagnostics 未返回 sessions"
+    assert "cacheStats" in report, "缺少 cacheStats"
+    stats = report["cacheStats"]
+    assert "pipeline" in stats, "缺少 pipeline 统计"
+    assert "search" in stats, "缺少 search 统计"
+    for stat in ("memoryHit", "computed"):
+        assert stat in stats["pipeline"], f"pipeline 缺 {stat}"
+    assert isinstance(report["sessions"], list) and report["sessions"], "缺少 sessions"
+    print("PASS: RPC get_diagnostics 返回缓存命中统计与 sessions")
 
 def test_debug_overlay_toggle(page, small_log_path):
     """Ctrl+Shift+D 开关 Debug overlay，展示 per-tab 状态与缓存统计（3.5）。"""

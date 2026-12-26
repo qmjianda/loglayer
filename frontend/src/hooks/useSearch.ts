@@ -5,13 +5,14 @@
  * Includes local state management and F3 keyboard shortcuts.
  */
 
-import React, { useCallback, useMemo, useEffect, useRef } from 'react';
+import React, { useCallback, useMemo, useEffect } from 'react';
 import { syncAll, getSearchMatchIndex, getNearestSearchRank } from '../bridge_client';
 import { LogLayer } from '../types';
 import type { SearchConfig, SearchMode } from '../types';
 import { useSearchStore } from '../store/searchStore';
 import { timingLog } from '../utils/timing';
 import { useDebouncedValue, SEARCH_DEBOUNCE_MS } from './useDebouncedValue';
+import { beginRequest, isRequestCurrent, useRequestScope } from '../store/requestScope';
 
 /** 数据层配置变更触发后端 syncAll 的防抖窗口（layer-interaction-redesign D6） */
 export const LAYER_SYNC_DEBOUNCE_MS = 400;
@@ -71,11 +72,6 @@ export function useSearch({
   const setConfig = useSearchStore((s) => s.setConfig);
   const setCurrentMatch = useSearchStore((s) => s.setCurrentMatch);
   const setIsSearchingStore = useSearchStore((s) => s.setIsSearching);
-  // 最新文件/面板引用：异步导航响应返回后校验是否已切换，丢弃过期结果
-  const activeFileIdRef = useRef(activeFileId);
-  activeFileIdRef.current = activeFileId;
-  const activePanelIdRef = useRef(activePanelId);
-  activePanelIdRef.current = activePanelId;
   const setFindVisible = useSearchStore((s) => s.setFindVisible);
   const clearSearchStore = useSearchStore((s) => s.clearSearch);
   const bumpSearchSeq = useSearchStore((s) => s.bumpSearchSeq);
@@ -96,18 +92,10 @@ export function useSearch({
     [tab?.config],
   );
   const searchConfigKey = `${!!searchConfig.regex}${!!searchConfig.caseSensitive}${!!searchConfig.wholeWord}${searchConfig.mode ?? 'highlight'}`;
-  // 最新搜索上下文引用与导航请求序号：查询/配置变化或新导航请求后丢弃迟到响应
-  const searchQueryRef = useRef(searchQuery);
-  searchQueryRef.current = searchQuery;
-  const searchConfigKeyRef = useRef(searchConfigKey);
-  searchConfigKeyRef.current = searchConfigKey;
-  const searchNavSeqRef = useRef(0);
-  useEffect(
-    () => () => {
-      searchNavSeqRef.current += 1;
-    },
-    [],
-  );
+  // 导航请求新鲜度：集中协调文件/面板/查询/配置变化与乱序返回，不在 hook 内手写序号。
+  const navScope = `search-nav:${activePanelId ?? 'none'}`;
+  const navContext = `${activeFileId ?? ''}|${searchQuery}|${searchConfigKey}`;
+  useRequestScope(navScope, navContext);
   const currentMatchRank = tab?.currentMatchRank ?? -1;
   const currentMatchIndex = tab?.currentMatchIndex ?? -1;
   const isSearching = tab?.isSearching ?? false;
@@ -118,13 +106,11 @@ export function useSearch({
   // 仅当该面板自身 query 相对其上次值变化（新搜索）才重置 rank；
   // 切 tab（activePanelId 变化）不重置，保留各面板导航位置。
   const debouncedQuery = useDebouncedValue(searchQuery, SEARCH_DEBOUNCE_MS, activePanelId);
-  const lastQueryByPanelRef = useRef<Record<string, string>>({});
+  const markQueryDispatched = useSearchStore((s) => s.markQueryDispatched);
   useEffect(() => {
     if (!activeFileId) return;
 
-    const isNewSearch =
-      !activePanelId || debouncedQuery !== lastQueryByPanelRef.current[activePanelId];
-    if (activePanelId) lastQueryByPanelRef.current[activePanelId] = debouncedQuery;
+    const isNewSearch = !activePanelId || markQueryDispatched(activePanelId, debouncedQuery);
 
     const searchConf = debouncedQuery
       ? {
@@ -184,6 +170,7 @@ export function useSearch({
     setProcessedCache,
     setIsSearchingStore,
     setCurrentMatch,
+    markQueryDispatched,
   ]);
 
   // Current match number (1-indexed position)
@@ -200,15 +187,8 @@ export function useSearch({
       if (!searchQuery || !activeFileId || !activePanelId) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
-      const requestQuery = searchQuery;
-      const requestConfigKey = searchConfigKey;
-      const seq = ++searchNavSeqRef.current;
-      const isStale = () =>
-        activeFileIdRef.current !== requestFileId ||
-        activePanelIdRef.current !== requestPanelId ||
-        searchQueryRef.current !== requestQuery ||
-        searchConfigKeyRef.current !== requestConfigKey ||
-        searchNavSeqRef.current !== seq;
+      const token = beginRequest(navScope);
+      const isStale = () => !isRequestCurrent(token);
 
       let nextRank: number;
 
@@ -251,7 +231,7 @@ export function useSearch({
     },
     [
       searchQuery,
-      searchConfigKey,
+      navScope,
       searchMatchCount,
       currentMatchRank,
       activeFileId,
@@ -275,25 +255,15 @@ export function useSearch({
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
-      const requestQuery = searchQuery;
-      const requestConfigKey = searchConfigKey;
-      const seq = ++searchNavSeqRef.current;
+      const token = beginRequest(navScope);
       const index = await getSearchMatchIndex(requestFileId, rank);
       if (index === -1) return -1;
       // 等待期间切换文件/面板、查询/配置变化或有更新导航请求：丢弃过期跳转
-      if (
-        activeFileIdRef.current !== requestFileId ||
-        activePanelIdRef.current !== requestPanelId ||
-        searchQueryRef.current !== requestQuery ||
-        searchConfigKeyRef.current !== requestConfigKey ||
-        searchNavSeqRef.current !== seq
-      ) {
-        return -1;
-      }
+      if (!isRequestCurrent(token)) return -1;
       setCurrentMatch(requestPanelId, rank, index);
       return index;
     },
-    [searchQuery, searchConfigKey, activeFileId, activePanelId, setCurrentMatch],
+    [searchQuery, navScope, activeFileId, activePanelId, setCurrentMatch],
   );
 
   // Clear search

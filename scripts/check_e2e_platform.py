@@ -18,14 +18,17 @@ MISMATCH_EXIT = 3
 
 
 def fetch_remote_platform(port: int, timeout: float) -> str | None:
-    """请求 /api/platform；失败或返回非字符串时返回 None。"""
-    url = f"http://127.0.0.1:{port}/api/platform"
+    """请求 /health；失败或缺少平台字段时返回 None。"""
+    url = f"http://127.0.0.1:{port}/health"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
-    return payload if isinstance(payload, str) and payload else None
+    if not isinstance(payload, dict):
+        return None
+    platform_name = payload.get("platform")
+    return platform_name if isinstance(platform_name, str) and platform_name else None
 
 
 def main(argv: list[str] | None = None) -> int:

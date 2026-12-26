@@ -1,0 +1,1654 @@
+//! 本地主机状态：会话、工作区文档、书签与版本化查询结果。
+
+use crate::access::AccessPolicy;
+use crate::cache::PlanCache;
+use crate::conversion::{converted_from_to_dto, ConversionService};
+use loglayer_protocol::{
+    BookmarkEntry, CacheSourceStats, ContentAnchor, FileSnapshot, FileWatchStatus, LayerDto,
+    Principal, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion,
+    StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
+};
+use loglayer_core::anchor::{anchor_for_range, resolve_anchor, AnchorRecord, AnchorResolution};
+use loglayer_core::cancel::CancelToken;
+use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
+use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
+use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
+use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
+use loglayer_core::render::RenderLayer;
+use loglayer_core::source::SourceFile;
+use loglayer_core::text_validation::{self, ConvertedFromMetadata};
+use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+pub const DEFAULT_CACHE_MB: u64 = 2048;
+/// 工作区文档 schema 版本；升级时在 normalize 中迁移旧结构。
+pub const WORKSPACE_DOC_VERSION: u32 = 2;
+
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceDoc {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub kv: BTreeMap<String, String>,
+    #[serde(default)]
+    pub files: Vec<Value>,
+}
+
+fn default_version() -> u32 {
+    WORKSPACE_DOC_VERSION
+}
+
+pub struct Session {
+    pub instance_id: String,
+    pub source: Arc<SourceFile>,
+    pub source_path: PathBuf,
+    pub compressed: bool,
+    pub converted_from: Option<ConvertedFromMetadata>,
+    pub json_info: JsonLinesInfo,
+    pub layers: Vec<LayerSpec>,
+    pub layers_json: String,
+    /// 显示规则解析后的渲染层（与 layers_json 同步，仅对可见行求值）。
+    pub render_layers: Vec<RenderLayer>,
+    pub search_config: Option<SearchConfig>,
+    pub result: Arc<PlanResult>,
+    pub time_summaries: TimeSummaryCache,
+    pub bookmarks: BTreeMap<u64, String>,
+    /// 书签内容锚点（按书签行号索引，保存源版本/字节范围/引文哈希/上下文）。
+    pub bookmark_anchors: BTreeMap<u64, ContentAnchor>,
+    pub revision: u64,
+    pub sequence: u64,
+    pub generation: u64,
+    pub watch_generation: u64,
+    pub appended_total: u64,
+    pub watch_change: String,
+    pub last_size: u64,
+    pub last_mtime_ns: i128,
+    pub file_dev: u64,
+    pub file_ino: u64,
+    /// 会话内请求栅栏：新查询递增并取消旧任务，提交时校验。
+    pub job_seq: u64,
+    pub active_cancel: Option<CancelToken>,
+    pub watch_job_seq: u64,
+    pub watch_cancel: Option<CancelToken>,
+}
+
+impl Session {
+    pub fn source_id(&self) -> SourceId {
+        SourceId(format!(
+            "src-{:016x}",
+            fnv1a_hash(self.source_path.to_string_lossy().as_bytes())
+        ))
+    }
+
+    pub fn source_version(&self) -> SourceVersion {
+        let sample = self.source.sample();
+        let mut fp_input = Vec::with_capacity(sample.len() + 32);
+        fp_input.extend_from_slice(sample);
+        fp_input.extend_from_slice(&self.source.size.to_le_bytes());
+        fp_input.extend_from_slice(self.source.encoding.as_bytes());
+        SourceVersion {
+            source_id: self.source_id(),
+            generation: self.generation,
+            size: self.source.size,
+            fingerprint: format!("{:016x}", fnv1a_hash(&fp_input)),
+            encoding: self.source.encoding.clone(),
+            cutoff_bytes: self.source.cutoff_bytes,
+        }
+    }
+
+    pub fn layers_dto(&self) -> Vec<LayerDto> {
+        if let Ok(value) = serde_json::from_str::<Value>(&self.layers_json) {
+            if let Ok(entries) = serde_json::from_value::<Vec<LayerDto>>(value) {
+                return entries;
+            }
+        }
+        self.layers
+            .iter()
+            .map(|layer| LayerDto {
+                id: layer.id.clone(),
+                kind: layer.kind.clone(),
+                name: layer.name.clone(),
+                enabled: layer.enabled,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: layer
+                    .config
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub fn search_dto(&self) -> Option<SearchConfigDto> {
+        self.search_config.as_ref().map(|cfg| SearchConfigDto {
+            query: cfg.query.clone(),
+            regex: cfg.regex,
+            case_sensitive: cfg.case_sensitive,
+            whole_word: cfg.whole_word,
+            mode: SearchMode::parse(&cfg.mode).unwrap_or_default(),
+        })
+    }
+
+    pub fn anchor_for_line(&self, line: u64) -> Option<ContentAnchor> {
+        let (start, end) = self.source.line_byte_range(line)?;
+        let record = anchor_for_range(self.source.data(), start, end)?;
+        Some(anchor_protocol_from_record(
+            &self.source_id(),
+            &self.source_version(),
+            &record,
+            false,
+        ))
+    }
+
+    pub fn bookmarks_dto(&self) -> Vec<BookmarkEntry> {
+        let data = self.source.data();
+        let source_id = self.source_id();
+        let source_version = self.source_version();
+        self.bookmarks
+            .iter()
+            .map(|(line, comment)| {
+                let mut resolved_line = *line;
+                let anchor = match self.bookmark_anchors.get(line) {
+                    Some(existing) => {
+                        let record = anchor_record_from_protocol(existing);
+                        match resolve_anchor(data, &record) {
+                            AnchorResolution::Exact { .. } => {
+                                let mut anchor = existing.clone();
+                                anchor.dangling = false;
+                                Some(anchor)
+                            }
+                            AnchorResolution::Relocated { byte_start, byte_end } => {
+                                resolved_line = self
+                                    .source
+                                    .line_of_byte_offset(byte_start)
+                                    .unwrap_or(*line);
+                                let mut anchor = existing.clone();
+                                anchor.byte_start = byte_start;
+                                anchor.byte_end = byte_end;
+                                anchor.dangling = false;
+                                Some(anchor)
+                            }
+                            AnchorResolution::Dangling => {
+                                let mut anchor = existing.clone();
+                                anchor.dangling = true;
+                                Some(anchor)
+                            }
+                        }
+                    }
+                    None => self.source.line_byte_range(*line).and_then(|(start, end)| {
+                        anchor_for_range(data, start, end).map(|record| {
+                            anchor_protocol_from_record(
+                                &source_id,
+                                &source_version,
+                                &record,
+                                false,
+                            )
+                        })
+                    }),
+                };
+                BookmarkEntry {
+                    line_index: resolved_line,
+                    comment: comment.clone(),
+                    anchor,
+                }
+            })
+            .collect()
+    }
+
+    pub fn watch_status(&self, file_id: &str) -> FileWatchStatus {
+        let state_label = if self.compressed {
+            WatchState::Unavailable
+        } else {
+            WatchState::Ready
+        };
+        self.watch_status_with_state(file_id, state_label)
+    }
+
+    pub fn watch_status_with_state(&self, file_id: &str, state_label: WatchState) -> FileWatchStatus {
+        FileWatchStatus {
+            file_id: file_id.to_string(),
+            session_id: self.instance_id.clone(),
+            revision: self.revision,
+            sequence: self.sequence,
+            generation: self.watch_generation,
+            appended_total: self.appended_total,
+            state: state_label,
+            change: self.watch_change.clone(),
+            raw_line_count: self.source.line_count(),
+            line_count: self.visible_len(),
+            match_count: self.match_len() as u64,
+            size: self.source.size,
+        }
+    }
+
+    pub fn to_file_snapshot(&self, file_id: &str) -> FileSnapshot {
+        let name = self
+            .source_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FileSnapshot {
+            file_id: file_id.to_string(),
+            source_id: self.source_id(),
+            source_version: self.source_version(),
+            name,
+            size: self.source.size,
+            line_count: self.source.line_count(),
+            visible_len: self.visible_len(),
+            match_count: self.match_len() as u64,
+            encoding: self.source.encoding.clone(),
+            encoding_label: self.source.encoding_label.clone(),
+            encoding_source: self.source.encoding_source.clone(),
+            json_lines: self.json_info.is_json_lines,
+            json_field_paths: self.json_info.field_paths.clone(),
+            json_field_values: self
+                .json_info
+                .field_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            layers: self.layers_dto(),
+            search: self.search_dto(),
+            revision: self.revision,
+            bookmarks: self.bookmarks_dto(),
+            watch: Some(self.watch_status(file_id)),
+            converted_from: self
+                .converted_from
+                .as_ref()
+                .map(converted_from_to_dto),
+        }
+    }
+
+    pub fn visible_len(&self) -> u64 {
+        self.result.visible_len
+    }
+
+    pub fn match_len(&self) -> usize {
+        self.result.matches.len()
+    }
+
+    pub fn physical_to_visual(&self, physical: u64) -> u64 {
+        let Some(visible) = &self.result.visible else {
+            return physical;
+        };
+        if visible.is_empty() {
+            return 0;
+        }
+        if visible.contains(physical) {
+            visible.rank_lt(physical)
+        } else {
+            let before = visible.rank_lt(physical);
+            if before > 0 {
+                before - 1
+            } else {
+                0
+            }
+        }
+    }
+
+    pub fn search_match_rank_to_visual(&self, rank: i64) -> i64 {
+        if rank < 0 {
+            return -1;
+        }
+        let Some(physical) = self.result.matches.select(rank as u64) else {
+            return -1;
+        };
+        self.physical_to_visual(physical) as i64
+    }
+
+    pub fn nearest_search_rank(&self, current_index: i64, direction: &str) -> i64 {
+        let matches = &self.result.matches;
+        if matches.is_empty() {
+            return -1;
+        }
+        let current_physical: i64 = match &self.result.visible {
+            Some(visible)
+                if current_index >= 0 && (current_index as u64) < visible.count() =>
+            {
+                visible.select(current_index as u64).unwrap_or(0) as i64
+            }
+            _ => current_index,
+        };
+        let rank_le = if current_physical < 0 {
+            0u64
+        } else {
+            matches.rank_lt(current_physical as u64 + 1)
+        };
+        if direction == "next" {
+            if rank_le < matches.count() {
+                rank_le as i64
+            } else {
+                0
+            }
+        } else {
+            let mut target = rank_le as i64 - 1;
+            if target >= 0 && matches.select(target as u64) == Some(current_physical as u64) {
+                target -= 1;
+            }
+            if target >= 0 {
+                target
+            } else {
+                matches.len() as i64 - 1
+            }
+        }
+    }
+
+    pub fn read_visible_lines(&self, start: u64, count: usize) -> Vec<Value> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let total = self.visible_len();
+        if start >= total {
+            return Vec::new();
+        }
+        let end = (start + count as u64).min(total);
+        let expected = (end - start) as usize;
+        let need_transform = self.layers.iter().any(|l| {
+            l.enabled
+                && matches!(
+                    l.kind.as_str(),
+                    "TRANSFORM" | "REPLACE" | "demo.basics:anonymize"
+                )
+        });
+        let mut out: Vec<Value> = Vec::with_capacity(expected);
+        if self.result.visible.is_none() {
+            let mut window = self.source.read_physical_window(start, expected);
+            for (offset, content) in window.drain(..).enumerate() {
+                let physical = start + offset as u64;
+                match content {
+                    Some(mut text) => {
+                        if need_transform {
+                            text = transform_content(&text, &self.layers);
+                        }
+                        out.push(self.rendered_line_json(physical, text));
+                    }
+                    None => out.push(Value::Null),
+                }
+            }
+        } else {
+            let visible = self.result.visible.as_ref().unwrap();
+            for visual in start..end {
+                let Some(physical) = visible.select(visual) else {
+                    out.push(Value::Null);
+                    continue;
+                };
+                match self.source.read_physical(physical) {
+                    Some(mut text) => {
+                        if need_transform {
+                            text = transform_content(&text, &self.layers);
+                        }
+                        out.push(self.rendered_line_json(physical, text));
+                    }
+                    None => out.push(Value::Null),
+                }
+            }
+        }
+        out
+    }
+
+    fn rendered_line_json(&self, physical: u64, text: String) -> Value {
+        let rendered = loglayer_core::render::render_line_content(
+            physical,
+            &text,
+            &self.render_layers,
+            self.json_info.is_json_lines,
+        );
+        let segments: Vec<Value> = rendered
+            .segments
+            .into_iter()
+            .map(|segment| {
+                json!({
+                    "start": segment.start,
+                    "end": segment.end,
+                    "styleToken": segment.style_token,
+                })
+            })
+            .collect();
+        let mut row = json!({
+            "index": physical,
+            "content": text,
+            "segments": segments,
+        });
+        if let Some(style) = rendered.row_style {
+            let mut style_obj = serde_json::Map::new();
+            if let Some(token) = style.background_token {
+                style_obj.insert("backgroundToken".into(), json!(token));
+            }
+            if let Some(token) = style.color_token {
+                style_obj.insert("colorToken".into(), json!(token));
+            }
+            if !style_obj.is_empty() {
+                row["rowStyle"] = Value::Object(style_obj);
+            }
+        }
+        row
+    }
+
+    pub fn read_lines_by_indices(&self, indices: &[u64]) -> Vec<Value> {
+        let mut out = Vec::new();
+        for &idx in indices.iter().take(100) {
+            if let Some(text) = self.source.read_physical_trimmed(idx) {
+                let text = if idx < self.source.line_count() {
+                    transform_content(&text, &self.layers)
+                } else {
+                    text
+                };
+                let text: String = text.chars().take(200).collect();
+                out.push(json!({"index": idx, "text": text}));
+            }
+        }
+        out
+    }
+
+    pub fn search_results_page(&self, start_rank: i64, count: i64) -> Vec<Value> {
+        let matches = &self.result.matches;
+        let start = start_rank.max(0) as u64;
+        let limit = count.clamp(1, 200) as u64;
+        let end = (start + limit).min(matches.count());
+        let mut rows = Vec::new();
+        for rank in start..end {
+            let Some(physical) = matches.select(rank) else {
+                continue;
+            };
+            let (visual, hidden) = match &self.result.visible {
+                None => (physical as i64, false),
+                Some(visible) => {
+                    if visible.contains(physical) {
+                        (visible.rank_lt(physical) as i64, false)
+                    } else {
+                        (-1, true)
+                    }
+                }
+            };
+            let content = if !hidden {
+                self.source
+                    .read_physical(physical)
+                    .map(|t| transform_content(&t, &self.layers))
+                    .unwrap_or_default()
+            } else {
+                self.source
+                    .read_physical_trimmed(physical)
+                    .map(|t| transform_content(&t, &self.layers))
+                    .unwrap_or_default()
+            };
+            rows.push(json!({
+                "rank": rank,
+                "visualIndex": visual,
+                "content": content,
+                "hidden": hidden,
+            }));
+        }
+        rows
+    }
+
+    pub fn bookmark_nearest_visual(&self, current_index: i64, direction: &str) -> i64 {
+        if self.bookmarks.is_empty() {
+            return -1;
+        }
+        let line_count = self.source.line_count();
+        let keys: Vec<u64> = self
+            .bookmarks
+            .keys()
+            .copied()
+            .filter(|&idx| idx < line_count)
+            .collect();
+        if keys.is_empty() {
+            return -1;
+        }
+        let current_physical: i64 = match &self.result.visible {
+            Some(visible)
+                if current_index >= 0 && (current_index as u64) < visible.count() =>
+            {
+                visible.select(current_index as u64).unwrap_or(0) as i64
+            }
+            _ => current_index,
+        };
+        let target = if direction == "next" {
+            keys.iter()
+                .copied()
+                .find(|&k| k as i64 > current_physical)
+                .unwrap_or(keys[0])
+        } else {
+            keys.iter()
+                .rev()
+                .copied()
+                .find(|&k| (k as i64) < current_physical)
+                .unwrap_or(*keys.last().unwrap())
+        };
+        self.physical_to_visual(target) as i64
+    }
+}
+
+pub struct AppState {
+    pub sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    pub workspace_dir: Mutex<Option<PathBuf>>,
+    pub workspaces: Mutex<HashMap<PathBuf, WorkspaceDoc>>,
+    pub cache_size_mb: Mutex<u64>,
+    pub max_workers: Mutex<usize>,
+    pub plan_cache: Mutex<PlanCache>,
+    pub access_policy: Mutex<AccessPolicy>,
+    /// 类型化 RPC 事件广播（带单调 sequence/revision）。
+    pub rpc_events: broadcast::Sender<RpcEvent>,
+    pub workspace_revision: AtomicU64,
+    pub event_sequence: AtomicU64,
+    pub pending_cli_paths: Mutex<Vec<String>>,
+    pub generation: AtomicU64,
+    pub computed_count: AtomicU64,
+    /// 最近阶段耗时（有界历史），用于诊断接口。
+    pub stage_timings: Mutex<Vec<StageTiming>>,
+    /// 各类结果来源统计：memory_hit（内存结果复用）与 computed（原生重算）。
+    pub cache_sources: Mutex<BTreeMap<String, CacheSourceStats>>,
+    /// 非法日志转换后台操作（有界队列与取消/清理）。
+    pub conversions: ConversionService,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let (rpc_events, _rpc_rx) = broadcast::channel(1024);
+        let mut cache_sources = BTreeMap::new();
+        for key in ["pipeline", "search"] {
+            cache_sources.insert(
+                key.to_string(),
+                CacheSourceStats {
+                    memory_hit: 0,
+                    computed: 0,
+                },
+            );
+        }
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            workspace_dir: Mutex::new(None),
+            workspaces: Mutex::new(HashMap::new()),
+            cache_size_mb: Mutex::new(DEFAULT_CACHE_MB),
+            max_workers: Mutex::new(4),
+            plan_cache: Mutex::new(PlanCache::new(DEFAULT_CACHE_MB * 1024 * 1024)),
+            access_policy: Mutex::new(AccessPolicy::default()),
+            rpc_events,
+            workspace_revision: AtomicU64::new(0),
+            event_sequence: AtomicU64::new(0),
+            pending_cli_paths: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
+            computed_count: AtomicU64::new(0),
+            stage_timings: Mutex::new(Vec::new()),
+            cache_sources: Mutex::new(cache_sources),
+            conversions: ConversionService::new(),
+        }
+    }
+
+    /// 记录一次阶段耗时（最近 128 条，避免诊断历史无限增长）。
+    pub fn record_stage_timing(&self, stage: &str, file_id: Option<&str>, elapsed: Duration) {
+        let duration_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let mut timings = self.stage_timings.lock().unwrap();
+        timings.push(StageTiming {
+            stage: stage.to_string(),
+            duration_ms,
+            file_id: file_id.map(str::to_string),
+        });
+        let max_entries = 128;
+        if timings.len() > max_entries {
+            let excess = timings.len() - max_entries;
+            timings.drain(0..excess);
+        }
+    }
+
+    /// 记录一次查询结果来源（内存复用 vs 原生重算）。
+    pub fn record_cache_source(&self, key: &str, memory_hit: bool) {
+        let mut sources = self.cache_sources.lock().unwrap();
+        let entry = sources.entry(key.to_string()).or_insert(CacheSourceStats {
+            memory_hit: 0,
+            computed: 0,
+        });
+        if memory_hit {
+            entry.memory_hit += 1;
+        } else {
+            entry.computed += 1;
+        }
+    }
+
+    pub fn stage_timings_snapshot(&self) -> Vec<StageTiming> {
+        self.stage_timings.lock().unwrap().clone()
+    }
+
+    pub fn cache_sources_snapshot(&self) -> BTreeMap<String, CacheSourceStats> {
+        self.cache_sources.lock().unwrap().clone()
+    }
+
+    pub fn workspace_revision(&self) -> u64 {
+        self.workspace_revision.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_workspace_revision(&self) -> u64 {
+        self.workspace_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn event_sequence(&self) -> u64 {
+        self.event_sequence.load(Ordering::SeqCst)
+    }
+
+    pub fn emit_rpc_event(&self, event: RpcEventKind) -> RpcEvent {
+        let sequence = self.event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let ev = RpcEvent {
+            sequence,
+            workspace_revision: self.workspace_revision(),
+            event,
+        };
+        let _ = self.rpc_events.send(ev.clone());
+        ev
+    }
+
+    pub fn file_snapshot(&self, file_id: &str) -> Option<FileSnapshot> {
+        let arc = self.get_session(file_id)?;
+        let session = arc.lock().unwrap();
+        Some(session.to_file_snapshot(file_id))
+    }
+
+    pub fn workspace_descriptor(&self) -> Option<WorkspaceDescriptor> {
+        let root = self.current_workspace_dir()?;
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "workspace".to_string());
+        Some(WorkspaceDescriptor {
+            id: SourceId(format!(
+                "ws-{:016x}",
+                fnv1a_hash(root.to_string_lossy().as_bytes())
+            )),
+            name,
+            display_root: None,
+        })
+    }
+
+    /// 构造权威快照：仅包含已提交状态与不透明源引用，不含绝对路径。
+    pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
+        let mut ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        ids.sort();
+        let mut open_files = Vec::with_capacity(ids.len());
+        for file_id in ids {
+            if let Some(snapshot) = self.file_snapshot(&file_id) {
+                open_files.push(snapshot);
+            }
+        }
+        WorkspaceSnapshot {
+            workspace_revision: self.workspace_revision(),
+            event_sequence: self.event_sequence(),
+            principal: Principal::local(),
+            workspace: self.workspace_descriptor(),
+            open_files,
+            pending_cli_files: self.pending_cli_paths.lock().unwrap().len(),
+        }
+    }
+
+    pub fn current_workspace_dir(&self) -> Option<PathBuf> {
+        self.workspace_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_workspace_dir(&self, dir: PathBuf) {
+        let mut guard = self.workspace_dir.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(dir);
+        }
+    }
+
+    pub fn workspace_root_for(&self, folder_path: Option<&str>) -> Option<PathBuf> {
+        if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
+            let root = PathBuf::from(fp);
+            let mut guard = self.workspace_dir.lock().unwrap();
+            if guard.as_ref() != Some(&root) {
+                *guard = Some(root.clone());
+            }
+            return Some(root);
+        }
+        self.current_workspace_dir()
+    }
+
+    fn doc_path(root: &Path) -> PathBuf {
+        root.join(".loglayer").join("workspace.json")
+    }
+
+    fn backup_path(root: &Path) -> PathBuf {
+        root.join(".loglayer").join("workspace.bak.json")
+    }
+
+    fn corrupt_path(root: &Path) -> PathBuf {
+        root.join(".loglayer").join("workspace.corrupt.json")
+    }
+
+    fn empty_doc() -> WorkspaceDoc {
+        WorkspaceDoc {
+            version: WORKSPACE_DOC_VERSION,
+            kv: BTreeMap::new(),
+            files: Vec::new(),
+        }
+    }
+
+    /// 解析并规范化工作区文档：
+    /// - 返回 `None` 表示顶层结构/版本不可恢复；
+    /// - 返回 `Some((doc, repaired))`，`repaired=true` 表示丢弃了坏条目或迁移了旧 schema。
+    fn normalize_doc_value(value: &Value) -> Option<(WorkspaceDoc, bool)> {
+        let obj = value.as_object()?;
+        let mut repaired = false;
+        let version = match obj.get("version") {
+            None | Some(Value::Null) => {
+                repaired = true;
+                WORKSPACE_DOC_VERSION
+            }
+            Some(Value::Number(number)) => {
+                let version = number.as_u64()?;
+                if version > WORKSPACE_DOC_VERSION as u64 {
+                    return None;
+                }
+                if version != WORKSPACE_DOC_VERSION as u64 {
+                    repaired = true;
+                }
+                WORKSPACE_DOC_VERSION
+            }
+            Some(_) => return None,
+        };
+
+        let mut kv = BTreeMap::new();
+        match obj.get("kv") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (key, value) in map {
+                    if let Value::String(text) = value {
+                        kv.insert(key.clone(), text.clone());
+                    } else {
+                        repaired = true;
+                    }
+                }
+            }
+            Some(_) => repaired = true,
+        }
+
+        let mut files = Vec::new();
+        match obj.get("files") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if !item.is_object() {
+                        repaired = true;
+                        continue;
+                    }
+                    match item.get("path") {
+                        Some(Value::String(path)) if !path.trim().is_empty() => {
+                            files.push(item.clone())
+                        }
+                        None => files.push(item.clone()),
+                        _ => repaired = true,
+                    }
+                }
+            }
+            Some(_) => repaired = true,
+        }
+
+        Some((
+            WorkspaceDoc {
+                version,
+                kv,
+                files,
+            },
+            repaired,
+        ))
+    }
+
+    fn parse_doc_text(text: &str) -> Result<(WorkspaceDoc, bool), String> {
+        let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        Self::normalize_doc_value(&value).ok_or_else(|| "invalid workspace document".to_string())
+    }
+
+    fn write_atomic(path: &Path, text: &str) -> bool {
+        use std::io::Write;
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+        let tmp = path.with_extension("tmp");
+        let Ok(mut file) = fs::File::create(&tmp) else {
+            return false;
+        };
+        if file.write_all(text.as_bytes()).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if file.sync_all().is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        drop(file);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    fn write_doc_file(root: &Path, doc: &WorkspaceDoc) -> bool {
+        let Ok(text) = serde_json::to_string_pretty(doc) else {
+            return false;
+        };
+        Self::write_atomic(&Self::doc_path(root), &text)
+    }
+
+    fn quarantine_raw(root: &Path, raw: &str) {
+        let _ = Self::write_atomic(&Self::corrupt_path(root), raw);
+    }
+
+    fn load_doc(root: &Path) -> WorkspaceDoc {
+        let path = Self::doc_path(root);
+        let backup_path = Self::backup_path(root);
+        let raw = fs::read_to_string(&path).ok();
+        if let Some(text) = raw.as_deref() {
+            match Self::parse_doc_text(text) {
+                Ok((doc, false)) => return doc,
+                Ok((doc, true)) => {
+                    // 部分损坏/旧 schema：隔离原始坏数据，写回清洗后的文档。
+                    Self::quarantine_raw(root, text);
+                    let _ = Self::write_doc_file(root, &doc);
+                    return doc;
+                }
+                Err(_) => {
+                    // 截断/非法 JSON：优先回退到上一次有效备份。
+                    if let Ok(backup_text) = fs::read_to_string(&backup_path) {
+                        if let Ok((doc, _)) = Self::parse_doc_text(&backup_text) {
+                            Self::quarantine_raw(root, text);
+                            let _ = Self::write_doc_file(root, &doc);
+                            return doc;
+                        }
+                    }
+                    // 无可用备份：隔离坏文件并回退空文档，不阻断启动。
+                    let _ = fs::write(&path, "")
+                        .and_then(|_| fs::remove_file(&path));
+                    Self::quarantine_raw(root, text);
+                    return Self::empty_doc();
+                }
+            }
+        }
+        // 主文档缺失（或不可读）：尝试恢复备份。
+        if let Ok(backup_text) = fs::read_to_string(&backup_path) {
+            if let Ok((doc, _)) = Self::parse_doc_text(&backup_text) {
+                let _ = Self::write_doc_file(root, &doc);
+                return doc;
+            }
+        }
+        Self::empty_doc()
+    }
+
+    fn persist_doc(root: &Path, doc: &WorkspaceDoc) -> bool {
+        let path = Self::doc_path(root);
+        // 仅将有效且无需修复的上一版文档轮换为备份，避免坏数据覆盖备份。
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if let Ok((_, false)) = Self::parse_doc_text(&existing) {
+                let _ = Self::write_atomic(&Self::backup_path(root), &existing);
+            }
+        }
+        Self::write_doc_file(root, doc)
+    }
+
+    pub fn with_workspace<F, R>(&self, folder_path: Option<&str>, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut WorkspaceDoc, &Path) -> R,
+    {
+        let root = self.workspace_root_for(folder_path)?;
+        let mut docs = self.workspaces.lock().unwrap();
+        let doc = docs
+            .entry(root.clone())
+            .or_insert_with(|| Self::load_doc(&root));
+        let result = f(doc, &root);
+        if Self::persist_doc(&root, doc) {
+            Some(result)
+        } else {
+            None
+        }
+    }
+
+    /// 只读访问某工作区根对应的文档（不修改当前 workspace_dir，也不触发写盘）。
+    fn read_workspace_doc<F, R>(&self, root: &Path, f: F) -> R
+    where
+        F: FnOnce(&WorkspaceDoc) -> R,
+    {
+        let mut docs = self.workspaces.lock().unwrap();
+        let doc = docs.entry(root.to_path_buf()).or_insert_with(|| Self::load_doc(root));
+        f(doc)
+    }
+
+    pub fn get_workspace_state(&self, key: &str, folder_path: Option<&str>) -> String {
+        self.with_workspace(folder_path, |doc, _| {
+            doc.kv.get(key).cloned().unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn put_workspace_state(&self, folder_path: Option<&str>, key: &str, value: &str) -> bool {
+        self.with_workspace(folder_path, |doc, _| {
+            doc.kv.insert(key.to_string(), value.to_string());
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn get_workspace_files(&self, folder_path: Option<&str>) -> Vec<Value> {
+        self.with_workspace(folder_path, |doc, _| doc.files.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn put_workspace_files(&self, folder_path: Option<&str>, files: Vec<Value>) -> bool {
+        let root = match self.workspace_root_for(folder_path) {
+            Some(r) => r,
+            None => return false,
+        };
+        let stored: Vec<Value> = files
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(obj) = entry.as_object_mut() {
+                    if let Some(path) = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                    {
+                        obj.insert("path".into(), json!(to_stored_path(&root, &path)));
+                    }
+                }
+                entry
+            })
+            .collect();
+        self.with_workspace(folder_path, |doc, _| {
+            doc.files = stored.clone();
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn remove_workspace_file(&self, folder_path: Option<&str>, path: &str) -> bool {
+        let root = match self.workspace_root_for(folder_path) {
+            Some(r) => r,
+            None => return false,
+        };
+        let stored = to_stored_path(&root, path);
+        self.with_workspace(folder_path, |doc, _| {
+            doc.files.retain(|entry| {
+                let p = entry.get("path").and_then(Value::as_str).unwrap_or("");
+                p != path && p != stored
+            });
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn save_workspace_config(&self, folder_path: &str, config_json: &str) -> bool {
+        let Ok(config) = serde_json::from_str::<Value>(config_json) else {
+            return false;
+        };
+        let root = match self.workspace_root_for(Some(folder_path)) {
+            Some(r) => r,
+            None => return false,
+        };
+        let Some(obj) = config.as_object() else {
+            return false;
+        };
+        let files = obj
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let stored: Vec<Value> = files
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(eobj) = entry.as_object_mut() {
+                    if let Some(path) = eobj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                    {
+                        eobj.insert("path".into(), json!(to_stored_path(&root, &path)));
+                    }
+                }
+                entry
+            })
+            .collect();
+        let active = obj
+            .get("activeFilePath")
+            .and_then(Value::as_str)
+            .map(|p| to_stored_path(&root, p))
+            .unwrap_or_default();
+        self.with_workspace(Some(folder_path), |doc, _| {
+            if !stored.is_empty() {
+                doc.files = stored.clone();
+            }
+            doc.kv.insert("activeFilePath".into(), active.clone());
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn load_workspace_config(&self, folder_path: &str) -> String {
+        if self.workspace_root_for(Some(folder_path)).is_none() {
+            return String::new();
+        }
+        self.with_workspace(Some(folder_path), |doc, _| {
+            if doc.files.is_empty() {
+                return String::new();
+            }
+            let active = doc
+                .kv
+                .get("activeFilePath")
+                .cloned()
+                .filter(|s| !s.is_empty());
+            let value = json!({
+                "version": 2,
+                "lastModified": "",
+                "files": doc.files,
+                "activeFilePath": active,
+            });
+            value.to_string()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn bookmark_key(root: Option<&Path>, source_path: &Path) -> String {
+        let stored = match root {
+            Some(root) => to_stored_path(root, &source_path.to_string_lossy()),
+            None => source_path.to_string_lossy().to_string(),
+        };
+        format!("bookmarks.{stored}")
+    }
+
+    pub fn load_bookmarks_for_root(
+        &self,
+        root: Option<&Path>,
+        source_path: &Path,
+    ) -> BTreeMap<u64, String> {
+        let key = Self::bookmark_key(root, source_path);
+        let Some(root) = root else {
+            return BTreeMap::new();
+        };
+        let raw = self.read_workspace_doc(root, |doc| doc.kv.get(&key).cloned().unwrap_or_default());
+        if raw.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            if let (Ok(idx), Some(comment)) = (k.parse::<u64>(), v.as_str()) {
+                out.insert(idx, comment.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn save_bookmarks(&self, source_path: &Path, bookmarks: &BTreeMap<u64, String>) {
+        let root = self.current_workspace_dir();
+        let key = Self::bookmark_key(root.as_deref(), source_path);
+        let mut map = serde_json::Map::new();
+        for (k, v) in bookmarks {
+            map.insert(k.to_string(), json!(v));
+        }
+        let value = Value::Object(map).to_string();
+        self.put_workspace_state(None, &key, &value);
+    }
+
+    fn bookmark_anchor_key(root: Option<&Path>, source_path: &Path) -> String {
+        format!("bookmarkAnchors.{}", {
+            let stored = match root {
+                Some(root) => to_stored_path(root, &source_path.to_string_lossy()),
+                None => source_path.to_string_lossy().to_string(),
+            };
+            stored
+        })
+    }
+
+    pub fn load_bookmark_anchors_for_root(
+        &self,
+        root: Option<&Path>,
+        source_path: &Path,
+    ) -> BTreeMap<u64, ContentAnchor> {
+        let key = Self::bookmark_anchor_key(root, source_path);
+        let Some(root) = root else {
+            return BTreeMap::new();
+        };
+        let raw = self.read_workspace_doc(root, |doc| doc.kv.get(&key).cloned().unwrap_or_default());
+        if raw.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for (line, value) in map {
+            if let (Ok(line), Ok(anchor)) = (line.parse::<u64>(), serde_json::from_value::<ContentAnchor>(value)) {
+                out.insert(line, anchor);
+            }
+        }
+        out
+    }
+
+    pub fn save_bookmark_anchors(
+        &self,
+        source_path: &Path,
+        anchors: &BTreeMap<u64, ContentAnchor>,
+    ) {
+        let root = self.current_workspace_dir();
+        let key = Self::bookmark_anchor_key(root.as_deref(), source_path);
+        let mut map = serde_json::Map::new();
+        for (line, anchor) in anchors {
+            if let Ok(value) = serde_json::to_value(anchor) {
+                map.insert(line.to_string(), value);
+            }
+        }
+        self.put_workspace_state(None, &key, &Value::Object(map).to_string());
+    }
+
+    pub fn access_policy(&self) -> AccessPolicy {
+        self.access_policy.lock().unwrap().clone()
+    }
+
+    pub fn set_access_policy(&self, policy: AccessPolicy) {
+        *self.access_policy.lock().unwrap() = policy;
+    }
+
+    pub fn path_allowed(&self, path: &str) -> bool {
+        self.access_policy().path_allowed(path)
+    }
+
+    pub fn get_session(&self, file_id: &str) -> Option<Arc<Mutex<Session>>> {
+        self.sessions.lock().unwrap().get(file_id).cloned()
+    }
+
+}
+
+fn to_stored_path(root: &Path, abs_path: &str) -> String {
+    if abs_path.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(abs_path);
+    if let Ok(rel) = path.strip_prefix(root) {
+        if !rel.starts_with("..") {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    abs_path.to_string()
+}
+
+fn fnv1a_hash(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in data {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    format!("{:016x}", fnv1a_hash(data))
+}
+
+/// 缓存键：源版本（generation/编码/大小/行数）+ 计划配置 + 引擎版本。
+pub fn plan_cache_key(source: &SourceFile, layers_key: &str, search_key: &str) -> String {
+    let layers_hash = fnv1a_hex(layers_key.as_bytes());
+    let search_hash = fnv1a_hex(search_key.as_bytes());
+    format!(
+        "engine={ENGINE_VERSION}|gen={}|encoding={}|size={}|lines={}|layers={}|search={}",
+        source.generation,
+        source.encoding,
+        source.size,
+        source.line_count(),
+        layers_hash,
+        search_hash
+    )
+}
+
+pub fn parse_render_layers_from_json(layers_json: &str) -> Vec<RenderLayer> {
+    serde_json::from_str::<Value>(layers_json)
+        .ok()
+        .and_then(|value| loglayer_core::render::parse_render_layers(&value).ok())
+        .unwrap_or_default()
+}
+
+pub fn layers_allow_cache(layers: &[LayerSpec]) -> bool {
+    !layers
+        .iter()
+        .any(|layer| layer.enabled && layer.kind == "RELATIVE_TIME_FILTER")
+}
+
+impl Session {
+    pub fn open(
+        state: &AppState,
+        _file_id: &str,
+        file_path: &str,
+        requested_encoding: Option<&str>,
+    ) -> Result<Session, loglayer_core::CoreError> {
+        let raw_path = PathBuf::from(file_path);
+        let resolved = if raw_path.exists() {
+            raw_path
+        } else {
+            std::env::current_dir().unwrap_or_default().join(&raw_path)
+        };
+        if !resolved.is_file() {
+            return Err(loglayer_core::CoreError::InvalidData(format!(
+                "file not found: {file_path}"
+            )));
+        }
+        let source_path = resolved.clone();
+        let compressed = is_gzip_path(&source_path);
+        // 工作区目标：已有工作区或源文件父目录；先准备资源，失败不修改状态。
+        let target_workspace = state
+            .current_workspace_dir()
+            .unwrap_or_else(|| source_path.parent().unwrap_or(Path::new(".")).to_path_buf());
+        let read_path = if compressed {
+            materialize_gzip(&source_path, Some(&target_workspace))?
+        } else {
+            resolved.clone()
+        };
+        let inspection = match text_validation::validate_log_file(&read_path, requested_encoding) {
+            Ok(value) => value,
+            Err(text_validation::ValidationError::Io(error)) => {
+                return Err(loglayer_core::CoreError::Io(error))
+            }
+            Err(text_validation::ValidationError::Cancelled) => {
+                return Err(loglayer_core::CoreError::Cancelled)
+            }
+            Err(text_validation::ValidationError::UnsupportedEncoding(message)) => {
+                return Err(loglayer_core::CoreError::InvalidEncoding(message))
+            }
+        };
+        if inspection.status != "valid" {
+            return Err(loglayer_core::CoreError::InvalidLog(Box::new(inspection)));
+        }
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut source = SourceFile::open(
+            &read_path,
+            &source_path,
+            compressed,
+            Some(inspection.encoding.as_str()),
+            generation,
+        )?;
+        if let Some(encoding_source) = inspection.encoding_source.as_deref() {
+            source.encoding_source = encoding_source.to_string();
+        }
+        let converted_from = text_validation::converted_metadata_for(&source_path);
+        let json_info = detect_json_lines(source.json_sample_lines(200));
+        let bookmark_root = state
+            .current_workspace_dir()
+            .unwrap_or_else(|| target_workspace.clone());
+        let bookmarks = state.load_bookmarks_for_root(Some(&bookmark_root), &source_path);
+        let mut bookmark_anchors =
+            state.load_bookmark_anchors_for_root(Some(&bookmark_root), &source_path);
+        bookmark_anchors.retain(|line, _| bookmarks.contains_key(line));
+        let mtime_ns = fs::metadata(&source_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let (file_dev, file_ino) = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&source_path)
+                .map(|m| (m.dev(), m.ino()))
+                .unwrap_or((0, 0))
+        };
+        #[cfg(not(unix))]
+        let (file_dev, file_ino) = (0u64, 0u64);
+        let last_size = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
+        let line_count = source.line_count();
+        let mut session = Session {
+            instance_id: uuid_like(generation),
+            source: Arc::new(source),
+            source_path,
+            compressed,
+            converted_from,
+            json_info,
+            layers: Vec::new(),
+            layers_json: "[]".into(),
+            render_layers: Vec::new(),
+            search_config: None,
+            result: Arc::new(PlanResult::all_visible(line_count)),
+            time_summaries: empty_time_summary_cache(),
+            bookmarks,
+            bookmark_anchors,
+            revision: 0,
+            sequence: 0,
+            generation,
+            watch_generation: 0,
+            appended_total: 0,
+            watch_change: "unchanged".into(),
+            last_size,
+            last_mtime_ns: mtime_ns,
+            file_dev,
+            file_ino,
+            job_seq: 0,
+            active_cancel: None,
+            watch_job_seq: 0,
+            watch_cancel: None,
+        };
+        // 旧文档没有锚点时，基于当前源版本为已有书签补齐锚点数据。
+        let missing_lines: Vec<u64> = session
+            .bookmarks
+            .keys()
+            .copied()
+            .filter(|line| !session.bookmark_anchors.contains_key(line))
+            .collect();
+        for line in missing_lines {
+            if let Some(anchor) = session.anchor_for_line(line) {
+                session.bookmark_anchors.insert(line, anchor);
+            }
+        }
+        Ok(session)
+    }
+}
+
+fn anchor_protocol_from_record(
+    source_id: &SourceId,
+    source_version: &SourceVersion,
+    record: &AnchorRecord,
+    dangling: bool,
+) -> ContentAnchor {
+    ContentAnchor {
+        source_id: source_id.clone(),
+        source_version: source_version.clone(),
+        byte_start: record.byte_start,
+        byte_end: record.byte_end,
+        quote_hash: record.quote_hash.clone(),
+        quote: record.quote.clone(),
+        context_before: record.context_before.clone(),
+        context_after: record.context_after.clone(),
+        dangling,
+    }
+}
+
+fn anchor_record_from_protocol(anchor: &ContentAnchor) -> AnchorRecord {
+    AnchorRecord {
+        byte_start: anchor.byte_start,
+        byte_end: anchor.byte_end,
+        quote_hash: anchor.quote_hash.clone(),
+        quote: anchor.quote.clone(),
+        context_before: anchor.context_before.clone(),
+        context_after: anchor.context_after.clone(),
+    }
+}
+
+fn uuid_like(generation: u64) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("sess-{generation}-{nanos:x}")
+}
+
+pub fn build_registry() -> Value {
+    serde_json::from_str(include_str!("registry.json")).unwrap_or_else(|_| json!([]))
+}
+
+pub fn build_widgets() -> Value {
+    serde_json::from_str(include_str!("widgets.json")).unwrap_or_else(|_| json!([]))
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    fn workspace_root(dir: &tempfile::TempDir) -> String {
+        dir.path().to_string_lossy().to_string()
+    }
+
+    fn doc_dir(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join(".loglayer")
+    }
+
+    #[test]
+    fn source_versions_track_identity_size_fingerprint_and_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = AppState::new();
+        let first = Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        let first_id = first.source_id();
+        let first_version = first.source_version();
+        assert_eq!(first_version.encoding, "utf-8");
+        assert_eq!(first_version.cutoff_bytes, None);
+        // Windows 上映射中的文件不能截断改写，先释放旧会话的 mmap 再改写。
+        drop(first);
+
+        // 同路径同大小改写：source_id 保持，内容指纹变化产生新版本
+        fs::write(&path, "gamma\ndell\n").unwrap();
+        let rewritten = Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        let rewritten_version = rewritten.source_version();
+        assert_eq!(rewritten.source_id(), first_id);
+        assert_eq!(rewritten_version.size, first_version.size);
+        assert_ne!(rewritten_version.fingerprint, first_version.fingerprint);
+        assert_ne!(rewritten_version, first_version);
+        // Windows 上映射中的文件不能截断改写，先释放旧会话的 mmap 再追加。
+        drop(rewritten);
+
+        // 追加：大小变化产生新版本
+        fs::write(&path, "gamma\ndelta\nextra\n").unwrap();
+        let appended = Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        assert!(appended.source_version().size > rewritten_version.size);
+        assert_ne!(appended.source_version().fingerprint, rewritten_version.fingerprint);
+
+        // 编码切换与 cutoff 视图进入 SourceVersion
+        let gbk = Session::open(&state, "f", path.to_str().unwrap(), Some("gbk")).unwrap();
+        assert_eq!(gbk.source_version().encoding, "gbk");
+        let cutoff = gbk.source.cutoff_view(5, gbk.source.generation);
+        let version = SourceVersion {
+            source_id: gbk.source_id(),
+            generation: cutoff.generation,
+            size: cutoff.size,
+            fingerprint: format!("{}-cutoff", gbk.source_version().fingerprint),
+            encoding: cutoff.encoding.clone(),
+            cutoff_bytes: cutoff.cutoff_bytes,
+        };
+        assert_eq!(version.cutoff_bytes, Some(5));
+        assert_eq!(cutoff.line_count(), 1);
+
+        // 不同路径/空文件：来源身份不同，空文件版本可用
+        let other_path = dir.path().join("empty.log");
+        fs::write(&other_path, "").unwrap();
+        let empty = Session::open(&state, "e", other_path.to_str().unwrap(), None).unwrap();
+        assert_ne!(empty.source_id(), first_id);
+        assert_eq!(empty.source_version().size, 0);
+        assert_eq!(empty.source.line_count(), 0);
+    }
+
+    #[test]
+    fn workspace_doc_roundtrip_survives_restart_and_keeps_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let state = AppState::new();
+        assert!(state.put_workspace_state(Some(&root), "k1", "v1"));
+        assert!(state.put_workspace_state(Some(&root), "k2", "v2"));
+        let config = json!({
+            "version": 2,
+            "lastModified": "",
+            "files": [{
+                "path": "logs/app.log",
+                "name": "app.log",
+                "size": 12,
+                "layers": [],
+                "wasOpen": true,
+            }],
+            "activeFilePath": "logs/app.log",
+        });
+        assert!(state.save_workspace_config(&root, &config.to_string()));
+
+        let restarted = AppState::new();
+        assert_eq!(restarted.get_workspace_state("k1", Some(&root)), "v1");
+        assert_eq!(restarted.get_workspace_state("k2", Some(&root)), "v2");
+        let loaded: Value =
+            serde_json::from_str(&restarted.load_workspace_config(&root)).unwrap();
+        assert_eq!(loaded["activeFilePath"], "logs/app.log");
+        assert_eq!(loaded["files"][0]["path"], "logs/app.log");
+        assert_eq!(loaded["files"][0]["name"], "app.log");
+
+        let dir_path = doc_dir(&dir);
+        assert!(!dir_path.join("workspace.json.tmp").exists());
+        let raw = fs::read_to_string(dir_path.join("workspace.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["version"], WORKSPACE_DOC_VERSION);
+        assert!(dir_path.join("workspace.bak.json").exists());
+    }
+
+    #[test]
+    fn truncated_json_falls_back_to_backup_and_quarantines_corrupt_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let state = AppState::new();
+        assert!(state.put_workspace_state(Some(&root), "k", "v1"));
+        assert!(state.put_workspace_state(Some(&root), "k", "v2"));
+        let main = doc_dir(&dir).join("workspace.json");
+        fs::write(&main, "{\"version\":2,\"kv\":{\"k\":\"partial\"").unwrap();
+
+        let restarted = AppState::new();
+        assert_eq!(restarted.get_workspace_state("k", Some(&root)), "v1");
+        let corrupt = fs::read_to_string(doc_dir(&dir).join("workspace.corrupt.json")).unwrap();
+        assert!(corrupt.contains("partial"));
+        let restored: Value =
+            serde_json::from_str(&fs::read_to_string(&main).unwrap()).unwrap();
+        assert_eq!(restored["kv"]["k"], "v1");
+    }
+
+    #[test]
+    fn partial_corruption_isolates_bad_entries_and_repairs_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        let raw = json!({
+            "version": 2,
+            "kv": {
+                "good": "yes",
+                "badNumber": 7,
+                "badNull": null,
+                "nested": {"a": 1}
+            },
+            "files": [
+                {"path": "a.log", "name": "a.log"},
+                null,
+                "oops",
+                {"path": 7},
+                {"path": ""},
+                {"path": "b.log", "name": "b.log"}
+            ]
+        });
+        fs::write(log_dir.join("workspace.json"), raw.to_string()).unwrap();
+
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("good", Some(&root)), "yes");
+        assert_eq!(state.get_workspace_state("badNumber", Some(&root)), "");
+        let files = state.get_workspace_files(Some(&root));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "a.log");
+        assert_eq!(files[1]["path"], "b.log");
+
+        let corrupt = fs::read_to_string(log_dir.join("workspace.corrupt.json")).unwrap();
+        assert!(corrupt.contains("badNumber"));
+        let repaired: Value =
+            serde_json::from_str(&fs::read_to_string(log_dir.join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(repaired["version"], WORKSPACE_DOC_VERSION);
+        assert_eq!(repaired["kv"]["good"], "yes");
+        assert!(repaired["kv"].get("badNumber").is_none());
+        assert_eq!(repaired["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn future_schema_version_is_quarantined_and_falls_back_to_safe_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("workspace.json"),
+            json!({"version": 99, "kv": {"k": "future"}, "files": []}).to_string(),
+        )
+        .unwrap();
+
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("k", Some(&root)), "");
+        let corrupt = fs::read_to_string(log_dir.join("workspace.corrupt.json")).unwrap();
+        assert!(corrupt.contains("\"version\":99"));
+        let sanitized: Value =
+            serde_json::from_str(&fs::read_to_string(log_dir.join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(sanitized["version"], WORKSPACE_DOC_VERSION);
+    }
+
+    #[test]
+    fn old_schema_version_is_migrated_without_dropping_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("workspace.json"),
+            json!({
+                "version": 1,
+                "kv": {"k": "v"},
+                "files": [{"path": "a.log", "name": "a.log"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("k", Some(&root)), "v");
+        assert_eq!(state.get_workspace_files(Some(&root)).len(), 1);
+        let migrated: Value =
+            serde_json::from_str(&fs::read_to_string(log_dir.join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(migrated["version"], WORKSPACE_DOC_VERSION);
+        assert!(log_dir.join("workspace.corrupt.json").exists());
+    }
+
+    #[test]
+    fn concurrent_saves_remain_serialized_and_document_stays_parseable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let state = Arc::new(AppState::new());
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let state = state.clone();
+            let root = root.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..15 {
+                    assert!(state.put_workspace_state(
+                        Some(&root),
+                        &format!("k{i}"),
+                        &format!("v{j}"),
+                    ));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(doc_dir(&dir).join("workspace.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["kv"].as_object().unwrap().len(), 8);
+        let restarted = AppState::new();
+        for i in 0..8 {
+            assert_eq!(
+                restarted.get_workspace_state(&format!("k{i}"), Some(&root)),
+                "v14"
+            );
+        }
+        assert!(!doc_dir(&dir).join("workspace.json.tmp").exists());
+    }
+}

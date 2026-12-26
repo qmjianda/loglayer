@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { LOG_VIEWER } from '../constants';
 import { rememberScrollPosition } from '../utils/scrollMemory';
 import { computeRenderWindow, computeScrollGeometry } from '../utils/viewerGeometry';
 import { wheelDeltaToLogicalPx } from '../utils/wheelDelta';
@@ -19,9 +18,7 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
   const viewportHeightRef = useRef(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
-  const [scrollbarWidth, setScrollbarWidth] = useState(0);
   const [windowStart, setWindowStart] = useState(0);
-  const { SCROLL_MARGIN } = LOG_VIEWER;
 
   // 同步 viewportHeight 到 ref，供原生 scroll 监听读取
   useEffect(() => {
@@ -33,7 +30,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     if (!el) return;
     const h = el.clientHeight;
     if (h > 0) setViewportHeight(h);
-    setScrollbarWidth(Math.max(0, el.offsetWidth - el.clientWidth));
   }, []);
 
   // === 尺寸监听：useLayoutEffect 同步测量确保 viewportHeight 立即可用 ===
@@ -92,11 +88,13 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
   const {
     realTotalHeight,
     virtualTotalHeight,
+    bottomBlank,
     useScaling,
+    scrollTop: clampedScrollTop,
     maxPhysicalScroll,
     maxLogicalScroll,
     logicalScrollTop,
-  } = computeScrollGeometry(totalLines, lineHeight, viewportHeight, scrollTop, SCROLL_MARGIN);
+  } = computeScrollGeometry(totalLines, lineHeight, viewportHeight, scrollTop);
 
   const {
     topVisibleLine,
@@ -150,10 +148,9 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
 
   return {
     containerRef,
-    scrollTop,
+    scrollTop: clampedScrollTop,
     setScrollTop,
     viewportHeight,
-    scrollbarWidth,
     measureViewport,
     windowStart,
     setWindowStart,
@@ -161,6 +158,7 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     itemCount,
     realTotalHeight,
     virtualTotalHeight,
+    bottomBlank,
     useScaling,
     maxPhysicalScroll,
     maxLogicalScroll,

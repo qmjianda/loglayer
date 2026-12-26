@@ -1,0 +1,14 @@
+[
+  {
+    "type": "demo.basics:system-stats",
+    "id": "demo.basics:system-stats",
+    "plugin_id": "demo.basics",
+    "display_name": "System Stats",
+    "description": "",
+    "slot": "statusbar",
+    "renderer_id": "builtin.metric",
+    "config": {},
+    "role": "statusbar",
+    "refresh_interval": 2.0
+  }
+]

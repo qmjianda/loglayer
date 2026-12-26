@@ -43,7 +43,7 @@ function textOf(value: unknown): string {
 const NON_JS_REGEX_CONSTRUCTS = /\(\?P[<=]|\(\?#|\(\?[imsx]+[):]|\(\?\(/;
 
 function regexInvalid(pattern: string, jsEngine = true): boolean {
-  // 后端 Python/ripgrep 支持部分 JS 不具备的语法；这些构造不能仅因
+  // 后端 Rust 正则引擎支持部分 JS 不具备的语法；这些构造不能仅因
   // JS RegExp 编译失败就提示无效（渲染层仍按 JS 严格校验）。
   if (!jsEngine && NON_JS_REGEX_CONSTRUCTS.test(pattern)) return false;
   try {

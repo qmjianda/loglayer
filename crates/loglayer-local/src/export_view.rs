@@ -1,0 +1,204 @@
+//! 导出视图快照：在会话锁内取不可变源/结果/图层快照，随后锁外流式读取窗口。
+
+use crate::state::Session;
+use loglayer_core::bitmap::LineBitmap;
+use loglayer_core::layers::{transform_content, LayerSpec};
+use loglayer_core::source::SourceFile;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct ExportSnapshot {
+    pub source: Arc<SourceFile>,
+    pub visible: Option<Arc<LineBitmap>>,
+    pub layers: Vec<LayerSpec>,
+    pub visible_len: u64,
+    pub source_path: PathBuf,
+}
+
+impl Session {
+    pub fn export_snapshot(&self) -> ExportSnapshot {
+        ExportSnapshot {
+            source: self.source.clone(),
+            visible: self.result.visible.clone(),
+            layers: self.layers.clone(),
+            visible_len: self.result.visible_len,
+            source_path: self.source_path.clone(),
+        }
+    }
+}
+
+impl ExportSnapshot {
+    pub fn source_stem(&self) -> String {
+        self.source_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn rows_window(&self, visual_start: u64, count: usize) -> Vec<(u64, String)> {
+        if count == 0 || visual_start >= self.visible_len {
+            return Vec::new();
+        }
+        let end = (visual_start + count as u64).min(self.visible_len);
+        let expected = (end - visual_start) as usize;
+        let need_transform = self.layers.iter().any(|layer| {
+            layer.enabled
+                && matches!(
+                    layer.kind.as_str(),
+                    "TRANSFORM" | "REPLACE" | "demo.basics:anonymize"
+                )
+        });
+        let mut out = Vec::with_capacity(expected);
+        match &self.visible {
+            None => {
+                let window = self.source.read_physical_window(visual_start, expected);
+                for (offset, maybe_content) in window.into_iter().enumerate() {
+                    let Some(mut content) = maybe_content else {
+                        continue;
+                    };
+                    if need_transform {
+                        content = transform_content(&content, &self.layers);
+                    }
+                    out.push((visual_start + offset as u64, content));
+                }
+            }
+            Some(visible) => {
+                for visual in visual_start..end {
+                    let Some(physical) = visible.select(visual) else {
+                        continue;
+                    };
+                    let Some(mut content) = self.source.read_physical(physical) else {
+                        continue;
+                    };
+                    if need_transform {
+                        content = transform_content(&content, &self.layers);
+                    }
+                    out.push((physical, content));
+                }
+            }
+        }
+        out
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use loglayer_core::export::ExportFormat;
+    use loglayer_core::export::{write_export, ExportOptions};
+    use loglayer_core::layers::{parse_layers, SearchConfig};
+    use loglayer_core::plan::compute_plan;
+    use serde_json::json;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    fn open_with_plan(
+        content: &str,
+        layers: serde_json::Value,
+        search: Option<SearchConfig>,
+    ) -> Session {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        let state = AppState::new();
+        let mut session =
+            Session::open(&state, "f", f.path().to_str().unwrap(), None).unwrap();
+        // 保持临时文件存活：复制一份源到持久临时路径
+        let persisted = tempfile::NamedTempFile::new().unwrap();
+        std::fs::copy(f.path(), persisted.path()).unwrap();
+        let source = Arc::new(
+            SourceFile::open(persisted.path(), persisted.path(), false, None, 2).unwrap(),
+        );
+        let layers = parse_layers(&layers).unwrap();
+        let plan = compute_plan(&source, &layers, search.as_ref(), None).unwrap();
+        session.source = source;
+        session.layers = layers;
+        session.search_config = search;
+        session.result = Arc::new(plan);
+        // 防止 persisted 提前删除：将路径改为 "/proc/self/fd"? 测试中仅使用内存快照读取已 mmap 的文件，
+        // mmap 在文件删除后仍有效。
+        drop(persisted);
+        session
+    }
+
+    #[test]
+    fn export_snapshot_windows_match_visible_rows_and_are_bounded() {
+        let mut content = String::new();
+        for i in 0..2500 {
+            content.push_str(&format!(
+                "2024-01-15 10:00:{:02} {} payload {}\n",
+                i % 60,
+                if i % 3 == 0 { "ERROR" } else { "INFO" },
+                i
+            ));
+        }
+        let layers = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"ERROR","regex":false}},
+            {"id":"t","type":"REPLACE","name":"r","enabled":true,"config":{"find":"payload","replace":"data"}}
+        ]);
+        let session = open_with_plan(&content, layers, None);
+        let snapshot = session.export_snapshot();
+        assert_eq!(snapshot.visible_len, session.visible_len());
+        for start in [0u64, 1, 500, 800] {
+            let rows = snapshot.rows_window(start, 128);
+            let expected = session.read_visible_lines(start, 128);
+            let expected_rows: Vec<(u64, String)> = expected
+                .into_iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    Some((
+                        obj.get("index")?.as_u64()?,
+                        obj.get("content")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect();
+            assert_eq!(rows, expected_rows, "start={start}");
+        }
+
+        let mut out = Vec::new();
+        let summary = write_export(
+            &mut out,
+            snapshot.visible_len,
+            Some(500),
+            &ExportOptions {
+                format: ExportFormat::Txt,
+                include_line_numbers: true,
+                source_file: &snapshot.source_stem(),
+            },
+            |start, count| Ok(snapshot.rows_window(start, count)),
+        )
+        .unwrap();
+        assert_eq!(summary.lines_written, 500);
+        assert!(summary.truncated);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 500);
+        assert!(text.contains("data"));
+        assert!(!text.contains("payload"));
+    }
+
+    #[test]
+    fn empty_snapshot_export_and_metadata() {
+        let session = open_with_plan("a\nb\n", json!([]), None);
+        let snapshot = session.export_snapshot();
+        assert_eq!(snapshot.rows_window(10, 5), Vec::new());
+        let mut out = Vec::new();
+        write_export(
+            &mut out,
+            2,
+            None,
+            &ExportOptions {
+                format: ExportFormat::Csv,
+                include_line_numbers: true,
+                source_file: &snapshot.source_stem(),
+            },
+            |start, count| Ok(snapshot.rows_window(start, count)),
+        )
+        .unwrap();
+        let csv = String::from_utf8(out).unwrap();
+        assert!(csv.starts_with("line_number,original_index,content\n"));
+        assert_eq!(csv.lines().count(), 3);
+        let _ = Mutex::new(());
+    }
+}

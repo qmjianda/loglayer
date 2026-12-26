@@ -50,4 +50,11 @@ describe('SettingsPanel', () => {
     expect(checkbox.disabled).toBe(true);
     expect(screen.getByText('虚拟滚动暂不支持可变行高，当前不可用')).toBeTruthy();
   });
+
+  it('高级设置提供并发线程数控件并映射到引擎预算', () => {
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '高级' }));
+    expect(screen.getByText('并发线程数')).toBeTruthy();
+    expect(screen.getByDisplayValue('4')).toBeTruthy();
+  });
 });

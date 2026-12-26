@@ -1,0 +1,1756 @@
+//! 严格文本校验、策略转换与受管快照发布（原生 Rust 实现）。
+//!
+//! 展示路径仍按选定编码解码；本模块是非法日志校验/转换的单一事实源：
+//! 完整严格扫描文件，区分合法文本、编码不匹配、可转换的非法文本与二进制，
+//! 并在用户确认快照后流式生成严格合法 UTF-8 派生副本（原文件永不修改）。
+
+use crate::encoding::{self, EncodingSpec};
+use crate::sha256::{sha256_hex, Sha256};
+use encoding_rs::CoderResult;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const INSPECTION_SCHEMA_VERSION: u32 = 1;
+pub const CONVERSION_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_POLICY_ID: &str = "replace-invalid-nul-v1";
+pub const REPLACEMENT_CHAR: &str = "\u{FFFD}";
+pub const NUL_VISIBLE_CHAR: &str = "\u{2400}";
+pub const SAFE_PREVIEW_CHARS: usize = 4096;
+const COPY_CHUNK_BYTES: usize = 1024 * 1024;
+pub const MAX_CONCURRENT_INSPECTIONS: usize = 2;
+
+const BINARY_SIGNATURES: &[&[u8]] = &[
+    b"\x7fELF",
+    b"MZ\x90\x00",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    b"%PDF-",
+    b"\x1f\x8b",
+    b"BZh",
+    b"\xfd7zXZ\x00",
+    b"7z\xbc\xaf\x27\x1c",
+    b"Rar!\x1a\x07",
+    b"SQLite format 3\x00",
+];
+
+const ALLOWED_WHITESPACE: &[char] = &['\t', '\n', '\r', '\x0c', '\x1b'];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ValidationError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("unsupported encoding: {0}")]
+    UnsupportedEncoding(String),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConversionError {
+    #[error("cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    SourceChanged(String),
+    #[error("{0}")]
+    OutputInvalid(String),
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    InvalidInput(String),
+}
+
+enum ScanError {
+    Cancelled,
+    Io(io::Error),
+}
+
+impl From<io::Error> for ScanError {
+    fn from(value: io::Error) -> Self {
+        ScanError::Io(value)
+    }
+}
+
+impl From<ScanError> for ValidationError {
+    fn from(value: ScanError) -> Self {
+        match value {
+            ScanError::Cancelled => ValidationError::Cancelled,
+            ScanError::Io(error) => ValidationError::Io(error),
+        }
+    }
+}
+
+impl From<ScanError> for ConversionError {
+    fn from(value: ScanError) -> Self {
+        match value {
+            ScanError::Cancelled => ConversionError::Cancelled,
+            ScanError::Io(error) => ConversionError::Io(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextFileSnapshot {
+    pub path: String,
+    pub device: i64,
+    pub inode: i64,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub cutoff_byte: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodingCandidate {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversionPolicy {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub lossy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSample {
+    pub byte_offset: u64,
+    pub line: u64,
+    pub kind: String,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInspection {
+    pub schema_version: u32,
+    pub status: String,
+    pub encoding: String,
+    pub encoding_label: String,
+    pub requested_encoding: String,
+    pub encoding_source: Option<String>,
+    pub invalid_bytes: u64,
+    pub nul_count: u64,
+    pub max_invalid_span: u64,
+    pub samples: Vec<TextSample>,
+    pub convertible: bool,
+    pub policies: Vec<ConversionPolicy>,
+    pub candidate_encodings: Vec<EncodingCandidate>,
+    pub recommended_encoding: Option<String>,
+    pub alternate_encodings: Vec<String>,
+    pub policy_id: Option<String>,
+    pub preview: String,
+    pub preview_truncated: bool,
+    pub snapshot: Option<TextFileSnapshot>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversionRecord {
+    pub source_path: String,
+    pub output_path: String,
+    pub record_path: String,
+    pub output_file: String,
+    pub encoding: String,
+    pub policy_id: String,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub output_sha256: String,
+    pub replacements: BTreeMap<String, u64>,
+    pub created_at_ms: i64,
+    pub snapshot: TextFileSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertedFromMetadata {
+    pub source_path: String,
+    pub source_name: String,
+    pub encoding: Option<String>,
+    pub policy_id: Option<String>,
+    pub converted_at: Option<i64>,
+    pub source_sha256: Option<String>,
+    pub output_sha256: Option<String>,
+    pub replacements: BTreeMap<String, u64>,
+    pub record_path: String,
+}
+
+struct ScanOutcome {
+    invalid_bytes: u64,
+    nul_count: u64,
+    max_invalid_span: u64,
+    total_chars: u64,
+    control_count: u64,
+    samples: Vec<TextSample>,
+    preview: String,
+    preview_truncated: bool,
+    output_bytes: u64,
+    output_sha256: Option<String>,
+}
+
+struct ScanProcessor<'w, 'c> {
+    writer: Option<&'w mut dyn Write>,
+    output_hasher: Option<Sha256>,
+    cancel: Option<&'c dyn Fn() -> bool>,
+    next_cancel_check: usize,
+    preview: String,
+    preview_chars: usize,
+    preview_truncated: bool,
+    invalid_bytes: u64,
+    nul_count: u64,
+    max_invalid_span: u64,
+    total_chars: u64,
+    control_count: u64,
+    samples: Vec<TextSample>,
+    current_line: u64,
+    output_bytes: u64,
+}
+
+impl<'w, 'c> ScanProcessor<'w, 'c> {
+    fn new(
+        writer: Option<&'w mut dyn Write>,
+        cancel: Option<&'c dyn Fn() -> bool>,
+    ) -> Self {
+        let output_hasher = writer.as_ref().map(|_| Sha256::new());
+        Self {
+            writer,
+            output_hasher,
+            cancel,
+            next_cancel_check: 0,
+            preview: String::new(),
+            preview_chars: 0,
+            preview_truncated: false,
+            invalid_bytes: 0,
+            nul_count: 0,
+            max_invalid_span: 0,
+            total_chars: 0,
+            control_count: 0,
+            samples: Vec::new(),
+            current_line: 1,
+            output_bytes: 0,
+        }
+    }
+
+    fn maybe_cancel(&mut self, pos: usize) -> Result<(), ScanError> {
+        if self.cancel.is_none() {
+            return Ok(());
+        }
+        if pos >= self.next_cancel_check {
+            self.next_cancel_check = pos + 65536;
+            if let Some(check) = self.cancel {
+                if check() {
+                    return Err(ScanError::Cancelled);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_cancel(&self) -> Result<(), ScanError> {
+        if let Some(check) = self.cancel {
+            if check() {
+                return Err(ScanError::Cancelled);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_output(&mut self, text: &str) -> Result<(), ScanError> {
+        if let Some(hasher) = self.output_hasher.as_mut() {
+            hasher.update(text.as_bytes());
+        }
+        let bytes = text.as_bytes();
+        self.output_bytes += bytes.len() as u64;
+        if let Some(writer) = self.writer.as_deref_mut() {
+            writer.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn push_preview(&mut self, text: &str) {
+        if self.preview_chars >= SAFE_PREVIEW_CHARS {
+            if !text.is_empty() {
+                self.preview_truncated = true;
+            }
+            return;
+        }
+        let remaining = SAFE_PREVIEW_CHARS - self.preview_chars;
+        if text.is_ascii() {
+            if text.len() <= remaining {
+                self.preview.push_str(text);
+                self.preview_chars += text.len();
+            } else {
+                let prefix = &text[..remaining];
+                self.preview.push_str(prefix);
+                self.preview_chars = SAFE_PREVIEW_CHARS;
+                self.preview_truncated = true;
+            }
+            return;
+        }
+        let mut count = 0usize;
+        let mut end = text.len();
+        for (idx, _) in text.char_indices() {
+            if count == remaining {
+                end = idx;
+                self.preview_truncated = true;
+                break;
+            }
+            count += 1;
+        }
+        self.preview.push_str(&text[..end]);
+        self.preview_chars += count;
+        if self.preview_chars >= SAFE_PREVIEW_CHARS {
+            self.preview_truncated = true;
+        }
+    }
+
+    fn emit_text(&mut self, text: &str) -> Result<(), ScanError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if text.is_ascii() {
+            let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count() as u64;
+            let controls = text
+                .as_bytes()
+                .iter()
+                .filter(|&&byte| {
+                    byte < 0x20
+                        && byte != 0
+                        && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b)
+                })
+                .count() as u64;
+            self.total_chars += text.len() as u64;
+            self.control_count += controls;
+            self.current_line += newlines;
+        } else {
+            let mut newlines = 0u64;
+            let mut controls = 0u64;
+            let mut chars = 0u64;
+            for ch in text.chars() {
+                chars += 1;
+                if ch == '\n' {
+                    newlines += 1;
+                }
+                let code = ch as u32;
+                if code < 0x20 && ch != '\0' && !ALLOWED_WHITESPACE.contains(&ch) {
+                    controls += 1;
+                }
+            }
+            self.total_chars += chars;
+            self.control_count += controls;
+            self.current_line += newlines;
+        }
+        self.push_preview(text);
+        self.emit_output(text)
+    }
+
+    fn emit_invalid(&mut self, offset: u64, count: u64) -> Result<(), ScanError> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.invalid_bytes += count;
+        if count > self.max_invalid_span {
+            self.max_invalid_span = count;
+        }
+        if self.samples.len() < 12 {
+            self.samples.push(TextSample {
+                byte_offset: offset,
+                line: self.current_line,
+                kind: "invalid_byte".into(),
+                length: count,
+            });
+        }
+        self.total_chars += count;
+        let replacement = REPLACEMENT_CHAR.repeat(count as usize);
+        self.push_preview(&replacement);
+        self.emit_output(&replacement)
+    }
+
+    fn emit_nul(&mut self, offset: u64) -> Result<(), ScanError> {
+        self.nul_count += 1;
+        if self.samples.len() < 12 {
+            self.samples.push(TextSample {
+                byte_offset: offset,
+                line: self.current_line,
+                kind: "nul".into(),
+                length: 1,
+            });
+        }
+        self.total_chars += 1;
+        self.push_preview(NUL_VISIBLE_CHAR);
+        self.emit_output(NUL_VISIBLE_CHAR)
+    }
+
+    fn finish(mut self) -> ScanOutcome {
+        let output_sha256 = self.output_hasher.take().map(|hasher| hasher.finalize_hex());
+        ScanOutcome {
+            invalid_bytes: self.invalid_bytes,
+            nul_count: self.nul_count,
+            max_invalid_span: self.max_invalid_span,
+            total_chars: self.total_chars,
+            control_count: self.control_count,
+            samples: self.samples,
+            preview: self.preview,
+            preview_truncated: self.preview_truncated,
+            output_bytes: self.output_bytes,
+            output_sha256,
+        }
+    }
+}
+
+fn flush_utf8_run(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    if start < end {
+        let text = std::str::from_utf8(&data[start..end])
+            .map_err(|error| ScanError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        processor.emit_text(text)?;
+    }
+    Ok(())
+}
+
+fn valid_utf8_sequence_len(data: &[u8], index: usize) -> Option<usize> {
+    let byte = data[index];
+    let len = if (0xC2..=0xDF).contains(&byte) {
+        2
+    } else if (0xE0..=0xEF).contains(&byte) {
+        3
+    } else if (0xF0..=0xF4).contains(&byte) {
+        4
+    } else {
+        return None;
+    };
+    if index + len > data.len() {
+        return None;
+    }
+    if !data[index + 1..index + len]
+        .iter()
+        .all(|byte| (0x80..=0xBF).contains(byte))
+    {
+        return None;
+    }
+    std::str::from_utf8(&data[index..index + len])
+        .ok()
+        .map(|_| len)
+}
+
+fn scan_utf8(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), ScanError> {
+    let len = data.len();
+    let bom_len = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut index = bom_len;
+    // 常见合法 UTF-8（大日志快路径）：无 NUL 且整段严格合法时一次 SIMD 校验 + 单次统计。
+    if index < len && memchr::memchr(0, &data[index..]).is_none() {
+        match std::str::from_utf8(&data[index..]) {
+            Ok(text) => {
+                processor.maybe_cancel(index)?;
+                processor.emit_text(text)?;
+                return Ok(());
+            }
+            Err(error) => {
+                let valid_end = error.valid_up_to();
+                if valid_end > 0 {
+                    if let Ok(text) = std::str::from_utf8(&data[index..index + valid_end]) {
+                        processor.emit_text(text)?;
+                    }
+                }
+                index += valid_end;
+                if valid_end < len - bom_len {
+                    // 截断/非法序列交给逐字节容错路径统计定位。
+                    processor.maybe_cancel(index)?;
+                    processor.emit_invalid(index as u64, 1)?;
+                    index += 1;
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let mut run_start = index;
+    while index < len {
+        processor.maybe_cancel(index)?;
+        let byte = data[index];
+        if byte == 0 {
+            flush_utf8_run(data, run_start, index, processor)?;
+            processor.emit_nul(index as u64)?;
+            index += 1;
+            run_start = index;
+            continue;
+        }
+        if byte < 0x80 {
+            index += 1;
+            continue;
+        }
+        match valid_utf8_sequence_len(data, index) {
+            Some(seq_len) => index += seq_len,
+            None => {
+                flush_utf8_run(data, run_start, index, processor)?;
+                processor.emit_invalid(index as u64, 1)?;
+                index += 1;
+                run_start = index;
+            }
+        }
+    }
+    flush_utf8_run(data, run_start, index, processor)
+}
+
+fn flush_string_buffer(
+    buffer: &mut String,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    if !buffer.is_empty() {
+        processor.emit_text(buffer)?;
+        buffer.clear();
+    }
+    Ok(())
+}
+
+fn scan_utf16(
+    data: &[u8],
+    little_endian: bool,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    let len = data.len();
+    let bom: &[u8] = if little_endian { b"\xFF\xFE" } else { b"\xFE\xFF" };
+    let mut index = if data.starts_with(bom) { 2 } else { 0 };
+    let mut buffer = String::new();
+    while index + 1 < len {
+        processor.maybe_cancel(index)?;
+        let unit = if little_endian {
+            u16::from_le_bytes([data[index], data[index + 1]])
+        } else {
+            u16::from_be_bytes([data[index], data[index + 1]])
+        };
+        if unit == 0 {
+            flush_string_buffer(&mut buffer, processor)?;
+            processor.emit_nul(index as u64)?;
+            index += 2;
+            continue;
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if index + 4 <= len {
+                let next = if little_endian {
+                    u16::from_le_bytes([data[index + 2], data[index + 3]])
+                } else {
+                    u16::from_be_bytes([data[index + 2], data[index + 3]])
+                };
+                if (0xDC00..=0xDFFF).contains(&next) {
+                    let code = 0x10000
+                        + (((unit as u32) - 0xD800) << 10)
+                        + ((next as u32) - 0xDC00);
+                    if let Some(ch) = char::from_u32(code) {
+                        buffer.push(ch);
+                    }
+                    index += 4;
+                    if buffer.len() >= 32768 {
+                        flush_string_buffer(&mut buffer, processor)?;
+                    }
+                    continue;
+                }
+            }
+            flush_string_buffer(&mut buffer, processor)?;
+            processor.emit_invalid(index as u64, 2)?;
+            index += 2;
+            continue;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            flush_string_buffer(&mut buffer, processor)?;
+            processor.emit_invalid(index as u64, 2)?;
+            index += 2;
+            continue;
+        }
+        if let Some(ch) = char::from_u32(unit as u32) {
+            buffer.push(ch);
+        }
+        index += 2;
+        if buffer.len() >= 32768 {
+            flush_string_buffer(&mut buffer, processor)?;
+        }
+    }
+    flush_string_buffer(&mut buffer, processor)?;
+    if index < len {
+        processor.emit_invalid(index as u64, (len - index) as u64)?;
+    }
+    Ok(())
+}
+
+fn single_byte_table(encoding_id: &str) -> Vec<char> {
+    let encoding = encoding::encoding_rs_for(encoding_id);
+    (0..=255u8)
+        .map(|byte| {
+            let bytes = [byte];
+            let decoded = encoding.decode_without_bom_handling(&bytes).0;
+            decoded.chars().next().unwrap_or('\u{FFFD}')
+        })
+        .collect()
+}
+
+fn scan_single_byte(
+    data: &[u8],
+    encoding_id: &str,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    let table = single_byte_table(encoding_id);
+    let mut buffer = String::new();
+    for (index, &byte) in data.iter().enumerate() {
+        processor.maybe_cancel(index)?;
+        if byte == 0 {
+            flush_string_buffer(&mut buffer, processor)?;
+            processor.emit_nul(index as u64)?;
+            continue;
+        }
+        buffer.push(table[byte as usize]);
+        if buffer.len() >= 32768 {
+            flush_string_buffer(&mut buffer, processor)?;
+        }
+    }
+    flush_string_buffer(&mut buffer, processor)
+}
+
+fn process_cjk_output(
+    text: &str,
+    base_offset: u64,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    let mut normal_start = 0usize;
+    for (index, ch) in text.char_indices() {
+        if ch == '\0' {
+            if normal_start < index {
+                processor.emit_text(&text[normal_start..index])?;
+            }
+            processor.emit_nul(base_offset + index as u64)?;
+            normal_start = index + ch.len_utf8();
+        } else if ch == '\u{FFFD}' {
+            if normal_start < index {
+                processor.emit_text(&text[normal_start..index])?;
+            }
+            processor.emit_invalid(base_offset + index as u64, 1)?;
+            normal_start = index + ch.len_utf8();
+        }
+    }
+    if normal_start < text.len() {
+        processor.emit_text(&text[normal_start..])?;
+    }
+    Ok(())
+}
+
+fn scan_cjk(
+    data: &[u8],
+    encoding_id: &str,
+    processor: &mut ScanProcessor<'_, '_>,
+) -> Result<(), ScanError> {
+    let encoding = encoding::encoding_rs_for(encoding_id);
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let chunk_size = 65536usize;
+    let mut output = String::with_capacity(chunk_size * 5 + 64);
+    let mut pos = 0usize;
+    let len = data.len();
+    while pos < len {
+        processor.maybe_cancel(pos)?;
+        let end = (pos + chunk_size).min(len);
+        let last = end == len;
+        output.clear();
+        let (result, read, _replaced) = decoder.decode_to_string(&data[pos..end], &mut output, last);
+        process_cjk_output(&output, pos as u64, processor)?;
+        pos += read;
+        if read == 0 {
+            if last {
+                break;
+            }
+            // 防御：输出容量不足时扩大容量重试，避免死循环。
+            if matches!(result, CoderResult::OutputFull) {
+                output.reserve(chunk_size * 4);
+                continue;
+            }
+            break;
+        }
+        if last && matches!(result, CoderResult::InputEmpty) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn scan_with_encoding<'w>(
+    data: &[u8],
+    encoding_id: &str,
+    cancel: Option<&dyn Fn() -> bool>,
+    writer: Option<&'w mut dyn Write>,
+) -> Result<ScanOutcome, ScanError> {
+    let id = encoding::normalize_encoding(encoding_id).unwrap_or("utf-8");
+    let mut processor = ScanProcessor::new(writer, cancel);
+    processor.check_cancel()?;
+    match id {
+        "utf-8" => scan_utf8(data, &mut processor)?,
+        "utf-16-le" => scan_utf16(data, true, &mut processor)?,
+        "utf-16-be" => scan_utf16(data, false, &mut processor)?,
+        "windows-1252" | "windows-1251" => {
+            scan_single_byte(data, id, &mut processor)?
+        }
+        _ => scan_cjk(data, id, &mut processor)?,
+    }
+    Ok(processor.finish())
+}
+
+fn file_identity(metadata: &fs::Metadata) -> (i64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev() as i64, metadata.ino() as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        (0, 0)
+    }
+}
+
+fn mtime_ms(metadata: &fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn snapshot_from_metadata(
+    resolved: &Path,
+    metadata: &fs::Metadata,
+    cutoff_byte: u64,
+    sha256: String,
+) -> TextFileSnapshot {
+    let (device, inode) = file_identity(metadata);
+    TextFileSnapshot {
+        path: resolved.to_string_lossy().to_string(),
+        device,
+        inode,
+        size: metadata.len(),
+        mtime_ms: mtime_ms(metadata),
+        cutoff_byte,
+        sha256,
+    }
+}
+
+fn looks_like_utf16(sample: &[u8], encoding_id: &str) -> bool {
+    if encoding_id != "utf-16-le" && encoding_id != "utf-16-be" {
+        return true;
+    }
+    if encoding_id == "utf-16-le" && sample.starts_with(b"\xFF\xFE") {
+        return true;
+    }
+    if encoding_id == "utf-16-be" && sample.starts_with(b"\xFE\xFF") {
+        return true;
+    }
+    if sample.len() < 4 {
+        return false;
+    }
+    let pairs = sample.len() / 2;
+    let threshold = ((pairs as f64) * 0.1).max(2.0) as usize;
+    let even_nuls = sample.iter().step_by(2).filter(|&&b| b == 0).count();
+    let odd_nuls = sample.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    if encoding_id == "utf-16-le" {
+        odd_nuls >= threshold && odd_nuls > even_nuls * 8
+    } else {
+        even_nuls >= threshold && even_nuls > odd_nuls * 8
+    }
+}
+
+fn quick_sample_valid(sample: &[u8], encoding_id: &str) -> bool {
+    if encoding_id == "utf-8" {
+        let slice = if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &sample[3..]
+        } else {
+            sample
+        };
+        if slice.contains(&0) {
+            return false;
+        }
+        return match std::str::from_utf8(slice) {
+            Ok(_) => true,
+            Err(error) => error.error_len().is_none(),
+        };
+    }
+    if encoding_id == "utf-16-le" || encoding_id == "utf-16-be" {
+        if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
+            return true;
+        }
+        return looks_like_utf16(sample, encoding_id);
+    }
+    let encoding = encoding::encoding_rs_for(encoding_id);
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut output = String::with_capacity(sample.len() * 2 + 16);
+    let (_, _, replaced) = decoder.decode_to_string(sample, &mut output, false);
+    if replaced {
+        return false;
+    }
+    !output.contains('\0')
+}
+
+fn classify_binary(scanner: &ScanOutcome, sample: &[u8]) -> (bool, &'static str) {
+    if BINARY_SIGNATURES
+        .iter()
+        .any(|signature| sample.starts_with(signature))
+    {
+        return (true, "binary_signature");
+    }
+    let total = scanner.total_chars.max(1) as f64;
+    let replacement = (scanner.invalid_bytes + scanner.nul_count) as f64;
+    let control_ratio = scanner.control_count as f64 / total;
+    let valid_like = (scanner.total_chars as f64 - replacement - scanner.control_count as f64)
+        .max(0.0);
+    let valid_text_ratio = valid_like / total;
+    let replacement_ratio = replacement / total;
+    if control_ratio > 0.25 || valid_text_ratio < 0.60 || replacement_ratio > 0.35 {
+        return (true, "binary_content");
+    }
+    (false, "invalid_text")
+}
+
+fn read_file_data(path: &Path) -> Result<(fs::Metadata, Vec<u8>), io::Error> {
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    let mut data = Vec::with_capacity(metadata.len().min(16 * 1024 * 1024) as usize);
+    file.read_to_end(&mut data)?;
+    Ok((metadata, data))
+}
+
+fn inspect_internal(
+    path: &Path,
+    requested_encoding: Option<&str>,
+    compute_hash: bool,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<TextInspection, ValidationError> {
+    let resolved = fs::canonicalize(path)?;
+    let canonical_requested = match requested_encoding {
+        None | Some("") | Some("auto") => None,
+        Some(value) => {
+            let Some(id) = encoding::normalize_encoding(value) else {
+                return Err(ValidationError::UnsupportedEncoding(value.to_string()));
+            };
+            Some(id)
+        }
+    };
+    let (metadata, data) = read_file_data(&resolved)?;
+    let sample_len = data.len().min(65536);
+    let sample = &data[..sample_len];
+    let detected = if canonical_requested.is_none() {
+        Some(encoding::detect_encoding(sample))
+    } else {
+        None
+    };
+    let primary_id: String = match canonical_requested {
+        Some(requested) => requested.to_string(),
+        None => detected.as_ref().map(|d| d.encoding.clone()).unwrap_or_else(|| "utf-8".into()),
+    };
+    let primary_source = match canonical_requested {
+        Some(_) => "user".to_string(),
+        None => detected
+            .as_ref()
+            .map(|d| d.source.clone())
+            .unwrap_or_else(|| "fallback".into()),
+    };
+    let primary = primary_id.as_str();
+    let primary_spec: EncodingSpec = encoding::spec(primary);
+    let requested_label = canonical_requested.unwrap_or("auto").to_string();
+    let spec_by_id = |id: &str| -> EncodingSpec { encoding::spec(id) };
+
+    let primary_outcome = scan_with_encoding(&data, primary, cancel, None)?;
+
+    let make_result = |status: &str, encoding_id: &str, source: Option<&str>, outcome: &ScanOutcome, snapshot: Option<TextFileSnapshot>, extra: TextInspectionExtra| -> TextInspection {
+        let sp = spec_by_id(encoding_id);
+        TextInspection {
+            schema_version: INSPECTION_SCHEMA_VERSION,
+            status: status.to_string(),
+            encoding: encoding_id.to_string(),
+            encoding_label: sp.label.to_string(),
+            requested_encoding: requested_label.clone(),
+            encoding_source: source.map(str::to_string),
+            invalid_bytes: outcome.invalid_bytes,
+            nul_count: outcome.nul_count,
+            max_invalid_span: outcome.max_invalid_span,
+            samples: outcome.samples.clone(),
+            convertible: extra.convertible,
+            policies: extra.policies,
+            candidate_encodings: extra.candidate_encodings,
+            recommended_encoding: extra.recommended_encoding,
+            alternate_encodings: extra.alternate_encodings,
+            policy_id: extra.policy_id,
+            preview: outcome.preview.clone(),
+            preview_truncated: outcome.preview_truncated,
+            snapshot,
+            reason: extra.reason,
+        }
+    };
+
+    let snapshot = if compute_hash {
+        Some(snapshot_from_metadata(
+            &resolved,
+            &metadata,
+            metadata.len(),
+            sha256_hex(&data),
+        ))
+    } else {
+        None
+    };
+
+    if primary_outcome.invalid_bytes == 0 && primary_outcome.nul_count == 0 {
+        let (is_binary, binary_reason) = if primary_outcome.total_chars > 0 {
+            classify_binary(&primary_outcome, sample)
+        } else {
+            (false, "valid_text")
+        };
+        if is_binary {
+            return Ok(make_result(
+                "binary",
+                primary,
+                Some(&primary_source),
+                &primary_outcome,
+                snapshot,
+                TextInspectionExtra {
+                    convertible: false,
+                    policies: Vec::new(),
+                    candidate_encodings: Vec::new(),
+                    recommended_encoding: None,
+                    alternate_encodings: Vec::new(),
+                    policy_id: None,
+                    reason: Some(binary_reason.to_string()),
+                },
+            ));
+        }
+        return Ok(make_result(
+            "valid",
+            primary,
+            Some(&primary_source),
+            &primary_outcome,
+            snapshot,
+            TextInspectionExtra {
+                convertible: false,
+                policies: Vec::new(),
+                candidate_encodings: Vec::new(),
+                recommended_encoding: None,
+                alternate_encodings: Vec::new(),
+                policy_id: None,
+                reason: Some("valid_text".into()),
+            },
+        ));
+    }
+
+    // 首选编码失败：尝试其他支持编码。任一编码完整合法时直接归为 valid（自动）或 encoding_mismatch（显式错选）。
+    let mut alternate_candidates: Vec<&'static str> = Vec::new();
+    let primary_bom = primary_spec.bom;
+    let primary_has_matching_bom = !primary_bom.is_empty() && sample.starts_with(primary_bom);
+    for item in encoding::SUPPORTED_ENCODINGS {
+        if item.id == primary || primary_has_matching_bom {
+            continue;
+        }
+        if !looks_like_utf16(sample, item.id) {
+            continue;
+        }
+        if quick_sample_valid(sample, item.id) {
+            alternate_candidates.push(item.id);
+        }
+    }
+    let mut valid_alternates: Vec<String> = Vec::new();
+    let mut first_alternate_outcome: Option<ScanOutcome> = None;
+    for candidate in alternate_candidates {
+        let outcome = scan_with_encoding(&data, candidate, cancel, None)?;
+        if outcome.invalid_bytes == 0 && outcome.nul_count == 0 {
+            valid_alternates.push(candidate.to_string());
+            if canonical_requested.is_none() && first_alternate_outcome.is_none() {
+                first_alternate_outcome = Some(outcome);
+            }
+            if canonical_requested.is_some() {
+                continue;
+            }
+            break;
+        }
+    }
+    if !valid_alternates.is_empty() {
+        if canonical_requested.is_none() {
+            let alt = valid_alternates[0].clone();
+            if let Some(outcome) = first_alternate_outcome {
+                return Ok(make_result(
+                    "valid",
+                    &alt,
+                    Some("detected"),
+                    &outcome,
+                    snapshot,
+                    TextInspectionExtra {
+                        convertible: false,
+                        policies: Vec::new(),
+                        candidate_encodings: Vec::new(),
+                        recommended_encoding: None,
+                        alternate_encodings: Vec::new(),
+                        policy_id: None,
+                        reason: Some("alternate_encoding_valid".into()),
+                    },
+                ));
+            }
+        }
+        let candidates: Vec<EncodingCandidate> = valid_alternates
+            .iter()
+            .map(|id| {
+                let sp = spec_by_id(id);
+                EncodingCandidate {
+                    id: id.clone(),
+                    label: sp.label.to_string(),
+                }
+            })
+            .collect();
+        return Ok(make_result(
+            "encoding_mismatch",
+            primary,
+            Some(&primary_source),
+            &primary_outcome,
+            snapshot,
+            TextInspectionExtra {
+                convertible: false,
+                policies: Vec::new(),
+                candidate_encodings: candidates,
+                recommended_encoding: valid_alternates.first().cloned(),
+                alternate_encodings: valid_alternates,
+                policy_id: None,
+                reason: Some("selected_encoding_invalid_but_other_encoding_valid".into()),
+            },
+        ));
+    }
+
+    let (is_binary, binary_reason) = classify_binary(&primary_outcome, sample);
+    if is_binary {
+        return Ok(make_result(
+            "binary",
+            primary,
+            Some(&primary_source),
+            &primary_outcome,
+            snapshot,
+            TextInspectionExtra {
+                convertible: false,
+                policies: Vec::new(),
+                candidate_encodings: Vec::new(),
+                recommended_encoding: None,
+                alternate_encodings: Vec::new(),
+                policy_id: None,
+                reason: Some(binary_reason.to_string()),
+            },
+        ));
+    }
+
+    let policies = vec![ConversionPolicy {
+        id: DEFAULT_POLICY_ID.into(),
+        label: "替换非法字节与 NUL".into(),
+        description: "每个无法解码的字节替换为 U+FFFD（�），解码得到的 NUL 替换为 U+2400（␀）；其余字符与换行保持不变。".into(),
+        lossy: true,
+    }];
+    let reason = if primary_outcome.invalid_bytes > 0 && primary_outcome.nul_count > 0 {
+        "invalid_bytes_and_nul"
+    } else if primary_outcome.nul_count > 0 {
+        "nul_characters"
+    } else {
+        "invalid_byte_sequences"
+    };
+    Ok(make_result(
+        "invalid_text",
+        primary,
+        Some(&primary_source),
+        &primary_outcome,
+        snapshot,
+        TextInspectionExtra {
+            convertible: true,
+            policies,
+            candidate_encodings: Vec::new(),
+            recommended_encoding: None,
+            alternate_encodings: Vec::new(),
+            policy_id: Some(DEFAULT_POLICY_ID.into()),
+            reason: Some(reason.into()),
+        },
+    ))
+}
+
+struct TextInspectionExtra {
+    convertible: bool,
+    policies: Vec<ConversionPolicy>,
+    candidate_encodings: Vec<EncodingCandidate>,
+    recommended_encoding: Option<String>,
+    alternate_encodings: Vec<String>,
+    policy_id: Option<String>,
+    reason: Option<String>,
+}
+
+/// 完整严格校验并返回版本化检查结果；只读、无持久化副作用。
+pub fn inspect_log_file(
+    path: &Path,
+    requested_encoding: Option<&str>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<TextInspection, ValidationError> {
+    inspect_internal(path, requested_encoding, true, cancel)
+}
+
+/// 打开文件前的快速严格校验：合法时无需计算快照哈希；非法时返回完整检查结果。
+pub fn validate_log_file(
+    path: &Path,
+    requested_encoding: Option<&str>,
+) -> Result<TextInspection, ValidationError> {
+    let quick = inspect_internal(path, requested_encoding, false, None)?;
+    if quick.status == "valid" {
+        return Ok(quick);
+    }
+    inspect_internal(path, requested_encoding, true, None)
+}
+
+
+fn resolve_managed_dir(source_path: &Path) -> Option<PathBuf> {
+    let source_dir = source_path.parent()?;
+    let primary = source_dir.join(".loglayer").join("converted");
+    if let Ok(canonical_source) = fs::canonicalize(source_dir) {
+        let expected = canonical_source.join(".loglayer").join("converted");
+        if fs::create_dir_all(&primary).is_ok() {
+            if let Ok(canonical_primary) = fs::canonicalize(&primary) {
+                if canonical_primary == expected {
+                    let _ = set_dir_permissions(&primary);
+                    return Some(primary);
+                }
+            }
+        }
+    } else if fs::create_dir_all(&primary).is_ok() {
+        let _ = set_dir_permissions(&primary);
+        return Some(primary);
+    }
+    None
+}
+
+fn fallback_conversion_dir() -> PathBuf {
+    let uid = std::env::var("UID")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".into());
+    std::env::temp_dir()
+        .join(format!("loglayer-{uid}"))
+        .join("converted")
+}
+
+/// 优先工作区 `.loglayer/converted`，不可写或逃逸源目录时回退受管临时目录。
+pub fn resolve_conversion_output_dir(source_path: &Path) -> Result<PathBuf, ConversionError> {
+    if let Some(primary) = resolve_managed_dir(source_path) {
+        return Ok(primary);
+    }
+    let fallback = fallback_conversion_dir();
+    fs::create_dir_all(&fallback)?;
+    let _ = set_dir_permissions(&fallback);
+    Ok(fallback)
+}
+
+fn set_dir_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn set_file_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        bytes = (now ^ counter.rotate_left(17)).to_le_bytes();
+    } else {
+        bytes[..4].copy_from_slice(
+            &((TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed) as u32).to_le_bytes()),
+        );
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify_derived_output(path: &Path) -> Result<String, ConversionError> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(COPY_CHUNK_BYTES, file);
+    let mut buffer = vec![0u8; 65536];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut hasher = Sha256::new();
+    let mut first = true;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let mut chunk = Vec::with_capacity(carry.len() + read);
+        chunk.extend_from_slice(&carry);
+        chunk.extend_from_slice(&buffer[..read]);
+        carry.clear();
+        if first {
+            first = false;
+            if chunk.starts_with(b"\xEF\xBB\xBF") && chunk.len() >= 3 {
+                return Err(ConversionError::OutputInvalid(
+                    "converted output must not contain BOM".into(),
+                ));
+            }
+            if chunk.len() < 3 && !chunk.is_empty() {
+                // 保留字节直到能判断 BOM。
+                carry = chunk;
+                continue;
+            }
+        }
+        hasher.update(&chunk);
+        if chunk.contains(&0) {
+            return Err(ConversionError::OutputInvalid(
+                "converted output is not strict UTF-8 without NUL".into(),
+            ));
+        }
+        match std::str::from_utf8(&chunk) {
+            Ok(_) => {}
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return Err(ConversionError::OutputInvalid(
+                        "converted output is not strict UTF-8 without NUL".into(),
+                    ));
+                }
+                let valid_up_to = error.valid_up_to();
+                carry.extend_from_slice(&chunk[valid_up_to..]);
+            }
+        }
+    }
+    if !carry.is_empty() {
+        return Err(ConversionError::OutputInvalid(
+            "converted output is not strict UTF-8 without NUL".into(),
+        ));
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// 将已确认快照转换成新的合法 UTF-8 文本并原子发布记录。
+pub fn convert_log_file_snapshot(
+    source_path: &Path,
+    snapshot: &TextFileSnapshot,
+    encoding: Option<&str>,
+    policy_id: &str,
+    output_dir: &Path,
+    cancel_check: Option<&dyn Fn() -> bool>,
+) -> Result<ConversionRecord, ConversionError> {
+    if policy_id != DEFAULT_POLICY_ID {
+        return Err(ConversionError::InvalidInput(format!(
+            "Unsupported conversion policy: {policy_id:?}"
+        )));
+    }
+    let canonical = match encoding {
+        None | Some("") => "utf-8".to_string(),
+        Some(value) => encoding::normalize_encoding(value)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ConversionError::InvalidInput(format!("Unsupported encoding: {value:?}"))
+            })?,
+    };
+    if snapshot.cutoff_byte > snapshot.size {
+        return Err(ConversionError::InvalidInput("invalid snapshot".into()));
+    }
+    let resolved = fs::canonicalize(source_path)?;
+    let mut file = File::open(&resolved)?;
+    let metadata = file.metadata()?;
+    let (device, inode) = file_identity(&metadata);
+    if snapshot.inode != 0 && snapshot.inode != inode {
+        return Err(ConversionError::SourceChanged(
+            "source inode changed since confirmation".into(),
+        ));
+    }
+    if snapshot.device != 0 && snapshot.device != device {
+        return Err(ConversionError::SourceChanged(
+            "source device changed since confirmation".into(),
+        ));
+    }
+    if metadata.len() < snapshot.cutoff_byte {
+        return Err(ConversionError::SourceChanged(
+            "source was truncated since confirmation".into(),
+        ));
+    }
+    let mut data = Vec::with_capacity(snapshot.cutoff_byte as usize);
+    {
+        let mut limited = (&mut file).take(snapshot.cutoff_byte);
+        limited.read_to_end(&mut data)?;
+    }
+    if data.len() as u64 != snapshot.cutoff_byte {
+        return Err(ConversionError::SourceChanged(
+            "source was truncated since confirmation".into(),
+        ));
+    }
+    let input_hash = sha256_hex(&data);
+    if !snapshot.sha256.eq_ignore_ascii_case(&input_hash) {
+        return Err(ConversionError::SourceChanged(
+            "source content changed since confirmation".into(),
+        ));
+    }
+    if let Some(check) = cancel_check {
+        if check() {
+            return Err(ConversionError::Cancelled);
+        }
+    }
+    fs::create_dir_all(output_dir)?;
+    let _ = set_dir_permissions(output_dir);
+    let token = random_token();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let final_name = format!("converted-{}-{token}.log", now_ms / 1000);
+    let final_path = output_dir.join(&final_name);
+    let record_path = output_dir.join(format!("{final_name}.json"));
+    let tmp_path = output_dir.join(format!(".tmp-{token}.log"));
+    let tmp_record = output_dir.join(format!(".tmp-{token}.json"));
+
+    let result = (|| -> Result<ConversionRecord, ConversionError> {
+        let out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let _ = set_file_permissions(&tmp_path);
+        let mut writer = BufWriter::with_capacity(COPY_CHUNK_BYTES, out_file);
+        let outcome = scan_with_encoding(&data, &canonical, cancel_check, Some(&mut writer))?;
+        writer.flush()?;
+        let out_file = writer.into_inner().map_err(|error| error.into_error())?;
+        out_file.sync_all()?;
+        drop(out_file);
+        if outcome.output_bytes != 0 || true {
+            // 校验输出严格合法 UTF-8、无 BOM/NUL，并核对哈希。
+            let verified = verify_derived_output(&tmp_path)?;
+            let output_hash = outcome
+                .output_sha256
+                .clone()
+                .ok_or_else(|| ConversionError::OutputInvalid("missing output hash".into()))?;
+            if verified != output_hash {
+                return Err(ConversionError::OutputInvalid(
+                    "converted output hash mismatch".into(),
+                ));
+            }
+        }
+        let current = fs::metadata(&resolved)?;
+        let (cur_dev, cur_ino) = file_identity(&current);
+        if cur_dev != device || cur_ino != inode {
+            return Err(ConversionError::SourceChanged(
+                "source was replaced during conversion".into(),
+            ));
+        }
+        if let Some(check) = cancel_check {
+            if check() {
+                return Err(ConversionError::Cancelled);
+            }
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        let _ = set_file_permissions(&final_path);
+        if let Some(check) = cancel_check {
+            if check() {
+                return Err(ConversionError::Cancelled);
+            }
+        }
+        let output_sha = outcome
+            .output_sha256
+            .clone()
+            .unwrap_or_default();
+        let record_json = serde_json::json!({
+            "schemaVersion": CONVERSION_SCHEMA_VERSION,
+            "sourcePath": resolved.to_string_lossy(),
+            "sourceSnapshot": {
+                "path": resolved.to_string_lossy(),
+                "device": snapshot.device,
+                "inode": snapshot.inode,
+                "size": snapshot.size,
+                "mtimeMs": snapshot.mtime_ms,
+                "cutoffByte": snapshot.cutoff_byte,
+                "sha256": snapshot.sha256,
+            },
+            "encoding": canonical,
+            "policyId": policy_id,
+            "inputBytes": snapshot.cutoff_byte,
+            "outputBytes": outcome.output_bytes,
+            "outputSha256": output_sha,
+            "replacements": {
+                "invalidBytes": outcome.invalid_bytes,
+                "nulCount": outcome.nul_count,
+                "total": outcome.invalid_bytes + outcome.nul_count,
+            },
+            "createdAt": now_ms,
+            "outputPath": final_path.to_string_lossy(),
+            "recordPath": record_path.to_string_lossy(),
+            "outputFile": final_name,
+        });
+        let mut record_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_record)?;
+        let _ = set_file_permissions(&tmp_record);
+        record_file.write_all(serde_json::to_string_pretty(&record_json).unwrap_or_default().as_bytes())?;
+        record_file.sync_all()?;
+        drop(record_file);
+        if let Some(check) = cancel_check {
+            if check() {
+                return Err(ConversionError::Cancelled);
+            }
+        }
+        fs::rename(&tmp_record, &record_path)?;
+        let _ = set_file_permissions(&record_path);
+        if let Some(check) = cancel_check {
+            if check() {
+                let _ = fs::remove_file(&final_path);
+                let _ = fs::remove_file(&record_path);
+                return Err(ConversionError::Cancelled);
+            }
+        }
+        let mut replacements = BTreeMap::new();
+        replacements.insert("invalidBytes".into(), outcome.invalid_bytes);
+        replacements.insert("nulCount".into(), outcome.nul_count);
+        replacements.insert("total".into(), outcome.invalid_bytes + outcome.nul_count);
+        Ok(ConversionRecord {
+            source_path: resolved.to_string_lossy().to_string(),
+            output_path: final_path.to_string_lossy().to_string(),
+            record_path: record_path.to_string_lossy().to_string(),
+            output_file: final_name,
+            encoding: canonical,
+            policy_id: policy_id.to_string(),
+            input_bytes: snapshot.cutoff_byte,
+            output_bytes: outcome.output_bytes,
+            output_sha256: output_sha,
+            replacements,
+            created_at_ms: now_ms,
+            snapshot: snapshot.clone(),
+        })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&tmp_record);
+        if matches!(result, Err(ConversionError::Cancelled)) {
+            let _ = fs::remove_file(&final_path);
+            let _ = fs::remove_file(&record_path);
+        }
+    }
+    result
+}
+
+pub fn cleanup_startup_conversions() {
+    let fallback = fallback_conversion_dir();
+    if let Ok(entries) = fs::read_dir(&fallback) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if name.starts_with(".tmp-") {
+                let _ = fs::remove_file(&path);
+            } else if name.starts_with("converted-") && name.ends_with(".log") {
+                let record = path.with_file_name(format!("{name}.json"));
+                if !record.is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            } else if name.starts_with("converted-") && name.ends_with(".log.json") {
+                let derived = path.with_file_name(name.trim_end_matches(".json"));
+                if !derived.is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// 读取派生文件旁的转换记录并映射为前端展示的元数据（来源追溯）。
+pub fn converted_metadata_for(derived_path: &Path) -> Option<ConvertedFromMetadata> {
+    let record_path = PathBuf::from(format!("{}.json", derived_path.to_string_lossy()));
+    let text = fs::read_to_string(&record_path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if value.get("schemaVersion").and_then(|v| v.as_u64()) != Some(CONVERSION_SCHEMA_VERSION as u64) {
+        return None;
+    }
+    let output_path = value.get("outputPath").and_then(|v| v.as_str())?;
+    let matches = if let (Ok(left), Ok(right)) = (fs::canonicalize(output_path), fs::canonicalize(derived_path)) {
+        left == right
+    } else {
+        Path::new(output_path) == derived_path
+    };
+    if !matches {
+        return None;
+    }
+    let source_path = value.get("sourcePath").and_then(|v| v.as_str())?.to_string();
+    let source_name = Path::new(&source_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut replacements = BTreeMap::new();
+    if let Some(map) = value.get("replacements").and_then(|v| v.as_object()) {
+        for (key, item) in map {
+            if let Some(number) = item.as_u64() {
+                replacements.insert(key.clone(), number);
+            }
+        }
+    }
+    let snapshot = value.get("sourceSnapshot");
+    Some(ConvertedFromMetadata {
+        source_path,
+        source_name,
+        encoding: value.get("encoding").and_then(|v| v.as_str()).map(str::to_string),
+        policy_id: value.get("policyId").and_then(|v| v.as_str()).map(str::to_string),
+        converted_at: value.get("createdAt").and_then(|v| v.as_i64()),
+        source_sha256: snapshot
+            .and_then(|s| s.get("sha256"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        output_sha256: value
+            .get("outputSha256")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        replacements,
+        record_path: value
+            .get("recordPath")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| record_path.to_string_lossy().to_string()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_temp(name: &str, data: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn legal_encodings_are_valid_even_with_zero_bytes() {
+        let text = "2026-12-26 10:00:00 ERROR 正常日志\n2026-12-26 10:00:01 INFO ok\n";
+        let cases: Vec<(&str, Vec<u8>, Option<&str>, &str)> = vec![
+            (
+                "utf8-bom.log",
+                [b"\xEF\xBB\xBF".as_slice(), text.as_bytes()].concat(),
+                None,
+                "utf-8",
+            ),
+            (
+                "gbk.log",
+                encoding_rs::GBK.encode(text).0.into_owned(),
+                None,
+                "gbk",
+            ),
+            (
+                "u16le.log",
+                [b"\x81\xfe".as_slice(), &text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>()].concat(),
+                None,
+                "utf-16-le",
+            ),
+        ];
+        for (name, data, requested, expected) in cases {
+            let (_dir, path) = write_temp(name, &data);
+            let result = inspect_log_file(&path, requested, None).unwrap();
+            assert_eq!(result.status, "valid", "{name}");
+            assert_eq!(result.encoding, expected, "{name}");
+            assert_eq!(result.invalid_bytes, 0);
+            assert_eq!(result.nul_count, 0);
+        }
+    }
+
+    #[test]
+    fn corrupt_and_nul_text_are_convertible() {
+        let (_dir, path) = write_temp(
+            "corrupt.log",
+            b"2026-12-26 ERROR bad \x81\x00 byte\n2026-12-26 INFO normal line\n",
+        );
+        let result = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        assert_eq!(result.status, "invalid_text");
+        assert!(result.convertible);
+        assert_eq!(result.invalid_bytes, 1);
+        assert_eq!(result.nul_count, 1);
+        assert_eq!(result.policy_id.as_deref(), Some(DEFAULT_POLICY_ID));
+        assert_eq!(result.samples[0].kind, "invalid_byte");
+        assert_eq!(result.samples[0].byte_offset, 21);
+        assert!(result.preview.contains('\u{FFFD}'));
+
+        let (_dir2, nul) = write_temp("nul.log", b"hello world!\n\x00");
+        let result = inspect_log_file(&nul, None, None).unwrap();
+        assert_eq!(result.status, "invalid_text");
+        assert_eq!(result.encoding, "utf-8");
+        assert_eq!(result.nul_count, 1);
+        assert!(result.preview.contains('\u{2400}'));
+    }
+
+    #[test]
+    fn binary_is_rejected() {
+        let cases = [
+            b"\x7fELF\x02\x01\x01\x00".to_vec(),
+            b"\x89PNG\r\n\x1a\n\x00\x00".to_vec(),
+            [1u8, 2, 3, 4].repeat(20),
+        ];
+        for (index, data) in cases.iter().enumerate() {
+            let (_dir, path) = write_temp(&format!("binary-{index}.bin"), data);
+            let result = inspect_log_file(&path, None, None).unwrap();
+            assert_eq!(result.status, "binary", "case {index}");
+            assert!(!result.convertible);
+        }
+    }
+
+    #[test]
+    fn manual_wrong_encoding_reports_mismatch() {
+        let gbk = encoding_rs::GBK
+            .encode("错误日志记录 中文内容 登录失败\n")
+            .0
+            .into_owned();
+        let (_dir, path) = write_temp("gbk.log", &gbk);
+        let result = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        assert_eq!(result.status, "encoding_mismatch");
+        assert!(!result.convertible);
+        assert!(result.alternate_encodings.iter().any(|id| id == "gbk"));
+        assert_eq!(result.recommended_encoding.as_deref(), Some("gbk"));
+    }
+
+    #[test]
+    fn conversion_append_is_truncated_to_confirmed_cutoff() {
+        let original = b"2026 ERROR bad \x81\n2026 INFO ok\n";
+        let (_dir, path) = write_temp("append.log", original);
+        let inspection = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        let snapshot = inspection.snapshot.clone().unwrap();
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"2026 LATE appended line\n").unwrap();
+        }
+        let outdir = _dir.path().join(".loglayer").join("converted");
+        let record = convert_log_file_snapshot(
+            &path,
+            &snapshot,
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &outdir,
+            None,
+        )
+        .unwrap();
+        let output = std::fs::read(&record.output_path).unwrap();
+        assert_eq!(output, b"2026 ERROR bad \xef\xbf\xbd\n2026 INFO ok\n");
+        assert!(!output.windows(4).any(|w| w == b"LATE"));
+        assert!(std::fs::read(&path).unwrap().ends_with(b"2026 LATE appended line\n"));
+    }
+
+    #[test]
+    fn conversion_rejects_changed_source_and_cancel_cleans_up() {
+        let original = b"2026 ERROR bad \x81\n2026 INFO ok\n";
+        let (dir, path) = write_temp("change.log", original);
+        let inspection = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        let snapshot = inspection.snapshot.clone().unwrap();
+        std::fs::write(&path, original.iter().map(|b| if *b == b'E' { b'F' } else { *b }).collect::<Vec<_>>()).unwrap();
+        let outdir = dir.path().join(".loglayer").join("converted");
+        let error = convert_log_file_snapshot(
+            &path,
+            &snapshot,
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &outdir,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ConversionError::SourceChanged(_)));
+        assert!(!outdir.exists() || std::fs::read_dir(&outdir).unwrap().next().is_none());
+
+        let (dir2, path2) = write_temp("cancel.log", b"ERROR bad \x81\n".repeat(20).as_slice());
+        let info = inspect_log_file(&path2, Some("utf-8"), None).unwrap();
+        let snapshot2 = info.snapshot.clone().unwrap();
+        let outdir2 = dir2.path().join(".loglayer").join("converted");
+        let error = convert_log_file_snapshot(
+            &path2,
+            &snapshot2,
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &outdir2,
+            Some(&|| true),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ConversionError::Cancelled));
+        assert!(!outdir2.exists() || std::fs::read_dir(&outdir2).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn converted_metadata_reads_valid_record_and_rejects_tampered() {
+        let (dir, path) = write_temp("meta.log", b"ERROR bad \x81\x00\n");
+        let inspection = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        let outdir = dir.path().join(".loglayer").join("converted");
+        let record = convert_log_file_snapshot(
+            &path,
+            &inspection.snapshot.unwrap(),
+            Some("utf-8"),
+            DEFAULT_POLICY_ID,
+            &outdir,
+            None,
+        )
+        .unwrap();
+        let metadata = converted_metadata_for(Path::new(&record.output_path)).unwrap();
+        assert_eq!(metadata.source_path, std::fs::canonicalize(&path).unwrap().to_string_lossy());
+        assert_eq!(metadata.policy_id.as_deref(), Some(DEFAULT_POLICY_ID));
+        assert_eq!(metadata.replacements.get("total"), Some(&2));
+
+        let tampered = dir.path().join("tampered.log");
+        std::fs::write(&tampered, b"ok\n").unwrap();
+        let mut record_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record.record_path).unwrap()).unwrap();
+        record_value["schemaVersion"] = serde_json::json!(99);
+        record_value["outputPath"] = serde_json::json!(tampered.to_string_lossy());
+        std::fs::write(format!("{}.json", tampered.to_string_lossy()), record_value.to_string()).unwrap();
+        assert!(converted_metadata_for(&tampered).is_none());
+    }
+
+    #[test]
+    fn streaming_output_matches_preview_and_is_strict_utf8() {
+        let data = b"\xef\xbb\xbf2026 ERROR \x81 bad\x00line\r\n";
+        let (dir, path) = write_temp("preview.log", data);
+        let inspection = inspect_log_file(&path, None, None).unwrap();
+        let record = convert_log_file_snapshot(
+            &path,
+            &inspection.snapshot.as_ref().unwrap(),
+            Some(&inspection.encoding),
+            DEFAULT_POLICY_ID,
+            &dir.path().join("out"),
+            None,
+        )
+        .unwrap();
+        let output = std::fs::read(&record.output_path).unwrap();
+        assert!(!output.starts_with(b"\xef\xbb\xbf"));
+        let text = String::from_utf8(output.clone()).unwrap();
+        assert_eq!(text, "2026 ERROR \u{FFFD} bad\u{2400}line\r\n");
+        assert!(!output.contains(&0));
+        assert_eq!(record.replacements.get("invalidBytes"), Some(&1));
+        assert_eq!(record.replacements.get("nulCount"), Some(&1));
+    }
+}

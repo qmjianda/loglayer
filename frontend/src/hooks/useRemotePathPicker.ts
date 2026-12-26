@@ -6,7 +6,7 @@
 
 import { logger } from '../utils/logger';
 import { useState, useCallback } from 'react';
-import { apiFetch } from '../utils/auth';
+import { listDirectoryRpc } from '../bridge_client';
 
 export interface DirectoryItem {
   name: string;
@@ -44,45 +44,17 @@ export const useRemotePathPicker = (options: UseRemotePathPickerOptions = {}) =>
     ((result: { path: string; isDir: boolean } | null) => void) | null
   >(null);
 
-  // 获取后端 URL
-  const getBackendUrl = useCallback((): string => {
-    if (options.backendUrl) return options.backendUrl;
-
-    // 自动检测：与 bridge_client.ts 保持一致
-    // 开发环境(port 3000) 使用 localhost:12345，生产环境使用当前域
-    const isDev = window.location.port === '3000';
-    return isDev ? 'http://127.0.0.1:12345' : window.location.origin;
-  }, [options.backendUrl]);
-
   /**
-   * 调用后端 API 获取目录内容
+   * 通过类型化 RPC 获取目录内容
    */
-  const listDirectory = useCallback(
-    async (path: string): Promise<DirectoryItem[]> => {
-      const backendUrl = getBackendUrl();
-
-      try {
-        const response = await apiFetch(`${backendUrl}/api/list_directory`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ path }),
-        });
-
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-
-        const data = await response.json();
-        return data.items || [];
-      } catch (error) {
-        logger.error('RemotePathPicker', 'Failed to list directory:', error);
-        throw error;
-      }
-    },
-    [getBackendUrl],
-  );
+  const listDirectory = useCallback(async (path: string): Promise<DirectoryItem[]> => {
+    try {
+      return (await listDirectoryRpc(path)) as DirectoryItem[];
+    } catch (error) {
+      logger.error('RemotePathPicker', 'Failed to list directory:', error);
+      throw error;
+    }
+  }, []);
 
   /**
    * 打开文件夹选择器

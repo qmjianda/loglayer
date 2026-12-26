@@ -2,6 +2,7 @@ import React, { memo, useMemo } from 'react';
 import { LogLine, SearchConfig } from '../../types';
 import { LOG_VIEWER_COLORS } from '../../theme';
 import { renderLayers, renderWithIsolation } from '../../rendering/registry';
+import { mapEngineSegments, parseRowBackgroundToken } from '../../rendering/styleToken';
 import { EMPTY_LAYER_PLAN, LayerPlan } from '../../rendering/layerPlan';
 import type { RenderResult } from '../../rendering/types';
 import {
@@ -155,11 +156,21 @@ export const LogRow: React.FC<LogRowProps> = memo(
       return result.segments;
     }, [content, searchQuery, searchConfig, isHighlighted, colors]);
 
-    // 前端按图层计划即时计算图层高亮/行样式（计划由 LogViewer 构建，memoize by content+plan）
+    const engineSegments = logLine?.segments;
+    const engineRowStyle = logLine?.rowStyle;
+
+    // 优先使用引擎渲染段（style_token 仅映射主题 CSS）；旧数据/测试无 segments 时回退本地渲染。
     const layerResult = useMemo(() => {
+      if (engineSegments !== undefined) {
+        const background = parseRowBackgroundToken(engineRowStyle?.backgroundToken);
+        return {
+          segments: mapEngineSegments(content, engineSegments),
+          rowStyle: background ? { backgroundColor: background } : undefined,
+        };
+      }
       if (layerPlan.types.length === 0) return EMPTY_LAYER_RESULT;
       return renderLayers(layerPlan.types, content, layerPlan.configs, layerPlan.signature);
-    }, [layerPlan, content]);
+    }, [layerPlan, content, engineSegments, engineRowStyle?.backgroundToken]);
 
     const segments = useMemo(() => {
       const layerHighlights = (layerResult.segments || []).filter((h) => !h.isSearch);

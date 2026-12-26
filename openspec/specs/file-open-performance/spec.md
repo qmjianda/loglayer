@@ -2,57 +2,35 @@
 
 ## Purpose
 TBD - created by archiving change fix-slow-streaming-load. Update Purpose after archive.
+
 ## Requirements
-### Requirement: Log level stats computed in a single ripgrep pass
 
-The backend SHALL compute counts for all log levels (ERROR, WARN, INFO, DEBUG, TRACE, FATAL) in a **single** ripgrep invocation instead of one subprocess per level. The returned stats JSON SHALL keep the same shape (`{LEVEL: count}`).
+### Requirement: 原生单次扫描的阶段统计与打开预算
 
-#### Scenario: Stats requested for a file
-- **WHEN** the backend receives a log-level stats request for a file
-- **THEN** it runs exactly one ripgrep subprocess that extracts level keywords and counts them
-- **AND** the returned JSON contains all six levels with correct counts
+系统 SHALL 在打开文件并完成索引的同一原生扫描阶段计算日志级别统计，返回保持 `{ERROR, WARN, INFO, DEBUG, TRACE, FATAL}` 结构的计数；在参考环境的 1.3GB fixture 上打开到完整索引可用 MUST 不超过 0.5 秒，统计 MUST 不触发对同一文件的全量二次扫描。
 
-#### Scenario: Stats match single-level results
-- **WHEN** a file contains known counts of each log level
-- **THEN** the single-pass result matches what six separate per-level ripgrep calls would return
-- **AND** the total stats computation time is substantially lower than the previous per-level loop (single process startup + one file scan)
+#### Scenario: 打开时完成级别统计
 
-#### Scenario: File has no matching levels
-- **WHEN** the file contains no recognized log level keywords
-- **THEN** all six counts are 0 and the request completes quickly
+- **WHEN** 用户首次打开一个包含已知各日志级别数量的 1.3GB 文件
+- **THEN** 索引完成后可直接获得六个级别的正确计数
+- **AND** 不启动外部 `ripgrep` 进程，也不对文件进行第二次全量扫描
 
-### Requirement: Stats are not fetched before file indexing completes
+#### Scenario: 无匹配级别
 
-The frontend SHALL NOT fetch log-level stats for a file until the `fileLoaded` signal for that file has been received. Stats SHALL be fetched exactly once per file activation.
+- **WHEN** 文件不包含任何可识别的日志级别关键字
+- **THEN** 六个级别计数均为 0 且不报错
 
-#### Scenario: User opens a file (first time, no cache)
-- **WHEN** a user opens a file that must be indexed
-- **THEN** the frontend does not issue a stats request while indexing is in progress
-- **AND** a single stats request is issued after the `fileLoaded` signal arrives
+### Requirement: 文件就绪与统计结果按提交版本各交付一次
 
-#### Scenario: Stats request count on open
-- **WHEN** a user opens a file
-- **THEN** exactly one `getLogLevelStats` request is issued per file activation (not two), observable via timing logs
+状态提交后，系统 SHALL 为每个源版本只交付一次“文件就绪”事件，并按当前请求返回对应版本的级别统计；同一版本的就绪/统计事件 MUST NOT 因重复订阅或重放被客户端应用多次，前端 MUST NOT 在文件就绪前读取该版本统计。
 
-### Requirement: WebSocket signal callbacks registered exactly once
+#### Scenario: 单次打开的事件计数
 
-Each backend WebSocket signal (fileLoaded, operationStarted, pipelineFinished, statsFinished) SHALL trigger exactly one frontend callback per emission. The frontend SHALL guard against duplicate signal registration.
+- **WHEN** 用户首次打开文件并等待就绪与统计返回
+- **THEN** 前端对应该版本各收到一次就绪通知与统计结果
+- **AND** 不重复请求或重复应用统计
 
-#### Scenario: Signal emitted by backend
-- **WHEN** the backend emits a fileLoaded / operationStarted / pipelineFinished / statsFinished signal
-- **THEN** the frontend callback for that signal executes exactly once
-- **AND** timing logs show a single `signal.*` entry per backend emission (previously duplicated)
+#### Scenario: 追加产生新版本
 
-### Requirement: Cache-hit open reuses stored file hash
-
-The metadata cache SHALL avoid recomputing the file hash on every cache lookup when the file size is unchanged. A cache hit path SHALL compare the current file size against the stored record size, and only recompute the hash when sizes differ.
-
-#### Scenario: Cache hit with unchanged file
-- **WHEN** a previously-indexed file is opened again and its size is unchanged
-- **THEN** the cache lookup returns the cached offsets without recomputing the SHA-256 file hash
-- **AND** the `open_file.cache_lookup` timing drops to milliseconds for large files
-
-#### Scenario: File modified after caching
-- **WHEN** a cached file's content changes (size changes)
-- **THEN** the cache lookup detects the size mismatch, recomputes the hash, and falls back to re-indexing (cache invalidated correctly)
-
+- **WHEN** 文件追加后发布新源版本
+- **THEN** 仅旧版本的统计不再用于新版本，新版本就绪后按增量得到更新统计

@@ -2,15 +2,16 @@
 外部标准插件加载 e2e 测试（standardize-plugin-system）。
 
 覆盖验收场景：
-1. 应用启动后从 examples/plugins/ 发现 demo-plugin：
-   /api/get_layer_registry 含 demo.basics:anonymize（TRANSFORM，后端 logic 引擎）
-   /api/get_ui_widgets 含 demo.basics:system-stats（statusbar 槽位）
+1. 应用启动后从内置 demo 插件注册表提供 demo-plugin：
+   RPC get_layer_registry 含 demo.basics:anonymize（TRANSFORM，后端 logic 引擎）
+   RPC get_ui_widgets 含 demo.basics:system-stats（statusbar 槽位）
 2. 状态栏渲染出 System Stats widget（声明式元数据 → 静态 renderer）
 3. 对已打开文件应用 anonymize 转换层后，处理输出中 IPv4 被 [MASKED] 替换
 
 前置：backend(12345) + vite(3000)，conftest 自动启动。
 """
 
+import json
 import os
 import tempfile
 
@@ -21,22 +22,15 @@ from . import helpers
 pytestmark = pytest.mark.e2e
 
 
-def _get_json(page, path):
-    return page.evaluate(
-        "async (p) => { const r = await fetch(p); return await r.json(); }",
-        path,
-    )
-
-
 @pytest.mark.usefixtures("frontend_errors")
 def test_external_demo_plugin_discovered_and_widget_rendered(page, frontend_errors):
     """demo 插件被发现：注册表与状态栏 widget 均可见。"""
-    registry = _get_json(page, "/api/get_layer_registry")
-    types = [item["type"] for item in registry]
+    registry = helpers.rpc_one(page, {"kind": "get_layer_registry"})
+    types = [item["type"] for item in registry["entries"]]
     assert "demo.basics:anonymize" in types
 
-    widgets = _get_json(page, "/api/get_ui_widgets")
-    widget_types = [w["type"] for w in widgets]
+    widgets = helpers.rpc_one(page, {"kind": "get_ui_widgets"})
+    widget_types = [w["type"] for w in widgets["widgets"]]
     assert "demo.basics:system-stats" in widget_types
 
     # widget 数据按 refresh_interval 轮询，等待状态栏出现数据文本
@@ -69,36 +63,58 @@ def test_external_transform_masks_processed_output(page, masked_log, frontend_er
     """应用 anonymize 转换层后，处理输出中 IP 被 [MASKED]。"""
     helpers.open_file_via_picker(page, masked_log)
 
-    masked = page.evaluate(
-        """async ([path]) => {
-          const fileId = 'e2e-demo-plugin';
-          const opened = await fetch('/api/open_file', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ file_id: fileId, file_path: path }),
-          });
-          if (!opened.ok) return 'open_failed:' + opened.status;
-          const layersJson = JSON.stringify([
-            { id: 'l1', type: 'demo.basics:anonymize', enabled: true, config: {} },
-          ]);
-          const synced = await fetch('/api/sync_layers', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ file_id: fileId, layers_json: layersJson }),
-          });
-          if (!synced.ok) return 'sync_failed:' + synced.status;
-          // 管线在工作线程异步执行：轮询处理输出直到出现 [MASKED]
-          for (let i = 0; i < 30; i++) {
-            const res = await fetch(
-              '/api/read_processed_lines?file_id=' + fileId + '&start_line=0&count=5',
-            );
-            const text = JSON.stringify(await res.json());
-            if (text.includes('[MASKED]')) return true;
-            await new Promise((r) => setTimeout(r, 500));
-          }
-          return false;
-        }""",
-        [masked_log],
-    )
+    file_id = "e2e-demo-plugin"
+    try:
+        helpers.rpc(
+            page,
+            [
+                {
+                    "kind": "open_file",
+                    "fileId": file_id,
+                    "path": masked_log,
+                    "encoding": None,
+                },
+                {
+                    "kind": "apply_view",
+                    "fileId": file_id,
+                    "layers": [
+                        {
+                            "id": "l1",
+                            "type": "demo.basics:anonymize",
+                            "name": "anonymize",
+                            "enabled": True,
+                            "isLocked": None,
+                            "isCollapsed": None,
+                            "isSystemManaged": None,
+                            "groupId": None,
+                            "config": {},
+                        }
+                    ],
+                    "search": None,
+                },
+            ],
+        )
+        masked = False
+        for _ in range(20):
+            result = helpers.rpc_one(
+                page,
+                {
+                    "kind": "read_visible_lines",
+                    "fileId": file_id,
+                    "startLine": 0,
+                    "count": 5,
+                    "sessionId": None,
+                    "revision": None,
+                },
+            )
+            if "[MASKED]" in json.dumps(result, ensure_ascii=False):
+                masked = True
+                break
+            page.wait_for_timeout(500)
+    finally:
+        try:
+            helpers.rpc_one(page, {"kind": "close_file", "fileId": file_id})
+        except Exception:
+            pass
 
     assert masked is True, f"processed output never contained [MASKED]: {masked}"

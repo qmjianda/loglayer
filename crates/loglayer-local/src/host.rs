@@ -1,0 +1,3716 @@
+//! 单写者 `WorkspaceHost`：RPC 命令循环、版本栅栏提交与结构化事件。
+//!
+//! - 变更命令经 mpsc 进入单一 actor 串行执行；重计算（打开/索引/过滤/搜索/编码）在线程池外完成，
+//!   再以带 `(file instance, source generation, job_seq)` 的提交消息回到 actor，过期结果丢弃。
+//! - 读路径（行窗口/检索/导出等）不经过 actor 队列，直接读取不可变源快照与已提交结果。
+//! - 每次成功变更原子提交后递增 `workspace_revision`；事件带单调 `sequence` 与当前 revision。
+
+use crate::cache::CacheStats;
+use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
+use crate::state::{
+    layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, Session,
+};
+use crate::watch;
+use loglayer_core::cancel::CancelToken;
+use loglayer_core::compressed::is_gzip_path;
+use loglayer_core::export::{write_export, ExportFormat as CoreExportFormat, ExportOptions};
+use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
+use loglayer_core::layers::{
+    parse_layers, required_time_summary_formats, LayerSpec, SearchConfig,
+};
+use loglayer_core::plan::{compute_plan_with_summaries_and_progress, PlanResult};
+use loglayer_core::search::LineMatcher;
+use loglayer_core::source::{CoreError, SourceFile};
+use loglayer_core::text_validation::{self, TextInspection, ValidationError};
+use loglayer_core::time_index::{
+    build_chunk_time_summaries_with_progress, empty_time_summary_cache, TimeSummaryMap,
+};
+use loglayer_protocol::{
+    CacheConfigDto, DiagnosticsReport, DirectoryEntry, EncodingOption,
+    ExportContentDto, ExportFormat as ProtoExportFormat, FolderLogFile, LineByIndex, LineRow,
+    NavigationDirection, ReadyItem, RpcCommand, RpcError, RpcErrorCode, RpcResult, SearchConfigDto,
+    SearchMode, SearchPageRow, SessionDiagnostic, VisibleLines, WatchState, WorkerConfigDto,
+    WorkspaceConfigDto, WorkspaceSearchFile, WorkspaceSearchMatch, WorkspaceSearchResultDto,
+    WorkspaceSnapshot, RPC_PROTOCOL_VERSION,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::{mpsc, oneshot};
+
+type HostResult = Result<(u64, RpcResult), RpcError>;
+
+/// 类型化 RPC 宿主入口：对外只暴露命令执行与快照读取，内部 actor 独占写权限。
+pub struct WorkspaceHost {
+    state: Arc<AppState>,
+    tx: mpsc::Sender<HostMsg>,
+}
+
+enum HostMsg {
+    Call {
+        request_id: String,
+        expected_revision: Option<u64>,
+        command: RpcCommand,
+        cancel: CancelToken,
+        reply: oneshot::Sender<HostResult>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<Result<WorkspaceSnapshot, RpcError>>,
+    },
+    CommitOpen {
+        workspace_epoch: u64,
+        file_id: String,
+        session: Session,
+        duration_ms: u64,
+        reply: oneshot::Sender<HostResult>,
+    },
+    CommitEncoding {
+        file_id: String,
+        session_arc: Arc<Mutex<Session>>,
+        job_seq: u64,
+        generation: u64,
+        new_source: SourceFile,
+        plan: PlanResult,
+        json_info: JsonLinesInfo,
+        new_generation: u64,
+        reply: oneshot::Sender<HostResult>,
+    },
+    CommitPlan {
+        file_id: String,
+        session_arc: Arc<Mutex<Session>>,
+        job_seq: u64,
+        generation: u64,
+        layers: Vec<LayerSpec>,
+        layers_json: String,
+        search: Option<SearchConfig>,
+        plan: Arc<PlanResult>,
+        cache_key: Option<String>,
+        computed_here: bool,
+        duration_ms: u64,
+        cancel: CancelToken,
+        reply: oneshot::Sender<HostResult>,
+    },
+    CommitWatch {
+        file_id: String,
+        session_arc: Arc<Mutex<Session>>,
+        snapshot: watch::WatchSnapshot,
+        refresh: watch::WatchRefresh,
+        meta: watch::WatchMeta,
+        watch_job_seq: u64,
+        reply: oneshot::Sender<HostResult>,
+    },
+}
+
+struct ProgressEmitter {
+    state: Arc<AppState>,
+    file_id: String,
+    operation: &'static str,
+    last_percent: AtomicU64,
+}
+
+impl ProgressEmitter {
+    fn new(state: Arc<AppState>, file_id: String, operation: &'static str) -> Arc<Self> {
+        let emitter = Arc::new(Self {
+            state,
+            file_id,
+            operation,
+            last_percent: AtomicU64::new(0),
+        });
+        emitter.emit_started();
+        emitter
+    }
+
+    fn emit_started(&self) {
+        self.state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationStarted {
+            file_id: self.file_id.clone(),
+            operation: self.operation.to_string(),
+        });
+    }
+
+    fn emit_fraction(&self, fraction: f32) {
+        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u64;
+        self.emit_percent(pct);
+    }
+
+    fn emit_percent(&self, pct: u64) {
+        let pct = pct.min(100);
+        let previous = self.last_percent.load(Ordering::Relaxed);
+        if pct <= previous || (pct < 100 && pct.saturating_sub(previous) < 5) {
+            return;
+        }
+        if self
+            .last_percent
+            .compare_exchange(previous, pct, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationProgress {
+                file_id: self.file_id.clone(),
+                operation: self.operation.to_string(),
+                percent: pct as u32,
+            });
+        }
+    }
+}
+
+impl WorkspaceHost {
+    pub fn spawn(state: Arc<AppState>) -> Arc<Self> {
+        let (tx, rx) = mpsc::channel(128);
+        let host = Arc::new(Self {
+            state: state.clone(),
+            tx: tx.clone(),
+        });
+        tokio::spawn(run_actor(state, rx, tx));
+        host
+    }
+
+    pub fn state(&self) -> &Arc<AppState> {
+        &self.state
+    }
+
+    /// 执行一条 RPC 命令；读命令直接走快路径，变更命令进入单写者 actor。
+    pub async fn execute(
+        &self,
+        request_id: &str,
+        expected_revision: Option<u64>,
+        command: RpcCommand,
+        cancel: Option<CancelToken>,
+    ) -> Result<(u64, RpcResult), RpcError> {
+        if let Some(expected) = expected_revision {
+            let current = self.state.workspace_revision();
+            if expected != current {
+                return Err(
+                    RpcError::conflict("workspace revision mismatch")
+                        .with_request_id(request_id)
+                        .with_context("expectedRevision", expected.to_string())
+                        .with_context("currentRevision", current.to_string()),
+                );
+            }
+        }
+        if let Some(token) = cancel.as_ref() {
+            if token.is_cancelled() {
+                return Err(RpcError::cancelled("cancelled").with_request_id(request_id));
+            }
+        }
+        if command_is_read_only(&command) {
+            let result = execute_read(&self.state, command).await?;
+            if let Some(token) = cancel.as_ref() {
+                if token.is_cancelled() {
+                    return Err(RpcError::cancelled("cancelled").with_request_id(request_id));
+                }
+            }
+            let revision = self.state.workspace_revision();
+            return Ok((revision, result));
+        }
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(HostMsg::Call {
+                request_id: request_id.to_string(),
+                expected_revision,
+                command,
+                cancel: cancel.unwrap_or_default(),
+                reply,
+            })
+            .await
+            .map_err(|_| {
+                RpcError::unavailable("workspace host stopped").with_request_id(request_id)
+            })?;
+        rx.await
+            .map_err(|_| RpcError::unavailable("workspace host dropped reply").with_request_id(request_id))?
+    }
+
+    /// 订阅/重连时获取权威快照（经 actor 串行获取，与已提交状态一致）。
+    pub async fn snapshot(&self) -> Result<loglayer_protocol::WorkspaceSnapshot, RpcError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(HostMsg::Snapshot { reply })
+            .await
+            .map_err(|_| RpcError::unavailable("workspace host stopped"))?;
+        rx.await
+            .map_err(|_| RpcError::unavailable("workspace host dropped reply"))?
+    }
+}
+
+pub(crate) fn command_is_read_only(command: &RpcCommand) -> bool {
+    !matches!(
+        command,
+        RpcCommand::GetSnapshot
+            | RpcCommand::Ready
+            | RpcCommand::CliOpenPaths { .. }
+            | RpcCommand::OpenWorkspace { .. }
+            | RpcCommand::OpenFile { .. }
+            | RpcCommand::CloseFile { .. }
+            | RpcCommand::SetFileEncoding { .. }
+            | RpcCommand::ApplyView { .. }
+            | RpcCommand::SetDecorations { .. }
+            | RpcCommand::Search { .. }
+            | RpcCommand::ToggleBookmark { .. }
+            | RpcCommand::ClearBookmarks { .. }
+            | RpcCommand::UpdateBookmarkComment { .. }
+            | RpcCommand::CheckFileWatch { .. }
+            | RpcCommand::PutWorkspaceState { .. }
+            | RpcCommand::PutWorkspaceFiles { .. }
+            | RpcCommand::RemoveWorkspaceFile { .. }
+            | RpcCommand::SaveWorkspaceConfig { .. }
+            | RpcCommand::SetCacheConfig { .. }
+            | RpcCommand::ClearCache
+            | RpcCommand::SetWorkerConfig { .. }
+            | RpcCommand::ConvertInvalidLog { .. }
+            | RpcCommand::CancelInvalidLogConversion { .. }
+    )
+}
+
+fn invalid_log_rpc_error(inspection: &TextInspection, request_id: &str) -> RpcError {
+    let (code, message, code_text) = match inspection.status.as_str() {
+        "encoding_mismatch" => (
+            RpcErrorCode::EncodingMismatch,
+            "encoding mismatch",
+            "encoding_mismatch",
+        ),
+        "binary" => (RpcErrorCode::BinaryFile, "binary file", "binary_file"),
+        _ => (RpcErrorCode::InvalidTextFile, "invalid text file", "invalid_text_file"),
+    };
+    RpcError::new(code, message)
+        .with_request_id(request_id)
+        .with_context("code", code_text)
+        .with_context("status", inspection.status.clone())
+        .with_inspection(inspection_to_dto(inspection))
+}
+
+fn validation_error_to_core(error: ValidationError) -> CoreError {
+    match error {
+        ValidationError::Io(err) => CoreError::Io(err),
+        ValidationError::Cancelled => CoreError::Cancelled,
+        ValidationError::UnsupportedEncoding(message) => CoreError::InvalidEncoding(message),
+    }
+}
+
+fn map_validation_error(error: ValidationError, request_id: &str) -> RpcError {
+    map_core_error(validation_error_to_core(error), request_id)
+}
+
+fn map_core_error(error: CoreError, request_id: &str) -> RpcError {
+    if let CoreError::InvalidLog(inspection) = &error {
+        return invalid_log_rpc_error(inspection, request_id);
+    }
+    let (code, message) = match &error {
+        CoreError::Cancelled => (RpcErrorCode::Cancelled, "cancelled".to_string()),
+        CoreError::InvalidData(msg)
+        | CoreError::InvalidPattern(msg)
+        | CoreError::InvalidEncoding(msg) => (RpcErrorCode::InvalidInput, msg.clone()),
+        CoreError::Io(err) => {
+            let msg = err.to_string();
+            let lower = msg.to_lowercase();
+            if lower.contains("no such file") || lower.contains("not found") || lower.contains("os error 2")
+            {
+                (RpcErrorCode::NotFound, msg)
+            } else if lower.contains("invalid gzip")
+                || lower.contains("corrupt")
+                || lower.contains("unexpected end")
+            {
+                (RpcErrorCode::InvalidInput, msg)
+            } else {
+                (RpcErrorCode::Internal, msg)
+            }
+        }
+        CoreError::InvalidLog(_) => unreachable!(),
+    };
+    RpcError::new(code, message).with_request_id(request_id)
+}
+
+fn parse_workspace_config(text: &str) -> Option<WorkspaceConfigDto> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<WorkspaceConfigDto>(text).ok()
+}
+
+fn parse_layers_dto(layers: &[loglayer_protocol::LayerDto]) -> Result<(Vec<LayerSpec>, String), RpcError> {
+    let value = serde_json::to_value(layers)
+        .map_err(|e| RpcError::invalid_input(format!("invalid layers: {e}")))?;
+    let parsed = parse_layers(&value)
+        .map_err(|e| map_core_error(e, "").with_context("stage", "layers"))?;
+    let canonical = serde_json::to_string(&value).unwrap_or_else(|_| "[]".into());
+    Ok((parsed, canonical))
+}
+
+fn direction_str(direction: NavigationDirection) -> &'static str {
+    match direction {
+        NavigationDirection::Next => "next",
+        NavigationDirection::Prev => "prev",
+    }
+}
+
+fn normalize_mode(mode: SearchMode) -> String {
+    mode.as_str().to_string()
+}
+
+fn snapshot_with_revision(state: &AppState) -> (u64, RpcResult) {
+    let snapshot = state.workspace_snapshot();
+    (snapshot.workspace_revision, RpcResult::Snapshot { snapshot })
+}
+
+async fn run_actor(
+    state: Arc<AppState>,
+    mut rx: mpsc::Receiver<HostMsg>,
+    tx: mpsc::Sender<HostMsg>,
+) {
+    let mut workspace_epoch: u64 = 1;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            HostMsg::Snapshot { reply } => {
+                let _ = reply.send(Ok(state.workspace_snapshot()));
+            }
+            HostMsg::Call {
+                request_id,
+                expected_revision,
+                command,
+                cancel,
+                reply,
+            } => {
+                if let Some(expected) = expected_revision {
+                    let current = state.workspace_revision();
+                    if expected != current {
+                        let _ = reply.send(Err(RpcError::conflict(
+                            "workspace revision mismatch",
+                        )
+                        .with_request_id(&request_id)
+                        .with_context("expectedRevision", expected.to_string())
+                        .with_context("currentRevision", current.to_string())));
+                        continue;
+                    }
+                }
+                if cancel.is_cancelled() {
+                    let _ = reply
+                        .send(Err(RpcError::cancelled("cancelled").with_request_id(&request_id)));
+                    continue;
+                }
+                dispatch_mutation(
+                    &state,
+                    &tx,
+                    &mut workspace_epoch,
+                    request_id,
+                    command,
+                    cancel,
+                    reply,
+                )
+                .await;
+            }
+            HostMsg::CommitOpen {
+                workspace_epoch: open_epoch,
+                file_id,
+                session,
+                duration_ms,
+                reply,
+            } => {
+                if open_epoch != workspace_epoch {
+                    cleanup_failed_open(&session);
+                    let _ = reply.send(Err(RpcError::stale(
+                        "workspace changed while opening file",
+                    )
+                    .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let source_parent = session
+                    .source_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                state.set_workspace_dir(source_parent);
+                let snapshot = session.to_file_snapshot(&file_id);
+                let local_path = Some(session.source_path.to_string_lossy().to_string());
+                let previous = state
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .insert(file_id.clone(), Arc::new(Mutex::new(session)));
+                if let Some(previous) = previous {
+                    cancel_session_jobs(&previous);
+                }
+                state.record_stage_timing(
+                    "index",
+                    Some(&file_id),
+                    std::time::Duration::from_millis(duration_ms),
+                );
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
+                    file: snapshot.clone(),
+                    local_path,
+                });
+                let _ = reply.send(Ok((revision, RpcResult::FileInfo { file: snapshot })));
+            }
+            HostMsg::CommitEncoding {
+                file_id,
+                session_arc,
+                job_seq,
+                generation,
+                new_source,
+                plan,
+                json_info,
+                new_generation,
+                reply,
+            } => {
+                let sessions_guard = state.sessions.lock().unwrap();
+                let current = sessions_guard
+                    .get(&file_id)
+                    .map(|current| Arc::ptr_eq(current, &session_arc))
+                    .unwrap_or(false);
+                if !current {
+                    let _ = reply.send(Err(RpcError::stale("file session closed")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let mut session = session_arc.lock().unwrap();
+                if session.job_seq != job_seq || session.generation != generation {
+                    let _ = reply.send(Err(RpcError::stale("encoding job superseded")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                session.source = Arc::new(new_source);
+                session.json_info = json_info;
+                session.result = Arc::new(plan);
+                session.time_summaries = empty_time_summary_cache();
+                session.generation = new_generation;
+                session.revision += 1;
+                session.sequence += 1;
+                session.active_cancel = None;
+                let snapshot = session.to_file_snapshot(&file_id);
+                let local_path = Some(session.source_path.to_string_lossy().to_string());
+                let visible_len = session.visible_len();
+                let match_count = session.match_len() as u64;
+                drop(session);
+                drop(sessions_guard);
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
+                    file: snapshot,
+                    local_path,
+                });
+                emit_counts_events(&state, &file_id, visible_len, match_count, revision);
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            }
+            HostMsg::CommitPlan {
+                file_id,
+                session_arc,
+                job_seq,
+                generation,
+                layers,
+                layers_json,
+                search,
+                plan,
+                cache_key,
+                computed_here,
+                duration_ms,
+                cancel,
+                reply,
+            } => {
+                if cancel.is_cancelled() {
+                    let _ = reply.send(Err(RpcError::cancelled("cancelled")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let sessions_guard = state.sessions.lock().unwrap();
+                let current = sessions_guard
+                    .get(&file_id)
+                    .map(|current| Arc::ptr_eq(current, &session_arc))
+                    .unwrap_or(false);
+                if !current {
+                    let _ = reply.send(Err(RpcError::stale("file session closed")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let mut session = session_arc.lock().unwrap();
+                if session.job_seq != job_seq {
+                    let _ = reply.send(Err(RpcError::cancelled("superseded by newer request")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                if session.generation != generation || session.source.generation != generation {
+                    let _ = reply.send(Err(RpcError::stale("source version changed")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let is_search = search
+                    .as_ref()
+                    .map(|cfg| !cfg.query.is_empty())
+                    .unwrap_or(false);
+                session.layers = layers;
+                session.layers_json = layers_json;
+                session.render_layers = parse_render_layers_from_json(&session.layers_json);
+                session.search_config = search;
+                session.result = plan.clone();
+                session.active_cancel = None;
+                let visible_len = session.visible_len();
+                let match_count = session.match_len() as u64;
+                drop(session);
+                if let Some(key) = cache_key {
+                    state.plan_cache.lock().unwrap().insert(key, plan);
+                }
+                drop(sessions_guard);
+                if computed_here {
+                    state.computed_count.fetch_add(1, Ordering::Relaxed);
+                }
+                state.record_stage_timing(
+                    if is_search { "search" } else { "filter" },
+                    Some(&file_id),
+                    std::time::Duration::from_millis(duration_ms),
+                );
+                state.record_cache_source(
+                    if is_search { "search" } else { "pipeline" },
+                    !computed_here,
+                );
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationStatusChanged {
+                    file_id: file_id.clone(),
+                    status: "ready".into(),
+                    percent: 100,
+                });
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::PipelineFinished {
+                    file_id: file_id.clone(),
+                    visible_len,
+                    match_count,
+                    revision,
+                });
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            }
+            HostMsg::CommitWatch {
+                file_id,
+                session_arc,
+                snapshot,
+                refresh,
+                meta,
+                watch_job_seq,
+                reply,
+            } => {
+                let sessions_guard = state.sessions.lock().unwrap();
+                let current = sessions_guard
+                    .get(&file_id)
+                    .map(|current| Arc::ptr_eq(current, &session_arc))
+                    .unwrap_or(false);
+                if !current {
+                    let _ = reply.send(Err(RpcError::stale("file session closed")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let mut session = session_arc.lock().unwrap();
+                let committed =
+                    watch::try_commit_refresh(&mut session, &snapshot, refresh, meta, watch_job_seq);
+                if !committed {
+                    let status = session.watch_status(&file_id);
+                    drop(session);
+                    drop(sessions_guard);
+                    let _ = reply.send(Ok((
+                        state.workspace_revision(),
+                        RpcResult::FileWatch { status },
+                    )));
+                    continue;
+                }
+                let status = session.watch_status(&file_id);
+                let visible_len = session.visible_len();
+                let match_count = session.match_len() as u64;
+                drop(session);
+                drop(sessions_guard);
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
+                    status: status.clone(),
+                });
+                emit_counts_events(&state, &file_id, visible_len, match_count, revision);
+                let _ = reply.send(Ok((revision, RpcResult::FileWatch { status })));
+            }
+        }
+    }
+}
+
+fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_count: u64, revision: u64) {
+    state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationStatusChanged {
+        file_id: file_id.to_string(),
+        status: "ready".into(),
+        percent: 100,
+    });
+    state.emit_rpc_event(loglayer_protocol::RpcEventKind::PipelineFinished {
+        file_id: file_id.to_string(),
+        visible_len,
+        match_count,
+        revision,
+    });
+}
+
+/// 仅同步工作区目录上下文（供按 folder_path 的文档读写使用），不视为工作区切换，
+/// 不递增 epoch/不发 workspaceOpened 事件；避免打开新目录文件时误清理当前 UI 会话。
+fn sync_workspace_context(state: &AppState, folder_path: Option<&str>) {
+    let Some(folder) = folder_path.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    state.workspace_root_for(Some(folder));
+}
+
+/// 显式切换工作区：递增 epoch（丢弃切换前在途 open 提交）并通知订阅者。
+fn switch_workspace(
+    state: &AppState,
+    folder_path: &str,
+    workspace_epoch: &mut u64,
+) -> Result<u64, RpcError> {
+    if folder_path.trim().is_empty() {
+        return Err(RpcError::invalid_input("folderPath is required"));
+    }
+    if !state.path_allowed(folder_path) {
+        return Err(RpcError::unauthorized("path is outside allowed roots"));
+    }
+    *workspace_epoch += 1;
+    state.workspace_root_for(Some(folder_path));
+    let revision = state.bump_workspace_revision();
+    if let Some(descriptor) = state.workspace_descriptor() {
+        state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceOpened {
+            workspace: descriptor,
+            local_path: Some(folder_path.to_string()),
+        });
+    }
+    Ok(revision)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_mutation(
+    state: &Arc<AppState>,
+    host_tx: &mpsc::Sender<HostMsg>,
+    workspace_epoch: &mut u64,
+    request_id: String,
+    command: RpcCommand,
+    cancel: CancelToken,
+    reply: oneshot::Sender<HostResult>,
+) {
+    match command {
+        RpcCommand::Ping => {
+            let revision = state.workspace_revision();
+            let _ = reply.send(Ok((
+                revision,
+                RpcResult::Pong {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    protocol_version: RPC_PROTOCOL_VERSION,
+                },
+            )));
+        }
+        RpcCommand::GetSnapshot => {
+            let (revision, result) = snapshot_with_revision(state);
+            let _ = reply.send(Ok((revision, result)));
+        }
+        RpcCommand::OpenWorkspace { folder_path } => {
+            match switch_workspace(state, &folder_path, workspace_epoch) {
+                Ok(revision) => {
+                    let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                }
+            }
+        }
+        RpcCommand::OpenFile {
+            file_id,
+            path,
+            encoding,
+        } => {
+            if file_id.trim().is_empty() || path.trim().is_empty() {
+                let _ = reply.send(Err(RpcError::invalid_input(
+                    "fileId and path are required",
+                )
+                .with_request_id(&request_id)));
+                return;
+            }
+            if !state.path_allowed(&path) {
+                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                    .with_request_id(&request_id)));
+                return;
+            }
+            let epoch = *workspace_epoch;
+            let state_for_job = state.clone();
+            let tx = host_tx.clone();
+            let job_request_id = request_id.clone();
+            tokio::spawn(async move {
+                let file_id_for_open = file_id.clone();
+                let open_started = Instant::now();
+                let joined = tokio::task::spawn_blocking(move || {
+                    Session::open(&state_for_job, &file_id_for_open, &path, encoding.as_deref())
+                })
+                .await;
+                let duration_ms = open_started.elapsed().as_millis() as u64;
+                if cancel.is_cancelled() {
+                    if let Ok(Ok(session)) = &joined {
+                        cleanup_failed_open(session);
+                    }
+                    let _ = reply.send(Err(RpcError::cancelled("cancelled")
+                        .with_request_id(&job_request_id)
+                        .with_context("fileId", &file_id)));
+                    return;
+                }
+                match joined {
+                    Ok(Ok(session)) => {
+                        let _ = tx
+                            .send(HostMsg::CommitOpen {
+                                workspace_epoch: epoch,
+                                file_id,
+                                session,
+                                duration_ms,
+                                reply,
+                            })
+                            .await;
+                    }
+                    Ok(Err(error)) => {
+                        let _ = reply.send(Err(map_core_error(error, &job_request_id)
+                            .with_context("fileId", &file_id)));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(RpcError::internal(format!(
+                            "open job failed: {error}"
+                        ))
+                        .with_request_id(&job_request_id)));
+                    }
+                }
+            });
+        }
+        RpcCommand::CloseFile { file_id } => {
+            let removed = take_session_cancel(state, &file_id);
+            if removed.is_some() {
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileClosed {
+                    file_id: file_id.clone(),
+                });
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            } else {
+                let _ = reply.send(Ok((
+                    state.workspace_revision(),
+                    RpcResult::Ack { ok: false },
+                )));
+            }
+        }
+        RpcCommand::ListOpenFiles => {
+            let mut file_ids: Vec<String> = state.sessions.lock().unwrap().keys().cloned().collect();
+            file_ids.sort();
+            let _ = reply.send(Ok((state.workspace_revision(), RpcResult::OpenFiles { file_ids })));
+        }
+        RpcCommand::GetFileInfo { file_id } => match state.file_snapshot(&file_id) {
+            Some(file) => {
+                let _ = reply.send(Ok((
+                    state.workspace_revision(),
+                    RpcResult::FileInfo { file },
+                )));
+            }
+            None => {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+            }
+        },
+        RpcCommand::SetFileEncoding { file_id, encoding } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (job_seq, token, source, layers, search, generation) = {
+                let mut session = session_arc.lock().unwrap();
+                session.job_seq += 1;
+                let job_seq = session.job_seq;
+                let token = CancelToken::new();
+                if let Some(previous) = session.active_cancel.replace(token.clone()) {
+                    previous.cancel();
+                }
+                session.watch_job_seq += 1;
+                if let Some(previous) = session.watch_cancel.take() {
+                    previous.cancel();
+                }
+                (
+                    job_seq,
+                    token,
+                    session.source.clone(),
+                    session.layers.clone(),
+                    session.search_config.clone(),
+                    session.generation,
+                )
+            };
+            let new_generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let state_for_job = state.clone();
+            let tx = host_tx.clone();
+            let job_request_id = request_id.clone();
+            let requested = if encoding.is_empty() || encoding == "auto" {
+                None
+            } else {
+                Some(encoding)
+            };
+            tokio::spawn(async move {
+                let cancel_for_job = token.clone();
+                let layers_for_job = layers.clone();
+                let search_for_job = search.clone();
+                let file_id_for_job = file_id.clone();
+                let computed = tokio::task::spawn_blocking(move || {
+                    if let Some(prev) = state_for_job.get_session(&file_id_for_job) {
+                        let _ = prev;
+                    }
+                    let inspection = text_validation::validate_log_file(
+                        &source.path,
+                        requested.as_deref(),
+                    )
+                    .map_err(validation_error_to_core)?;
+                    if inspection.status != "valid" {
+                        return Err(CoreError::InvalidLog(Box::new(inspection)));
+                    }
+                    let mut new_source = SourceFile::open(
+                        &source.path,
+                        &source.source_path,
+                        source.compressed,
+                        Some(inspection.encoding.as_str()),
+                        new_generation,
+                    )?;
+                    if let Some(encoding_source) = inspection.encoding_source.as_deref() {
+                        new_source.encoding_source = encoding_source.to_string();
+                    }
+                    let plan = compute_plan_with_summaries_and_progress(
+                        &new_source,
+                        &layers_for_job,
+                        search_for_job.as_ref(),
+                        Some(&cancel_for_job),
+                        None,
+                        None,
+                    )?;
+                    let json_info = detect_json_lines(new_source.json_sample_lines(200));
+                    Ok::<_, CoreError>((new_source, plan, json_info))
+                })
+                .await;
+                match computed {
+                    Ok(Ok((new_source, plan, json_info))) => {
+                        let _ = tx
+                            .send(HostMsg::CommitEncoding {
+                                file_id,
+                                session_arc,
+                                job_seq,
+                                generation,
+                                new_source,
+                                plan,
+                                json_info,
+                                new_generation,
+                                reply,
+                            })
+                            .await;
+                    }
+                    Ok(Err(error)) => {
+                        let _ = reply.send(Err(map_core_error(error, &job_request_id)
+                            .with_context("fileId", &file_id)));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(RpcError::internal(format!(
+                            "encoding job failed: {error}"
+                        ))
+                        .with_request_id(&job_request_id)));
+                    }
+                }
+            });
+        }
+        RpcCommand::ApplyView {
+            file_id,
+            layers,
+            search,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (parsed_layers, layers_json) = match parse_layers_dto(&layers) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
+            };
+            let search_config = search.as_ref().map(|cfg| SearchConfig {
+                query: cfg.query.clone(),
+                regex: cfg.regex,
+                case_sensitive: cfg.case_sensitive,
+                whole_word: cfg.whole_word,
+                mode: normalize_mode(cfg.mode),
+            });
+            let search_dto = search.as_ref().map(|cfg| SearchConfigDto {
+                query: cfg.query.clone(),
+                regex: cfg.regex,
+                case_sensitive: cfg.case_sensitive,
+                whole_word: cfg.whole_word,
+                mode: cfg.mode,
+            });
+            let search_key = search_dto
+                .as_ref()
+                .map(|cfg| serde_json::to_string(cfg).unwrap_or_default())
+                .unwrap_or_else(|| "null".into());
+            spawn_plan_job(
+                state,
+                host_tx,
+                request_id,
+                file_id,
+                session_arc,
+                parsed_layers,
+                layers_json,
+                search_config,
+                search_key,
+                search_dto,
+                cancel,
+                reply,
+            );
+        }
+        RpcCommand::Search {
+            file_id,
+            query,
+            regex,
+            case_sensitive,
+            whole_word,
+            mode,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (layers, layers_json) = {
+                let session = session_arc.lock().unwrap();
+                (session.layers.clone(), session.layers_json.clone())
+            };
+            let search_config = if query.is_empty() {
+                None
+            } else {
+                Some(SearchConfig {
+                    query: query.clone(),
+                    regex,
+                    case_sensitive,
+                    whole_word,
+                    mode: normalize_mode(mode),
+                })
+            };
+            let search_key = format!(
+                "q={query}|re={regex}|cs={case_sensitive}|ww={whole_word}|m={}",
+                normalize_mode(mode)
+            );
+            spawn_plan_job(
+                state,
+                host_tx,
+                request_id,
+                file_id,
+                session_arc,
+                layers,
+                layers_json,
+                search_config,
+                search_key,
+                None,
+                cancel,
+                reply,
+            );
+        }
+        RpcCommand::SetDecorations { file_id, layers } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (parsed_layers, layers_json) = match parse_layers_dto(&layers) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
+            };
+            let (visible_len, match_count) = {
+                let mut session = session_arc.lock().unwrap();
+                session.layers = parsed_layers;
+                session.layers_json = layers_json;
+                session.render_layers = parse_render_layers_from_json(&session.layers_json);
+                (session.visible_len(), session.match_len() as u64)
+            };
+            let revision = state.bump_workspace_revision();
+            emit_counts_events(state, &file_id, visible_len, match_count, revision);
+            let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+        }
+        RpcCommand::ToggleBookmark {
+            file_id,
+            line_index,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (bookmarks, revision, changed) = {
+                let mut session = session_arc.lock().unwrap();
+                let line_count = session.source.line_count();
+                let mut changed = false;
+                if line_index >= 0 && (line_count == 0 || (line_index as u64) < line_count) {
+                    let idx = line_index as u64;
+                    if session.bookmarks.contains_key(&idx) {
+                        session.bookmarks.remove(&idx);
+                        session.bookmark_anchors.remove(&idx);
+                    } else {
+                        let anchor = session.anchor_for_line(idx);
+                        session.bookmarks.insert(idx, String::new());
+                        if let Some(anchor) = anchor {
+                            session.bookmark_anchors.insert(idx, anchor);
+                        } else {
+                            session.bookmark_anchors.remove(&idx);
+                        }
+                    }
+                    state.save_bookmarks(&session.source_path, &session.bookmarks);
+                    state.save_bookmark_anchors(&session.source_path, &session.bookmark_anchors);
+                    changed = true;
+                }
+                let revision = if changed {
+                    state.bump_workspace_revision()
+                } else {
+                    state.workspace_revision()
+                };
+                (session.bookmarks_dto(), revision, changed)
+            };
+            if changed {
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::BookmarksChanged {
+                    file_id: file_id.clone(),
+                    bookmarks: bookmarks.clone(),
+                });
+            }
+            let _ = reply.send(Ok((revision, RpcResult::Bookmarks { bookmarks })));
+        }
+        RpcCommand::ClearBookmarks { file_id } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (revision, changed) = {
+                let mut session = session_arc.lock().unwrap();
+                let changed = !session.bookmarks.is_empty();
+                if changed {
+                    session.bookmarks.clear();
+                    session.bookmark_anchors.clear();
+                    state.save_bookmarks(&session.source_path, &session.bookmarks);
+                    state.save_bookmark_anchors(&session.source_path, &session.bookmark_anchors);
+                }
+                let revision = if changed {
+                    state.bump_workspace_revision()
+                } else {
+                    state.workspace_revision()
+                };
+                (revision, changed)
+            };
+            if changed {
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::BookmarksChanged {
+                    file_id: file_id.clone(),
+                    bookmarks: Vec::new(),
+                });
+            }
+            let _ = reply.send(Ok((
+                revision,
+                RpcResult::Bookmarks {
+                    bookmarks: Vec::new(),
+                },
+            )));
+        }
+        RpcCommand::UpdateBookmarkComment {
+            file_id,
+            line_index,
+            comment,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (bookmarks, revision, changed) = {
+                let mut session = session_arc.lock().unwrap();
+                let mut changed = false;
+                if line_index >= 0 {
+                    if let Some(existing) = session.bookmarks.get_mut(&(line_index as u64)) {
+                        if *existing != comment {
+                            *existing = comment;
+                            changed = true;
+                            state.save_bookmarks(&session.source_path, &session.bookmarks);
+                            state.save_bookmark_anchors(
+                                &session.source_path,
+                                &session.bookmark_anchors,
+                            );
+                        }
+                    }
+                }
+                let revision = if changed {
+                    state.bump_workspace_revision()
+                } else {
+                    state.workspace_revision()
+                };
+                (session.bookmarks_dto(), revision, changed)
+            };
+            if changed {
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::BookmarksChanged {
+                    file_id: file_id.clone(),
+                    bookmarks: bookmarks.clone(),
+                });
+            }
+            let _ = reply.send(Ok((revision, RpcResult::Bookmarks { bookmarks })));
+        }
+        RpcCommand::PutWorkspaceState {
+            folder_path,
+            key,
+            value,
+        } => {
+            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !state.path_allowed(folder) {
+                    let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                        .with_request_id(&request_id)));
+                    return;
+                }
+            }
+            sync_workspace_context(state, folder_path.as_deref());
+            let ok = state.put_workspace_state(folder_path.as_deref(), &key, &value);
+            if ok {
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceChanged {
+                    snapshot: state.workspace_snapshot(),
+                });
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            } else {
+                let _ = reply.send(Err(RpcError::invalid_input("workspace is not selected")
+                    .with_request_id(&request_id)));
+            }
+        }
+        RpcCommand::PutWorkspaceFiles { folder_path, files } => {
+            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !state.path_allowed(folder) {
+                    let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                        .with_request_id(&request_id)));
+                    return;
+                }
+            }
+            sync_workspace_context(state, folder_path.as_deref());
+            let ok = state.put_workspace_files(folder_path.as_deref(), files);
+            if ok {
+                let revision = state.bump_workspace_revision();
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            } else {
+                let _ = reply.send(Err(RpcError::invalid_input("workspace is not selected")
+                    .with_request_id(&request_id)));
+            }
+        }
+        RpcCommand::RemoveWorkspaceFile { folder_path, path } => {
+            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !state.path_allowed(folder) {
+                    let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                        .with_request_id(&request_id)));
+                    return;
+                }
+            }
+            sync_workspace_context(state, folder_path.as_deref());
+            let ok = state.remove_workspace_file(folder_path.as_deref(), &path);
+            if ok {
+                let revision = state.bump_workspace_revision();
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            } else {
+                let _ = reply.send(Err(RpcError::invalid_input("workspace is not selected")
+                    .with_request_id(&request_id)));
+            }
+        }
+        RpcCommand::SaveWorkspaceConfig { folder_path, config } => {
+            if !state.path_allowed(&folder_path) {
+                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                    .with_request_id(&request_id)));
+                return;
+            }
+            sync_workspace_context(state, Some(&folder_path));
+            let config_json = serde_json::to_string(&config).unwrap_or_else(|_| "{}".into());
+            let ok = state.save_workspace_config(&folder_path, &config_json);
+            if ok {
+                let revision = state.bump_workspace_revision();
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceChanged {
+                    snapshot: state.workspace_snapshot(),
+                });
+                let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+            } else {
+                let _ = reply.send(Err(RpcError::invalid_input("invalid workspace config")
+                    .with_request_id(&request_id)));
+            }
+        }
+        RpcCommand::SetCacheConfig { cache_size_mb } => {
+            let size = cache_size_mb.max(1);
+            *state.cache_size_mb.lock().unwrap() = size;
+            state
+                .plan_cache
+                .lock()
+                .unwrap()
+                .set_capacity_bytes(size * 1024 * 1024);
+            let revision = state.bump_workspace_revision();
+            let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+        }
+        RpcCommand::ClearCache => {
+            state.plan_cache.lock().unwrap().clear();
+            let sessions: Vec<Arc<Mutex<Session>>> = state
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            for session in sessions {
+                if let Ok(mut guard) = session.lock() {
+                    guard.time_summaries = empty_time_summary_cache();
+                }
+            }
+            let revision = state.bump_workspace_revision();
+            let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+        }
+        RpcCommand::SetWorkerConfig { max_workers } => {
+            match loglayer_core::parallel::configure_worker_limit(max_workers) {
+                Ok(workers) => {
+                    *state.max_workers.lock().unwrap() = workers;
+                    let revision = state.bump_workspace_revision();
+                    let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(map_core_error(error, &request_id)));
+                }
+            }
+        }
+        RpcCommand::CliOpenPaths { paths } => {
+            *state.pending_cli_paths.lock().unwrap() = paths;
+            let revision = state.bump_workspace_revision();
+            let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
+        }
+        RpcCommand::Ready => {
+            let pending: Vec<String> = std::mem::take(&mut *state.pending_cli_paths.lock().unwrap());
+            let mut results = Vec::new();
+            let mut opened_snapshots = Vec::new();
+            let mut workspace_opened = false;
+            for path in pending {
+                if Path::new(&path).is_dir() {
+                    let dir = PathBuf::from(&path);
+                    *state.workspace_dir.lock().unwrap() = Some(dir.clone());
+                    *workspace_epoch += 1;
+                    workspace_opened = true;
+                    results.push(ReadyItem {
+                        path,
+                        file_id: String::new(),
+                        ok: true,
+                    });
+                    continue;
+                }
+                let file_id = format!("cli-{}", crate::simple_hash(&path));
+                match Session::open(state, &file_id, &path, None) {
+                    Ok(session) => {
+                        if let Some(parent) = session.source_path.parent() {
+                            state.set_workspace_dir(parent.to_path_buf());
+                        }
+                        let snapshot = session.to_file_snapshot(&file_id);
+                        let local_path = Some(session.source_path.to_string_lossy().to_string());
+                        state
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .insert(file_id.clone(), Arc::new(Mutex::new(session)));
+                        opened_snapshots.push((snapshot, local_path));
+                        results.push(ReadyItem {
+                            path,
+                            file_id,
+                            ok: true,
+                        });
+                    }
+                    Err(_) => results.push(ReadyItem {
+                        path,
+                        file_id,
+                        ok: false,
+                    }),
+                }
+            }
+            let revision = if !opened_snapshots.is_empty() || workspace_opened {
+                state.bump_workspace_revision()
+            } else {
+                state.workspace_revision()
+            };
+            if workspace_opened {
+                if let Some(descriptor) = state.workspace_descriptor() {
+                    let local_path = state
+                        .current_workspace_dir()
+                        .map(|dir| dir.to_string_lossy().to_string());
+                    state.emit_rpc_event(loglayer_protocol::RpcEventKind::WorkspaceOpened {
+                        workspace: descriptor,
+                        local_path,
+                    });
+                }
+            }
+            for (snapshot, local_path) in opened_snapshots {
+                state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileLoaded {
+                    file: snapshot,
+                    local_path,
+                });
+            }
+            let _ = reply.send(Ok((revision, RpcResult::Ready { results })));
+        }
+        RpcCommand::ConvertInvalidLog {
+            path,
+            encoding,
+            policy_id,
+            snapshot,
+        } => {
+            if !state.path_allowed(&path) {
+                let _ = reply.send(Err(RpcError::unauthorized("path is outside allowed roots")
+                    .with_request_id(&request_id)));
+                return;
+            }
+            let resolved = crate::expand_tilde(&path);
+            let source_path = resolved.to_string_lossy().to_string();
+            let core_snapshot = snapshot_dto_to_core(&snapshot);
+            match state.conversions.submit(
+                None,
+                source_path,
+                core_snapshot,
+                encoding,
+                policy_id,
+            ) {
+                Ok(operation) => {
+                    let revision = state.bump_workspace_revision();
+                    let _ = reply.send(Ok((
+                        revision,
+                        RpcResult::ConversionStarted { operation },
+                    )));
+                }
+                Err((code, message)) => {
+                    let rpc_code = if code == "conversion_queue_full" {
+                        RpcErrorCode::Unavailable
+                    } else if code == "invalid_snapshot" {
+                        RpcErrorCode::InvalidInput
+                    } else {
+                        RpcErrorCode::InvalidInput
+                    };
+                    let error = RpcError::new(rpc_code, message)
+                        .with_request_id(&request_id)
+                        .with_context("code", code);
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
+        RpcCommand::CancelInvalidLogConversion { operation_id } => {
+            match state.conversions.cancel(&operation_id) {
+                Some(operation) => {
+                    let revision = state.bump_workspace_revision();
+                    let _ = reply.send(Ok((
+                        revision,
+                        RpcResult::ConversionOperation {
+                            operation: Some(operation),
+                        },
+                    )));
+                }
+                None => {
+                    let _ = reply.send(Err(RpcError::not_found(
+                        "conversion operation not found",
+                    )
+                    .with_request_id(&request_id)
+                    .with_context("operationId", &operation_id)));
+                }
+            }
+        }
+        RpcCommand::CheckFileWatch { file_id } => {
+            spawn_watch_job(state, host_tx, request_id, file_id, cancel, reply);
+        }
+        other => {
+            let _ = reply.send(Err(RpcError::unavailable("command is not a mutation")
+                .with_request_id(&request_id)
+                .with_context("command", format!("{other:?}"))));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_plan_job(
+    state: &Arc<AppState>,
+    host_tx: &mpsc::Sender<HostMsg>,
+    request_id: String,
+    file_id: String,
+    session_arc: Arc<Mutex<Session>>,
+    layers: Vec<LayerSpec>,
+    layers_json: String,
+    search: Option<SearchConfig>,
+    search_key: String,
+    _search_dto: Option<SearchConfigDto>,
+    cancel: CancelToken,
+    reply: oneshot::Sender<HostResult>,
+) {
+    let operation = if search
+        .as_ref()
+        .map(|cfg| !cfg.query.is_empty())
+        .unwrap_or(false)
+    {
+        "searching"
+    } else {
+        "filtering"
+    };
+    let emitter = ProgressEmitter::new(state.clone(), file_id.clone(), operation);
+
+    let (job_seq, source, generation, summary_cache) = {
+        let mut session = session_arc.lock().unwrap();
+        session.job_seq += 1;
+        let job_seq = session.job_seq;
+        if let Some(previous) = session.active_cancel.replace(cancel.clone()) {
+            previous.cancel();
+        }
+        (
+            job_seq,
+            session.source.clone(),
+            session.generation,
+            session.time_summaries.clone(),
+        )
+    };
+
+    let cache_key = if layers_allow_cache(&layers) {
+        Some(plan_cache_key(&source, &layers_json, &search_key))
+    } else {
+        None
+    };
+    let cached = cache_key
+        .as_deref()
+        .and_then(|key| state.plan_cache.lock().unwrap().get(key));
+    if let Some(plan) = cached {
+        emitter.emit_percent(100);
+        let tx = host_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx
+                .send(HostMsg::CommitPlan {
+                    file_id,
+                    session_arc,
+                    job_seq,
+                    generation,
+                    layers,
+                    layers_json,
+                    search,
+                    plan,
+                    cache_key,
+                    computed_here: false,
+                    duration_ms: 0,
+                    cancel,
+                    reply,
+                })
+                .await;
+        });
+        return;
+    }
+
+    let tx = host_tx.clone();
+    let job_request_id = request_id.clone();
+    let cancel_for_commit = cancel.clone();
+    tokio::spawn(async move {
+        let job_started = Instant::now();
+        let source_for_job = source.clone();
+        let layers_for_job = layers.clone();
+        let search_for_job = search.clone();
+        let cancel_for_job = cancel.clone();
+        let summary_cache_for_job = summary_cache.clone();
+        let emitter_for_job = emitter.clone();
+        let computed = tokio::task::spawn_blocking(move || {
+            let needed_formats = required_time_summary_formats(&layers_for_job);
+            let total_formats = needed_formats.len().max(1) as f32;
+            let mut summaries: TimeSummaryMap = BTreeMap::new();
+            for (index, format) in needed_formats.into_iter().enumerate() {
+                let existing = summary_cache_for_job
+                    .lock()
+                    .unwrap()
+                    .get(format)
+                    .cloned();
+                let blocks = match existing {
+                    Some(blocks) => blocks,
+                    None => {
+                        let base_fraction = (index as f32 / total_formats) * 0.35;
+                        let span = 0.35 / total_formats;
+                        let progress_emitter = emitter_for_job.clone();
+                        let callback = move |fraction: f32| {
+                            progress_emitter
+                                .emit_fraction(base_fraction + fraction.clamp(0.0, 1.0) * span);
+                        };
+                        let built = Arc::new(build_chunk_time_summaries_with_progress(
+                            &source_for_job,
+                            format,
+                            Some(&cancel_for_job),
+                            Some(&callback),
+                        )?);
+                        summary_cache_for_job
+                            .lock()
+                            .unwrap()
+                            .insert(format.to_string(), built.clone());
+                        built
+                    }
+                };
+                summaries.insert(format.to_string(), blocks);
+            }
+            emitter_for_job.emit_fraction(0.35);
+            let plan_emitter = emitter_for_job.clone();
+            let callback = move |fraction: f32| {
+                plan_emitter.emit_fraction(0.35 + fraction.clamp(0.0, 1.0) * 0.65);
+            };
+            let summary_ref = if summaries.is_empty() {
+                None
+            } else {
+                Some(&summaries)
+            };
+            let plan = compute_plan_with_summaries_and_progress(
+                &source_for_job,
+                &layers_for_job,
+                search_for_job.as_ref(),
+                Some(&cancel_for_job),
+                summary_ref,
+                Some(&callback),
+            )?;
+            emitter_for_job.emit_fraction(1.0);
+            Ok::<_, CoreError>(plan)
+        })
+        .await;
+        match computed {
+            Ok(Ok(plan)) => {
+                let duration_ms = job_started.elapsed().as_millis() as u64;
+                let _ = tx
+                    .send(HostMsg::CommitPlan {
+                        file_id,
+                        session_arc,
+                        job_seq,
+                        generation,
+                        layers,
+                        layers_json,
+                        search,
+                        plan: Arc::new(plan),
+                        cache_key,
+                        computed_here: true,
+                        duration_ms,
+                        cancel: cancel_for_commit.clone(),
+                        reply,
+                    })
+                    .await;
+            }
+            Ok(Err(error)) => {
+                let _ = reply
+                    .send(Err(map_core_error(error, &job_request_id)
+                        .with_context("fileId", &file_id)));
+            }
+            Err(error) => {
+                let _ = reply.send(Err(RpcError::internal(format!(
+                    "plan job failed: {error}"
+                ))
+                .with_request_id(&job_request_id)));
+            }
+        }
+    });
+}
+
+fn spawn_watch_job(
+    state: &Arc<AppState>,
+    host_tx: &mpsc::Sender<HostMsg>,
+    request_id: String,
+    file_id: String,
+    cancel: CancelToken,
+    reply: oneshot::Sender<HostResult>,
+) {
+    let Some(session_arc) = state.get_session(&file_id) else {
+        let _ = reply.send(Err(RpcError::not_found("file is not open")
+            .with_request_id(&request_id)
+            .with_context("fileId", &file_id)));
+        return;
+    };
+    let (snapshot, compressed) = {
+        let session = session_arc.lock().unwrap();
+        (watch::take_snapshot(&session), session.compressed)
+    };
+    if compressed {
+        let status = {
+            let session = session_arc.lock().unwrap();
+            session.watch_status(&file_id)
+        };
+        let revision = state.workspace_revision();
+        let _ = reply.send(Ok((revision, RpcResult::FileWatch { status: status.clone() })));
+        return;
+    }
+    let state_for_job = state.clone();
+    let tx = host_tx.clone();
+    let job_request_id = request_id.clone();
+    tokio::spawn(async move {
+        let meta = match watch::read_meta(&snapshot.source_path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                let status = state_for_job
+                    .get_session(&file_id)
+                    .map(|arc| {
+                        arc.lock()
+                            .unwrap()
+                            .watch_status_with_state(&file_id, WatchState::Unavailable)
+                    })
+                    .unwrap_or_else(|| unavailable_watch_status(&file_id, &snapshot));
+                let revision = state_for_job.workspace_revision();
+                state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
+                    status: status.clone(),
+                });
+                let _ = reply.send(Ok((
+                    revision,
+                    RpcResult::FileWatch {
+                        status,
+                    },
+                )));
+                return;
+            }
+        };
+        if meta.size == snapshot.last_size && meta.mtime_ns == snapshot.last_mtime_ns {
+            let status = state_for_job
+                .get_session(&file_id)
+                .map(|arc| arc.lock().unwrap().watch_status(&file_id))
+                .unwrap_or_else(|| unavailable_watch_status(&file_id, &snapshot));
+            let revision = state_for_job.workspace_revision();
+            let _ = reply.send(Ok((
+                revision,
+                RpcResult::FileWatch {
+                    status: status.clone(),
+                },
+            )));
+            return;
+        }
+        let new_generation = state_for_job.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (watch_job_seq, watch_cancel) = {
+            let mut session = session_arc.lock().unwrap();
+            if session.instance_id != snapshot.instance_id
+                || session.generation != snapshot.generation
+                || session.last_size != snapshot.last_size
+                || session.last_mtime_ns != snapshot.last_mtime_ns
+            {
+                let status = session.watch_status(&file_id);
+                drop(session);
+                let _ = reply.send(Ok((
+                    state_for_job.workspace_revision(),
+                    RpcResult::FileWatch { status },
+                )));
+                return;
+            }
+            session.watch_job_seq += 1;
+            let seq = session.watch_job_seq;
+            if let Some(previous) = session.watch_cancel.replace(cancel.clone()) {
+                previous.cancel();
+            }
+            (seq, cancel.clone())
+        };
+        let cancel_for_job = watch_cancel.clone();
+        let snapshot_for_job = snapshot.clone();
+        let computed = tokio::task::spawn_blocking(move || {
+            watch::compute_refresh(&snapshot_for_job, meta, new_generation, &cancel_for_job)
+        })
+        .await;
+        match computed {
+            Ok(Ok(refresh)) => {
+                let _ = tx
+                    .send(HostMsg::CommitWatch {
+                        file_id,
+                        session_arc,
+                        snapshot,
+                        refresh,
+                        meta,
+                        watch_job_seq,
+                        reply,
+                    })
+                    .await;
+            }
+            Ok(Err(error)) => {
+                let _ = reply.send(Err(map_core_error(error, &job_request_id)
+                    .with_context("fileId", &file_id)));
+            }
+            Err(error) => {
+                let _ = reply.send(Err(RpcError::internal(format!(
+                    "watch job failed: {error}"
+                ))
+                .with_request_id(&job_request_id)));
+            }
+        }
+    });
+}
+
+fn unavailable_watch_status(
+    file_id: &str,
+    snapshot: &watch::WatchSnapshot,
+) -> loglayer_protocol::FileWatchStatus {
+    loglayer_protocol::FileWatchStatus {
+        file_id: file_id.to_string(),
+        session_id: snapshot.instance_id.clone(),
+        revision: 0,
+        sequence: 0,
+        generation: 0,
+        appended_total: 0,
+        state: WatchState::Unavailable,
+        change: "unavailable".into(),
+        raw_line_count: snapshot.source.line_count(),
+        line_count: 0,
+        match_count: 0,
+        size: snapshot.last_size,
+    }
+}
+
+async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcResult, RpcError> {
+    match command {
+        RpcCommand::Ping => Ok(RpcResult::Pong {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: RPC_PROTOCOL_VERSION,
+        }),
+        RpcCommand::ListOpenFiles => {
+            let mut file_ids: Vec<String> = state.sessions.lock().unwrap().keys().cloned().collect();
+            file_ids.sort();
+            Ok(RpcResult::OpenFiles { file_ids })
+        }
+        RpcCommand::GetFileInfo { file_id } => state
+            .file_snapshot(&file_id)
+            .map(|file| RpcResult::FileInfo { file })
+            .ok_or_else(|| RpcError::not_found("file is not open").with_context("fileId", &file_id)),
+        RpcCommand::ListDirectory { path } => {
+            if !state.path_allowed(&path) {
+                return Err(RpcError::unauthorized("path is outside allowed roots"));
+            }
+            let entries: Vec<DirectoryEntry> = crate::list_directory_items(&path)
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<DirectoryEntry>(value).ok())
+                .collect();
+            Ok(RpcResult::DirectoryEntries { entries })
+        }
+        RpcCommand::ListLogsInFolder { path } => {
+            if !state.path_allowed(&path) {
+                return Err(RpcError::unauthorized("path is outside allowed roots"));
+            }
+            let mut items = Vec::new();
+            crate::collect_log_files(&crate::expand_tilde(&path), &mut items);
+            let files: Vec<FolderLogFile> = items
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<FolderLogFile>(value).ok())
+                .collect();
+            Ok(RpcResult::FolderFiles { files })
+        }
+        RpcCommand::SelectFiles => Ok(RpcResult::SelectedFiles { paths: Vec::new() }),
+        RpcCommand::SelectFolder => Ok(RpcResult::FolderSelection {
+            path: String::new(),
+        }),
+        RpcCommand::HasNativeDialogs => Ok(RpcResult::Platform {
+            platform: crate::get_platform_name(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            native_dialogs: false,
+        }),
+        RpcCommand::GetPlatform => Ok(RpcResult::Platform {
+            platform: crate::get_platform_name(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            native_dialogs: false,
+        }),
+        RpcCommand::GetEncodings => {
+            let encodings = loglayer_core::encoding::list_encoding_options()
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<EncodingOption>(value).ok())
+                .collect();
+            Ok(RpcResult::EncodingOptions { encodings })
+        }
+        RpcCommand::InspectTextFile { path, encoding } => {
+            if !state.path_allowed(&path) {
+                return Err(RpcError::unauthorized("path is outside allowed roots"));
+            }
+            let resolved = crate::expand_tilde(&path);
+            let joined = tokio::task::spawn_blocking(move || {
+                text_validation::inspect_log_file(&resolved, encoding.as_deref(), None)
+            })
+            .await
+            .map_err(|error| RpcError::internal(format!("inspect job failed: {error}")))?;
+            match joined {
+                Ok(inspection) => Ok(RpcResult::TextInspection {
+                    inspection: inspection_to_dto(&inspection),
+                }),
+                Err(error) => Err(map_validation_error(error, "")),
+            }
+        }
+        RpcCommand::GetInvalidLogConversion { operation_id } => state
+            .conversions
+            .get(&operation_id)
+            .map(|operation| RpcResult::ConversionOperation {
+                operation: Some(operation),
+            })
+            .ok_or_else(|| {
+                RpcError::not_found("conversion operation not found")
+                    .with_context("operationId", &operation_id)
+            }),
+        RpcCommand::ReadVisibleLines {
+            file_id,
+            start_line,
+            count,
+            session_id,
+            revision,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
+            };
+            let session = session_arc.lock().unwrap();
+            if let Some(sid) = session_id.as_deref() {
+                if !sid.is_empty() && sid != session.instance_id {
+                    return Err(RpcError::stale("stale file view")
+                        .with_context("fileId", &file_id)
+                        .with_context("sessionId", sid));
+                }
+            }
+            if let Some(rev) = revision {
+                if rev != session.revision {
+                    return Err(RpcError::stale("stale file view")
+                        .with_context("fileId", &file_id)
+                        .with_context("expectedRevision", rev.to_string())
+                        .with_context("currentRevision", session.revision.to_string()));
+                }
+            }
+            let render_started = Instant::now();
+            let raw = session.read_visible_lines(start_line, count.max(0) as usize);
+            let rows = raw
+                .into_iter()
+                .map(|value| {
+                    if value.is_null() {
+                        None
+                    } else {
+                        serde_json::from_value::<LineRow>(value).ok()
+                    }
+                })
+                .collect();
+            state.record_stage_timing("render", Some(&file_id), render_started.elapsed());
+            Ok(RpcResult::VisibleLines {
+                lines: VisibleLines {
+                    rows,
+                    session_id: session.instance_id.clone(),
+                    revision: session.revision,
+                },
+            })
+        }
+        RpcCommand::GetLinesByIndices { file_id, indices } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
+            };
+            let session = session_arc.lock().unwrap();
+            let rows = session
+                .read_lines_by_indices(&indices)
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<LineByIndex>(value).ok())
+                .collect();
+            Ok(RpcResult::LinesByIndices { rows })
+        }
+        RpcCommand::GetSearchMatchIndex { file_id, rank } => {
+            let index = match state.get_session(&file_id) {
+                Some(arc) => arc.lock().unwrap().search_match_rank_to_visual(rank),
+                None => -1,
+            };
+            Ok(RpcResult::SearchMatchIndex { visual_index: index })
+        }
+        RpcCommand::GetNearestSearchRank {
+            file_id,
+            current_index,
+            direction,
+        } => {
+            let rank = match state.get_session(&file_id) {
+                Some(arc) => arc
+                    .lock()
+                    .unwrap()
+                    .nearest_search_rank(current_index, direction_str(direction)),
+                None => -1,
+            };
+            Ok(RpcResult::SearchRank { rank })
+        }
+        RpcCommand::GetSearchMatchesRange {
+            file_id,
+            start_rank,
+            count,
+        } => {
+            let ranks = match state.get_session(&file_id) {
+                Some(arc) => {
+                    let session = arc.lock().unwrap();
+                    session
+                        .result
+                        .matches
+                        .iter()
+                        .skip(start_rank as usize)
+                        .take(count as usize)
+                        .collect::<Vec<u64>>()
+                }
+                None => Vec::new(),
+            };
+            Ok(RpcResult::SearchRanks { ranks })
+        }
+        RpcCommand::GetSearchResultsPage {
+            file_id,
+            start_rank,
+            count,
+        } => {
+            let rows = match state.get_session(&file_id) {
+                Some(arc) => arc
+                    .lock()
+                    .unwrap()
+                    .search_results_page(start_rank, count)
+                    .into_iter()
+                    .filter_map(|value| serde_json::from_value::<SearchPageRow>(value).ok())
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok(RpcResult::SearchPage { rows })
+        }
+        RpcCommand::PhysicalToVisualIndex {
+            file_id,
+            physical_index,
+        } => {
+            let visual_index = match state.get_session(&file_id) {
+                Some(arc) => arc.lock().unwrap().physical_to_visual(physical_index),
+                None => physical_index,
+            };
+            Ok(RpcResult::VisualIndex { visual_index })
+        }
+        RpcCommand::GetBookmarks { file_id } => {
+            let bookmarks = match state.get_session(&file_id) {
+                Some(arc) => arc.lock().unwrap().bookmarks_dto(),
+                None => Vec::new(),
+            };
+            Ok(RpcResult::Bookmarks { bookmarks })
+        }
+        RpcCommand::GetNearestBookmarkIndex {
+            file_id,
+            current_index,
+            direction,
+        } => {
+            let visual_index = match state.get_session(&file_id) {
+                Some(arc) => arc
+                    .lock()
+                    .unwrap()
+                    .bookmark_nearest_visual(current_index, direction_str(direction)),
+                None => -1,
+            };
+            Ok(RpcResult::NearestBookmarkIndex { visual_index })
+        }
+        RpcCommand::GetLogLevelStats { file_id } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
+            };
+            let session = session_arc.lock().unwrap();
+            let levels = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL"];
+            let mut counts: BTreeMap<String, u64> =
+                levels.iter().map(|l| (l.to_string(), 0)).collect();
+            let re = regex::RegexBuilder::new(r"\b(ERROR|WARN|INFO|DEBUG|TRACE|FATAL)\b")
+                .case_insensitive(true)
+                .build()
+                .unwrap();
+            for (_, bytes) in session.source.raw_lines() {
+                let text = session.source.decode_line(bytes);
+                if let Some(caps) = re.captures(&text) {
+                    if let Some(m) = caps.get(1) {
+                        let level = m.as_str().to_uppercase();
+                        if let Some(v) = counts.get_mut(&level) {
+                            *v += 1;
+                        }
+                    }
+                }
+            }
+            Ok(RpcResult::LogLevelStats { stats: counts })
+        }
+        RpcCommand::GetWorkspaceState { key, folder_path } => {
+            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !state.path_allowed(folder) {
+                    return Err(RpcError::unauthorized("path is outside allowed roots"));
+                }
+            }
+            let raw = state.get_workspace_state(&key, folder_path.as_deref());
+            let value = if raw.is_empty() { None } else { Some(raw) };
+            Ok(RpcResult::WorkspaceValue { value })
+        }
+        RpcCommand::GetWorkspaceFiles { folder_path } => {
+            if let Some(folder) = folder_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !state.path_allowed(folder) {
+                    return Err(RpcError::unauthorized("path is outside allowed roots"));
+                }
+            }
+            let files = state.get_workspace_files(folder_path.as_deref());
+            Ok(RpcResult::WorkspaceFiles { files })
+        }
+        RpcCommand::LoadWorkspaceConfig { folder_path } => {
+            if !state.path_allowed(&folder_path) {
+                return Err(RpcError::unauthorized("path is outside allowed roots"));
+            }
+            let raw = state.load_workspace_config(&folder_path);
+            let config = parse_workspace_config(&raw);
+            Ok(RpcResult::WorkspaceConfig { config })
+        }
+        RpcCommand::GetCacheConfig => {
+            let mb = *state.cache_size_mb.lock().unwrap();
+            let file_count = state.sessions.lock().unwrap().len();
+            let stats: CacheStats = state.plan_cache.lock().unwrap().stats();
+            Ok(RpcResult::CacheConfig {
+                config: CacheConfigDto {
+                    cache_size_mb: mb,
+                    total_bytes: stats.used_bytes,
+                    file_count,
+                    entries: stats.entries,
+                    hits: stats.hits,
+                    misses: stats.misses,
+                    evictions: stats.evictions,
+                },
+            })
+        }
+        RpcCommand::GetWorkerConfig => Ok(RpcResult::WorkerConfig {
+            config: WorkerConfigDto {
+                max_workers: *state.max_workers.lock().unwrap(),
+                cpu_count: std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4),
+            },
+        }),
+        RpcCommand::ExportVisibleContent {
+            file_id,
+            format,
+            include_line_numbers,
+        } => export_visible(state, &file_id, format, include_line_numbers),
+        RpcCommand::ExportLogs {
+            file_id,
+            output_path,
+            format,
+            include_line_numbers,
+        } => export_logs(state, &file_id, &output_path, format, include_line_numbers),
+        RpcCommand::SearchWorkspace {
+            root,
+            query,
+            regex,
+            case_sensitive,
+            whole_word,
+            max_results,
+        } => {
+            if !state.path_allowed(&root) {
+                return Err(RpcError::unauthorized("path is outside allowed roots"));
+            }
+            let result = search_workspace_impl(
+                root,
+                query,
+                regex,
+                case_sensitive,
+                whole_word,
+                max_results,
+            )
+            .await?;
+            Ok(RpcResult::WorkspaceSearch { result })
+        }
+        RpcCommand::GetLayerRegistry => {
+            let entries = crate::state::build_registry()
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Ok(RpcResult::Registry { entries })
+        }
+        RpcCommand::GetUiWidgets => {
+            let widgets = crate::state::build_widgets()
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Ok(RpcResult::Widgets { widgets })
+        }
+        RpcCommand::GetWidgetData { type_id } => {
+            let data = if type_id == "demo.basics:system-stats" {
+                json!({
+                    "text": "CPU: 12% | MEM: 42%",
+                    "color": "rgb(59, 130, 246)",
+                    "tooltip": "System resources usage\nCPU: 12%\nMemory: 42%",
+                })
+            } else {
+                json!({})
+            };
+            Ok(RpcResult::WidgetData { data })
+        }
+        RpcCommand::ReloadPlugins => Ok(RpcResult::Ack { ok: true }),
+        RpcCommand::GetDiagnostics => Ok(RpcResult::Diagnostics {
+            report: build_diagnostics(state),
+        }),
+        RpcCommand::GetSnapshot => {
+            let snapshot = state.workspace_snapshot();
+            Ok(RpcResult::Snapshot { snapshot })
+        }
+        other => Err(RpcError::unavailable("command not supported in read path")
+            .with_context("command", format!("{other:?}"))),
+    }
+}
+
+fn build_diagnostics(state: &AppState) -> DiagnosticsReport {
+    // 诊断快照只读已提交状态：各集合短暂加锁后复制，避免与并发打开/关闭/提交互相阻塞或看到中间态。
+    let stats = state.plan_cache.lock().unwrap().stats();
+    let cache_stats = state.cache_sources_snapshot();
+    let stage_timings = state.stage_timings_snapshot();
+    let session_arcs: Vec<(String, Arc<Mutex<Session>>)> = {
+        let sessions = state.sessions.lock().unwrap();
+        let mut entries: Vec<_> = sessions
+            .iter()
+            .map(|(file_id, session)| (file_id.clone(), session.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    };
+    let mut sessions = Vec::with_capacity(session_arcs.len());
+    for (file_id, arc) in session_arcs {
+        let Ok(session) = arc.lock() else {
+            continue;
+        };
+        sessions.push(SessionDiagnostic {
+            file_id,
+            source_id: session.source_id(),
+            source_version: session.source_version(),
+            session_id: session.instance_id.clone(),
+            revision: session.revision,
+            sequence: session.sequence,
+            visible_len: session.visible_len(),
+            match_count: session.match_len() as u64,
+            encoding: session.source.encoding.clone(),
+            size: session.source.size,
+            watch_state: if session.compressed {
+                WatchState::Unavailable
+            } else {
+                WatchState::Ready
+            },
+        });
+    }
+    DiagnosticsReport {
+        workspace_revision: state.workspace_revision(),
+        event_sequence: state.event_sequence(),
+        cache_stats,
+        cache_entries: stats.entries,
+        cache_used_bytes: stats.used_bytes,
+        cache_capacity_bytes: stats.capacity_bytes,
+        cache_evictions: stats.evictions,
+        sessions,
+        stage_timings,
+    }
+}
+
+fn export_visible(
+    state: &AppState,
+    file_id: &str,
+    format: ProtoExportFormat,
+    include_line_numbers: bool,
+) -> Result<RpcResult, RpcError> {
+    let Some(session_arc) = state.get_session(file_id) else {
+        return Err(RpcError::not_found("file is not open").with_context("fileId", file_id));
+    };
+    let snapshot = {
+        let session = session_arc.lock().unwrap();
+        if session.visible_len() == 0 {
+            return Err(RpcError::invalid_input("no visible lines to export"));
+        }
+        session.export_snapshot()
+    };
+    let core_format = match format {
+        ProtoExportFormat::Txt => CoreExportFormat::Txt,
+        ProtoExportFormat::Json => CoreExportFormat::Json,
+        ProtoExportFormat::Csv => CoreExportFormat::Csv,
+    };
+    let export_started = Instant::now();
+    let mut buffer: Vec<u8> = Vec::new();
+    let source_file = snapshot.source_stem();
+    let options = ExportOptions {
+        format: core_format,
+        include_line_numbers,
+        source_file: &source_file,
+    };
+    let result = match write_export(
+        &mut buffer,
+        snapshot.visible_len,
+        Some(100_000),
+        &options,
+        |start, count| Ok(snapshot.rows_window(start, count)),
+    ) {
+        Ok(summary) => {
+            let content = String::from_utf8_lossy(&buffer).into_owned();
+            let stem = if source_file.is_empty() {
+                "export".to_string()
+            } else {
+                source_file
+            };
+            Ok(RpcResult::ExportContent {
+                export: ExportContentDto {
+                    content,
+                    filename: format!("{stem}_filtered.{}", format.as_str()),
+                    truncated: summary.truncated,
+                    line_count: summary.lines_written,
+                    format,
+                },
+            })
+        }
+        Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
+    };
+    state.record_stage_timing("export", Some(file_id), export_started.elapsed());
+    result
+}
+
+fn export_logs(
+    state: &AppState,
+    file_id: &str,
+    output_path: &str,
+    format: ProtoExportFormat,
+    include_line_numbers: bool,
+) -> Result<RpcResult, RpcError> {
+    if !state.path_allowed(output_path) {
+        return Err(RpcError::unauthorized("path is outside allowed roots"));
+    }
+    let Some(session_arc) = state.get_session(file_id) else {
+        return Err(RpcError::not_found("file is not open").with_context("fileId", file_id));
+    };
+    let snapshot = session_arc.lock().unwrap().export_snapshot();
+    let export_started = Instant::now();
+    let file = fs::File::create(output_path)
+        .map_err(|e| RpcError::invalid_input(format!("cannot create export file: {e}")))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let core_format = match format {
+        ProtoExportFormat::Txt => CoreExportFormat::Txt,
+        ProtoExportFormat::Json => CoreExportFormat::Json,
+        ProtoExportFormat::Csv => CoreExportFormat::Csv,
+    };
+    let source_file = snapshot.source_stem();
+    let options = ExportOptions {
+        format: core_format,
+        include_line_numbers,
+        source_file: &source_file,
+    };
+    let result = match write_export(
+        &mut writer,
+        snapshot.visible_len,
+        None,
+        &options,
+        |start, count| Ok(snapshot.rows_window(start, count)),
+    ) {
+        Ok(_) => {
+            use std::io::Write;
+            match writer.flush() {
+                Ok(()) => Ok(RpcResult::ExportLogs {
+                    success: true,
+                    path: Some(output_path.to_string()),
+                }),
+                Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
+            }
+        }
+        Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
+    };
+    state.record_stage_timing("export", Some(file_id), export_started.elapsed());
+    result
+}
+
+async fn search_workspace_impl(
+    root: String,
+    query: String,
+    regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_results: u64,
+) -> Result<WorkspaceSearchResultDto, RpcError> {
+    let started = Instant::now();
+    if root.is_empty() || !Path::new(&root).is_dir() {
+        return Err(RpcError::invalid_input("workspace directory does not exist"));
+    }
+    let max_results = max_results.clamp(1, 5000) as usize;
+    if query.is_empty() {
+        return Ok(WorkspaceSearchResultDto {
+            root: Some(root),
+            query: Some(query),
+            files: Vec::new(),
+            total: 0,
+            truncated: false,
+            duration_ms: Some(0),
+            error: None,
+        });
+    }
+    let trimmed_query = query.clone();
+    tokio::task::spawn_blocking(move || {
+        let matcher = LineMatcher::compile(&trimmed_query, regex, case_sensitive, whole_word, false)
+            .map_err(|e| map_core_error(e, ""))?;
+        let mut paths = Vec::new();
+        crate::walk_workspace_files(Path::new(&root), &mut paths, 2000);
+        let mut files = Vec::new();
+        let mut total = 0usize;
+        let mut truncated = false;
+        let mut generation = 0u64;
+        for path in paths {
+            if total >= max_results {
+                truncated = true;
+                break;
+            }
+            generation += 1;
+            let Ok(source) = SourceFile::open(&path, &path, is_gzip_path(&path), None, generation)
+            else {
+                continue;
+            };
+            let mut matches = Vec::new();
+            let ascii_compatible = source.index.line_break.len() == 1;
+            for (idx, bytes) in source.raw_lines() {
+                if total >= max_results {
+                    truncated = true;
+                    break;
+                }
+                let matched = if ascii_compatible {
+                    matcher.matches_bytes(bytes, true)
+                } else {
+                    matcher.matches_text(&source.decode_line(bytes))
+                };
+                if matched {
+                    let content = source.decode_line(bytes);
+                    matches.push(WorkspaceSearchMatch {
+                        line: idx + 1,
+                        content,
+                    });
+                    total += 1;
+                }
+            }
+            if !matches.is_empty() {
+                files.push(WorkspaceSearchFile {
+                    path: path.to_string_lossy().to_string(),
+                    name: path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    matches,
+                });
+            }
+        }
+        Ok(WorkspaceSearchResultDto {
+            root: Some(root),
+            query: Some(trimmed_query),
+            files,
+            total: total as u64,
+            truncated,
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            error: None,
+        })
+    })
+    .await
+    .map_err(|e| RpcError::internal(format!("workspace search job failed: {e}")))?
+}
+
+fn cancel_session_jobs(session_arc: &Arc<Mutex<Session>>) {
+    if let Ok(mut session) = session_arc.lock() {
+        session.job_seq += 1;
+        if let Some(token) = session.active_cancel.take() {
+            token.cancel();
+        }
+        session.watch_job_seq += 1;
+        if let Some(token) = session.watch_cancel.take() {
+            token.cancel();
+        }
+    }
+}
+
+fn cleanup_failed_open(session: &Session) {
+    if session.compressed {
+        let path = &session.source.path;
+        if path
+            .components()
+            .any(|component| component.as_os_str() == "decompressed")
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn take_session_cancel(state: &AppState, file_id: &str) -> Option<Arc<Mutex<Session>>> {
+    let removed = state.sessions.lock().unwrap().remove(file_id);
+    if let Some(arc) = &removed {
+        let mut session = arc.lock().unwrap();
+        session.job_seq += 1;
+        if let Some(token) = session.active_cancel.take() {
+            token.cancel();
+        }
+        session.watch_job_seq += 1;
+        if let Some(token) = session.watch_cancel.take() {
+            token.cancel();
+        }
+    }
+    removed
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_log(content: &str) -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    async fn open_via_host(host: &Arc<WorkspaceHost>, file_id: &str, path: &str) {
+        let (_, result) = host
+            .execute(
+                "open-1",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: file_id.to_string(),
+                    path: path.to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RpcResult::FileInfo { .. }));
+    }
+
+    fn layer_filter(query: &str) -> loglayer_protocol::LayerDto {
+        loglayer_protocol::LayerDto {
+            id: "l1".into(),
+            kind: "FILTER".into(),
+            name: "filter".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([("query".to_string(), json!(query))]),
+        }
+    }
+
+    fn view_layers(layers: Vec<loglayer_protocol::LayerDto>, search: Option<SearchConfigDto>) -> RpcCommand {
+        RpcCommand::ApplyView {
+            file_id: "f".into(),
+            layers,
+            search,
+        }
+    }
+
+    #[tokio::test]
+    async fn open_failure_leaves_state_and_revision_unchanged() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let before = host.snapshot().await.unwrap();
+        assert_eq!(before.workspace_revision, 0);
+        assert!(before.open_files.is_empty());
+
+        let missing = state
+            .workspace_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir());
+        let missing_path = missing.join("definitely-not-a-log-xyz.log");
+        let error = host
+            .execute(
+                "bad-open",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "f".into(),
+                    path: missing_path.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+        let after = host.snapshot().await.unwrap();
+        assert_eq!(after.workspace_revision, before.workspace_revision);
+        assert!(after.open_files.is_empty());
+
+        // 非法视图配置失败不改变现有图层/结果/revision
+        let file = temp_log("alpha\nbeta\ngamma\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let state_after_open = host.snapshot().await.unwrap();
+        let rev_open = state_after_open.workspace_revision;
+        let (_, result) = host
+            .execute(
+                "apply-good",
+                None,
+                view_layers(vec![layer_filter("beta")], None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RpcResult::Ack { ok: true }));
+        let rev_good = host.snapshot().await.unwrap().workspace_revision;
+        assert!(rev_good > rev_open);
+
+        let bad_cmd = view_layers(
+            vec![loglayer_protocol::LayerDto {
+                id: "bad".into(),
+                kind: "FILTER".into(),
+                name: "bad".into(),
+                enabled: true,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: BTreeMap::from([
+                    ("query".to_string(), json!("(")),
+                    ("regex".to_string(), json!(true)),
+                ]),
+            }],
+            None,
+        );
+        let error = host.execute("apply-bad", None, bad_cmd, None).await.unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.workspace_revision, rev_good);
+        let file = &snapshot.open_files[0];
+        assert_eq!(file.visible_len, 1);
+        assert_eq!(file.layers[0].id, "l1");
+    }
+
+    #[tokio::test]
+    async fn expected_revision_conflict_is_rejected_without_mutation() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("one\ntwo\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let current = host.snapshot().await.unwrap().workspace_revision;
+        let error = host
+            .execute(
+                "stale-write",
+                Some(current.saturating_sub(1)),
+                view_layers(vec![layer_filter("one")], None),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::Conflict);
+        assert_eq!(
+            error.context.get("currentRevision").map(String::as_str),
+            Some(current.to_string().as_str())
+        );
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.workspace_revision, current);
+        assert!(snapshot.open_files[0].layers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn intermediate_state_is_invisible_until_open_commits() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..400_000 {
+            content.push_str(&format!("2024-01-15 10:00:00 INFO line {i} payload payload\n"));
+        }
+        let file = temp_log(&content);
+        let path = file.path().to_str().unwrap().to_string();
+        let host_clone = host.clone();
+        let open_task = tokio::spawn(async move {
+            host_clone
+                .execute(
+                    "open-big",
+                    None,
+                    RpcCommand::OpenFile {
+                        file_id: "f".into(),
+                        path,
+                        encoding: None,
+                    },
+                    None,
+                )
+                .await
+        });
+        // 让 actor 先收到 OpenFile 并启动准备任务
+        tokio::task::yield_now().await;
+        let during = host.snapshot().await.unwrap();
+        assert!(during.open_files.is_empty(), "未提交的会话不可见");
+        let result = open_task.await.unwrap().unwrap();
+        assert!(matches!(result.1, RpcResult::FileInfo { .. }));
+        let after = host.snapshot().await.unwrap();
+        assert_eq!(after.open_files.len(), 1);
+        assert!(after.workspace_revision >= 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_view_requests_discard_superseded_result() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..300_000 {
+            let group = if i < 150_000 { "alpha" } else { "beta" };
+            content.push_str(&format!("{group} payload {i}\n"));
+        }
+        let file = temp_log(&content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let mut events = host.state().rpc_events.subscribe();
+        let host1 = host.clone();
+        let first = tokio::spawn(async move {
+            host1
+                .execute(
+                    "req-1",
+                    None,
+                    view_layers(vec![layer_filter("alpha")], None),
+                    None,
+                )
+                .await
+        });
+        // 等第一个任务已经启动
+        let mut started = false;
+        while let Ok(event) = events.recv().await {
+            if matches!(event.event, loglayer_protocol::RpcEventKind::OperationStarted { .. }) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started);
+        let second = host
+            .execute(
+                "req-2",
+                None,
+                view_layers(vec![layer_filter("beta")], None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(second.1, RpcResult::Ack { ok: true }));
+        let first_result = first.await.unwrap();
+        assert!(first_result.is_err(), "被新请求取代的旧任务不得提交");
+        let error = first_result.unwrap_err();
+        assert!(matches!(error.code, RpcErrorCode::Cancelled | RpcErrorCode::Stale));
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.open_files[0].visible_len, 150_000);
+        assert_eq!(snapshot.open_files[0].match_count, 0);
+        assert_eq!(snapshot.open_files[0].layers[0].config["query"], json!("beta"));
+    }
+
+    #[tokio::test]
+    async fn close_during_processing_does_not_pollute_reopened_session() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..200_000 {
+            content.push_str(&format!("old line {i} ERROR\n"));
+        }
+        let file = temp_log(&content);
+        let path = file.path().to_str().unwrap().to_string();
+        open_via_host(&host, "f", &path).await;
+        let mut events = host.state().rpc_events.subscribe();
+        let host1 = host.clone();
+        let processing = tokio::spawn(async move {
+            host1
+                .execute(
+                    "req-slow",
+                    None,
+                    view_layers(vec![layer_filter("ERROR")], None),
+                    None,
+                )
+                .await
+        });
+        let mut started = false;
+        while let Ok(event) = events.recv().await {
+            if matches!(event.event, loglayer_protocol::RpcEventKind::OperationStarted { .. }) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started);
+        let close = host
+            .execute(
+                "req-close",
+                None,
+                RpcCommand::CloseFile { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(close.1, RpcResult::Ack { ok: true }));
+        let old = processing.await.unwrap();
+        assert!(old.is_err(), "已关闭会话的迟到结果不得提交");
+        assert!(host.snapshot().await.unwrap().open_files.is_empty());
+
+        // 重开同路径（不同源版本）后只看到新内容
+        std::fs::write(&path, "new line\n").unwrap();
+        open_via_host(&host, "f", &path).await;
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.open_files.len(), 1);
+        assert_eq!(snapshot.open_files[0].line_count, 1);
+        assert_eq!(snapshot.open_files[0].visible_len, 1);
+        assert!(snapshot.open_files[0].layers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_switch_discards_late_open_commit() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..500_000 {
+            content.push_str(&format!("2024-01-15 10:00:00 INFO line {i} payload payload payload\n"));
+        }
+        let file = temp_log(&content);
+        let path = file.path().to_string_lossy().to_string();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let host_clone = host.clone();
+        let open_task = tokio::spawn(async move {
+            host_clone
+                .execute(
+                    "open-late",
+                    None,
+                    RpcCommand::OpenFile {
+                        file_id: "f".into(),
+                        path,
+                        encoding: None,
+                    },
+                    None,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let switch = host
+            .execute(
+                "switch-ws",
+                None,
+                RpcCommand::OpenWorkspace {
+                    folder_path: workspace_dir.path().to_string_lossy().to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(switch.1, RpcResult::Ack { ok: true }));
+        let late = open_task.await.unwrap();
+        assert!(late.is_err(), "late open after workspace switch must be rejected");
+        assert_eq!(late.unwrap_err().code, RpcErrorCode::Stale);
+        assert!(host.snapshot().await.unwrap().open_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupt_gzip_open_fails_without_residual_resources() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let bad = workspace_dir.path().join("bad.log.gz");
+        std::fs::write(&bad, b"not-a-gzip").unwrap();
+        let before = host.snapshot().await.unwrap();
+        let error = host
+            .execute(
+                "bad-gz",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "gz".into(),
+                    path: bad.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+        let after = host.snapshot().await.unwrap();
+        assert_eq!(after.workspace_revision, before.workspace_revision);
+        assert!(after.open_files.is_empty());
+        let decompressed_dir = workspace_dir.path().join(".loglayer").join("decompressed");
+        if decompressed_dir.exists() {
+            let leftovers: Vec<_> = std::fs::read_dir(&decompressed_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(leftovers.is_empty(), "解压失败不应残留文件: {leftovers:?}");
+        }
+    }
+
+    async fn diagnostics_via_host(host: &Arc<WorkspaceHost>) -> DiagnosticsReport {
+        let (_, result) = host
+            .execute("diag", None, RpcCommand::GetDiagnostics, None)
+            .await
+            .unwrap();
+        match result {
+            RpcResult::Diagnostics { report } => report,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_records_stage_timings_and_result_sources() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha one\nbeta two\nalpha three\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let report = diagnostics_via_host(&host).await;
+        assert!(report
+            .stage_timings
+            .iter()
+            .any(|timing| timing.stage == "index" && timing.file_id.as_deref() == Some("f")));
+        assert!(report.cache_stats.contains_key("pipeline"));
+        assert!(report.cache_stats.contains_key("search"));
+
+        // 首次过滤 => 原生重算；相同视图再次同步 => 内存结果复用
+        let command = view_layers(vec![layer_filter("alpha")], None);
+        host.execute("view-1", None, command.clone(), None)
+            .await
+            .unwrap();
+        let after_first = diagnostics_via_host(&host).await;
+        assert_eq!(after_first.cache_stats["pipeline"].computed, 1);
+        assert_eq!(after_first.cache_stats["pipeline"].memory_hit, 0);
+        host.execute("view-2", None, command, None)
+            .await
+            .unwrap();
+        let after_second = diagnostics_via_host(&host).await;
+        assert_eq!(after_second.cache_stats["pipeline"].computed, 1);
+        assert_eq!(after_second.cache_stats["pipeline"].memory_hit, 1);
+        assert!(after_second
+            .stage_timings
+            .iter()
+            .any(|timing| timing.stage == "filter" && timing.file_id.as_deref() == Some("f")));
+
+        // 搜索视图同样分别记录 search 来源与耗时
+        let search_cmd = RpcCommand::ApplyView {
+            file_id: "f".into(),
+            layers: Vec::new(),
+            search: Some(SearchConfigDto {
+                query: "alpha".into(),
+                regex: false,
+                case_sensitive: false,
+                whole_word: false,
+                mode: SearchMode::Highlight,
+            }),
+        };
+        host.execute("search-1", None, search_cmd.clone(), None)
+            .await
+            .unwrap();
+        host.execute("search-2", None, search_cmd, None)
+            .await
+            .unwrap();
+        let after_search = diagnostics_via_host(&host).await;
+        assert_eq!(after_search.cache_stats["search"].computed, 1);
+        assert_eq!(after_search.cache_stats["search"].memory_hit, 1);
+        assert!(after_search
+            .stage_timings
+            .iter()
+            .any(|timing| timing.stage == "search"));
+
+        // 可见行取行 => render 阶段；导出 => export 阶段
+        host.execute(
+            "read-window",
+            None,
+            RpcCommand::ReadVisibleLines {
+                file_id: "f".into(),
+                start_line: 0,
+                count: 2,
+                session_id: None,
+                revision: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        host.execute(
+            "export",
+            None,
+            RpcCommand::ExportVisibleContent {
+                file_id: "f".into(),
+                format: ProtoExportFormat::Txt,
+                include_line_numbers: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let final_report = diagnostics_via_host(&host).await;
+        for stage in ["render", "export"] {
+            assert!(
+                final_report
+                    .stage_timings
+                    .iter()
+                    .any(|timing| timing.stage == stage && timing.file_id.as_deref() == Some("f")),
+                "missing stage {stage}: {:?}",
+                final_report.stage_timings
+            );
+        }
+        assert!(final_report.stage_timings.len() <= 128);
+        let json = serde_json::to_value(&final_report).unwrap();
+        assert!(json.get("workspaceRevision").is_some());
+        assert!(json["cacheStats"]["pipeline"].get("memoryHit").is_some());
+        assert!(json["cacheStats"]["pipeline"].get("computed").is_some());
+    }
+
+    async fn bookmarks_via_host(host: &Arc<WorkspaceHost>) -> Vec<loglayer_protocol::BookmarkEntry> {
+        let (_, result) = host
+            .execute(
+                "get-bookmarks",
+                None,
+                RpcCommand::GetBookmarks { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::Bookmarks { bookmarks } => bookmarks,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_visible_lines_returns_engine_style_tokens_for_visible_rows() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("ERROR alpha\nINFO beta\nERROR gamma\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let layers = vec![
+            loglayer_protocol::LayerDto {
+                id: "hl".into(),
+                kind: "HIGHLIGHT".into(),
+                name: "hl".into(),
+                enabled: true,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: BTreeMap::from([
+                    ("query".to_string(), json!("ERROR")),
+                    ("color".to_string(), json!("#ff0000")),
+                ]),
+            },
+            loglayer_protocol::LayerDto {
+                id: "rt".into(),
+                kind: "ROWTINT".into(),
+                name: "rt".into(),
+                enabled: true,
+                is_locked: None,
+                is_collapsed: None,
+                is_system_managed: None,
+                group_id: None,
+                config: BTreeMap::from([
+                    ("query".to_string(), json!("beta")),
+                    ("color".to_string(), json!("#00ff00")),
+                    ("opacity".to_string(), json!(50)),
+                ]),
+            },
+        ];
+        host.execute("apply", None, view_layers(layers, None), None)
+            .await
+            .unwrap();
+        let (_, result) = host
+            .execute(
+                "read",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 3,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::VisibleLines { lines } = result else {
+            panic!("unexpected result");
+        };
+        let row = lines.rows[0].as_ref().unwrap();
+        assert_eq!(row.index, 0);
+        assert_eq!(row.segments.len(), 1);
+        assert_eq!(row.segments[0].start, 0);
+        assert_eq!(row.segments[0].end, 5);
+        assert_eq!(row.segments[0].style_token, "highlight|#ff0000|100|0");
+        let row2 = lines.rows[1].as_ref().unwrap();
+        assert!(row2.segments.is_empty());
+        assert_eq!(
+            row2.row_style
+                .as_ref()
+                .and_then(|style| style.background_token.as_deref()),
+            Some("rowtint|#00ff00|50")
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_config_roundtrip_maps_to_engine_parallel_budget() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, ack) = host
+            .execute(
+                "set-workers",
+                None,
+                RpcCommand::SetWorkerConfig { max_workers: 2 },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ack, RpcResult::Ack { ok: true }));
+        let (_, result) = host
+            .execute("get-workers", None, RpcCommand::GetWorkerConfig, None)
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkerConfig { config } => {
+                assert_eq!(config.max_workers, 2);
+                assert!(config.cpu_count >= 1);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        assert_eq!(loglayer_core::parallel::current_worker_limit(), 2);
+        // 恢复默认并行度，避免影响同进程其他测试的资源预期
+        let _ = loglayer_core::parallel::configure_worker_limit(4);
+    }
+
+    #[tokio::test]
+    async fn bookmark_anchors_relocate_survive_append_and_mark_dangling_on_replace() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nneedle line\nomega\n");
+        let path = file.path().to_string_lossy().to_string();
+        open_via_host(&host, "f", &path).await;
+        host.execute(
+            "toggle",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let entries = bookmarks_via_host(&host).await;
+        assert_eq!(entries.len(), 1);
+        let anchor = entries[0].anchor.as_ref().expect("bookmark must carry content anchor");
+        assert_eq!(entries[0].line_index, 1);
+        assert_eq!(anchor.quote, "needle line");
+        assert!(!anchor.dangling);
+        assert_eq!(anchor.source_id.0, entries[0].anchor.as_ref().unwrap().source_id.0);
+        assert!(!anchor.quote_hash.is_empty());
+        assert!(anchor.byte_end > anchor.byte_start);
+        // 锚点/书签 DTO 序列化不泄漏宿主绝对路径
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(!serialized.contains(&path), "anchor must not leak path: {serialized}");
+
+        // 末尾追加：原书签仍精确指向原内容
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap()
+            .write_all(b"appended tail\n")
+            .unwrap();
+        host.execute(
+            "watch-append",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_append = bookmarks_via_host(&host).await;
+        let anchor_after = after_append[0].anchor.as_ref().unwrap();
+        assert!(!anchor_after.dangling);
+        assert_eq!(anchor_after.quote, "needle line");
+        assert_eq!(after_append[0].line_index, 1);
+
+        // 替换原内容：引文不匹配 => 悬空但保留原记录/引文/哈希与注释数据
+        // Windows 上已映射文件不能被截断改写（ERROR_USER_MAPPED_FILE），原地替换仅 Unix 验证。
+        #[cfg(unix)]
+        {
+            std::fs::write(file.path(), "alpha\ncompletely different\nomega\n").unwrap();
+            host.execute(
+                "watch-replace",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+            let after_replace = bookmarks_via_host(&host).await;
+            let dangling_anchor = after_replace[0].anchor.as_ref().unwrap();
+            assert!(
+                dangling_anchor.dangling,
+                "replaced content must mark bookmark dangling"
+            );
+            assert_eq!(dangling_anchor.quote, "needle line");
+            assert_eq!(dangling_anchor.quote_hash, anchor.quote_hash);
+            assert_eq!(after_replace[0].line_index, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bookmark_anchor_persists_without_paths_and_survives_restart() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file_path = workspace.path().join("app.log");
+        std::fs::write(&file_path, "alpha\nneedle line\nomega\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        open_via_host(&host, "f", file_path.to_str().unwrap()).await;
+        host.execute(
+            "toggle-persist",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let before = bookmarks_via_host(&host).await;
+        let anchor_before = before[0].anchor.as_ref().unwrap().clone();
+
+        // 重启宿主（新 AppState）重新打开同一文件，锚点从工作区文档恢复
+        let restarted = Arc::new(AppState::new());
+        let restarted_host = WorkspaceHost::spawn(restarted);
+        open_via_host(&restarted_host, "f", file_path.to_str().unwrap()).await;
+        let after = bookmarks_via_host(&restarted_host).await;
+        assert_eq!(after.len(), 1);
+        let anchor_after = after[0].anchor.as_ref().unwrap();
+        assert_eq!(anchor_after.quote, "needle line");
+        assert_eq!(anchor_after.quote_hash, anchor_before.quote_hash);
+        assert_eq!(anchor_after.source_id.0, anchor_before.source_id.0);
+        assert!(!anchor_after.dangling);
+
+        let doc_text = std::fs::read_to_string(workspace.path().join(".loglayer/workspace.json"))
+            .unwrap();
+        assert!(!doc_text.contains(&file_path.to_string_lossy().to_string()));
+        assert!(doc_text.contains("needle line"));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_snapshot_is_stable_during_concurrent_lifecycle_changes() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("alpha\nbeta\ngamma\n");
+        let path = file.path().to_str().unwrap().to_string();
+
+        let mut workers = Vec::new();
+        for worker in 0..4 {
+            let host = host.clone();
+            let path = path.clone();
+            workers.push(tokio::spawn(async move {
+                for cycle in 0..12 {
+                    let file_id = format!("f{worker}");
+                    let _ = host
+                        .execute(
+                            &format!("open-{worker}-{cycle}"),
+                            None,
+                            RpcCommand::OpenFile {
+                                file_id: file_id.clone(),
+                                path: path.clone(),
+                                encoding: None,
+                            },
+                            None,
+                        )
+                        .await;
+                    let _ = host
+                        .execute(
+                            &format!("view-{worker}-{cycle}"),
+                            None,
+                            RpcCommand::ApplyView {
+                                file_id: file_id.clone(),
+                                layers: vec![layer_filter("alpha")],
+                                search: None,
+                            },
+                            None,
+                        )
+                        .await;
+                    let _ = host
+                        .execute(
+                            &format!("close-{worker}-{cycle}"),
+                            None,
+                            RpcCommand::CloseFile {
+                                file_id: file_id.clone(),
+                            },
+                            None,
+                        )
+                        .await;
+                }
+            }));
+        }
+        let diag_host = host.clone();
+        let diagnostics = tokio::spawn(async move {
+            let mut reports = Vec::new();
+            for i in 0..80 {
+                let (_, result) = diag_host
+                    .execute(&format!("diag-{i}"), None, RpcCommand::GetDiagnostics, None)
+                    .await
+                    .expect("diagnostics must not fail during concurrent lifecycle changes");
+                let RpcResult::Diagnostics { report } = result else {
+                    panic!("unexpected diagnostics result");
+                };
+                serde_json::to_value(&report).expect("diagnostics must be serializable");
+                assert!(report.stage_timings.len() <= 128);
+                assert!(report.cache_stats.contains_key("pipeline"));
+                assert!(report.cache_stats.contains_key("search"));
+                for session in &report.sessions {
+                    assert!(!session.session_id.is_empty());
+                    assert!(!session.source_id.0.is_empty());
+                    assert!(session.watch_state == WatchState::Ready || session.watch_state == WatchState::Unavailable);
+                }
+                reports.push(report);
+            }
+            reports
+        });
+
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        let reports = diagnostics.await.unwrap();
+        assert_eq!(reports.len(), 80);
+        // 结束态稳定可序列化
+        let final_report = diagnostics_via_host(&host).await;
+        assert!(final_report.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn immediate_reopen_after_close_discards_old_plan_result() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..180_000 {
+            content.push_str(&format!("old line {i} ERROR\n"));
+        }
+        let file = temp_log(&content);
+        let path = file.path().to_str().unwrap().to_string();
+        open_via_host(&host, "f", &path).await;
+        let mut events = host.state().rpc_events.subscribe();
+        let host1 = host.clone();
+        let processing = tokio::spawn(async move {
+            host1
+                .execute(
+                    "req-old",
+                    None,
+                    view_layers(vec![layer_filter("ERROR")], None),
+                    None,
+                )
+                .await
+        });
+        let mut started = false;
+        while let Ok(event) = events.recv().await {
+            if matches!(
+                event.event,
+                loglayer_protocol::RpcEventKind::OperationStarted { .. }
+            ) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started);
+
+        // 关闭后立即重开同一 fileId，旧任务尚未完成
+        let close = host
+            .execute(
+                "req-close",
+                None,
+                RpcCommand::CloseFile { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(close.1, RpcResult::Ack { ok: true }));
+        // Windows 上旧任务仍持有旧文件 mmap，不能截断改写原路径；用新文件在同一 fileId 下立即重开，验证旧任务结果同样被丢弃。
+        let fresh = temp_log("fresh one\nfresh two\n");
+        let fresh_path = fresh.path().to_string_lossy().to_string();
+        open_via_host(&host, "f", &fresh_path).await;
+
+        let old = processing.await.unwrap();
+        assert!(old.is_err(), "旧会话迟到计划结果不得污染立即重开的新会话");
+        assert!(matches!(
+            old.unwrap_err().code,
+            RpcErrorCode::Stale | RpcErrorCode::Cancelled
+        ));
+
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.open_files.len(), 1);
+        assert_eq!(snapshot.open_files[0].line_count, 2);
+        assert_eq!(snapshot.open_files[0].visible_len, 2);
+        assert_eq!(snapshot.open_files[0].match_count, 0);
+        assert!(snapshot.open_files[0].layers.is_empty());
+
+        let (_, result) = host
+            .execute(
+                "read-fresh",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 2,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::VisibleLines { lines } => {
+                let texts: Vec<_> = lines
+                    .rows
+                    .into_iter()
+                    .filter_map(|row| row.map(|r| r.content))
+                    .collect();
+                assert_eq!(texts, vec!["fresh one", "fresh two"]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rapid_close_reopen_cycles_leave_no_stale_sessions() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nbeta\ngamma\n");
+        let path = file.path().to_str().unwrap().to_string();
+        for cycle in 0..25 {
+            open_via_host(&host, "f", &path).await;
+            let res = host
+                .execute(
+                    &format!("close-{cycle}"),
+                    None,
+                    RpcCommand::CloseFile { file_id: "f".into() },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(res.1, RpcResult::Ack { ok: true }));
+            assert!(state.get_session("f").is_none());
+        }
+        let snapshot = host.snapshot().await.unwrap();
+        assert!(snapshot.open_files.is_empty());
+        assert_eq!(state.sessions.lock().unwrap().len(), 0);
+        let error = host
+            .execute(
+                "read-after-close",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn snapshot_serializes_no_absolute_paths() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("alpha\nbeta\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let snapshot = host.snapshot().await.unwrap();
+        let text = serde_json::to_string(&snapshot).unwrap();
+        let path = file.path().to_string_lossy().to_string();
+        assert!(!text.contains(&path), "快照不应包含绝对路径: {text}");
+        assert!(text.contains("\"sourceId\":\"src-"));
+    }
+
+    #[tokio::test]
+    async fn invalid_log_open_conversion_and_derived_traceability() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.log");
+        std::fs::write(&bad, b"ERROR bad \x81\x00 byte\nINFO normal line\n").unwrap();
+        let bad_path = bad.to_string_lossy().to_string();
+        let before = host.snapshot().await.unwrap();
+
+        let error = host
+            .execute(
+                "open-bad",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "bad".into(),
+                    path: bad_path.clone(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidTextFile);
+        let inspection = error.inspection.expect("invalid log error must carry inspection");
+        assert_eq!(inspection.status, "invalid_text");
+        assert!(inspection.convertible);
+        assert_eq!(inspection.invalid_bytes, 1);
+        assert_eq!(inspection.nul_count, 1);
+        let after = host.snapshot().await.unwrap();
+        assert_eq!(after.workspace_revision, before.workspace_revision);
+        assert!(after.open_files.is_empty());
+        assert!(state.current_workspace_dir().is_none());
+        assert!(!dir.path().join(".loglayer").exists());
+
+        let (_, inspected) = host
+            .execute(
+                "inspect-bad",
+                None,
+                RpcCommand::InspectTextFile {
+                    path: bad_path.clone(),
+                    encoding: Some("utf-8".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::TextInspection { inspection } = inspected else {
+            panic!("unexpected inspect result");
+        };
+        assert_eq!(inspection.status, "invalid_text");
+        let snap_dto = inspection.snapshot.clone().expect("snapshot");
+        let (_, started) = host
+            .execute(
+                "convert-bad",
+                None,
+                RpcCommand::ConvertInvalidLog {
+                    path: bad_path.clone(),
+                    encoding: Some("utf-8".into()),
+                    policy_id: "replace-invalid-nul-v1".into(),
+                    snapshot: snap_dto.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::ConversionStarted { operation } = started else {
+            panic!("unexpected start result");
+        };
+        let op_id = operation.operation_id;
+        let mut finished = None;
+        for _ in 0..200 {
+            let (_, current) = host
+                .execute(
+                    "poll-convert",
+                    None,
+                    RpcCommand::GetInvalidLogConversion {
+                        operation_id: op_id.clone(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let RpcResult::ConversionOperation { operation: Some(op) } = current else {
+                panic!("missing operation");
+            };
+            if op.status == "succeeded" || op.status == "failed" || op.status == "cancelled" {
+                finished = Some(op);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let finished = finished.expect("conversion did not finish");
+        assert_eq!(finished.status, "succeeded", "error: {:?}", finished.error);
+        let result = finished.result.expect("conversion result");
+        let output_path = result.output_path.expect("outputPath");
+        let output_bytes = std::fs::read(&output_path).unwrap();
+        assert!(!output_bytes.contains(&0));
+        let output_text = String::from_utf8(output_bytes).unwrap();
+        assert!(output_text.contains('\u{FFFD}'));
+        assert!(output_text.contains('\u{2400}'));
+        assert_eq!(
+            std::fs::read(&bad).unwrap(),
+            b"ERROR bad \x81\x00 byte\nINFO normal line\n"
+        );
+
+        let (_, opened) = host
+            .execute(
+                "open-derived",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "derived".into(),
+                    path: output_path.clone(),
+                    encoding: Some("utf-8".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::FileInfo { file } = opened else {
+            panic!("unexpected derived open result");
+        };
+        let converted = file.converted_from.expect("converted metadata");
+        assert!(converted.source_path.ends_with("bad.log"));
+        assert_eq!(converted.policy_id.as_deref(), Some("replace-invalid-nul-v1"));
+        assert_eq!(converted.replacements.get("invalidBytes"), Some(&1));
+        assert_eq!(converted.replacements.get("nulCount"), Some(&1));
+
+        let (_, lines) = host
+            .execute(
+                "derived-lines",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "derived".into(),
+                    indices: vec![0, 1],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::LinesByIndices { rows } = lines else {
+            panic!("unexpected lines result");
+        };
+        assert!(rows[0].text.contains("bad \u{FFFD}\u{2400} byte"));
+        assert_eq!(rows[1].text, "INFO normal line");
+    }
+
+    #[tokio::test]
+    async fn encoding_switch_rejects_invalid_target_and_preserves_session() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gbk.log");
+        let gbk: [u8; 31] = [
+            180, 237, 206, 243, 200, 213, 214, 190, 188, 199, 194, 188, 32, 214, 208, 206, 196,
+            196, 218, 200, 221, 32, 181, 199, 194, 188, 202, 167, 176, 220, 10,
+        ];
+        std::fs::write(&path, &gbk).unwrap();
+        open_via_host(&host, "gbk", path.to_str().unwrap()).await;
+        let error = host
+            .execute(
+                "switch-wrong",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "gbk".into(),
+                    encoding: "utf-8".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::EncodingMismatch);
+        let inspection = error.inspection.expect("inspection");
+        assert_eq!(inspection.status, "encoding_mismatch");
+        assert_eq!(inspection.recommended_encoding.as_deref(), Some("gbk"));
+        let snap = state.file_snapshot("gbk").unwrap();
+        assert_eq!(snap.encoding, "gbk");
+        let (_, lines) = host
+            .execute(
+                "read-gbk",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "gbk".into(),
+                    indices: vec![0],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::LinesByIndices { rows } = lines else {
+            panic!("unexpected lines result");
+        };
+        assert!(rows[0].text.contains("错误日志记录 中文内容 登录失败"));
+
+        let (_, switched) = host
+            .execute(
+                "switch-auto",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "gbk".into(),
+                    encoding: "auto".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(switched, RpcResult::Ack { ok: true }));
+        assert_eq!(state.file_snapshot("gbk").unwrap().encoding, "gbk");
+    }
+
+    #[tokio::test]
+    async fn unavailable_workspace_degrades_open_and_conversion_fallback() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".loglayer"), b"blocked").unwrap();
+        let valid = dir.path().join("ok.log");
+        std::fs::write(&valid, b"alpha\nbeta\n").unwrap();
+        open_via_host(&host, "ok", valid.to_str().unwrap()).await;
+
+        let put = host
+            .execute(
+                "put-state",
+                None,
+                RpcCommand::PutWorkspaceState {
+                    folder_path: Some(dir.path().to_string_lossy().to_string()),
+                    key: "layout".into(),
+                    value: "x".into(),
+                },
+                None,
+            )
+            .await;
+        assert!(put.is_err() || matches!(put.unwrap().1, RpcResult::Ack { ok: false }));
+
+        let bad = dir.path().join("bad.log");
+        std::fs::write(&bad, b"ERROR bad \x81\n").unwrap();
+        let (_, inspected) = host
+            .execute(
+                "inspect-fallback",
+                None,
+                RpcCommand::InspectTextFile {
+                    path: bad.to_string_lossy().to_string(),
+                    encoding: Some("utf-8".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::TextInspection { inspection } = inspected else {
+            panic!("unexpected inspection");
+        };
+        let (_, started) = host
+            .execute(
+                "convert-fallback",
+                None,
+                RpcCommand::ConvertInvalidLog {
+                    path: bad.to_string_lossy().to_string(),
+                    encoding: Some("utf-8".into()),
+                    policy_id: "replace-invalid-nul-v1".into(),
+                    snapshot: inspection.snapshot.unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::ConversionStarted { operation } = started else {
+            panic!("unexpected start result");
+        };
+        let mut output = None;
+        for _ in 0..200 {
+            let (_, current) = host
+                .execute(
+                    "poll-fallback",
+                    None,
+                    RpcCommand::GetInvalidLogConversion {
+                        operation_id: operation.operation_id.clone(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let RpcResult::ConversionOperation { operation: Some(op) } = current else {
+                panic!("missing op");
+            };
+            if op.status == "succeeded" {
+                output = op.result.and_then(|r| r.output_path);
+                break;
+            }
+            if op.status == "failed" || op.status == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let output = output.expect("fallback conversion should succeed");
+        let resolved_dir = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(!std::path::Path::new(&output).starts_with(&resolved_dir));
+        assert!(std::path::Path::new(&output).is_file());
+        let _ = std::fs::remove_file(&output);
+        let _ = std::fs::remove_file(format!("{output}.json"));
+    }
+
+    #[test]
+    fn read_only_classifies_invalid_log_commands() {
+        assert!(command_is_read_only(&RpcCommand::InspectTextFile {
+            path: "/tmp/a.log".into(),
+            encoding: None,
+        }));
+        assert!(command_is_read_only(&RpcCommand::GetInvalidLogConversion {
+            operation_id: "conv-1".into(),
+        }));
+        assert!(!command_is_read_only(&RpcCommand::ConvertInvalidLog {
+            path: "/tmp/a.log".into(),
+            encoding: None,
+            policy_id: "replace-invalid-nul-v1".into(),
+            snapshot: loglayer_protocol::TextInspectionSnapshotDto {
+                path: "/tmp/a.log".into(),
+                device: 0,
+                inode: 0,
+                size: 0,
+                mtime_ms: 0,
+                cutoff_byte: 0,
+                sha256: "a".repeat(64),
+            },
+        }));
+        assert!(!command_is_read_only(&RpcCommand::CancelInvalidLogConversion {
+            operation_id: "conv-1".into(),
+        }));
+    }
+}

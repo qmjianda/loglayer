@@ -2,7 +2,7 @@
  * 前端访问凭据管理：后端启用令牌时自动附带凭据。
  *
  * 令牌从 URL `?token=` 读取一次，写入当前标签页 sessionStorage 并立即从地址栏移除；
- * 后续 REST 请求附带 `Authorization: Bearer`，WebSocket 附带 `?token=`。
+ * 类型化 RPC WebSocket 连接附带 `?token=`。
  * 令牌不写入 localStorage，也不输出到日志。
  */
 
@@ -52,20 +52,6 @@ export function getAuthToken(): string | null {
     cachedToken = cachedToken ?? null;
   }
   return cachedToken;
-}
-
-export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const token = getAuthToken();
-  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
-}
-
-/** 统一鉴权 fetch：令牌存在时合并 Authorization 头，保留调用方已有 headers。 */
-export function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  const token = getAuthToken();
-  if (!token) return fetch(input, init);
-  const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${token}`);
-  return fetch(input, { ...init, headers });
 }
 
 /** 为 WebSocket URL 追加 token 查询参数（浏览器 WebSocket 不支持自定义头）。 */

@@ -14,6 +14,7 @@ export interface AppSettings {
   wordWrap: boolean;
   showWhitespace: boolean;
   cacheSizeMB: number;
+  maxWorkers: number;
   debugMode: boolean;
 }
 
@@ -30,6 +31,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wordWrap: false,
   showWhitespace: false,
   cacheSizeMB: 2048,
+  maxWorkers: 4,
   debugMode: false,
 };
 
@@ -73,6 +75,7 @@ function normalizeSettings(raw: unknown): AppSettings {
     wordWrap: boolSetting(source.wordWrap, DEFAULT_SETTINGS.wordWrap),
     showWhitespace: boolSetting(source.showWhitespace, DEFAULT_SETTINGS.showWhitespace),
     cacheSizeMB: clampSetting(source.cacheSizeMB, 128, 16384, DEFAULT_SETTINGS.cacheSizeMB),
+    maxWorkers: clampSetting(source.maxWorkers, 1, 32, DEFAULT_SETTINGS.maxWorkers),
     debugMode: boolSetting(source.debugMode, DEFAULT_SETTINGS.debugMode),
   };
 }

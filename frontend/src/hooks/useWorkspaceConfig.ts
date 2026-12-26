@@ -19,6 +19,13 @@ import {
 import { FileData } from './useFileManagement';
 import { showToast } from '../components/common/Toast';
 import { LayerType, type LogLayer } from '../types';
+import {
+  beginRequest,
+  invalidateRequestScope,
+  isRequestCurrent,
+  useRequestScope,
+  type RequestToken,
+} from '../store/requestScope';
 
 const SAVE_DEBOUNCE_MS = 1000;
 const CONFIG_VERSION = 2; // Bumped version for new schema
@@ -99,11 +106,8 @@ export function useWorkspaceConfig({
   activeFilePath,
 }: UseWorkspaceConfigProps): UseWorkspaceConfigReturn {
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastSavedHashRef = useRef<string>('');
   const isLoadingRef = useRef<boolean>(false);
-  const restoreRequestRef = useRef(0);
-  const restoreInFlightRef = useRef(false);
-  const restoreCancelledRef = useRef(false);
+  const restoreActiveRef = useRef(false);
   // 记录本 hook 内部发起的 setFiles 次数，用于区分恢复期间的内部更新与用户操作。
   const internalFileUpdatesRef = useRef(0);
   const filesRef = useRef(files);
@@ -112,6 +116,10 @@ export function useWorkspaceConfig({
   const [restoreState, setRestoreState] = useState<RestoreState>(
     workspaceRoot?.path ? 'pending' : 'empty',
   );
+
+  const restoreScope = 'workspace-restore';
+  // 工作区路径变化/卸载时立即让旧恢复请求过期；不维护本地保存哈希基线（服务端权威）。
+  useRequestScope(restoreScope, workspaceRoot?.path ?? '');
 
   const setFilesInternally = useCallback(
     (value: React.SetStateAction<FileData[]>) => {
@@ -123,13 +131,17 @@ export function useWorkspaceConfig({
 
   // 恢复读取期间文件列表被外部修改（用户打开/关闭文件）→ 取消本次恢复结果应用。
   useEffect(() => {
-    if (!restoreInFlightRef.current) return;
+    if (!restoreActiveRef.current) return;
     if (internalFileUpdatesRef.current > 0) {
       internalFileUpdatesRef.current -= 1;
       return;
     }
-    restoreCancelledRef.current = true;
-  }, [files]);
+    invalidateRequestScope(restoreScope);
+    restoreActiveRef.current = false;
+    setRestoreState((prev) =>
+      prev === 'pending' ? (filesRef.current.length > 0 ? 'ready' : 'empty') : prev,
+    );
+  }, [files, restoreScope]);
 
   // Determine the config folder path
   const getConfigPath = useCallback((): string | null => {
@@ -147,28 +159,10 @@ export function useWorkspaceConfig({
     return null;
   }, [workspaceRoot, activeFilePath]);
 
-  // Generate hash for change detection (includes files AND layers)
-  const getSessionHash = useCallback(
-    (filesList: FileData[], activePath?: string | null): string => {
-      const fileState = filesList.map((f) => ({
-        path: f.path,
-        wasOpen: f.wasOpen !== false,
-        layers: f.layers.map((l) => [l.id, l.type, l.enabled, l.config]),
-      }));
-      return JSON.stringify([fileState, activePath]);
-    },
-    [],
-  );
-
-  // Save config to workspace
+  // Save config to workspace（不区分内容哈希：服务端单写者负责持久化与一致性）
   const saveConfig = useCallback(async (): Promise<boolean> => {
     const configPath = getConfigPath();
     if (!configPath || files.length === 0) return false;
-
-    const currentHash = getSessionHash(files, activeFilePath);
-    if (currentHash === lastSavedHashRef.current) {
-      return true; // No changes
-    }
 
     const config: WorkspaceConfig = {
       version: CONFIG_VERSION,
@@ -185,160 +179,165 @@ export function useWorkspaceConfig({
 
     const success = await saveWorkspaceConfig(configPath, config);
     if (success) {
-      lastSavedHashRef.current = currentHash;
       logger.debug('WorkspaceConfig', `Saved session: ${files.length} files`);
     }
     return success;
-  }, [getConfigPath, files, activeFilePath, getSessionHash]);
+  }, [getConfigPath, files, activeFilePath]);
 
-  // Load config from workspace
-  const loadConfig = useCallback(async (): Promise<boolean> => {
-    const configPath = getConfigPath();
-    if (!configPath) return false;
+  // Load config from workspace（token 由恢复生命周期/集中 requestScope 管理）
+  const loadConfigWithToken = useCallback(
+    async (token: RequestToken): Promise<boolean> => {
+      const configPath = getConfigPath();
+      if (!configPath) return false;
+      const isCurrentRequest = () => isRequestCurrent(token);
 
-    const requestId = restoreRequestRef.current;
-    const isCurrentRequest = () =>
-      requestId === restoreRequestRef.current && !restoreCancelledRef.current;
+      isLoadingRef.current = true;
+      try {
+        // 布局独立于文件历史加载：即使无文件也恢复分屏结构
+        const savedLayout = await getWorkspaceState('layout', configPath);
+        if (!isCurrentRequest()) return false;
+        setLayout(savedLayout);
 
-    isLoadingRef.current = true;
-    try {
-      // 布局独立于文件历史加载：即使无文件也恢复分屏结构
-      const savedLayout = await getWorkspaceState('layout', configPath);
-      if (!isCurrentRequest()) return false;
-      setLayout(savedLayout);
+        const config = await loadWorkspaceConfig(configPath);
+        if (!isCurrentRequest()) return false;
+        if (!config) return false;
 
-      const config = await loadWorkspaceConfig(configPath);
-      if (!isCurrentRequest()) return false;
-      if (!config) return false;
+        // Handle new schema (files list)
+        const configFiles = Array.isArray(config.files) ? config.files : [];
+        if (configFiles.length > 0) {
+          logger.debug('WorkspaceConfig', `Restoring session: ${configFiles.length} files`);
 
-      // Handle new schema (files list)
-      const configFiles = Array.isArray(config.files) ? config.files : [];
-      if (configFiles.length > 0) {
-        logger.debug('WorkspaceConfig', `Restoring session: ${configFiles.length} files`);
-
-        // 相对路径基于 workspace 根目录解析为绝对路径
-        const workspaceRoot = configPath.replace(/[/\\]\.loglayer$/, '');
-        const resolvePath = (p: string): string => {
-          if (!p) return p;
-          if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) return p; // 已是绝对路径
-          // 相对路径 → 拼接 workspace 根
-          return `${workspaceRoot}/${p.replace(/\\/g, '/')}`;
-        };
-
-        // 按解析后的绝对路径去重（旧配置可能同时存相对+绝对路径）
-        const seen = new Set<string>();
-        const deduped = configFiles.filter((cf): cf is WorkspaceConfigFile => {
-          if (!isConfigFile(cf)) return false;
-          const abs = resolvePath(cf.path);
-          if (!abs || seen.has(abs)) return false;
-          seen.add(abs);
-          return true;
-        });
-
-        const newFiles: FileData[] = deduped.map((cf, i) => {
-          const absPath = resolvePath(cf.path);
-          return {
-            id: `bridged-restored-${Date.now()}-${i}`,
-            name:
-              typeof cf.name === 'string' && cf.name
-                ? cf.name
-                : (absPath.split(/[/\\]/).pop() ?? absPath),
-            size: typeof cf.size === 'number' && Number.isFinite(cf.size) ? cf.size : 0,
-            lineCount: 0, // Will update when loaded
-            rawCount: 0,
-            layers: normalizeRestoredLayers(cf.layers),
-            isBridged: true,
-            path: absPath,
-            wasOpen: cf.wasOpen !== false, // 默认 true（旧配置无该字段视为打开）
-            history: { past: [], future: [] },
+          // 相对路径基于 workspace 根目录解析为绝对路径
+          const workspaceRoot = configPath.replace(/[/\\]\.loglayer$/, '');
+          const resolvePath = (p: string): string => {
+            if (!p) return p;
+            if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) return p; // 已是绝对路径
+            // 相对路径 → 拼接 workspace 根
+            return `${workspaceRoot}/${p.replace(/\\/g, '/')}`;
           };
-        });
 
-        setFilesInternally(newFiles);
-        setRestoreState('ready');
+          // 按解析后的绝对路径去重（旧配置可能同时存相对+绝对路径）
+          const seen = new Set<string>();
+          const deduped = configFiles.filter((cf): cf is WorkspaceConfigFile => {
+            if (!isConfigFile(cf)) return false;
+            const abs = resolvePath(cf.path);
+            if (!abs || seen.has(abs)) return false;
+            seen.add(abs);
+            return true;
+          });
 
-        // 仅自动打开 wasOpen=true 的文件；wasOpen=false 的历史文件只进列表
-        newFiles.forEach((f) => {
-          if (f.wasOpen && f.path) {
-            const markRestoreFailure = () => {
-              if (!isCurrentRequest()) return;
-              setFiles((prev) => prev.map((x) => (x.id === f.id ? { ...x, wasOpen: false } : x)));
-              showToast('无法打开文件', 'error', {
-                description: `${f.name} 路径不存在或已变更`,
-              });
+          const newFiles: FileData[] = deduped.map((cf, i) => {
+            const absPath = resolvePath(cf.path);
+            return {
+              id: `bridged-restored-${Date.now()}-${i}`,
+              name:
+                typeof cf.name === 'string' && cf.name
+                  ? cf.name
+                  : (absPath.split(/[/\\]/).pop() ?? absPath),
+              size: typeof cf.size === 'number' && Number.isFinite(cf.size) ? cf.size : 0,
+              lineCount: 0, // Will update when loaded
+              rawCount: 0,
+              layers: normalizeRestoredLayers(cf.layers),
+              isBridged: true,
+              path: absPath,
+              wasOpen: cf.wasOpen !== false, // 默认 true（旧配置无该字段视为打开）
+              history: { past: [], future: [] },
             };
-            openFile(f.id, f.path).then((ok) => {
-              // 打开失败（如路径不存在）：降级为历史文件，避免永久 loading
-              if (!ok) markRestoreFailure();
-            }, markRestoreFailure);
-          }
-        });
+          });
 
-        // Restore active file（仅限仍打开的文件）
-        const activeAbs =
-          typeof config.activeFilePath === 'string' && config.activeFilePath
-            ? resolvePath(config.activeFilePath)
-            : null;
-        if (activeAbs) {
-          const found = newFiles.find((f) => f.path === activeAbs && f.wasOpen);
-          if (found) {
-            setActiveFileId(found.id);
+          setFilesInternally(newFiles);
+          restoreActiveRef.current = false;
+          setRestoreState('ready');
+
+          // 仅自动打开 wasOpen=true 的文件；wasOpen=false 的历史文件只进列表
+          newFiles.forEach((f) => {
+            if (f.wasOpen && f.path) {
+              const markRestoreFailure = () => {
+                if (!isCurrentRequest()) return;
+                setFiles((prev) => prev.map((x) => (x.id === f.id ? { ...x, wasOpen: false } : x)));
+                showToast('无法打开文件', 'error', {
+                  description: `${f.name} 路径不存在或已变更`,
+                });
+              };
+              openFile(f.id, f.path).then((ok) => {
+                // 打开失败（如路径不存在）：降级为历史文件，避免永久 loading
+                if (!ok) markRestoreFailure();
+              }, markRestoreFailure);
+            }
+          });
+
+          // Restore active file（仅限仍打开的文件）
+          const activeAbs =
+            typeof config.activeFilePath === 'string' && config.activeFilePath
+              ? resolvePath(config.activeFilePath)
+              : null;
+          if (activeAbs) {
+            const found = newFiles.find((f) => f.path === activeAbs && f.wasOpen);
+            if (found) {
+              setActiveFileId(found.id);
+            } else {
+              const firstOpen = newFiles.find((f) => f.wasOpen);
+              if (firstOpen) setActiveFileId(firstOpen.id);
+            }
           } else {
             const firstOpen = newFiles.find((f) => f.wasOpen);
             if (firstOpen) setActiveFileId(firstOpen.id);
           }
-        } else {
-          const firstOpen = newFiles.find((f) => f.wasOpen);
-          if (firstOpen) setActiveFileId(firstOpen.id);
-        }
 
-        lastSavedHashRef.current = getSessionHash(
-          newFiles,
-          typeof config.activeFilePath === 'string' ? config.activeFilePath : null,
-        );
-        return true;
+          return true;
+        }
+        // Handle legacy/fallback (global layers) - user for upgrading from v1
+        else if (Array.isArray(config.layers) && config.layers.length > 0) {
+          // We don't restore files here, just layers for currently open ones?
+          // Actually this case assumes files are already open, which contradicts the
+          // requirement to "restore opened files".
+          // We'll ignore legacy layer-only restoration for empty sessions.
+          logger.debug(
+            'WorkspaceConfig',
+            'Legacy config found, skipping session restore (no files list)',
+          );
+        }
+        return false;
+      } finally {
+        if (isCurrentRequest() || !restoreActiveRef.current) {
+          isLoadingRef.current = false;
+        }
       }
-      // Handle legacy/fallback (global layers) - user for upgrading from v1
-      else if (Array.isArray(config.layers) && config.layers.length > 0) {
-        // We don't restore files here, just layers for currently open ones?
-        // Actually this case assumes files are already open, which contradicts the
-        // requirement to "restore opened files".
-        // We'll ignore legacy layer-only restoration for empty sessions.
-        logger.debug(
-          'WorkspaceConfig',
-          'Legacy config found, skipping session restore (no files list)',
-        );
-      }
-      return false;
-    } finally {
-      isLoadingRef.current = false;
-    }
-  }, [getConfigPath, setFilesInternally, setActiveFileId, getSessionHash]);
+    },
+    [getConfigPath, setFilesInternally, setActiveFileId, setFiles],
+  );
+
+  const loadConfig = useCallback(async (): Promise<boolean> => {
+    const token = beginRequest(restoreScope);
+    restoreActiveRef.current = true;
+    const success = await loadConfigWithToken(token);
+    if (!isRequestCurrent(token)) return false;
+    if (!success) restoreActiveRef.current = false;
+    return success;
+  }, [loadConfigWithToken, restoreScope]);
+
+  // 最新加载函数引用：工作区路径变化触发恢复，但恢复期间 activeFilePath 更新不得重启恢复流程。
+  const loadConfigWithTokenRef = useRef(loadConfigWithToken);
+  loadConfigWithTokenRef.current = loadConfigWithToken;
 
   // Auto-load when workspace changes
   useEffect(() => {
-    // 切换工作区时清空上一工作区的已保存哈希：否则新工作区打开相同文件/图层会话
-    // 会因哈希碰撞跳过 saveConfig，导致新工作区配置永远不落盘。
-    lastSavedHashRef.current = '';
     if (workspaceRoot?.path) {
-      const requestId = restoreRequestRef.current + 1;
-      restoreRequestRef.current = requestId;
-      restoreInFlightRef.current = true;
-      restoreCancelledRef.current = false;
+      restoreActiveRef.current = true;
       internalFileUpdatesRef.current = 0;
       setRestoreState('pending');
       setFilesInternally([]);
       setActiveFileId(null);
-      loadConfig()
+      const token = beginRequest(restoreScope);
+      loadConfigWithTokenRef
+        .current(token)
         .then((success) => {
-          if (requestId !== restoreRequestRef.current) return;
-          restoreInFlightRef.current = false;
+          if (!isRequestCurrent(token)) return;
+          restoreActiveRef.current = false;
           if (!success) {
-            if (!restoreCancelledRef.current) {
-              setFilesInternally([]);
-              setActiveFileId(null);
-            }
-            const hasUserFiles = restoreCancelledRef.current || filesRef.current.length > 0;
+            setFilesInternally([]);
+            setActiveFileId(null);
+            const hasUserFiles = filesRef.current.length > 0;
             setRestoreState(hasUserFiles ? 'ready' : 'empty');
             if (!hasUserFiles) {
               logger.debug('WorkspaceConfig', 'No config found for new workspace, cleared session');
@@ -346,26 +345,23 @@ export function useWorkspaceConfig({
           }
         })
         .catch(() => {
-          if (requestId !== restoreRequestRef.current) return;
-          restoreInFlightRef.current = false;
-          if (!restoreCancelledRef.current) {
-            setFilesInternally([]);
-            setActiveFileId(null);
-          }
-          const hasUserFiles = restoreCancelledRef.current || filesRef.current.length > 0;
+          if (!isRequestCurrent(token)) return;
+          restoreActiveRef.current = false;
+          setFilesInternally([]);
+          setActiveFileId(null);
+          const hasUserFiles = filesRef.current.length > 0;
           setRestoreState(hasUserFiles ? 'ready' : 'empty');
         });
     } else {
-      restoreRequestRef.current += 1;
-      restoreInFlightRef.current = false;
-      restoreCancelledRef.current = false;
+      invalidateRequestScope(restoreScope);
+      restoreActiveRef.current = false;
       internalFileUpdatesRef.current = 0;
       setLayout(null);
       setFiles([]);
       setActiveFileId(null);
       setRestoreState('empty');
     }
-  }, [workspaceRoot?.path]);
+  }, [workspaceRoot?.path, restoreScope, setFiles, setFilesInternally, setActiveFileId]);
 
   // 布局持久化：EditorArea 防抖后经此写回 kv['layout']
   const saveLayout = useCallback(

@@ -12,6 +12,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "protocol:generate": "cargo run --quiet -p loglayer-protocol --bin export-ts -- frontend/src/generated",
+    "protocol:check": "bash scripts/check-protocol-types.sh",
     "coverage": "node scripts/prepare-coverage.mjs && vitest run --coverage --maxWorkers=2",
     "coverage:changed": "npm run coverage && node scripts/check-changed-coverage.mjs",
     "lint": "eslint frontend/src --quiet",
@@ -21,7 +23,8 @@
     "changelog": "git-cliff -o CHANGELOG.md",
     "changelog:unreleased": "git-cliff --unreleased -o CHANGELOG.md",
     "e2e": "bash scripts/e2e.sh",
-    "e2e:env": "bash scripts/e2e-env-check.sh"
+    "e2e:env": "bash scripts/e2e-env-check.sh",
+    "verify": "bash scripts/verify.sh"
   },
   "dependencies": {
     "@radix-ui/react-context-menu": "^2.2.16",

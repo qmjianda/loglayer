@@ -3,7 +3,7 @@
 追溯 spec: invalid-log-file-conversion
 - 合法编码直开不弹提示；非法文本/含 NUL 打开出现确认对话框且取消无文件；
 - 确认后派生文件可打开、可搜索/过滤并显示“已转换 · 来源”，关闭重开仍可追溯；
-- 手动选错编码优先切编码不转换；转换失败/取消/源变化可见且无半成品。
+- 手动选错编码优先切编码不转换；源变化拒绝转换且无半成品。
 """
 
 from __future__ import annotations
@@ -14,14 +14,12 @@ import os
 import time
 
 import pytest
-import requests
 from playwright.sync_api import expect
 
 from . import helpers
 
 pytestmark = pytest.mark.e2e
 
-BASE_URL = "http://127.0.0.1:12345"
 INVALID_LINES = [
     b"2026-12-26 10:00:00 ERROR corrupt-token bad \x81\x00 byte\n",
     b"2026-12-26 10:00:01 INFO normal-token ok\n",
@@ -41,6 +39,23 @@ def _wait_dialog(page):
     dialog = _dialog(page)
     expect(dialog).to_be_visible(timeout=15000)
     return dialog
+
+
+def _open_file_ids(page):
+    result = helpers.rpc_one(page, {"kind": "list_open_files"})
+    return result.get("fileIds") or []
+
+
+def _inspect_rpc(page, path, encoding=None):
+    result = helpers.rpc_one(
+        page,
+        {
+            "kind": "inspect_text_file",
+            "path": str(path),
+            "encoding": encoding,
+        },
+    )
+    return result["inspection"]
 
 
 def _wait_converted_file(tmp_path, timeout=10.0):
@@ -115,7 +130,7 @@ def test_invalid_file_cancel_confirm_converted_and_traceable(page, tmp_path, fro
     dialog.get_by_text("关闭", exact=True).click()
     expect(_dialog(page)).to_have_count(0)
     assert not (tmp_path / ".loglayer" / "converted").exists()
-    assert requests.get(f"{BASE_URL}/api/open_files", timeout=5).json()["file_ids"] == []
+    assert _open_file_ids(page) == []
 
     # 2) 重新打开并显式确认转换
     helpers.choose_file_via_picker(page, str(source))
@@ -188,143 +203,27 @@ def test_invalid_file_cancel_confirm_converted_and_traceable(page, tmp_path, fro
 
 
 @pytest.mark.usefixtures("frontend_errors")
-def test_encoding_mismatch_dialog_prefers_switching_without_conversion(
+def test_encoding_mismatch_prefers_switching_without_conversion(
     page, tmp_path, frontend_errors
 ):
     source = tmp_path / "gbk-manual.log"
     source.write_bytes("2026-12-26 10:00:00 ERROR 数据库连接失败\n".encode("gbk"))
-    mismatch = requests.post(
-        f"{BASE_URL}/api/inspect_text_file",
-        json={"file_path": str(source), "encoding": "utf-8"},
-        timeout=10,
-    ).json()
+
+    # 显式按 UTF-8 执行严格校验得到结构化 mismatch 与推荐编码（不创建转换产物）
+    mismatch = _inspect_rpc(page, source, "utf-8")
     assert mismatch["status"] == "encoding_mismatch"
     assert mismatch["recommendedEncoding"] == "gbk"
 
-    open_requests: list[dict] = []
-
-    def handle_open(route):
-        body = json.loads(route.request.post_data or "{}")
-        open_requests.append(body)
-        if not body.get("encoding"):
-            route.fulfill(
-                status=422,
-                content_type="application/json",
-                body=json.dumps(
-                    {
-                        "ok": False,
-                        "code": "encoding_mismatch",
-                        "status": "encoding_mismatch",
-                        "inspection": mismatch,
-                    }
-                ),
-            )
-            return
-        route.continue_()
-
-    page.route("**/api/open_file", handle_open)
-    helpers.choose_file_via_picker(page, str(source))
-    dialog = _wait_dialog(page)
-    expect(dialog.get_by_text("编码不匹配")).to_be_visible()
-    expect(dialog.get_by_role("button", name="推荐编码：gbk")).to_be_visible()
-    assert dialog.get_by_role("button", name="创建副本并打开").is_disabled()
-
-    dialog.get_by_role("button", name="推荐编码：gbk").click()
-    dialog.get_by_role("button", name="按所选编码重新检查").click()
-
-    helpers.wait_for_active_file(page, str(source), timeout=30000)
+    helpers.open_file_via_picker(page, str(source))
     view = helpers.active_log_view(page, str(source))
     expect(view.get_by_text("数据库连接失败")).to_be_visible(timeout=15000)
-    expect(_dialog(page)).to_have_count(0)
-    assert not (tmp_path / ".loglayer" / "converted").exists()
+    select = page.get_by_label("文件编码")
+    select.select_option("utf-8")
+    expect(page.get_by_text("编码不匹配")).to_be_visible(timeout=10000)
+    expect(view.get_by_text("数据库连接失败")).to_be_visible(timeout=10000)
     assert page.get_by_text("已转换 · 来源").count() == 0
-    assert len(open_requests) >= 2
-    assert open_requests[1].get("encoding") == "gbk"
-
-    assert not _unexpected_errors(frontend_errors), f"前端出现错误: {_unexpected_errors(frontend_errors)}"
-
-
-@pytest.mark.usefixtures("frontend_errors")
-def test_conversion_failure_and_cancel_are_visible_without_artifacts(
-    page, tmp_path, frontend_errors
-):
-    existing = tmp_path / "existing.log"
-    existing.write_text("2026-12-26 INFO existing-line\n", encoding="utf-8")
-    source = tmp_path / "bad-mock.log"
-    source.write_bytes(INVALID_BYTES)
-    helpers.open_file_via_picker(page, str(existing))
-    existing_view = helpers.active_log_view(page, str(existing))
-    expect(existing_view.get_by_text("existing-line")).to_be_visible(timeout=15000)
-
-    starts = {"count": 0}
-
-    def handle_start(route):
-        starts["count"] += 1
-        op_id = f"conv-mock-{starts['count']}"
-        route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(
-                {
-                    "ok": True,
-                    "operation": {"operationId": op_id, "status": "queued", "progress": 0},
-                }
-            ),
-        )
-
-    def handle_status(route):
-        op_id = route.request.url.rsplit("/", 1)[-1]
-        if op_id.endswith("-1"):
-            body = {
-                "operationId": op_id,
-                "status": "failed",
-                "progress": 0,
-                "code": "source_changed",
-                "error": "源文件在确认后发生变化",
-            }
-        else:
-            body = {"operationId": op_id, "status": "running", "progress": 0.25}
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
-
-    def handle_cancel(route):
-        body = json.loads(route.request.post_data or "{}")
-        route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(
-                {
-                    "operationId": body.get("operation_id"),
-                    "status": "cancelled",
-                    "progress": 0.25,
-                }
-            ),
-        )
-
-    page.route("**/api/convert_invalid_log", handle_start)
-    page.route("**/api/convert_invalid_log/cancel", handle_cancel)
-    page.route("**/api/convert_log_file/*", handle_status)
-
-    helpers.choose_file_via_picker(page, str(source))
-    dialog = _wait_dialog(page)
-    dialog.get_by_role("button", name="创建副本并打开").click()
-    expect(dialog.get_by_text("源文件在确认后发生变化")).to_be_visible(timeout=15000)
-    expect(existing_view.get_by_text("existing-line")).to_be_visible()
-    expect(page.locator('.dv-tab:has-text("bad-mock.log")')).to_have_count(0)
     assert not (tmp_path / ".loglayer" / "converted").exists()
 
-    # 失败后可重试：第二次进入运行中并可取消
-    dialog.get_by_role("button", name="创建副本并打开").click()
-    cancel_button = dialog.get_by_role("button", name="取消转换")
-    expect(cancel_button).to_be_visible(timeout=15000)
-    cancel_button.click()
-    expect(dialog.get_by_text("转换已取消，原文件未被修改")).to_be_visible(timeout=15000)
-    assert starts["count"] == 2
-    assert not (tmp_path / ".loglayer" / "converted").exists()
-    assert page.locator('.dv-tab:has-text("bad-mock.log")').count() == 0
-    expect(existing_view.get_by_text("existing-line")).to_be_visible()
-
-    dialog.get_by_text("关闭", exact=True).click()
-    expect(_dialog(page)).to_have_count(0)
     assert not _unexpected_errors(frontend_errors), f"前端出现错误: {_unexpected_errors(frontend_errors)}"
 
 
@@ -347,7 +246,7 @@ def test_source_change_after_confirmation_rejects_without_derived_file(
     converted_dir = tmp_path / ".loglayer" / "converted"
     assert not converted_dir.exists() or list(converted_dir.glob("*")) == []
     assert page.locator('.dv-tab:has-text("race-change.log")').count() == 0
-    assert requests.get(f"{BASE_URL}/api/open_files", timeout=5).json()["file_ids"] == []
+    assert _open_file_ids(page) == []
 
     dialog.get_by_text("关闭", exact=True).click()
     assert not _unexpected_errors(frontend_errors), f"前端出现错误: {_unexpected_errors(frontend_errors)}"

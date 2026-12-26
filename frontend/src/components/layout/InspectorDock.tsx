@@ -26,6 +26,7 @@ export interface InspectorDockProps {
   isMobile: boolean;
   bookmarks: Record<number, string>;
   bookmarkPreviews: Record<number, string>;
+  danglingBookmarks?: Record<number, boolean>;
   presets: LayerPreset[];
   canUndo: boolean;
   canRedo: boolean;
@@ -61,6 +62,7 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
   isMobile,
   bookmarks,
   bookmarkPreviews,
+  danglingBookmarks = {},
   presets,
   canUndo,
   canRedo,
@@ -148,6 +150,7 @@ export const InspectorDock: React.FC<InspectorDockProps> = ({
         saveStatus={saveStatus}
         bookmarks={bookmarks}
         bookmarkPreviews={bookmarkPreviews}
+        danglingBookmarks={danglingBookmarks}
         onToggleBookmark={onToggleBookmark}
         onClearBookmarks={onClearBookmarks}
         onJumpToBookmark={onJumpToBookmark}

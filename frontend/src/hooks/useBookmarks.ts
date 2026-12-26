@@ -1,13 +1,16 @@
 import { logger } from '../utils/logger';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   getBookmarks,
+  getBookmarkEntries,
   toggleBookmark as apiToggleBookmark,
   updateBookmarkComment as apiUpdateComment,
   clearBookmarks as apiClearBookmarks,
   getLinesByIndices,
   physicalToVisualIndex,
 } from '../bridge_client';
+import { beginRequest, isRequestCurrent, useRequestScope } from '../store/requestScope';
+import type { ContentAnchor } from '../generated/rpc';
 
 export interface BookmarkPreview {
   index: number;
@@ -18,7 +21,11 @@ export interface BookmarkPreview {
 // 切换回已加载过的文件时立即渲染缓存值，后台静默刷新，避免"清空→加载中→显示"闪烁
 const cache = new Map<
   string,
-  { bookmarks: Record<number, string>; previews: Record<number, string> }
+  {
+    bookmarks: Record<number, string>;
+    previews: Record<number, string>;
+    anchors: Record<number, ContentAnchor>;
+  }
 >();
 
 /** 删除某文件的书签缓存（重新索引/文件变更时调用） */
@@ -29,29 +36,24 @@ export function invalidateBookmarkCache(fileId: string): void {
 export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) => {
   const [bookmarks, setBookmarks] = useState<Record<number, string>>({});
   const [previews, setPreviews] = useState<Record<number, string>>({});
+  const [bookmarkAnchors, setBookmarkAnchors] = useState<Record<number, ContentAnchor>>({});
   const [isLoading, setIsLoading] = useState(false);
 
   // Internal trigger for refreshes
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  // 记录当前请求对应的 fileId，防止旧文件的异步响应覆盖新文件状态
-  const fileIdRef = useRef<string | null>(activeFileId);
-  const generationRef = useRef(fileGeneration);
-  fileIdRef.current = activeFileId;
-  generationRef.current = fileGeneration;
-  // 同一文件可能因 refreshTrigger 连续发起多次请求，用单调序号丢弃迟到响应。
-  const requestSeqRef = useRef(0);
+  // 请求新鲜度：文件/代次切换或卸载时让旧请求立即过期；同文件刷新按最新请求生效。
+  useRequestScope('bookmarks', `${activeFileId ?? ''}|${fileGeneration}`);
+  useRequestScope('bookmarks-jump', activeFileId ?? '');
 
   const fetchBookmarks = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    const isCurrent = () =>
-      requestSeqRef.current === seq &&
-      fileIdRef.current === activeFileId &&
-      generationRef.current === fileGeneration;
+    const token = beginRequest('bookmarks');
+    const isCurrent = () => isRequestCurrent(token);
 
     if (!activeFileId) {
       setBookmarks({});
       setPreviews({});
+      setBookmarkAnchors({});
       setIsLoading(false);
       return;
     }
@@ -62,18 +64,33 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
     if (cached) {
       setBookmarks(cached.bookmarks);
       setPreviews(cached.previews);
+      setBookmarkAnchors(cached.anchors);
     } else {
       setBookmarks({});
       setPreviews({});
+      setBookmarkAnchors({});
     }
 
     try {
       setIsLoading(true);
-      const b = await getBookmarks(activeFileId);
+      const entries =
+        typeof getBookmarkEntries === 'function' ? await getBookmarkEntries(activeFileId) : null;
       if (!isCurrent()) return;
+      let b: Record<number, string> = {};
+      const anchors: Record<number, ContentAnchor> = {};
+      if (entries) {
+        for (const entry of entries) {
+          b[entry.lineIndex] = entry.comment;
+          if (entry.anchor) anchors[entry.lineIndex] = entry.anchor;
+        }
+      } else {
+        b = await getBookmarks(activeFileId);
+        if (!isCurrent()) return;
+      }
 
       setBookmarks(b);
-      cache.set(activeFileId, { bookmarks: b, previews: {} });
+      setBookmarkAnchors(anchors);
+      cache.set(activeFileId, { bookmarks: b, previews: {}, anchors });
 
       // Fetch previews for the bookmarks (limited to first 50)
       const indices = Object.keys(b).map(Number);
@@ -95,7 +112,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
       }
       if (!isCurrent()) return;
       setPreviews(newPreviews);
-      cache.set(activeFileId, { bookmarks: b, previews: newPreviews });
+      cache.set(activeFileId, { bookmarks: b, previews: newPreviews, anchors });
     } catch (e) {
       logger.error('useBookmarks', 'Fetch error:', e);
     } finally {
@@ -104,17 +121,22 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   }, [activeFileId, fileGeneration]);
 
   useEffect(() => {
-    fileIdRef.current = activeFileId;
     fetchBookmarks();
   }, [fetchBookmarks, refreshTrigger]);
 
   // 写回缓存（乐观更新后同步，保证切换文件时立即显示最新值）
   const writeCache = useCallback(
-    (fileId: string, next: Record<number, string>, nextPreviews?: Record<number, string>) => {
-      const prev = cache.get(fileId) || { bookmarks: {}, previews: {} };
+    (
+      fileId: string,
+      next: Record<number, string>,
+      nextPreviews?: Record<number, string>,
+      nextAnchors?: Record<number, ContentAnchor>,
+    ) => {
+      const prev = cache.get(fileId) || { bookmarks: {}, previews: {}, anchors: {} };
       cache.set(fileId, {
         bookmarks: next,
         previews: nextPreviews !== undefined ? nextPreviews : prev.previews,
+        anchors: nextAnchors !== undefined ? nextAnchors : prev.anchors,
       });
     },
     [],
@@ -181,7 +203,8 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
 
     setBookmarks({});
     setPreviews({});
-    writeCache(activeFileId, {}, {});
+    setBookmarkAnchors({});
+    writeCache(activeFileId, {}, {}, {});
     try {
       await apiClearBookmarks(activeFileId);
       setRefreshTrigger((t) => t + 1);
@@ -194,18 +217,28 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   const jumpTo = useCallback(
     async (lineIndex: number, onJump: (visualIdx: number) => void) => {
       if (!activeFileId) return;
-      const requestedFileId = activeFileId;
-      const visualIdx = await physicalToVisualIndex(requestedFileId, lineIndex);
-      // 等待期间已切换文件：丢弃旧文件跳转结果，避免滚动到新文件错误行
-      if (fileIdRef.current !== requestedFileId) return;
+      const token = beginRequest('bookmarks-jump');
+      const visualIdx = await physicalToVisualIndex(activeFileId, lineIndex);
+      // 等待期间已切换文件/卸载：丢弃旧文件跳转结果，避免滚动到新文件错误行
+      if (!isRequestCurrent(token)) return;
       onJump(visualIdx);
     },
     [activeFileId],
   );
 
+  const danglingBookmarks = useMemo(() => {
+    const out: Record<number, boolean> = {};
+    for (const [key, anchor] of Object.entries(bookmarkAnchors)) {
+      if (anchor?.dangling) out[Number(key)] = true;
+    }
+    return out;
+  }, [bookmarkAnchors]);
+
   return {
     bookmarks,
     previews,
+    bookmarkAnchors,
+    danglingBookmarks,
     isLoading,
     toggle,
     updateComment,

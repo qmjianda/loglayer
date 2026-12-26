@@ -28,9 +28,24 @@ def _package_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _backend_version(text: str) -> str | None:
-    match = re.search(r'__version__\s*=\s*"([^"]+)"', text)
+def _cargo_workspace_version(text: str) -> str | None:
+    section = re.search(r"(?ms)^\[workspace\.package\]\s*$(.*?)(?=^\[|\Z)", text)
+    if not section:
+        return None
+    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', section.group(1))
     return match.group(1) if match else None
+
+
+def _cargo_lock_version(text: str) -> str | None:
+    versions = set()
+    for name in ("loglayer-core", "loglayer-local", "loglayer-protocol"):
+        match = re.search(
+            rf'(?ms)^name = "{re.escape(name)}"\nversion = "([^"]+)"', text
+        )
+        if not match:
+            return None
+        versions.add(match.group(1))
+    return versions.pop() if len(versions) == 1 else None
 
 
 def _readme_version(text: str) -> str | None:
@@ -51,11 +66,8 @@ def _agents_version(text: str) -> str | None:
 SOURCES: tuple[Source, ...] = (
     ("package.json", "package.json", _package_version),
     ("package-lock.json", "package-lock.json", _package_version),
-    (
-        "backend/loglayer/__init__.py",
-        "backend/loglayer/__init__.py",
-        _backend_version,
-    ),
+    ("Cargo.toml", "Cargo.toml", _cargo_workspace_version),
+    ("Cargo.lock", "Cargo.lock", _cargo_lock_version),
     ("README.md", "README.md", _readme_version),
     ("AGENTS.md", "AGENTS.md", _agents_version),
 )
@@ -119,13 +131,24 @@ def _replace_lockfile_version(text: str, version: str) -> str:
     )
 
 
-def _replace_backend_version(text: str, version: str) -> str:
+def _replace_cargo_workspace_version(text: str, version: str) -> str:
     return re.sub(
-        r'(__version__\s*=\s*")[^"]+(")',
+        r'(?ms)(^\[workspace\.package\][^\[]*?^version\s*=\s*")[^"]+(")',
         rf"\g<1>{version}\g<2>",
         text,
         count=1,
     )
+
+
+def _replace_cargo_lock_version(text: str, version: str) -> str:
+    for name in ("loglayer-core", "loglayer-local", "loglayer-protocol"):
+        text = re.sub(
+            rf'(?ms)(^name = "{re.escape(name)}"\nversion = ")[^"]+(")',
+            rf"\g<1>{version}\g<2>",
+            text,
+            count=1,
+        )
+    return text
 
 
 def _replace_readme_version(text: str, version: str) -> str:
@@ -140,7 +163,8 @@ def _replace_agents_version(text: str, version: str) -> str:
 UPDATERS: tuple[tuple[str, Callable[[str, str], str]], ...] = (
     ("package.json", _replace_package_version),
     ("package-lock.json", _replace_lockfile_version),
-    ("backend/loglayer/__init__.py", _replace_backend_version),
+    ("Cargo.toml", _replace_cargo_workspace_version),
+    ("Cargo.lock", _replace_cargo_lock_version),
     ("README.md", _replace_readme_version),
     ("AGENTS.md", _replace_agents_version),
 )

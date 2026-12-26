@@ -1,0 +1,135 @@
+//! gzip 日志解压到受管工作区缓存（源文件不修改；失败清理临时文件）。
+
+use crate::source::CoreError;
+use flate2::read::GzDecoder;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+pub fn is_gzip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gz"))
+        .unwrap_or(false)
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in data {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn source_ids(source_path: &Path) -> (String, String) {
+    let canonical = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    let source_id = fnv1a_hex(canonical.to_string_lossy().as_bytes());
+    let mut snapshot = String::from("0");
+    if let Ok(meta) = fs::metadata(source_path) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        snapshot = format!("{}-{}", mtime, meta.len());
+        // 仅取可读短哈希作为文件名片段
+        let hash = fnv1a_hex(snapshot.as_bytes());
+        snapshot = hash[..12].to_string();
+    }
+    (source_id, snapshot)
+}
+
+fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
+    let parent = target.parent().ok_or_else(|| CoreError::InvalidData("invalid gzip target".into()))?;
+    fs::create_dir_all(parent)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .suffix(".log")
+        .tempfile_in(parent)?;
+    let raw = File::open(source)?;
+    let mut decoder = GzDecoder::new(raw);
+    {
+        let mut out = tmp.as_file();
+        io::copy(&mut decoder, &mut out)
+            .map_err(|e| CoreError::InvalidData(format!("invalid gzip: {e}")))?;
+        out.flush()?;
+    }
+    tmp.persist(target).map_err(|e| CoreError::Io(e.error))?;
+    Ok(())
+}
+
+fn cleanup_stale(cache_dir: &Path, source_id: &str, keep: &Path) {
+    if let Ok(entries) = fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&format!("{source_id}-")) && entry.path() != keep {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn prepare_in_dir(source: &Path, cache_dir: &Path, source_id: &str, snapshot: &str) -> Result<PathBuf, CoreError> {
+    fs::create_dir_all(cache_dir)?;
+    let target = cache_dir.join(format!("{source_id}-{snapshot}.log"));
+    if !target.is_file() {
+        if let Err(err) = decompress_to(source, &target) {
+            let _ = fs::remove_file(&target);
+            return Err(err);
+        }
+    }
+    cleanup_stale(cache_dir, source_id, &target);
+    Ok(target)
+}
+
+/// 解压到 `.loglayer/decompressed/<id>-<snapshot>.log`，失败时尽量清理空目录。
+pub fn materialize_gzip(source_path: &Path, workspace_dir: Option<&Path>) -> Result<PathBuf, CoreError> {
+    let (source_id, snapshot) = source_ids(source_path);
+    let primary_dir = workspace_dir
+        .map(|w| w.join(".loglayer").join("decompressed"))
+        .unwrap_or_else(|| std::env::temp_dir().join("loglayer-decompressed"));
+    let dir_existed = primary_dir.exists();
+    match prepare_in_dir(source_path, &primary_dir, &source_id, &snapshot) {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            if !dir_existed {
+                let _ = fs::remove_dir(&primary_dir);
+            }
+            // 仅 I/O 不可写时回退系统临时目录；损坏 gzip 直接报错。
+            if matches!(err, CoreError::Io(_)) {
+                let fallback = std::env::temp_dir().join("loglayer-decompressed");
+                prepare_in_dir(source_path, &fallback, &source_id, &snapshot)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    #[test]
+    fn decompresses_and_cleans_up_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gz_path = tmp.path().join("a.log.gz");
+        let bytes = b"line1\nline2\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(bytes).unwrap();
+        let compressed = enc.finish().unwrap();
+        fs::write(&gz_path, &compressed).unwrap();
+        let target = materialize_gzip(&gz_path, Some(tmp.path())).unwrap();
+        assert_eq!(fs::read(target).unwrap(), bytes);
+
+        let bad = tmp.path().join("bad.log.gz");
+        fs::write(&bad, b"not-gzip").unwrap();
+        assert!(materialize_gzip(&bad, Some(tmp.path())).is_err());
+    }
+}

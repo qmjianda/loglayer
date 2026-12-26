@@ -1,10 +1,37 @@
+/**
+ * 类型化 RPC 桥接适配层。
+ *
+ * 所有业务请求经单一 `RpcClient`（WebSocket `/rpc`）与生成的 `loglayer-protocol`
+ * 类型完成；本模块保留现有 hooks/组件使用的函数与信号外表面，避免 UI 交互回归。
+ * 事件同时写入 `useWorkspaceProjection`（服务端快照 + 事件单一投影）。
+ */
+
 import { logger } from './utils/logger';
-import { FileBridgeAPI } from './types';
-import { timingLog } from './utils/timing';
-import { apiFetch, authWebSocketUrl } from './utils/auth';
+import { authWebSocketUrl } from './utils/auth';
+import {
+  RpcClient,
+  RpcClientError,
+  type RpcCallOptions,
+  type RpcConnectionState,
+} from './rpc/client';
+import { useWorkspaceProjection } from './store/workspaceProjection';
+import type { FileBridgeAPI, LayerRegistryEntry, LogLayer } from './types';
+import type {
+  BookmarkEntry,
+  ConversionOperationDto,
+  ExportFormat,
+  FileSnapshot,
+  LayerDto,
+  RpcCommand,
+  RpcErrorCode,
+  RpcEvent,
+  RpcResult,
+  SearchConfigDto,
+  TextInspectionDto,
+  WorkspaceConfigDto,
+} from './generated/rpc';
 import {
   normalizeConversionOperation,
-  normalizeEncodingOptions,
   normalizeOpenFileResult,
   normalizeStartConversionResult,
   normalizeTextInspection,
@@ -12,90 +39,246 @@ import {
   type EncodingOption,
   type OpenFileDetailedResult,
   type StartConversionResult,
-  type TextInspection,
+  type TextInspection as UiTextInspection,
 } from './utils/invalidLogFile';
 
-// Connection state types
-export type ConnectionState = 'connected' | 'connecting' | 'disconnected' | 'reconnecting';
+export type ConnectionState = RpcConnectionState;
 
 export interface ConnectionStateListener {
   onStateChange?: (state: ConnectionState) => void;
   onError?: (error: string) => void;
 }
 
-/**
- * 全端唯一的桥接实例。
- * 负责 React 前端与 Python 后端的通信。
- * 已从 QWebChannel 迁移到 REST + WebSockets。
- */
-let fileBridge: FileBridgeAPI | null = null;
-let initPromise: Promise<FileBridgeAPI | null> | null = null;
+// ---------------------------------------------------------------------------
+// RPC 单例与连接
+// ---------------------------------------------------------------------------
 
-// Determine backend URL
-const isDev = window.location.port === '3000';
-const BACKEND_URL = isDev
-  ? 'http://127.0.0.1:12345'
-  : `${window.location.protocol}//${window.location.host}`;
-const WS_URL = BACKEND_URL.replace('http', 'ws') + '/ws';
-
-logger.debug('Bridge', `Connecting to backend: ${BACKEND_URL}`);
-
-export class BridgeHttpError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly endpoint: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'BridgeHttpError';
-  }
+function buildRpcUrl(): string {
+  const isDev = typeof window !== 'undefined' && window.location.port === '3000';
+  const base =
+    typeof window === 'undefined'
+      ? 'http://127.0.0.1:12345'
+      : isDev
+        ? 'http://127.0.0.1:12345'
+        : `${window.location.protocol}//${window.location.host}`;
+  return authWebSocketUrl(`${base.replace(/^http/, 'ws')}/rpc`);
 }
 
-export async function requestJson<T = unknown>(endpoint: string, init: RequestInit): Promise<T> {
-  const res = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, init);
-  if (!res.ok) {
-    throw new BridgeHttpError(
-      res.status,
-      endpoint,
-      `Bridge request failed: ${endpoint} (HTTP ${res.status})`,
-    );
+let rpcClient: RpcClient | null = null;
+let protocolSubscription: Promise<void> | null = null;
+let subscribed = false;
+
+export function getRpcClient(): RpcClient {
+  if (!rpcClient) {
+    rpcClient = new RpcClient({ url: buildRpcUrl() });
+    rpcClient.onConnectionState((state) => {
+      if (state !== 'connected') resetProtocolSubscription();
+    });
   }
-  try {
-    return (await res.json()) as T;
-  } catch (error) {
-    // 请求被 AbortController 取消时，保留 AbortError 语义，避免被调用方误报为传输失败。
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      throw error;
-    }
-    if (init.signal?.aborted) {
-      throw new DOMException('The operation was aborted.', 'AbortError');
-    }
-    throw new BridgeHttpError(res.status, endpoint, `Bridge response is not JSON: ${endpoint}`);
-  }
+  return rpcClient;
+}
+
+function resetProtocolSubscription(): void {
+  subscribed = false;
+  protocolSubscription = null;
 }
 
 /**
- * 客户端信号模拟器 (Client-side Signal Emulator)
+ * 保证当前连接已建立订阅并应用快照后再发送业务命令：
+ * 避免首次/重连期间命令产生的 fileLoaded 等事件在订阅建立前丢失。
  */
+function ensureProtocolSubscription(client: RpcClient): Promise<void> {
+  if (subscribed && client.state === 'connected') return Promise.resolve();
+  if (protocolSubscription) return protocolSubscription;
+  protocolSubscription = (async () => {
+    const snapshot = await client.subscribe();
+    useWorkspaceProjection.getState().applySnapshot(snapshot);
+    subscribed = true;
+  })().finally(() => {
+    protocolSubscription = null;
+  });
+  return protocolSubscription;
+}
+
+/** 测试辅助：重置单例（不修改存储/URL）。 */
+export function resetRpcClientForTests(): void {
+  if (rpcClient) rpcClient.close();
+  rpcClient = null;
+  resetProtocolSubscription();
+  fileBridge = null;
+  initPromise = null;
+}
+
+async function callAndPick<K extends RpcResult['kind']>(
+  command: RpcCommand,
+  kind: K,
+  options?: RpcCallOptions,
+): Promise<Extract<RpcResult, { kind: K }>> {
+  const client = getRpcClient();
+  await ensureProtocolSubscription(client);
+  const result = await client.call(command, options);
+  if (result.kind !== kind) {
+    throw new RpcClientError('protocol_error', `expected ${kind} result, got ${result.kind}`, {
+      method: command.kind,
+    });
+  }
+  return result as Extract<RpcResult, { kind: K }>;
+}
+
+function isSilentError(error: unknown): boolean {
+  return (
+    (error instanceof RpcClientError && (error.isCancelled || error.isStale)) ||
+    (error instanceof DOMException && error.name === 'AbortError')
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 载荷转换
+// ---------------------------------------------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function toLayerDto(raw: unknown): LayerDto {
+  const layer = isRecord(raw) ? raw : {};
+  const config = isRecord(layer.config) ? layer.config : {};
+  return {
+    id: typeof layer.id === 'string' ? layer.id : '',
+    type: typeof layer.type === 'string' ? layer.type : 'FILTER',
+    name: typeof layer.name === 'string' ? layer.name : '',
+    enabled: layer.enabled !== false,
+    isLocked: typeof layer.isLocked === 'boolean' ? layer.isLocked : null,
+    isCollapsed: typeof layer.isCollapsed === 'boolean' ? layer.isCollapsed : null,
+    isSystemManaged: typeof layer.isSystemManaged === 'boolean' ? layer.isSystemManaged : null,
+    groupId: typeof layer.groupId === 'string' ? layer.groupId : null,
+    config: config as LayerDto['config'],
+  };
+}
+
+function toLayerList(layers: unknown): LayerDto[] {
+  return Array.isArray(layers) ? layers.map(toLayerDto) : [];
+}
+
+function toSearchDto(raw: unknown): SearchConfigDto | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.query !== 'string' || raw.query.length === 0) return null;
+  return {
+    query: raw.query,
+    regex: raw.regex === true,
+    caseSensitive: raw.caseSensitive === true,
+    wholeWord: raw.wholeWord === true,
+    mode: raw.mode === 'filter' ? 'filter' : 'highlight',
+  };
+}
+
+function bookmarksToRecord(entries: BookmarkEntry[]): Record<number, string> {
+  const record: Record<number, string> = {};
+  for (const entry of entries) record[entry.lineIndex] = entry.comment;
+  return record;
+}
+
+function toExportFormat(format: string): ExportFormat {
+  const lower = format.toLowerCase();
+  if (lower === 'json') return 'json';
+  if (lower === 'csv') return 'csv';
+  return 'txt';
+}
+
+function fileLoadedInfo(file: FileSnapshot, localPath?: string | null) {
+  return {
+    name: file.name,
+    size: file.size,
+    lineCount: file.lineCount,
+    path: localPath ?? undefined,
+    encoding: file.encoding,
+    encodingLabel: file.encodingLabel,
+    encodingSource: file.encodingSource,
+    jsonLines: file.jsonLines,
+    jsonFieldPaths: file.jsonFieldPaths,
+    jsonFieldValues: file.jsonFieldValues,
+    isConverted: Boolean(file.convertedFrom),
+    convertedFrom: file.convertedFrom ?? undefined,
+  };
+}
+
+function mapDetailedErrorCode(code?: RpcErrorCode): string | null {
+  switch (code) {
+    case 'invalid_text_file':
+      return 'invalid_text_file';
+    case 'encoding_mismatch':
+      return 'encoding_mismatch';
+    case 'binary_file':
+      return 'binary_file';
+    default:
+      return null;
+  }
+}
+
+function toConversionDto(operation: ConversionOperationDto | null): ConversionOperation | null {
+  if (!operation) return null;
+  return normalizeConversionOperation(operation);
+}
+
+function toInspection(value: TextInspectionDto): UiTextInspection | null {
+  return normalizeTextInspection(value);
+}
+
+function toWorkspaceConfigDto(config: WorkspaceConfig): WorkspaceConfigDto {
+  return {
+    version: typeof config.version === 'number' ? config.version : 2,
+    lastModified: typeof config.lastModified === 'string' ? config.lastModified : '',
+    files: (Array.isArray(config.files) ? config.files : []).map((file) => ({
+      path: file.path,
+      name: file.name,
+      size: typeof file.size === 'number' ? file.size : 0,
+      layers: toLayerList(file.layers),
+      wasOpen: file.wasOpen === undefined ? true : file.wasOpen,
+    })),
+    activeFilePath: config.activeFilePath ?? null,
+    layers: config.layers ? toLayerList(config.layers) : null,
+    layout: config.layout ?? null,
+  };
+}
+
+function fromWorkspaceConfigDto(config: WorkspaceConfigDto): WorkspaceConfig {
+  return {
+    version: config.version,
+    lastModified: config.lastModified,
+    files: config.files.map((file) => ({
+      path: file.path,
+      name: file.name,
+      size: file.size,
+      layers: file.layers as unknown as LogLayer[],
+      wasOpen: file.wasOpen ?? undefined,
+    })),
+    activeFilePath: config.activeFilePath ?? undefined,
+    layers: config.layers ? (config.layers as unknown as LogLayer[]) : undefined,
+    layout: config.layout ?? undefined,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 兼容信号与桥接实例
+// ---------------------------------------------------------------------------
+
 class Signal {
-  private callbacks: Array<(...args: any[]) => void> = [];
-  connect(cb: (...args: any[]) => void) {
-    this.callbacks.push(cb);
+  private callbacks = new Set<(...args: any[]) => void>();
+
+  connect(cb: (...args: any[]) => void): void {
+    this.callbacks.add(cb);
   }
-  disconnect(cb: (...args: any[]) => void) {
-    const idx = this.callbacks.indexOf(cb);
-    if (idx !== -1) this.callbacks.splice(idx, 1);
+
+  disconnect(cb: (...args: any[]) => void): void {
+    this.callbacks.delete(cb);
   }
-  emit(...args: any[]) {
-    this.callbacks.forEach((cb) => cb(...args));
+
+  emit(...args: any[]): void {
+    for (const cb of Array.from(this.callbacks)) cb(...args);
   }
 }
 
-/**
- * 实现 FileBridgeAPI 接口
- */
-class WebBridge implements FileBridgeAPI {
-  // Signals
+class TypedBridge implements FileBridgeAPI {
   reconnected = new Signal();
   fileLoaded = new Signal();
   fileWatchUpdated = new Signal();
@@ -109,80 +292,87 @@ class WebBridge implements FileBridgeAPI {
   workspaceOpened = new Signal();
   frontendReady = new Signal();
 
-  private ws: WebSocket | null = null;
-  private wsOpenPromise: Promise<void>;
-  private resolveWsOpen: (() => void) | null = null;
-
-  // Connection state
   private connectionState: ConnectionState = 'disconnected';
-  private stateListeners: Set<(state: ConnectionState) => void> = new Set();
+  private stateListeners = new Set<(state: ConnectionState) => void>();
+  private reconnectEmitPromise: Promise<void> | null = null;
 
-  // Reconnect properties
-  private retryCount = 0;
-  private maxRetries = 10;
-  private baseDelay = 2000;
-  private reconnectTimer: number | null = null;
-  private hasConnectedOnce = false;
-
-  constructor() {
-    this.wsOpenPromise = new Promise<void>((resolve) => {
-      this.resolveWsOpen = resolve;
+  constructor(private readonly client: RpcClient = getRpcClient()) {
+    this.client.onEvent((event) => {
+      useWorkspaceProjection.getState().applyEvent(event);
+      this.dispatchEvent(event);
     });
-    this.initWebSocket();
-  }
-
-  private initWebSocket() {
-    this.setConnectionState('connecting');
-    this.ws = new WebSocket(authWebSocketUrl(WS_URL));
-
-    this.ws.onopen = () => {
-      const isReconnect = this.hasConnectedOnce;
-      this.hasConnectedOnce = true;
-      this.setConnectionState('connected');
-      this.retryCount = 0; // Reset on success
-      this.resolveWsOpen?.();
-      this.resolveWsOpen = null;
-      // 仅重连成功触发对账恢复；首次连接由 App 初始打开流程处理。
-      if (isReconnect) this.reconnected.emit();
-    };
-
-    this.ws.onerror = (event) => {
-      logger.error('Bridge', 'WS error:', event);
-    };
-
-    this.ws.onmessage = (event) => {
-      try {
-        const { signal, args } = JSON.parse(event.data);
-        if (this[signal as keyof WebBridge] instanceof Signal) {
-          (this[signal as keyof WebBridge] as Signal).emit(...args);
-        }
-      } catch (e) {
-        logger.error('Bridge', 'WS message error:', e);
+    this.client.onConnectionState((state) => {
+      this.connectionState = state;
+      if (state === 'connected') {
+        void ensureProtocolSubscription(this.client).catch((error) => {
+          if (!isSilentError(error)) logger.debug('Bridge', 'subscribe failed:', error);
+        });
+      } else {
+        resetProtocolSubscription();
       }
-    };
-
-    this.ws.onclose = () => {
-      this.setConnectionState('disconnected');
-      this.handleReconnect();
-    };
+      for (const listener of this.stateListeners) listener(state);
+    });
+    this.client.onReconnected(() => {
+      void this.handleReconnected();
+    });
+    // 启动建连（与旧 WebBridge 构造即连接一致）；失败由 RpcClient 自动重试。
+    void this.client.connect().catch(() => {});
   }
 
-  private handleReconnect() {
-    if (this.retryCount >= this.maxRetries) {
-      logger.error('Bridge', 'Max reconnection attempts reached');
-      return;
+  private async handleReconnected(): Promise<void> {
+    if (this.reconnectEmitPromise) return this.reconnectEmitPromise;
+    this.reconnectEmitPromise = (async () => {
+      try {
+        await ensureProtocolSubscription(this.client);
+        this.reconnected.emit();
+      } catch (error) {
+        if (!isSilentError(error)) {
+          logger.error('Bridge', 'reconnect resubscribe failed:', error);
+        }
+      } finally {
+        this.reconnectEmitPromise = null;
+      }
+    })();
+    return this.reconnectEmitPromise;
+  }
+
+  private dispatchEvent(event: RpcEvent): void {
+    const kind = event.event;
+    switch (kind.kind) {
+      case 'fileLoaded':
+        this.fileLoaded.emit(kind.file.fileId, fileLoadedInfo(kind.file, kind.localPath));
+        break;
+      case 'pipelineFinished':
+        this.pipelineFinished.emit(kind.fileId, kind.visibleLen, kind.matchCount);
+        break;
+      case 'operationStarted':
+        this.operationStarted.emit(kind.fileId, kind.operation);
+        break;
+      case 'operationProgress':
+        this.operationProgress.emit(kind.fileId, kind.operation, kind.percent);
+        break;
+      case 'operationError':
+        this.operationError.emit(kind.fileId, kind.operation, kind.error.message);
+        break;
+      case 'operationStatusChanged':
+        this.operationStatusChanged.emit(kind.fileId, kind.status, kind.percent);
+        break;
+      case 'fileWatchUpdated':
+        this.fileWatchUpdated.emit(kind.status);
+        break;
+      case 'pendingFilesCount':
+        this.pendingFilesCount.emit(kind.count);
+        break;
+      case 'workspaceOpened':
+        this.workspaceOpened.emit(kind.localPath ?? kind.workspace.name);
+        break;
+      case 'fileClosed':
+      case 'bookmarksChanged':
+      case 'workspaceChanged':
+        break;
     }
-
-    this.retryCount++;
-    const delay = this.baseDelay * Math.pow(2, this.retryCount - 1);
-
-    this.reconnectTimer = window.setTimeout(() => {
-      this.setConnectionState('reconnecting');
-      this.initWebSocket();
-    }, delay);
   }
 
-  // Connection state methods
   getConnectionState(): ConnectionState {
     return this.connectionState;
   }
@@ -192,249 +382,47 @@ class WebBridge implements FileBridgeAPI {
     return () => this.stateListeners.delete(listener);
   }
 
-  private setConnectionState(state: ConnectionState) {
-    this.connectionState = state;
-    this.stateListeners.forEach((cb) => cb(state));
-  }
-
-  private async post(endpoint: string, body: any = {}, signal?: AbortSignal): Promise<any> {
-    return requestJson(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
-  }
-
-  private async get(endpoint: string, params: Record<string, any> = {}): Promise<any> {
-    const query = new URLSearchParams(params).toString();
-    return requestJson(`${endpoint}?${query}`, { method: 'GET' });
-  }
-
-  private async put(endpoint: string, body: any = {}): Promise<any> {
-    return requestJson(endpoint, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  }
-
-  // API Methods
-  async open_file(fileId: string, path: string) {
-    return this.post('open_file', { file_id: fileId, file_path: path });
-  }
-  async get_open_file_ids(): Promise<string[]> {
-    const data = await this.get('open_files');
-    const ids = data && Array.isArray(data.file_ids) ? data.file_ids : [];
-    return ids.filter((id: unknown): id is string => typeof id === 'string');
-  }
-  async set_file_encoding(fileId: string, encoding: string) {
-    return this.post('set_file_encoding', { file_id: fileId, encoding });
-  }
-  async close_file(fileId: string) {
-    return this.post('close_file', { file_id: fileId });
-  }
-  async select_files() {
-    return JSON.stringify(await this.get('select_files'));
-  }
-  async select_folder() {
-    return this.get('select_folder');
-  }
-  async has_native_dialogs() {
-    return this.get('has_native_dialogs');
-  }
-  async list_logs_in_folder(path: string) {
-    return JSON.stringify(await this.get('list_logs_in_folder', { folder_path: path }));
-  }
-  async list_directory(path: string) {
-    return JSON.stringify(await this.get('list_directory', { folder_path: path }));
-  }
-  async save_workspace_config(path: string, json: string) {
-    return this.post('save_workspace_config', { folder_path: path, config_json: json });
-  }
-  async load_workspace_config(path: string) {
-    return this.get('load_workspace_config', { folder_path: path });
-  }
-  async get_workspace_state(key: string, folderPath?: string) {
-    return this.get('workspace/state', { key, folder_path: folderPath });
-  }
-  async put_workspace_state(folderPath: string, key: string, value: string) {
-    return this.put('workspace/state', { folder_path: folderPath, key, value });
-  }
-  async get_workspace_files(folderPath?: string) {
-    return this.get('workspace/files', { folder_path: folderPath });
-  }
-  async put_workspace_files(folderPath: string, files: unknown[]) {
-    return this.put('workspace/files', { folder_path: folderPath, files });
-  }
-  async remove_workspace_file(folderPath: string, path: string) {
-    return this.post('workspace/files/remove', { folder_path: folderPath, path });
-  }
-  async ready() {
-    // 等待 WebSocket 建立后再通知就绪，避免后端随后广播的 fileLoaded/workspaceOpened 丢失。
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        resolve();
-      };
-      const timer = window.setTimeout(finish, 5000);
-      this.wsOpenPromise.then(finish);
-    });
-    return this.post('ready');
-  }
-  async sync_layers(fileId: string, json: string) {
-    return this.post('sync_layers', { file_id: fileId, layers_json: json });
-  }
-  async sync_decorations(fileId: string, json: string) {
-    return this.post('sync_decorations', { file_id: fileId, layers_json: json });
-  }
-  async sync_all(fileId: string, layersJson: string, searchJson: string, signal?: AbortSignal) {
-    return this.post(
-      'sync_all',
-      {
-        file_id: fileId,
-        layers_json: layersJson,
-        search_json: searchJson,
-      },
-      signal,
-    );
-  }
-  async read_processed_lines(
-    fileId: string,
-    start: number,
-    count: number,
-    sessionId?: string,
-    revision?: number,
-  ) {
-    const res = await this.get('read_processed_lines', {
-      file_id: fileId,
-      start_line: start,
-      count: count,
-      ...(sessionId ? { session_id: sessionId } : {}),
-      ...(revision !== undefined ? { revision } : {}),
-    });
-    return JSON.stringify(res);
-  }
-  async search_ripgrep(
-    fileId: string,
-    query: string,
-    regex: boolean,
-    caseSensitive: boolean,
-    wholeWord: boolean = false,
-    mode: 'highlight' | 'filter' = 'highlight',
-  ) {
-    return this.post('search_ripgrep', {
-      file_id: fileId,
-      query,
-      regex,
-      case_sensitive: caseSensitive,
-      whole_word: wholeWord,
-      mode,
-    });
-  }
-  async get_search_match_index(fileId: string, rank: number) {
-    return this.get('get_search_match_index', { file_id: fileId, rank });
-  }
-  async get_nearest_search_rank(fileId: string, currentIndex: number, direction: string) {
-    return this.get('get_nearest_search_rank', {
-      file_id: fileId,
-      current_index: currentIndex,
-      direction,
-    });
-  }
-  async get_search_matches_range(fileId: string, start: number, count: number) {
-    const res = await this.get('get_search_matches_range', {
-      file_id: fileId,
-      start_rank: start,
-      count: count,
-    });
-    return JSON.stringify(res);
-  }
-  async get_search_results_page(fileId: string, start: number, count: number) {
-    const res = await this.get('get_search_results_page', {
-      file_id: fileId,
-      start_rank: start,
-      count: count,
-    });
-    return JSON.stringify(res);
-  }
-  async get_layer_registry() {
-    return JSON.stringify(await this.get('get_layer_registry'));
-  }
-  async reload_plugins() {
-    return this.post('reload_plugins');
-  }
-  async get_platform_info() {
-    return this.get('platform');
-  }
-  async get_log_level_stats(fileId: string) {
-    return this.get('log_level_stats', { file_id: fileId });
-  }
-
-  // Cache APIs
-  async get_cache_config() {
-    return this.get('cache_config');
-  }
-  async set_cache_config(cacheSizeMB: number) {
-    return this.post('cache_config', { cache_size_mb: cacheSizeMB });
-  }
-  async clear_cache() {
-    return this.post('cache/clear');
-  }
-
-  // Bookmark APIs
-  async toggle_bookmark(fileId: string, lineIndex: number) {
-    return this.post('toggle_bookmark', { file_id: fileId, line_index: lineIndex });
-  }
-  async get_bookmarks(fileId: string) {
-    return this.get('get_bookmarks', { file_id: fileId });
-  }
-  async get_nearest_bookmark_index(fileId: string, currentIndex: number, direction: string) {
-    return this.get('get_nearest_bookmark_index', {
-      file_id: fileId,
-      current_index: currentIndex,
-      direction,
-    });
-  }
-  async clear_bookmarks(fileId: string) {
-    return this.post('clear_bookmarks', { file_id: fileId });
-  }
-  async get_lines_by_indices(fileId: string, indices: number[]) {
-    return this.post('get_lines_by_indices', { file_id: fileId, indices });
-  }
-  async update_bookmark_comment(fileId: string, lineIndex: number, comment: string) {
-    return this.post('update_bookmark_comment', {
-      file_id: fileId,
-      line_index: lineIndex,
-      comment: comment,
-    });
-  }
-  async physical_to_visual_index(fileId: string, physicalIndex: number) {
-    return this.get('physical_to_visual_index', { file_id: fileId, physical_index: physicalIndex });
+  async ready(): Promise<void> {
+    try {
+      await this.client.connect();
+      await ensureProtocolSubscription(this.client);
+      await this.client.call({ kind: 'ready' });
+    } catch (error) {
+      if (!isSilentError(error)) logger.debug('Bridge', 'ready failed:', error);
+    }
   }
 }
 
+let fileBridge: FileBridgeAPI | null = null;
+let initPromise: Promise<FileBridgeAPI | null> | null = null;
+
 /**
- * 确保桥接实例已创建。
+ * 确保桥接实例已创建（单一静态导入）；首次创建即开始建连。
  */
 export const ensureBridge = (): Promise<FileBridgeAPI | null> => {
   if (fileBridge) return Promise.resolve(fileBridge);
   if (initPromise) return initPromise;
-  initPromise = new Promise((resolve) => {
-    const bridge = new WebBridge();
+  initPromise = Promise.resolve().then(() => {
+    const bridge = new TypedBridge();
     fileBridge = bridge as unknown as FileBridgeAPI;
     window.fileBridge = fileBridge;
-    resolve(fileBridge);
+    return fileBridge;
   });
   return initPromise;
 };
 
 export const initBridge = ensureBridge;
 
-// Existing helper exports maintained for compatibility
+function emitSyncError(fileId: string, operation: string, message: string): void {
+  if (fileBridge) {
+    (fileBridge as unknown as TypedBridge).operationError.emit(fileId, operation, message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 导出函数（保持现有调用方契约）
+// ---------------------------------------------------------------------------
+
 export async function readProcessedLines(
   fileId: string,
   start: number,
@@ -442,33 +430,31 @@ export async function readProcessedLines(
   sessionId?: string,
   revision?: number,
 ): Promise<any[]> {
-  if (!fileBridge) return [];
   try {
-    const jsonStr = await fileBridge.read_processed_lines(
-      fileId,
-      start,
-      count,
-      sessionId,
-      revision,
+    const result = await callAndPick(
+      {
+        kind: 'read_visible_lines',
+        fileId,
+        startLine: start,
+        count,
+        sessionId: sessionId ?? null,
+        revision: revision ?? null,
+      },
+      'visible_lines',
     );
-    const data = JSON.parse(jsonStr);
-    return Array.isArray(data) ? data : [];
-  } catch (e) {
-    logger.error('Bridge', `Failed to read processed lines:`, e);
+    return result.lines.rows.map((row) => {
+      if (!row) return null;
+      const mapped: Record<string, unknown> = { index: row.index, content: row.content };
+      if (Array.isArray(row.segments)) mapped.segments = row.segments;
+      if (row.rowStyle) mapped.rowStyle = row.rowStyle;
+      return mapped;
+    });
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'Failed to read processed lines:', error);
     return [];
   }
 }
 
-function isAbortError(e: unknown): boolean {
-  const err = e as { name?: unknown } | null;
-  return !!err && err.name === 'AbortError';
-}
-
-/**
- * 同步图层+搜索（fire-and-forget）。
- * @param signal 可选外部 AbortSignal；缺省时内部自建 controller。
- * @returns AbortController，调用方可借此取消在途请求（取消路径静默吞掉 AbortError，不抛未捕获异常）。
- */
 export function syncAll(
   fileId: string,
   layers: any[],
@@ -476,24 +462,37 @@ export function syncAll(
   signal?: AbortSignal,
 ): AbortController {
   const controller = new AbortController();
-  if (!fileBridge) return controller;
   const effectiveSignal = signal ?? controller.signal;
-  fileBridge
-    .sync_all(fileId, JSON.stringify(layers), JSON.stringify(search), effectiveSignal)
-    .catch((e) => {
-      if (!isAbortError(e)) {
-        logger.error('Bridge', 'syncAll error:', e);
-      }
-    });
+  void callAndPick(
+    {
+      kind: 'apply_view',
+      fileId,
+      layers: toLayerList(layers),
+      search: toSearchDto(search),
+    },
+    'ack',
+    { signal: effectiveSignal },
+  ).catch((error: unknown) => {
+    if (isSilentError(error)) return;
+    // 打开/重开大文件时前端可能先于宿主提交发出首次同步；宿主返回 not_found 时静默跳过，
+    // 待 fileLoaded 更新行数后由 effect 重新触发同步。
+    if (error instanceof RpcClientError && error.code === 'not_found') {
+      logger.debug('Bridge', 'syncAll skipped (file not open yet):', error);
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    emitSyncError(fileId, search ? 'searching' : 'filtering', message);
+    logger.error('Bridge', 'syncAll error:', error);
+  });
   return controller;
 }
 
-/**
- * 仅同步渲染层配置 (快速响应，不重跑 Pipeline)
- */
 export async function syncDecorations(fileId: string, layers: any[]): Promise<void> {
-  if (!fileBridge) return;
-  await fileBridge.sync_decorations(fileId, JSON.stringify(layers));
+  try {
+    await callAndPick({ kind: 'set_decorations', fileId, layers: toLayerList(layers) }, 'ack');
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'syncDecorations error:', error);
+  }
 }
 
 export async function searchRipgrep(
@@ -504,13 +503,28 @@ export async function searchRipgrep(
   wholeWord: boolean = false,
   mode: 'highlight' | 'filter' = 'highlight',
 ): Promise<boolean> {
-  if (!fileBridge) return false;
-  return fileBridge.search_ripgrep(fileId, query, regex, caseSensitive, wholeWord, mode);
+  try {
+    const result = await callAndPick(
+      { kind: 'search', fileId, query, regex, caseSensitive, wholeWord, mode },
+      'ack',
+    );
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'searchRipgrep error:', error);
+    return false;
+  }
 }
 
 export async function getSearchMatchIndex(fileId: string, rank: number): Promise<number> {
-  if (!fileBridge) return -1;
-  return await fileBridge.get_search_match_index(fileId, rank);
+  try {
+    const result = await callAndPick(
+      { kind: 'get_search_match_index', fileId, rank },
+      'search_match_index',
+    );
+    return result.visualIndex;
+  } catch {
+    return -1;
+  }
 }
 
 export async function getNearestSearchRank(
@@ -518,32 +532,51 @@ export async function getNearestSearchRank(
   currentIndex: number,
   direction: 'next' | 'prev',
 ): Promise<number> {
-  if (!fileBridge) return -1;
-  return await fileBridge.get_nearest_search_rank(fileId, currentIndex, direction);
+  try {
+    const result = await callAndPick(
+      { kind: 'get_nearest_search_rank', fileId, currentIndex, direction },
+      'search_rank',
+    );
+    return result.rank;
+  } catch {
+    return -1;
+  }
 }
 
-export async function getLayerRegistry(): Promise<string> {
-  const bridge = await ensureBridge();
-  if (!bridge) return '[]';
-  return await bridge.get_layer_registry();
+export async function getLayerRegistry(): Promise<LayerRegistryEntry[]> {
+  try {
+    const result = await callAndPick({ kind: 'get_layer_registry' }, 'registry');
+    return result.entries as unknown as LayerRegistryEntry[];
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getLayerRegistry error:', error);
+    return [];
+  }
 }
 
 export async function reloadPlugins(): Promise<boolean> {
-  if (!fileBridge) return false;
-  return await fileBridge.reload_plugins();
+  try {
+    const result = await callAndPick({ kind: 'reload_plugins' }, 'ack');
+    return result.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function getPlatformInfo(): Promise<string> {
-  if (!fileBridge) return 'Unknown';
-  return await fileBridge.get_platform_info();
+  try {
+    const result = await callAndPick({ kind: 'get_platform' }, 'platform');
+    return result.platform;
+  } catch {
+    return 'Unknown';
+  }
 }
 
 export async function getLogLevelStats(fileId: string): Promise<Record<string, number>> {
-  if (!fileBridge) return {};
   try {
-    return await fileBridge.get_log_level_stats(fileId);
-  } catch (e) {
-    logger.error('Bridge', 'get_log_level_stats error:', e);
+    const result = await callAndPick({ kind: 'get_log_level_stats', fileId }, 'log_level_stats');
+    return { ...result.stats };
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'get_log_level_stats error:', error);
     return {};
   }
 }
@@ -554,38 +587,70 @@ export interface CacheConfig {
   fileCount: number;
 }
 
-export async function getCacheConfig(): Promise<CacheConfig | null> {
-  if (!fileBridge) return null;
+export interface WorkerConfig {
+  maxWorkers: number;
+  cpuCount: number;
+}
+
+export async function getWorkerConfig(): Promise<WorkerConfig | null> {
   try {
-    return await fileBridge.get_cache_config();
-  } catch (e) {
-    logger.error('Bridge', 'get_cache_config error:', e);
+    const result = await callAndPick({ kind: 'get_worker_config' }, 'worker_config');
+    return {
+      maxWorkers: result.config.maxWorkers,
+      cpuCount: result.config.cpuCount,
+    };
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'get_worker_config error:', error);
+    return null;
+  }
+}
+
+export async function setWorkerConfig(maxWorkers: number): Promise<boolean> {
+  try {
+    const result = await callAndPick({ kind: 'set_worker_config', maxWorkers }, 'ack');
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'set_worker_config error:', error);
+    return false;
+  }
+}
+
+export async function getCacheConfig(): Promise<CacheConfig | null> {
+  try {
+    const result = await callAndPick({ kind: 'get_cache_config' }, 'cache_config');
+    return {
+      cacheSizeMB: result.config.cacheSizeMb,
+      totalBytes: result.config.totalBytes,
+      fileCount: result.config.fileCount,
+    };
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'get_cache_config error:', error);
     return null;
   }
 }
 
 export async function setCacheConfig(cacheSizeMB: number): Promise<boolean> {
-  if (!fileBridge) return false;
   try {
-    return await fileBridge.set_cache_config(cacheSizeMB);
-  } catch (e) {
-    logger.error('Bridge', 'set_cache_config error:', e);
+    const result = await callAndPick({ kind: 'set_cache_config', cacheSizeMb: cacheSizeMB }, 'ack');
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'set_cache_config error:', error);
     return false;
   }
 }
 
 export async function clearCache(): Promise<boolean> {
-  if (!fileBridge) return false;
   try {
-    return await fileBridge.clear_cache();
-  } catch (e) {
-    logger.error('Bridge', 'clear_cache error:', e);
+    const result = await callAndPick({ kind: 'clear_cache' }, 'ack');
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'clear_cache error:', error);
     return false;
   }
 }
 
 export function signalReady(): void {
-  if (fileBridge) fileBridge.ready();
+  if (fileBridge) void fileBridge.ready();
 }
 
 export interface WorkspaceSearchMatch {
@@ -623,26 +688,35 @@ export async function searchWorkspace(
   options: WorkspaceSearchOptions = {},
 ): Promise<WorkspaceSearchResult> {
   try {
-    const response = await apiFetch(`${BACKEND_URL}/api/search_workspace`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const result = await callAndPick(
+      {
+        kind: 'search_workspace',
         root,
         query,
         regex: options.regex ?? false,
-        case_sensitive: options.caseSensitive ?? false,
-        whole_word: options.wholeWord ?? false,
-        max_results: options.maxResults ?? 1000,
-      }),
-      signal: options.signal,
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return (await response.json()) as WorkspaceSearchResult;
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') {
-      return { files: [], total: 0, truncated: false, error: '' };
-    }
-    return { files: [], total: 0, truncated: false, error: `工作区搜索失败: ${e}` };
+        caseSensitive: options.caseSensitive ?? false,
+        wholeWord: options.wholeWord ?? false,
+        maxResults: options.maxResults ?? 1000,
+      },
+      'workspace_search',
+      { signal: options.signal },
+    );
+    return {
+      root: result.result.root ?? undefined,
+      query: result.result.query ?? undefined,
+      files: result.result.files.map((file) => ({
+        path: file.path,
+        name: file.name,
+        matches: file.matches.map((match) => ({ line: match.line, content: match.content })),
+      })),
+      total: result.result.total,
+      truncated: result.result.truncated,
+      durationMs: result.result.durationMs ?? undefined,
+      error: result.result.error ?? undefined,
+    };
+  } catch (error) {
+    if (isSilentError(error)) return { files: [], total: 0, truncated: false, error: '' };
+    return { files: [], total: 0, truncated: false, error: `工作区搜索失败: ${error}` };
   }
 }
 
@@ -661,19 +735,24 @@ export async function exportVisibleContent(
   includeLineNumbers = true,
 ): Promise<ExportVisibleContentResult> {
   try {
-    const response = await apiFetch(`${BACKEND_URL}/api/export_visible_content`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        file_id: fileId,
-        format,
-        include_line_numbers: includeLineNumbers,
-      }),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return (await response.json()) as ExportVisibleContentResult;
-  } catch (e) {
-    return { error: `导出失败: ${e}` };
+    const result = await callAndPick(
+      {
+        kind: 'export_visible_content',
+        fileId,
+        format: toExportFormat(format),
+        includeLineNumbers,
+      },
+      'export_content',
+    );
+    return {
+      content: result.export.content,
+      filename: result.export.filename,
+      truncated: result.export.truncated,
+      lineCount: result.export.lineCount,
+      format: result.export.format,
+    };
+  } catch (error) {
+    return { error: `导出失败: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
@@ -682,11 +761,13 @@ export async function getSearchMatchesRange(
   startRank: number,
   count: number,
 ): Promise<number[]> {
-  if (!fileBridge) return [];
   try {
-    const json = await fileBridge.get_search_matches_range(fileId, startRank, count);
-    return JSON.parse(json);
-  } catch (e) {
+    const result = await callAndPick(
+      { kind: 'get_search_matches_range', fileId, startRank, count },
+      'search_ranks',
+    );
+    return result.ranks;
+  } catch {
     return [];
   }
 }
@@ -703,146 +784,175 @@ export async function getSearchResultsPage(
   startRank: number,
   count: number,
 ): Promise<SearchResultPageRow[]> {
-  if (!fileBridge) return [];
   try {
-    const json = await fileBridge.get_search_results_page(fileId, startRank, count);
-    return JSON.parse(json);
-  } catch (e) {
-    logger.error('Bridge', 'getSearchResultsPage error:', e);
+    const result = await callAndPick(
+      { kind: 'get_search_results_page', fileId, startRank, count },
+      'search_page',
+    );
+    return result.rows;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getSearchResultsPage error:', error);
     return [];
   }
 }
 
 export async function openFile(fileId: string, path: string): Promise<boolean> {
-  if (!fileBridge) return false;
-  timingLog('open_file.request', fileId);
-  return fileBridge.open_file(fileId, path);
-}
-
-async function readJsonBody(response: Response, endpoint: string): Promise<unknown> {
   try {
-    return await response.json();
-  } catch {
-    throw new BridgeHttpError(
-      response.status,
-      endpoint,
-      `Bridge response is not JSON: ${endpoint}`,
-    );
+    await callAndPick({ kind: 'open_file', fileId, path, encoding: null }, 'file_info');
+    return true;
+  } catch (error) {
+    if (!isSilentError(error)) logger.debug('Bridge', 'open_file failed:', error);
+    return false;
   }
 }
 
-/** 打开文件并保留非法文本的结构化检查结果；旧调用方继续使用 openFile。 */
 export async function openFileDetailed(
   fileId: string,
   path: string,
   encoding?: string,
 ): Promise<OpenFileDetailedResult> {
-  timingLog('open_file.request', fileId);
-  const endpoint = 'open_file';
-  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      file_id: fileId,
-      file_path: path,
-      ...(encoding ? { encoding } : {}),
-    }),
-  });
-  if (response.status === 422) {
-    return normalizeOpenFileResult(await readJsonBody(response, endpoint));
+  try {
+    await callAndPick({ kind: 'open_file', fileId, path, encoding: encoding ?? null }, 'file_info');
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof RpcClientError) {
+      const code = mapDetailedErrorCode(error.code);
+      if (code) {
+        const inspection = error.inspection ? toInspection(error.inspection) : null;
+        return {
+          ok: false,
+          code,
+          status: inspection?.status,
+          inspection: inspection ?? undefined,
+        };
+      }
+      if (isSilentError(error) || error.code === 'invalid_input' || error.code === 'not_found') {
+        return { ok: false, code: 'open_failed' };
+      }
+    }
+    throw error;
   }
-  if (!response.ok) {
-    throw new BridgeHttpError(
-      response.status,
-      endpoint,
-      `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
-    );
-  }
-  return normalizeOpenFileResult(await readJsonBody(response, endpoint));
 }
 
-/** 只读复查文件文本合法性，不修改后端会话或工作区。 */
-export async function inspectTextFile(path: string, encoding?: string): Promise<TextInspection> {
-  const endpoint = 'inspect_text_file';
-  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file_path: path, ...(encoding ? { encoding } : {}) }),
-  });
-  if (!response.ok) {
-    const body = await readJsonBody(response, endpoint).catch(() => null);
-    const error = asErrorText(body);
-    throw new BridgeHttpError(
-      response.status,
-      endpoint,
-      error || `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
-    );
+export async function getOpenFileIds(): Promise<string[] | null> {
+  try {
+    const result = await callAndPick({ kind: 'list_open_files' }, 'open_files');
+    return result.fileIds;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'get_open_file_ids error:', error);
+    return null;
   }
-  const inspection = normalizeTextInspection(await readJsonBody(response, endpoint));
-  if (!inspection) {
-    throw new BridgeHttpError(
-      response.status,
-      endpoint,
-      `Invalid inspection response: ${endpoint}`,
-    );
-  }
-  return inspection;
 }
 
-function asErrorText(value: unknown): string | undefined {
-  if (value && typeof value === 'object' && 'error' in value) {
-    const error = (value as { error?: unknown }).error;
-    return typeof error === 'string' ? error : undefined;
+export async function setFileEncoding(fileId: string, encoding: string): Promise<boolean> {
+  try {
+    const result = await callAndPick({ kind: 'set_file_encoding', fileId, encoding }, 'ack');
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'setFileEncoding error:', error);
+    return false;
   }
-  return undefined;
+}
+
+export async function setFileEncodingDetailed(
+  fileId: string,
+  encoding: string,
+): Promise<OpenFileDetailedResult> {
+  try {
+    const result = await callAndPick({ kind: 'set_file_encoding', fileId, encoding }, 'ack');
+    return { ok: result.ok };
+  } catch (error) {
+    if (error instanceof RpcClientError) {
+      const code = mapDetailedErrorCode(error.code);
+      if (code) {
+        const inspection = error.inspection ? toInspection(error.inspection) : null;
+        return {
+          ok: false,
+          code,
+          status: inspection?.status,
+          inspection: inspection ?? undefined,
+        };
+      }
+      if (error.code === 'not_found') return { ok: false, code: 'file_not_found' };
+      if (error.code === 'invalid_input') return { ok: false, code: 'unsupported_encoding' };
+      if (isSilentError(error)) return { ok: false, code: 'cancelled' };
+    }
+    throw error;
+  }
+}
+
+export async function inspectTextFile(path: string, encoding?: string): Promise<UiTextInspection> {
+  const result = await callAndPick(
+    { kind: 'inspect_text_file', path, encoding: encoding ?? null },
+    'text_inspection',
+  );
+  const normalized = normalizeTextInspection(result.inspection);
+  if (!normalized) {
+    throw new RpcClientError('protocol_error', 'invalid text inspection response', {
+      method: 'inspect_text_file',
+    });
+  }
+  return normalized;
 }
 
 export async function fetchEncodings(): Promise<EncodingOption[]> {
-  const response = await apiFetch(`${BACKEND_URL}/api/encodings`);
-  if (!response.ok) {
-    throw new BridgeHttpError(response.status, 'encodings', 'Failed to load encodings');
-  }
-  return normalizeEncodingOptions(await readJsonBody(response, 'encodings'));
+  const result = await callAndPick({ kind: 'get_encodings' }, 'encoding_options');
+  return result.encodings;
 }
 
 export async function startInvalidLogConversion(
   path: string,
-  inspection: TextInspection,
+  inspection: UiTextInspection,
   policyId: string,
 ): Promise<StartConversionResult> {
   if (!inspection.snapshot) {
     return { ok: false, code: 'invalid_snapshot' };
   }
-  const endpoint = 'convert_invalid_log';
-  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      file_path: path,
-      encoding: inspection.encoding,
-      policy_id: policyId,
-      snapshot: inspection.snapshot,
-    }),
-  });
-  if (!response.ok) {
-    throw new BridgeHttpError(
-      response.status,
-      endpoint,
-      `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
+  try {
+    const result = await callAndPick(
+      {
+        kind: 'convert_invalid_log',
+        path,
+        encoding: inspection.encoding,
+        policyId,
+        snapshot: {
+          path: inspection.snapshot.path,
+          device: inspection.snapshot.device,
+          inode: inspection.snapshot.inode,
+          size: inspection.snapshot.size,
+          mtimeMs: inspection.snapshot.mtimeMs,
+          cutoffByte: inspection.snapshot.cutoffByte,
+          sha256: inspection.snapshot.sha256,
+        },
+      },
+      'conversion_started',
     );
+    return normalizeStartConversionResult({ ok: true, operation: result.operation });
+  } catch (error) {
+    if (error instanceof RpcClientError) {
+      const code =
+        error.context?.code ??
+        (error.code === 'unauthorized'
+          ? 'read_only'
+          : error.code === 'unavailable'
+            ? 'unavailable'
+            : 'start_failed');
+      return { ok: false, code, status: error.context?.status };
+    }
+    throw error;
   }
-  return normalizeStartConversionResult(await readJsonBody(response, endpoint));
 }
 
 export async function getInvalidLogConversion(operationId: string): Promise<ConversionOperation> {
-  const endpoint = `convert_log_file/${encodeURIComponent(operationId)}`;
-  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`);
-  if (!response.ok) {
-    throw new BridgeHttpError(response.status, endpoint, 'Conversion status request failed');
-  }
-  const operation = normalizeConversionOperation(await readJsonBody(response, endpoint));
+  const result = await callAndPick(
+    { kind: 'get_invalid_log_conversion', operationId },
+    'conversion_operation',
+  );
+  const operation = toConversionDto(result.operation);
   if (!operation) {
-    throw new BridgeHttpError(response.status, endpoint, 'Invalid conversion response');
+    throw new RpcClientError('protocol_error', 'conversion operation not found', {
+      method: 'get_invalid_log_conversion',
+    });
   }
   return operation;
 }
@@ -850,110 +960,76 @@ export async function getInvalidLogConversion(operationId: string): Promise<Conv
 export async function cancelInvalidLogConversion(
   operationId: string,
 ): Promise<ConversionOperation | null> {
-  const endpoint = 'convert_invalid_log/cancel';
-  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ operation_id: operationId }),
-  });
-  if (!response.ok) {
-    throw new BridgeHttpError(response.status, endpoint, 'Conversion cancel request failed');
-  }
-  return normalizeConversionOperation(await readJsonBody(response, endpoint));
-}
-
-/** 查询后端当前会话 file_id 列表；失败返回 null（调用方跳过恢复，不抛错）。 */
-export async function getOpenFileIds(): Promise<string[] | null> {
-  if (!fileBridge) return null;
   try {
-    return await fileBridge.get_open_file_ids();
-  } catch (e) {
-    logger.error('Bridge', 'get_open_file_ids error:', e);
-    return null;
-  }
-}
-
-export async function setFileEncoding(fileId: string, encoding: string): Promise<boolean> {
-  if (!fileBridge) return false;
-  try {
-    return Boolean(await fileBridge.set_file_encoding(fileId, encoding));
-  } catch (e) {
-    logger.error('Bridge', 'setFileEncoding error:', e);
-    return false;
-  }
-}
-
-/** 切换编码并保留结构化失败检查（422），用于提示候选编码而不仅返回布尔值。 */
-export async function setFileEncodingDetailed(
-  fileId: string,
-  encoding: string,
-): Promise<OpenFileDetailedResult> {
-  const endpoint = 'set_file_encoding';
-  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file_id: fileId, encoding }),
-  });
-  if (response.status === 422) {
-    return normalizeOpenFileResult(await readJsonBody(response, endpoint));
-  }
-  if (!response.ok) {
-    throw new BridgeHttpError(
-      response.status,
-      endpoint,
-      `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
+    const result = await callAndPick(
+      { kind: 'cancel_invalid_log_conversion', operationId },
+      'conversion_operation',
     );
+    return toConversionDto(result.operation);
+  } catch (error) {
+    if (error instanceof RpcClientError && error.code === 'not_found') return null;
+    throw error;
   }
-  return normalizeOpenFileResult(await readJsonBody(response, endpoint));
 }
 
 export async function closeFile(fileId: string): Promise<void> {
-  if (!fileBridge) return;
-  return fileBridge.close_file(fileId);
+  await callAndPick({ kind: 'close_file', fileId }, 'ack');
 }
 
 export async function selectFiles(): Promise<string[]> {
-  if (!fileBridge) return [];
   try {
-    const jsonStr = await fileBridge.select_files();
-    return JSON.parse(jsonStr);
-  } catch (e) {
+    const result = await callAndPick({ kind: 'select_files' }, 'selected_files');
+    return result.paths;
+  } catch {
     return [];
   }
 }
 
 export async function selectFolder(): Promise<string> {
-  if (!fileBridge) return '';
-  return fileBridge.select_folder();
+  try {
+    const result = await callAndPick({ kind: 'select_folder' }, 'folder_selection');
+    return result.path;
+  } catch {
+    return '';
+  }
 }
 
 export async function hasNativeDialogs(): Promise<boolean> {
-  if (!fileBridge) return false;
   try {
-    return await fileBridge.has_native_dialogs();
+    const result = await callAndPick({ kind: 'has_native_dialogs' }, 'platform');
+    return result.nativeDialogs;
   } catch {
     return false;
   }
 }
 
 export async function listLogsInFolder(folderPath: string): Promise<any[]> {
-  if (!fileBridge) return [];
   try {
-    const jsonStr = await fileBridge.list_logs_in_folder(folderPath);
-    return JSON.parse(jsonStr);
-  } catch (e) {
+    const result = await callAndPick(
+      { kind: 'list_logs_in_folder', path: folderPath },
+      'folder_files',
+    );
+    return result.files;
+  } catch {
     return [];
   }
 }
 
 export async function listDirectory(folderPath: string): Promise<any[]> {
-  if (!fileBridge) return [];
   try {
-    const jsonStr = await fileBridge.list_directory(folderPath);
-    return JSON.parse(jsonStr);
-  } catch (e) {
+    return await listDirectoryRpc(folderPath);
+  } catch {
     return [];
   }
+}
+
+/** 目录枚举（失败抛出 RpcClientError，供路径选择器显示错误）。 */
+export async function listDirectoryRpc(folderPath: string): Promise<any[]> {
+  const result = await callAndPick(
+    { kind: 'list_directory', path: folderPath },
+    'directory_entries',
+  );
+  return result.entries;
 }
 
 export interface WorkspaceConfigFile {
@@ -961,7 +1037,7 @@ export interface WorkspaceConfigFile {
   name: string;
   size: number;
   layers: any[];
-  wasOpen?: boolean; // 文件当前是否在编辑区（默认 true）
+  wasOpen?: boolean;
 }
 
 export interface WorkspaceConfig {
@@ -970,7 +1046,6 @@ export interface WorkspaceConfig {
   files?: WorkspaceConfigFile[];
   activeFilePath?: string | null;
   layers?: any[];
-  /** dockview 布局 JSON（toJSON 结果），随工作区持久化，刷新后恢复一致的布局 */
   layout?: string;
 }
 
@@ -978,186 +1053,198 @@ export async function saveWorkspaceConfig(
   folderPath: string,
   config: WorkspaceConfig,
 ): Promise<boolean> {
-  if (!fileBridge) return false;
-  return await fileBridge.save_workspace_config(folderPath, JSON.stringify(config));
+  try {
+    const result = await callAndPick(
+      { kind: 'save_workspace_config', folderPath, config: toWorkspaceConfigDto(config) },
+      'ack',
+    );
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'save_workspace_config error:', error);
+    return false;
+  }
 }
 
 export async function loadWorkspaceConfig(folderPath: string): Promise<WorkspaceConfig | null> {
-  if (!fileBridge) return null;
   try {
-    const jsonStr = await fileBridge.load_workspace_config(folderPath);
-    if (!jsonStr) return null;
-    return JSON.parse(jsonStr) as WorkspaceConfig;
-  } catch (e) {
+    const result = await callAndPick(
+      { kind: 'load_workspace_config', folderPath },
+      'workspace_config',
+    );
+    return result.config ? fromWorkspaceConfigDto(result.config) : null;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'load_workspace_config error:', error);
     return null;
   }
 }
 
-// ============================================================
-// 工作区统一存储 API（布局/书签/设置经 KV，文件历史经 files 表）
-// ============================================================
-
-/**
- * 读取工作区 KV 状态（如 layout / bookmarks.<path>）。
- * @returns 状态值字符串；不存在返回 null
- */
 export async function getWorkspaceState(key: string, folderPath?: string): Promise<string | null> {
-  if (!fileBridge) return null;
   try {
-    const value = await fileBridge.get_workspace_state(key, folderPath);
-    return typeof value === 'string' && value.length > 0 ? value : null;
-  } catch (e) {
-    logger.error('Bridge', `getWorkspaceState(${key}) error:`, e);
+    const result = await callAndPick(
+      { kind: 'get_workspace_state', key, folderPath: folderPath ?? null },
+      'workspace_value',
+    );
+    return result.value ?? null;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', `getWorkspaceState(${key}) error:`, error);
     return null;
   }
 }
 
-/**
- * 原子写工作区 KV 状态。
- */
 export async function putWorkspaceState(
   folderPath: string,
   key: string,
   value: string,
 ): Promise<boolean> {
-  if (!fileBridge) return false;
   try {
-    return !!(await fileBridge.put_workspace_state(folderPath, key, value));
-  } catch (e) {
-    logger.error('Bridge', `putWorkspaceState(${key}) error:`, e);
+    const result = await callAndPick(
+      { kind: 'put_workspace_state', folderPath, key, value },
+      'ack',
+    );
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', `putWorkspaceState(${key}) error:`, error);
     return false;
   }
 }
 
-/**
- * 从工作区文件历史中删除单条记录（幂等）。
- */
 export async function removeWorkspaceFile(folderPath: string, path: string): Promise<boolean> {
-  if (!fileBridge) return false;
   try {
-    return !!(await fileBridge.remove_workspace_file(folderPath, path));
-  } catch (e) {
-    logger.error('Bridge', `removeWorkspaceFile(${path}) error:`, e);
+    const result = await callAndPick({ kind: 'remove_workspace_file', folderPath, path }, 'ack');
+    return result.ok;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', `removeWorkspaceFile(${path}) error:`, error);
     return false;
   }
 }
 
-// ============================================================
-// 书签 API (Bookmark APIs)
-// ============================================================
+async function bookmarkCommand(command: RpcCommand): Promise<Record<number, string>> {
+  const result = await callAndPick(command, 'bookmarks');
+  return bookmarksToRecord(result.bookmarks);
+}
 
-/**
- * 切换指定行的书签状态
- * @returns 更新后的书签对象 {lineIndex: comment}
- */
 export async function toggleBookmark(
   fileId: string,
   lineIndex: number,
 ): Promise<Record<number, string>> {
-  if (!fileBridge) return {};
   try {
-    const res = await fileBridge.toggle_bookmark(fileId, lineIndex);
-    return typeof res === 'string' ? JSON.parse(res) : res;
-  } catch (e) {
-    logger.error('Bridge', 'toggleBookmark error:', e);
+    return await bookmarkCommand({ kind: 'toggle_bookmark', fileId, lineIndex });
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'toggleBookmark error:', error);
     return {};
   }
 }
 
-/**
- * 获取当前文件的书签列表
- */
+export async function getBookmarkEntries(fileId: string): Promise<BookmarkEntry[] | null> {
+  try {
+    const result = await callAndPick({ kind: 'get_bookmarks', fileId }, 'bookmarks');
+    return result.bookmarks;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getBookmarkEntries error:', error);
+    return null;
+  }
+}
+
 export async function getBookmarks(fileId: string): Promise<Record<number, string>> {
-  if (!fileBridge) return {};
   try {
-    const res = await fileBridge.get_bookmarks(fileId);
-    return typeof res === 'string' ? JSON.parse(res) : res;
-  } catch (e) {
-    logger.error('Bridge', 'getBookmarks error:', e);
+    return await bookmarkCommand({ kind: 'get_bookmarks', fileId });
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getBookmarks error:', error);
     return {};
   }
 }
 
-/**
- * 获取最近的书签索引
- */
 export async function getNearestBookmarkIndex(
   fileId: string,
   currentIndex: number,
   direction: 'next' | 'prev',
 ): Promise<number> {
-  if (!fileBridge) return -1;
   try {
-    return await fileBridge.get_nearest_bookmark_index(fileId, currentIndex, direction);
-  } catch (e) {
-    logger.error('Bridge', 'getNearestBookmarkIndex error:', e);
+    const result = await callAndPick(
+      { kind: 'get_nearest_bookmark_index', fileId, currentIndex, direction },
+      'nearest_bookmark_index',
+    );
+    return result.visualIndex;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getNearestBookmarkIndex error:', error);
     return -1;
   }
 }
 
-/**
- * 清除指定文件的所有书签
- */
 export async function clearBookmarks(fileId: string): Promise<Record<number, string>> {
-  if (!fileBridge) return {};
   try {
-    const res = await fileBridge.clear_bookmarks(fileId);
-    return typeof res === 'string' ? JSON.parse(res) : res;
-  } catch (e) {
-    logger.error('Bridge', 'clearBookmarks error:', e);
+    return await bookmarkCommand({ kind: 'clear_bookmarks', fileId });
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'clearBookmarks error:', error);
     return {};
   }
 }
 
-/**
- * 更新书签注释
- */
 export async function updateBookmarkComment(
   fileId: string,
   lineIndex: number,
   comment: string,
 ): Promise<Record<number, string>> {
-  const bridge = await ensureBridge();
-  if (!bridge) return {};
   try {
-    const res = await bridge.update_bookmark_comment(fileId, lineIndex, comment);
-    return typeof res === 'string' ? JSON.parse(res) : res;
-  } catch (e) {
-    logger.error('Bridge', 'updateBookmarkComment error:', e);
+    return await bookmarkCommand({ kind: 'update_bookmark_comment', fileId, lineIndex, comment });
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'updateBookmarkComment error:', error);
     return {};
   }
 }
 
-/**
- * 获取指定索引的行内容（纯文本）
- */
 export async function getLinesByIndices(
   fileId: string,
   indices: number[],
 ): Promise<{ index: number; text: string }[]> {
-  if (!fileBridge) return [];
   try {
-    const res = await fileBridge.get_lines_by_indices(fileId, indices);
-    return typeof res === 'string' ? JSON.parse(res) : res;
-  } catch (e) {
-    logger.error('Bridge', 'getLinesByIndices error:', e);
+    const result = await callAndPick(
+      { kind: 'get_lines_by_indices', fileId, indices },
+      'lines_by_indices',
+    );
+    return result.rows.map((row) => ({ index: row.index, text: row.text }));
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getLinesByIndices error:', error);
     return [];
   }
 }
 
-/**
- * 将物理行索引转换为虚拟行索引
- */
 export async function physicalToVisualIndex(
   fileId: string,
   physicalIndex: number,
 ): Promise<number> {
-  if (!fileBridge) return physicalIndex;
   try {
-    const res = await fileBridge.physical_to_visual_index(fileId, physicalIndex);
-    return typeof res === 'number' ? res : physicalIndex;
-  } catch (e) {
-    logger.error('Bridge', 'physicalToVisualIndex error:', e);
+    const result = await callAndPick(
+      { kind: 'physical_to_visual_index', fileId, physicalIndex },
+      'visual_index',
+    );
+    return result.visualIndex;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'physicalToVisualIndex error:', error);
     return physicalIndex;
   }
 }
+
+// 额外类型化 RPC 入口：供仍直接调用旧 HTTP 端点的 hooks 迁移使用。
+export async function checkFileWatch(
+  fileId: string,
+  signal?: AbortSignal,
+): Promise<RpcResult & { kind: 'file_watch' }> {
+  return callAndPick({ kind: 'check_file_watch', fileId }, 'file_watch', { signal });
+}
+
+export async function getUiWidgets(): Promise<unknown[]> {
+  const result = await callAndPick({ kind: 'get_ui_widgets' }, 'widgets');
+  return result.widgets;
+}
+
+export async function getWidgetData(typeId: string): Promise<Record<string, unknown>> {
+  const result = await callAndPick({ kind: 'get_widget_data', typeId }, 'widget_data');
+  return isRecord(result.data) ? result.data : {};
+}
+
+export async function getDiagnostics(): Promise<RpcResult & { kind: 'diagnostics' }> {
+  return callAndPick({ kind: 'get_diagnostics' }, 'diagnostics');
+}
+
+export { RpcClientError };

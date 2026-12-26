@@ -1,106 +1,394 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BridgeHttpError, ensureBridge, requestJson, setFileEncoding } from './bridge_client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  ClientMessage,
+  FileSnapshot,
+  RpcResult,
+  ServerMessage,
+  WorkspaceSnapshot,
+} from './generated/rpc';
+import {
+  ensureBridge,
+  exportVisibleContent,
+  getOpenFileIds,
+  getSearchMatchIndex,
+  listDirectory,
+  openFile,
+  readProcessedLines,
+  resetRpcClientForTests,
+  searchWorkspace,
+  setFileEncoding,
+  syncAll,
+  toggleBookmark,
+} from './bridge_client';
+import { useWorkspaceProjection } from './store/workspaceProjection';
+import { FakeRpcSocket } from './test/fakeRpcSocket';
+
+function snapshot(sequence = 1, files: FileSnapshot[] = []): WorkspaceSnapshot {
+  return {
+    workspaceRevision: sequence,
+    eventSequence: sequence,
+    principal: { kind: 'local', id: null, displayName: 'local' },
+    workspace: null,
+    openFiles: files,
+    pendingCliFiles: 0,
+  };
+}
+
+function fileSnapshot(fileId: string): FileSnapshot {
+  return {
+    fileId,
+    sourceId: `src-${fileId}`,
+    sourceVersion: {
+      sourceId: `src-${fileId}`,
+      generation: 1,
+      size: 20,
+      fingerprint: 'fp',
+      encoding: 'utf-8',
+      cutoffBytes: null,
+    },
+    name: `${fileId}.log`,
+    size: 20,
+    lineCount: 3,
+    visibleLen: 3,
+    matchCount: 0,
+    encoding: 'utf-8',
+    encodingLabel: 'UTF-8',
+    encodingSource: 'auto',
+    jsonLines: false,
+    jsonFieldPaths: [],
+    jsonFieldValues: {},
+    layers: [],
+    search: null,
+    revision: 0,
+    bookmarks: [],
+    watch: null,
+  };
+}
+
+function requestIdOf(frame: ClientMessage): string | null {
+  return frame.type === 'request' || frame.type === 'subscribe' ? frame.requestId : null;
+}
+
+function emitEvent(
+  socket: FakeRpcSocket,
+  event: ServerMessage extends infer _T ? import('./generated/rpc').RpcEvent : never,
+) {
+  socket.emit({ type: 'event', ...event } as unknown as ServerMessage);
+}
+
+async function waitFor(predicate: () => boolean, attempts = 50): Promise<void> {
+  for (let i = 0; i < attempts; i += 1) {
+    if (predicate()) return;
+    await Promise.resolve();
+  }
+  throw new Error('condition not met');
+}
+
+beforeEach(() => {
+  FakeRpcSocket.reset();
+  resetRpcClientForTests();
+  useWorkspaceProjection.getState().reset();
+  vi.stubGlobal('WebSocket', FakeRpcSocket);
+});
 
 afterEach(() => {
+  resetRpcClientForTests();
   vi.unstubAllGlobals();
 });
 
-describe('requestJson', () => {
-  it('HTTP 500 抛出带 status/endpoint 的 BridgeHttpError', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('fail', { status: 500 })));
+describe('类型化 RPC 桥接适配', () => {
+  it('订阅快照并把类型化事件转成既有信号', async () => {
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe')
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(3) });
+      if (frame.type === 'request' && frame.command.kind === 'ready') {
+        socket.respond(id, { kind: 'ack', ok: true });
+      }
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => useWorkspaceProjection.getState().workspaceRevision === 3);
 
-    await expect(requestJson('broken', { method: 'GET' })).rejects.toMatchObject({
-      name: 'BridgeHttpError',
-      status: 500,
-      endpoint: 'broken',
+    const fileLoaded = vi.fn();
+    const pipelineFinished = vi.fn();
+    const operationStarted = vi.fn();
+    const operationProgress = vi.fn();
+    const operationError = vi.fn();
+    const operationStatusChanged = vi.fn();
+    const fileWatchUpdated = vi.fn();
+    const workspaceOpened = vi.fn();
+    const pendingFilesCount = vi.fn();
+    api.fileLoaded.connect(fileLoaded);
+    api.pipelineFinished.connect(pipelineFinished);
+    api.operationStarted.connect(operationStarted);
+    api.operationProgress.connect(operationProgress);
+    api.operationError.connect(operationError);
+    api.operationStatusChanged.connect(operationStatusChanged);
+    api.fileWatchUpdated?.connect(fileWatchUpdated);
+    api.workspaceOpened.connect(workspaceOpened);
+    api.pendingFilesCount.connect(pendingFilesCount);
+
+    emitEvent(socket, {
+      sequence: 4,
+      workspaceRevision: 4,
+      event: {
+        kind: 'fileLoaded',
+        file: fileSnapshot('f1'),
+        localPath: '/logs/f1.log',
+      },
     });
-  });
-
-  it('200 但非 JSON 抛出 BridgeHttpError', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response('not-json', {
-          status: 200,
-          headers: { 'Content-Type': 'text/plain' },
-        }),
-      ),
-    );
-
-    await expect(requestJson('text', { method: 'GET' })).rejects.toBeInstanceOf(BridgeHttpError);
-  });
-
-  it('读取 body 被取消时保留 AbortError，不包装成 BridgeHttpError', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: () => Promise.reject(new DOMException('aborted', 'AbortError')),
-      }),
-    );
-
-    await expect(requestJson('aborted', { method: 'GET' })).rejects.toMatchObject({
-      name: 'AbortError',
-    });
-  });
-
-  it('200 JSON 返回解析结果', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      ),
-    );
-
-    await expect(requestJson('ok', { method: 'GET' })).resolves.toEqual({ ok: true });
-  });
-});
-
-describe('setFileEncoding', () => {
-  it('通过桥接 POST /api/set_file_encoding 并返回成功结果', async () => {
-    class FakeWebSocket {
-      onopen: (() => void) | null = null;
-      onerror: ((event: unknown) => void) | null = null;
-      onmessage: ((event: unknown) => void) | null = null;
-      onclose: (() => void) | null = null;
-      close() {}
-    }
-    vi.stubGlobal('WebSocket', FakeWebSocket);
-    const fetchMock = vi.fn().mockImplementation(() =>
-      Promise.resolve(
-        new Response(JSON.stringify(true), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      ),
-    );
-    vi.stubGlobal('fetch', fetchMock);
-
-    const bridge = await ensureBridge();
-    if (!bridge) throw new Error('bridge init failed');
-    await expect(bridge.set_file_encoding('f1', 'gbk')).resolves.toBe(true);
-    expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/set_file_encoding$/),
+    expect(fileLoaded).toHaveBeenCalledWith(
+      'f1',
       expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ file_id: 'f1', encoding: 'gbk' }),
+        name: 'f1.log',
+        path: '/logs/f1.log',
+        lineCount: 3,
+        encoding: 'utf-8',
       }),
     );
+    expect(useWorkspaceProjection.getState().files.f1?.visibleLen).toBe(3);
 
-    await expect(setFileEncoding('f1', 'auto')).resolves.toBe(true);
+    emitEvent(socket, {
+      sequence: 5,
+      workspaceRevision: 5,
+      event: { kind: 'pipelineFinished', fileId: 'f1', visibleLen: 2, matchCount: 1, revision: 1 },
+    });
+    expect(pipelineFinished).toHaveBeenCalledWith('f1', 2, 1);
+
+    emitEvent(socket, {
+      sequence: 6,
+      workspaceRevision: 5,
+      event: { kind: 'operationStarted', fileId: 'f1', operation: 'searching' },
+    });
+    emitEvent(socket, {
+      sequence: 7,
+      workspaceRevision: 5,
+      event: { kind: 'operationProgress', fileId: 'f1', operation: 'searching', percent: 50 },
+    });
+    emitEvent(socket, {
+      sequence: 8,
+      workspaceRevision: 5,
+      event: {
+        kind: 'operationError',
+        fileId: 'f1',
+        operation: 'searching',
+        error: { code: 'invalid_input', message: 'bad regex', requestId: 'r1', context: {} },
+      },
+    });
+    emitEvent(socket, {
+      sequence: 9,
+      workspaceRevision: 5,
+      event: { kind: 'operationStatusChanged', fileId: 'f1', status: 'ready', percent: 100 },
+    });
+    emitEvent(socket, {
+      sequence: 10,
+      workspaceRevision: 5,
+      event: {
+        kind: 'fileWatchUpdated',
+        status: {
+          fileId: 'f1',
+          sessionId: 's1',
+          revision: 1,
+          sequence: 1,
+          generation: 1,
+          appendedTotal: 0,
+          state: 'ready',
+          change: 'unchanged',
+          rawLineCount: 3,
+          lineCount: 2,
+          matchCount: 1,
+          size: 20,
+        },
+      },
+    });
+    emitEvent(socket, {
+      sequence: 11,
+      workspaceRevision: 6,
+      event: {
+        kind: 'workspaceOpened',
+        workspace: { id: 'ws-1', name: 'logs', displayRoot: null },
+        localPath: '/logs',
+      },
+    });
+    emitEvent(socket, {
+      sequence: 12,
+      workspaceRevision: 6,
+      event: { kind: 'pendingFilesCount', count: 2 },
+    });
+    expect(operationStarted).toHaveBeenCalledWith('f1', 'searching');
+    expect(operationProgress).toHaveBeenCalledWith('f1', 'searching', 50);
+    expect(operationError).toHaveBeenCalledWith('f1', 'searching', 'bad regex');
+    expect(operationStatusChanged).toHaveBeenCalledWith('f1', 'ready', 100);
+    expect(fileWatchUpdated).toHaveBeenCalledWith(expect.objectContaining({ fileId: 'f1' }));
+    expect(workspaceOpened).toHaveBeenCalledWith('/logs');
+    expect(pendingFilesCount).toHaveBeenCalledWith(2);
   });
 
-  it('请求失败时返回 false', async () => {
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
-      await expect(setFileEncoding('f1', 'gbk')).resolves.toBe(false);
-    } finally {
-      consoleError.mockRestore();
-    }
+  it('导出函数经同一 RPC 客户端完成结构化调用', async () => {
+    const calls: string[] = [];
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type !== 'request') return;
+      const command = frame.command;
+      calls.push(command.kind);
+      let result: RpcResult;
+      switch (command.kind) {
+        case 'open_file':
+          result = { kind: 'file_info', file: fileSnapshot('f1') };
+          break;
+        case 'set_file_encoding':
+          result = { kind: 'ack', ok: true };
+          break;
+        case 'list_open_files':
+          result = { kind: 'open_files', fileIds: ['f1', 'f2'] };
+          break;
+        case 'list_directory':
+          result = {
+            kind: 'directory_entries',
+            entries: [{ name: 'a.log', path: '/tmp/a.log', isDir: false, size: 10 }],
+          };
+          break;
+        case 'read_visible_lines':
+          result = {
+            kind: 'visible_lines',
+            lines: {
+              rows: [{ index: 0, content: 'alpha' }, null, { index: 2, content: 'gamma' }],
+              sessionId: 's1',
+              revision: 2,
+            },
+          };
+          break;
+        case 'toggle_bookmark':
+          result = {
+            kind: 'bookmarks',
+            bookmarks: [{ lineIndex: 2, comment: 'note', anchor: null }],
+          };
+          break;
+        case 'get_search_match_index':
+          result = { kind: 'search_match_index', visualIndex: 4 };
+          break;
+        case 'search_workspace':
+          result = {
+            kind: 'workspace_search',
+            result: {
+              root: command.root,
+              query: command.query,
+              files: [
+                {
+                  path: '/root/a.log',
+                  name: 'a.log',
+                  matches: [{ line: 1, content: 'needle' }],
+                },
+              ],
+              total: 1,
+              truncated: false,
+              durationMs: 3,
+              error: null,
+            },
+          };
+          break;
+        case 'export_visible_content':
+          result = {
+            kind: 'export_content',
+            export: {
+              content: 'line1\nline2\n',
+              filename: 'a_filtered.csv',
+              truncated: false,
+              lineCount: 2,
+              format: command.format,
+            },
+          };
+          break;
+        default:
+          socket.respondError(id, 'unavailable', `unexpected ${command.kind}`);
+          return;
+      }
+      socket.respond(id, result);
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+
+    await expect(openFile('f1', '/tmp/a.log')).resolves.toBe(true);
+    await expect(setFileEncoding('f1', 'gbk')).resolves.toBe(true);
+    await expect(getOpenFileIds()).resolves.toEqual(['f1', 'f2']);
+    await expect(listDirectory('/tmp')).resolves.toEqual([
+      { name: 'a.log', path: '/tmp/a.log', isDir: false, size: 10 },
+    ]);
+    await expect(readProcessedLines('f1', 0, 3, 's1', 2)).resolves.toEqual([
+      { index: 0, content: 'alpha' },
+      null,
+      { index: 2, content: 'gamma' },
+    ]);
+    await expect(toggleBookmark('f1', 2)).resolves.toEqual({ 2: 'note' });
+    await expect(getSearchMatchIndex('f1', 0)).resolves.toBe(4);
+    await expect(searchWorkspace('/root', 'needle')).resolves.toMatchObject({
+      total: 1,
+      files: [{ name: 'a.log', matches: [{ line: 1, content: 'needle' }] }],
+    });
+    await expect(exportVisibleContent('f1', 'csv')).resolves.toMatchObject({
+      content: 'line1\nline2\n',
+      format: 'csv',
+      lineCount: 2,
+    });
+    expect(calls).toEqual([
+      'open_file',
+      'set_file_encoding',
+      'list_open_files',
+      'list_directory',
+      'read_visible_lines',
+      'toggle_bookmark',
+      'get_search_match_index',
+      'search_workspace',
+      'export_visible_content',
+    ]);
+
+    // 请求失败按契约返回降级值
+    FakeRpcSocket.handler = (sock, frame) => {
+      const id = requestIdOf(frame);
+      if (id && frame.type === 'request') sock.respondError(id, 'invalid_input', 'bad input');
+    };
+    await expect(openFile('f1', '/tmp/missing.log')).resolves.toBe(false);
+    await expect(getOpenFileIds()).resolves.toBeNull();
+    await expect(readProcessedLines('f1', 0, 10)).resolves.toEqual([]);
+  });
+
+  it('syncAll 在前端早于宿主提交时静默跳过 not_found 而不报错', async () => {
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type === 'request' && frame.command.kind === 'apply_view') {
+        socket.respondError(id, 'not_found', 'file is not open');
+      }
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+    const onError = vi.fn();
+    api.operationError.connect(onError);
+
+    const controller = syncAll('not-open-yet', [], null);
+    await waitFor(() => socket.sent.some((f) => f.type === 'request'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(controller).toBeInstanceOf(AbortController);
+    expect(onError).not.toHaveBeenCalled();
   });
 });

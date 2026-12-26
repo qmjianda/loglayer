@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/loglayer-core", "crates/loglayer-protocol", "crates/loglayer-local"]
+resolver = "2"
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ts-rs = { version = "12", features = ["serde-json-impl"] }
+regex = "1"
+memchr = "2"
+memmap2 = "0.9"
+encoding_rs = "0.8"
+chardetng = "0.1"
+flate2 = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+tempfile = "3"
+rayon = "1"
+thiserror = "2"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+futures-util = "0.3"
+getrandom = "0.3"

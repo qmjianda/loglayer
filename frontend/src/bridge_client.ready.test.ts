@@ -1,76 +1,59 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ensureBridge, resetRpcClientForTests } from './bridge_client';
+import { FakeRpcSocket } from './test/fakeRpcSocket';
+import type { ClientMessage } from './generated/rpc';
 
-class FakeWebSocket {
-  static instances: FakeWebSocket[] = [];
-  onopen: (() => void) | null = null;
-  onerror: ((event: unknown) => void) | null = null;
-  onmessage: ((event: unknown) => void) | null = null;
-  onclose: (() => void) | null = null;
-
-  constructor(public url: string) {
-    FakeWebSocket.instances.push(this);
-  }
-
-  close() {}
+function requestId(frame: ClientMessage): string | null {
+  return frame.type === 'subscribe' || frame.type === 'request' ? frame.requestId : null;
 }
 
-describe('WebBridge ready 握手', () => {
+describe('类型化 RPC ready 握手', () => {
   beforeEach(() => {
-    vi.resetModules();
-    vi.useFakeTimers();
-    FakeWebSocket.instances = [];
-    vi.stubGlobal('WebSocket', FakeWebSocket);
+    FakeRpcSocket.reset();
+    resetRpcClientForTests();
+    vi.stubGlobal('WebSocket', FakeRpcSocket);
   });
 
   afterEach(() => {
-    vi.useRealTimers();
+    resetRpcClientForTests();
     vi.unstubAllGlobals();
   });
 
-  it('等待 WebSocket open 后再 POST /api/ready', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response('true', {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    vi.stubGlobal('fetch', fetchMock);
-    const module = await import('./bridge_client');
-    const api = await module.initBridge();
+  it('等待 WebSocket open + 订阅快照后再发送 ready 命令', async () => {
+    const order: string[] = [];
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestId(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        order.push('subscribe');
+        socket.respond(id, {
+          kind: 'snapshot',
+          snapshot: {
+            workspaceRevision: 0,
+            eventSequence: 0,
+            principal: { kind: 'local', id: null, displayName: 'local' },
+            workspace: null,
+            openFiles: [],
+            pendingCliFiles: 0,
+          },
+        });
+      }
+      if (frame.type === 'request' && frame.command.kind === 'ready') {
+        order.push('ready');
+        socket.respond(id, { kind: 'ack', ok: true });
+      }
+    };
+    const api = await ensureBridge();
     if (!api) throw new Error('bridge init failed');
-
     const readyPromise = api.ready();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(fetchMock).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(FakeRpcSocket.instances).toHaveLength(1);
+    expect(order).toEqual([]);
 
-    FakeWebSocket.instances[0].onopen?.();
+    FakeRpcSocket.instances[0].open();
     await readyPromise;
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/ready$/),
-      expect.objectContaining({ method: 'POST' }),
-    );
-  });
-
-  it('WebSocket 未连接时超时兜底仍发送 ready', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response('true', {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    vi.stubGlobal('fetch', fetchMock);
-    const module = await import('./bridge_client');
-    const api = await module.initBridge();
-    if (!api) throw new Error('bridge init failed');
-
-    const readyPromise = api.ready();
-    await vi.advanceTimersByTimeAsync(5000);
-    await readyPromise;
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/ready$/),
-      expect.objectContaining({ method: 'POST' }),
-    );
+    expect(order).toEqual(['subscribe', 'ready']);
+    const readyFrame = FakeRpcSocket.instances[0].sent[1];
+    expect(readyFrame).toMatchObject({ type: 'request', command: { kind: 'ready' } });
   });
 });
