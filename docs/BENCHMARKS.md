@@ -1,124 +1,51 @@
 # LogLayer Benchmarks
 
-This document records reproducible reference measurements. It is not a promise of fixed performance across hardware.
+本文档记录可复现的参考测量；数字不是跨硬件的固定承诺。
 
-## Reference Environment
+## 参考环境
 
-- Date: 2026-08-18
-- Platform: Linux under WSL2
-- Fixture: `large_test.log`, 1,311,409,579 bytes (1,250.66 MiB), 22,919,353 lines
-- Commands were run from the repository checkout with the fixture held read-only.
+- 日期：2026-12-26
+- 平台：Linux / WSL2
+- 原生引擎：`crates/loglayer-core`（Rust，Rayon 并行 + 稀疏块行目录 + 自适应位图）
+- 微基准 fixture：`/tmp/opencode/bench100.log`，82,057,778 bytes / 1,700,000 行（每 5 行一条带时间戳，其余为普通行）
 
-## Results
-
-### mmap Indexing
-
-The functions in `tests/benchmarks/benchmark_indexing.py` were run against the 1.3GB fixture:
-
-| Method | Lines indexed | Duration |
-| --- | ---: | ---: |
-| `current_indexing` (threaded) | 22,919,353 | 4.265 s |
-| `fast_indexing` (`re.finditer`) | 22,919,353 | 2.746 s |
-| `regex_all_offsets` | 22,919,353 | 7.466 s |
-
-### ripgrep Search
-
-The bundled Linux ripgrep binary searched the same fixture with line numbers and no color output:
-
-| Query | Duration |
-| --- | ---: |
-| `ERROR` | 1.015 s |
-| `FATAL` | 0.844 s |
-
-### Time Range Filter (P0)
-
-`tests/logs/large_test.log` only has timestamps on a fraction of its lines, so it is not a
-reliable fixture for time filtering. The time-filter benchmark generates a dense fixture
-(every line timestamped, one second apart):
-
-- Fixture: `tests/logs/time_dense_test.log`, 1,272,372,658 bytes, 22,919,353 lines
-- Date: 2026-12-12, same WSL2 reference environment
-- Ranges: first `2024-03-07 07:37:18` – `2024-03-20 13:56:45` (~5%), then a 10% range,
-  then a 1% narrow range
-
-| Path | First filter | 10% range | 1% range |
-| --- | ---: | ---: | ---: |
-| Legacy per-line `strptime` (simulated) | 117.338 s | — | — |
-| Block time index + prefilter | 28.374 s | 5.315 s | 0.533 s |
-
-The P0 acceptance target is **≥4x** for the first query (10x is deferred to the
-native/Wasm phase): 117.3 s → 28.4 s is about **4.1x**. An exact index has to scan
-every line once, and pure-Python per-line regex/read overhead puts that floor around
-25–30 s for 22.9M lines. Subsequent ranges reuse the index and only scan candidate
-blocks: a 10% range is 5.3 s, and a 1% range is 0.53 s. Reaching the 10x first-query
-target requires a native/Wasm scan or an explicit sorted-log fast path (P1).
-
-Reproduce:
+## 原生引擎微基准
 
 ```bash
-# Generate the dense 1.3GB fixture (once)
-python3 tests/benchmarks/benchmark_time_filter.py \
-  --file tests/logs/time_dense_test.log --generate 22919353
-
-# Time index path
-python3 tests/benchmarks/benchmark_time_filter.py \
-  --file tests/logs/time_dense_test.log
-
-# Legacy per-line strptime baseline
-python3 tests/benchmarks/benchmark_time_filter.py \
-  --file tests/logs/time_dense_test.log --legacy-strptime
+cargo run --release -p loglayer-core --example native_bench -- /tmp/opencode/bench100.log
 ```
 
-The lightweight CI guard checks index reuse, block pruning and result parity without
-the large fixture:
+热页缓存多次运行范围（2026-12-26）：
+
+| 操作 | 耗时 | 说明 |
+| --- | ---: | --- |
+| 稀疏块行目录构建（含编码检测/JSON 采样） | 15.8–16.7 ms | 约 1MiB 检查点，不保存全量行偏移 |
+| 全文搜索 `ERROR`（Rayon 并行字节匹配） | 21.1–30.3 ms | 结果集为行位图 |
+| 时间范围过滤（并行扫描 + 时间快路径） | 36.6–39.4 ms | 可见 56,668 行，位图占用 215,840 bytes |
+
+结果缓存以 `(源版本 generation, 编码/大小/行数, 计划哈希, engine version)` 为键，
+按字节预算 LRU 淘汰；命中直接复用 `PlanResult` 位图，不重扫文件。
+追加更新在同一 inode 上只扩展稀疏目录并扫描新增字节。
+
+## 1.3GB 历史基线（已归档的 Python 实现）
+
+以下数据来自重写前的 Python/FastAPI 实现，仅用于对比背景；源码已从主线移除：
+
+- fixture：`large_test.log`，1,311,409,579 bytes，22,919,353 行
+- mmap 行偏移索引：约 2.7–4.3 s（全量行偏移占约 183MB）
+- `ripgrep` 搜索 `ERROR` / `FATAL`：约 1.0 s / 0.84 s
+- 稠密时间戳 1.3GB fixture 首次时间过滤：约 28.4 s
+
+1.3GB / 1.3GB 稠密 fixture 的原生正式基准门禁仍属后续任务；生成方法：
 
 ```bash
-python3 -m pytest tests/unit/test_time_filter_performance.py -q
+python3 scripts/gen_big_file.py tests/logs/large_test.log
 ```
 
-## Reproduce
-
-The large fixture is intentionally ignored by Git. Generate one locally when needed:
+## 回归检查
 
 ```bash
-python tests/benchmarks/gen_big_file.py tests/logs/large_test.log
-python tests/benchmarks/benchmark_indexing.py
+cargo test --workspace                 # 引擎位图/增量目录/计划/缓存/访问控制等单测
+npm run e2e                            # light Playwright E2E（Rust 宿主 + Vite）
+npm run e2e -- --heavy                 # heavy 1.3GB E2E（需大 fixture 与足够内存）
 ```
-
-To run the lightweight CI guard without a service or large fixture:
-
-```bash
-python tests/benchmarks/benchmark_guard.py
-```
-
-The guard creates a deterministic 50,000-line fixture, emits JSON, and fails when indexing exceeds 1.0 second or searching exceeds 0.5 second. These limits are deliberately broad to catch order-of-magnitude regressions while tolerating CI variance.
-
-## Release Gate
-
-`tests/benchmarks/phase2_gate.py` remains the deeper manual gate. It measures the browser workflow against the 1.3GB fixture, including open, search, scrolling, and jump latency. Run it only on a machine with the required fixture, Playwright/Chromium, both services, and sufficient memory:
-
-```bash
-python tests/benchmarks/phase2_gate.py
-```
-
-Do not compare results across machines without recording the operating system, CPU, memory, fixture size, and application revision.
-
-## Native Rust engine (rewrite branch, 2026-12-26)
-
-新原生内核（`crates/loglayer-core` + `crates/loglayer-local`）的轻量基准，用于日常回归与非 drvfs 磁盘的 CPU 热路径对比：
-
-- 参考环境：Linux/WSL2，本地文件 `/tmp/opencode/bench100.log`，82,057,778 bytes / 1,700,000 行（每 5 行为带时间戳行，其余为普通行）
-- 复现：
-  ```bash
-  cargo run --release -p loglayer-core --example native_bench -- /tmp/opencode/bench100.log
-  ```
-- 结果（热页缓存多次运行范围，2026-12-26）：
-  | 操作 | 耗时 | 说明 |
-  | --- | ---: | --- |
-  | 稀疏块行目录构建（含编码检测/JSON 采样） | 15.8–16.7 ms | 不保留全量行偏移，约 1MiB 检查点 |
-  | 全文搜索 `ERROR`（Rayon 并行字节匹配） | 21.1–30.3 ms | 稀疏/稠密自适应行位图 |
-  | 时间范围过滤（并行扫描 + 时间快路径） | 36.6–39.4 ms | 可见 56,668 行，位图占用 215,840 bytes |
-- 结果缓存：以 `(源版本 generation, 编码/大小/行数, 计划哈希, engine version)` 为键，按字节预算 LRU 淘汰；命中复用 `PlanResult` 位图，不重扫文件。
-- 追加更新：同一 inode 尾部追加仅扩展稀疏目录并扫描新增字节；1.3GB 正式门禁仍以独立 benchmark/nightly 任务为准。
-- 说明：该结果不包含 `/mnt/d` drvfs 冷页缓存 I/O；1.3GB 正式门禁仍以独立 benchmark/nightly 任务为准，不作为此处的固定承诺。
-

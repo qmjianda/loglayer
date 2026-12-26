@@ -21,8 +21,8 @@ done
 [ -d "$ROOT/node_modules" ] || warn "缺少 node_modules，先运行: npm install"
 
 # --- 3. Playwright ---
-if ! python3 -c "import playwright" >/dev/null 2>&1; then
-    crit "缺少 playwright 包: pip install -e ".[dev]""
+if ! python3 -c "import pytest, playwright, requests" >/dev/null 2>&1; then
+    crit "缺少 Python e2e 测试依赖: pip install pytest playwright requests"
 else
     python3 -m playwright install chromium >/dev/null 2>&1 || true
     if ! ls ~/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
@@ -35,9 +35,9 @@ HEAVY_MODE="${LOGLAYER_E2E_HEAVY:-0}"
 LARGE_LOG="$ROOT/tests/logs/large_test.log"
 if [ ! -f "$LARGE_LOG" ]; then
     if [ "$HEAVY_MODE" = "1" ]; then
-        crit "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 tests/benchmarks/gen_big_file.py $LARGE_LOG"
+        crit "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 scripts/gen_big_file.py $LARGE_LOG"
     else
-        warn "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 tests/benchmarks/gen_big_file.py $LARGE_LOG"
+        warn "缺少大日志 $LARGE_LOG，--heavy 前运行: python3 scripts/gen_big_file.py $LARGE_LOG"
     fi
 fi
 

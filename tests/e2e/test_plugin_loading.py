@@ -2,7 +2,7 @@
 外部标准插件加载 e2e 测试（standardize-plugin-system）。
 
 覆盖验收场景：
-1. 应用启动后从 examples/plugins/ 发现 demo-plugin：
+1. 应用启动后从内置 demo 插件注册表提供 demo-plugin：
    /api/get_layer_registry 含 demo.basics:anonymize（TRANSFORM，后端 logic 引擎）
    /api/get_ui_widgets 含 demo.basics:system-stats（statusbar 槽位）
 2. 状态栏渲染出 System Stats widget（声明式元数据 → 静态 renderer）

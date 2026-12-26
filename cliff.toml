@@ -9,7 +9,7 @@ header = """
 # Changelog
 
 本仓库采用 Conventional Commits 风格提交前缀（Feat:/Fix:/Perf:/Refactor:/Docs: 等），
-由 git-cliff 自动生成。版本号与 package.json / backend/__init__.py 手工同步。
+由 git-cliff 自动生成。版本号与 package.json / Cargo.toml / Cargo.lock 手工同步。
 
 """
 # A Tera template to be rendered for each release in the changelog.

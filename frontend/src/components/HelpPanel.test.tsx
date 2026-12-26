@@ -8,8 +8,8 @@ describe('HelpPanel', () => {
 
     expect(screen.getByText('LogLayer 使用手册')).toBeTruthy();
     expect(screen.getByText(`LogLayer v${__APP_VERSION__} · 本地服务模式`)).toBeTruthy();
-    expect(screen.getByText(/\.loglayer\/workspace\.db/)).toBeTruthy();
-    expect(screen.getByText(/\.loglayer\/cache\.db/)).toBeTruthy();
+    expect(screen.getByText(/\.loglayer\/workspace\.json/)).toBeTruthy();
+    expect(screen.getByText(/查询结果缓存仅保存在内存中/)).toBeTruthy();
     expect(screen.getByText(/约每 1.2 秒检查一次变化/)).toBeTruthy();
     expect(screen.getByText(/服务与 API/)).toBeTruthy();
   });

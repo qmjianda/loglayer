@@ -149,7 +149,7 @@ def kill_existing_servers():
             print(f"[e2e] Killing existing server on port {port}: pid={pid}")
             _kill_process_tree(pid)
     # 兜底：明确按命令行匹配（可能未绑定端口但进程存在）
-    for name in ("loglayer.cli", "target/debug/loglayer", "target/release/loglayer", "vite --port", "vite/bin/vite.js"):
+    for name in ("target/debug/loglayer", "target/release/loglayer", "vite --port", "vite/bin/vite.js"):
         try:
             out = subprocess.run(
                 ["pgrep", "-f", name],

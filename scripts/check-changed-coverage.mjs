@@ -47,7 +47,7 @@ const result = spawnSync(
 );
 
 if (result.error) {
-  console.error("[Coverage] 无法运行 diff-cover，请执行 pip install -e '.[dev]'");
+  console.error("[Coverage] 无法运行 diff-cover，请执行 pip install diff-cover");
   process.exit(2);
 }
 process.exit(result.status ?? 1);

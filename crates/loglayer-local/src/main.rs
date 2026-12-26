@@ -1,3 +1,4 @@
+mod access;
 mod cache;
 mod plan_service;
 mod state;
@@ -7,6 +8,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State as AxState};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -17,6 +19,7 @@ use loglayer_core::json_data::detect_json_lines;
 use loglayer_core::layers::{parse_layers, parse_search_config, SearchConfig};
 use loglayer_core::plan::compute_plan;
 use loglayer_core::source::{CoreError, SourceFile};
+use access::{url_with_token, AccessPolicy};
 use plan_service::{apply_plan_request, emit_counts, take_session};
 use serde_json::{json, Map, Value};
 use state::{build_registry, build_widgets, AppState, Session};
@@ -29,6 +32,69 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 type App = Arc<AppState>;
+
+#[cfg(feature = "embed-frontend")]
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
+
+    pub fn lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
+        let rel = path.trim_start_matches('/');
+        let rel = if rel.is_empty() { "index.html" } else { rel };
+        EMBEDDED_FILES
+            .iter()
+            .find(|(name, _, _)| *name == rel)
+            .map(|(_, bytes, mime)| (*bytes, *mime))
+    }
+}
+
+async fn access_middleware(
+    AxState(state): AxState<App>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let policy = state.access_policy();
+    let path = request.uri().path().to_string();
+    if path.starts_with("/api/") && path != "/api/version" {
+        if policy.token.is_some() {
+            let header = request
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            let mut parts = header.splitn(2, ' ');
+            let scheme = parts.next().unwrap_or("");
+            let credential = parts.next().unwrap_or("").trim();
+            if !scheme.eq_ignore_ascii_case("bearer") || !policy.token_matches(Some(credential)) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(json!({"detail": "Unauthorized"})),
+                )
+                    .into_response();
+            }
+        }
+        if policy.is_read_only_blocked(request.method().as_str(), &path) {
+            return (StatusCode::FORBIDDEN, Json(json!({"detail": "Read-only mode"}))).into_response();
+        }
+    }
+    next.run(request).await
+}
+
+fn forbidden_path() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"detail": "Path is outside allowed roots"})),
+    )
+        .into_response()
+}
+
+fn ensure_path_allowed(state: &AppState, path: &str) -> Option<Response> {
+    if state.path_allowed(path) {
+        None
+    } else {
+        Some(forbidden_path())
+    }
+}
 
 fn body_str<'a>(body: &'a Value, key: &str) -> &'a str {
     body.get(key).and_then(Value::as_str).unwrap_or("")
@@ -53,7 +119,15 @@ fn query_u64(q: &HashMap<String, String>, key: &str, default: u64) -> u64 {
 }
 
 
-async fn ws_handler(ws: WebSocketUpgrade, AxState(state): AxState<App>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    AxState(state): AxState<App>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let policy = state.access_policy();
+    if policy.token.is_some() && !policy.token_matches(params.get("token").map(String::as_str)) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"detail": "Unauthorized"}))).into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
@@ -111,12 +185,15 @@ async fn get_open_files(AxState(state): AxState<App>) -> Json<Value> {
     Json(json!({ "file_ids": ids }))
 }
 
-async fn open_file(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
+async fn open_file(AxState(state): AxState<App>, Json(body): Json<Value>) -> Response {
     let file_id = body_str(&body, "file_id").to_string();
     let file_path = body_str(&body, "file_path").to_string();
     let encoding = body.get("encoding").and_then(Value::as_str);
     if file_id.is_empty() || file_path.is_empty() {
-        return Json(json!(false));
+        return Json(json!(false)).into_response();
+    }
+    if let Some(response) = ensure_path_allowed(&state, &file_path) {
+        return response;
     }
     match Session::open(&state, &file_id, &file_path, encoding) {
         Ok(session) => {
@@ -137,11 +214,11 @@ async fn open_file(AxState(state): AxState<App>, Json(body): Json<Value>) -> Jso
                 "fileLoaded",
                 vec![json!(file_id), json!(payload)],
             );
-            Json(json!(true))
+            Json(json!(true)).into_response()
         }
         Err(error) => {
             eprintln!("[OpenFile] failed {file_path}: {error}");
-            Json(json!(false))
+            Json(json!(false)).into_response()
         }
     }
 }
@@ -375,17 +452,30 @@ fn list_directory_items(folder_path: &str) -> Vec<Value> {
     items
 }
 
-async fn list_directory_get(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+async fn list_directory_get(
+    AxState(state): AxState<App>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let path = params.get("folder_path").map(String::as_str).unwrap_or("");
-    Json(json!(list_directory_items(path)))
+    if let Some(response) = ensure_path_allowed(&state, path) {
+        return response;
+    }
+    Json(json!(list_directory_items(path))).into_response()
 }
 
-async fn list_directory_post(Json(body): Json<Value>) -> Json<Value> {
+async fn list_directory_post(
+    AxState(state): AxState<App>,
+    Json(body): Json<Value>,
+) -> Response {
     let path = body_str(&body, "path");
+    if let Some(response) = ensure_path_allowed(&state, path) {
+        return response;
+    }
     Json(json!({
         "items": list_directory_items(path),
         "path": path,
     }))
+    .into_response()
 }
 
 fn collect_log_files(folder: &Path, out: &mut Vec<Value>) {
@@ -420,11 +510,17 @@ fn collect_log_files(folder: &Path, out: &mut Vec<Value>) {
     }
 }
 
-async fn list_logs_in_folder(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+async fn list_logs_in_folder(
+    AxState(state): AxState<App>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let path = params.get("folder_path").map(String::as_str).unwrap_or("");
+    if let Some(response) = ensure_path_allowed(&state, path) {
+        return response;
+    }
     let mut items = Vec::new();
     collect_log_files(&expand_tilde(path), &mut items);
-    Json(json!(items))
+    Json(json!(items)).into_response()
 }
 
 async fn select_files() -> Json<Value> {
@@ -440,55 +536,93 @@ async fn select_folder() -> Json<Value> {
 async fn get_workspace_state(
     AxState(state): AxState<App>,
     Query(params): Query<HashMap<String, String>>,
-) -> Json<String> {
+) -> Response {
     let key = params.get("key").map(String::as_str).unwrap_or("");
-    let folder = params.get("folder_path").map(String::as_str);
-    Json(state.get_workspace_state(key, folder))
+    let folder = params.get("folder_path").map(String::as_str).unwrap_or("");
+    if !folder.is_empty() {
+        if let Some(response) = ensure_path_allowed(&state, folder) {
+            return response;
+        }
+    }
+    Json(state.get_workspace_state(key, params.get("folder_path").map(String::as_str)))
+        .into_response()
 }
 
-async fn put_workspace_state(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
+async fn put_workspace_state(AxState(state): AxState<App>, Json(body): Json<Value>) -> Response {
     let key = body_str(&body, "key");
     let value = body_str(&body, "value");
-    let folder = body.get("folder_path").and_then(Value::as_str);
-    Json(json!(state.put_workspace_state(folder, key, value)))
+    let folder_raw = body.get("folder_path").and_then(Value::as_str);
+    if let Some(folder) = folder_raw.filter(|f| !f.is_empty()) {
+        if let Some(response) = ensure_path_allowed(&state, folder) {
+            return response;
+        }
+    }
+    Json(json!(state.put_workspace_state(folder_raw, key, value))).into_response()
 }
 
 async fn get_workspace_files(
     AxState(state): AxState<App>,
     Query(params): Query<HashMap<String, String>>,
-) -> Json<Value> {
-    let folder = params.get("folder_path").map(String::as_str);
-    Json(json!(state.get_workspace_files(folder)))
+) -> Response {
+    let folder_raw = params.get("folder_path").map(String::as_str);
+    if let Some(folder) = folder_raw.filter(|f| !f.is_empty()) {
+        if let Some(response) = ensure_path_allowed(&state, folder) {
+            return response;
+        }
+    }
+    Json(state.get_workspace_files(folder_raw)).into_response()
 }
 
-async fn put_workspace_files(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
-    let folder = body.get("folder_path").and_then(Value::as_str);
+async fn put_workspace_files(AxState(state): AxState<App>, Json(body): Json<Value>) -> Response {
+    let folder_raw = body.get("folder_path").and_then(Value::as_str);
+    if let Some(folder) = folder_raw.filter(|f| !f.is_empty()) {
+        if let Some(response) = ensure_path_allowed(&state, folder) {
+            return response;
+        }
+    }
     let files = body
         .get("files")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    Json(json!(state.put_workspace_files(folder, files)))
+    Json(json!(state.put_workspace_files(folder_raw, files))).into_response()
 }
 
-async fn remove_workspace_file(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
-    let folder = body.get("folder_path").and_then(Value::as_str);
+async fn remove_workspace_file(
+    AxState(state): AxState<App>,
+    Json(body): Json<Value>,
+) -> Response {
+    let folder_raw = body.get("folder_path").and_then(Value::as_str);
+    if let Some(folder) = folder_raw.filter(|f| !f.is_empty()) {
+        if let Some(response) = ensure_path_allowed(&state, folder) {
+            return response;
+        }
+    }
     let path = body_str(&body, "path");
-    Json(json!(state.remove_workspace_file(folder, path)))
+    Json(json!(state.remove_workspace_file(folder_raw, path))).into_response()
 }
 
-async fn save_workspace_config(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
+async fn save_workspace_config(
+    AxState(state): AxState<App>,
+    Json(body): Json<Value>,
+) -> Response {
     let folder = body_str(&body, "folder_path");
+    if let Some(response) = ensure_path_allowed(&state, folder) {
+        return response;
+    }
     let config = body_str(&body, "config_json");
-    Json(json!(state.save_workspace_config(folder, config)))
+    Json(json!(state.save_workspace_config(folder, config))).into_response()
 }
 
 async fn load_workspace_config(
     AxState(state): AxState<App>,
     Query(params): Query<HashMap<String, String>>,
-) -> Json<String> {
+) -> Response {
     let folder = params.get("folder_path").map(String::as_str).unwrap_or("");
-    Json(state.load_workspace_config(folder))
+    if let Some(response) = ensure_path_allowed(&state, folder) {
+        return response;
+    }
+    Json(state.load_workspace_config(folder)).into_response()
 }
 
 async fn get_cache_config(AxState(state): AxState<App>) -> Json<Value> {
@@ -1139,19 +1273,22 @@ async fn export_visible_content(AxState(state): AxState<App>, Json(body): Json<V
     }))
 }
 
-async fn export_logs(AxState(state): AxState<App>, Json(body): Json<Value>) -> Json<Value> {
+async fn export_logs(AxState(state): AxState<App>, Json(body): Json<Value>) -> Response {
     let file_id = body_str(&body, "file_id");
     let output_path = body_str(&body, "output_path");
+    if let Some(response) = ensure_path_allowed(&state, output_path) {
+        return response;
+    }
     let format = body.get("format").and_then(Value::as_str).unwrap_or("txt").to_lowercase();
     let include_line_numbers = body_bool(&body, "include_line_numbers", true);
     let Some(session_arc) = state.get_session(file_id) else {
-        return Json(json!({"success": false, "error": "File not found"}));
+        return Json(json!({"success": false, "error": "File not found"})).into_response();
     };
     let session = session_arc.lock().unwrap();
     let (content, _, _) = render_export(&session, &format, include_line_numbers, usize::MAX);
     match fs::write(output_path, content) {
-        Ok(_) => Json(json!({"success": true, "path": output_path})),
-        Err(error) => Json(json!({"success": false, "error": error.to_string()})),
+        Ok(_) => Json(json!({"success": true, "path": output_path})).into_response(),
+        Err(error) => Json(json!({"success": false, "error": error.to_string()})).into_response(),
     }
 }
 
@@ -1191,8 +1328,14 @@ fn walk_workspace_files(root: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
     }
 }
 
-async fn search_workspace(Json(body): Json<Value>) -> Json<Value> {
+async fn search_workspace(
+    AxState(state): AxState<App>,
+    Json(body): Json<Value>,
+) -> Response {
     let root = body_str(&body, "root").to_string();
+    if let Some(response) = ensure_path_allowed(&state, &root) {
+        return response;
+    }
     let query = body_str(&body, "query").to_string();
     let regex = body_bool(&body, "regex", false);
     let case_sensitive = body_bool(&body, "case_sensitive", false);
@@ -1200,10 +1343,10 @@ async fn search_workspace(Json(body): Json<Value>) -> Json<Value> {
     let max_results = body_i64(&body, "max_results", 1000).clamp(1, 5000) as usize;
     let started = Instant::now();
     if root.is_empty() || !Path::new(&root).is_dir() {
-        return Json(json!({"error": "工作区目录不存在"}));
+        return Json(json!({"error": "工作区目录不存在"})).into_response();
     }
     if query.is_empty() {
-        return Json(json!({"root": root, "query": query, "files": [], "total": 0, "truncated": false}));
+        return Json(json!({"root": root, "query": query, "files": [], "total": 0, "truncated": false})).into_response();
     }
     let matcher = match loglayer_core::search::LineMatcher::compile(
         &query,
@@ -1219,7 +1362,7 @@ async fn search_workspace(Json(body): Json<Value>) -> Json<Value> {
                 "truncated": false,
                 "error": format!("工作区搜索失败: {e}"),
                 "durationMs": started.elapsed().as_millis() as i64,
-            }));
+            })).into_response();
         }
     };
     let mut paths = Vec::new();
@@ -1270,7 +1413,7 @@ async fn search_workspace(Json(body): Json<Value>) -> Json<Value> {
         "total": total,
         "truncated": truncated,
         "durationMs": started.elapsed().as_millis() as i64,
-    }))
+    })).into_response()
 }
 
 // ---------------- registry / widgets / diagnostics ----------------
@@ -1352,11 +1495,34 @@ async fn serve_fallback() -> Response {
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
+#[cfg(feature = "embed-frontend")]
+async fn serve_embedded(uri: axum::http::Uri) -> Response {
+    use axum::http::header;
+    let path = uri.path();
+    if path == "/ws" || path == "/api" || path.starts_with("/api/") {
+        return serve_fallback().await;
+    }
+    let found = embedded::lookup(path).or_else(|| {
+        if !path.rsplit('/').next().unwrap_or("").contains('.') {
+            embedded::lookup("index.html")
+        } else {
+            None
+        }
+    });
+    match found {
+        Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        None => serve_fallback().await,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let mut port: u16 = 12345;
     let mut host = String::from("127.0.0.1");
     let mut no_browser = false;
+    let mut token: Option<String> = None;
+    let mut read_only = false;
+    let mut allowed_roots: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1374,12 +1540,25 @@ async fn main() {
                 }
             }
             "--no-browser" => no_browser = true,
+            "--token" => {
+                if let Some(value) = args.next() {
+                    token = Some(value);
+                }
+            }
+            "--read-only" => read_only = true,
+            "--allowed-root" => {
+                if let Some(value) = args.next() {
+                    allowed_roots.push(value);
+                }
+            }
             "--version" => {
                 println!("{}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--help" | "-h" => {
-                println!("Usage: loglayer [--port PORT] [--host HOST] [--no-browser] [paths...]");
+                println!(
+                    "Usage: loglayer [--port PORT] [--host HOST] [--no-browser] [--token TOKEN] [--read-only] [--allowed-root DIR]... [paths...]"
+                );
                 return;
             }
             _ if arg.starts_with("--") => {}
@@ -1387,30 +1566,10 @@ async fn main() {
         }
     }
     let state = Arc::new(AppState::new());
+    let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
+    state.set_access_policy(policy.clone());
     if !paths.is_empty() {
         *state.pending_cli_paths.lock().unwrap() = paths.clone();
-    }
-    let mut web_dir = std::env::var("LOGLAYER_WEB_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            if PathBuf::from("dist/index.html").exists() {
-                PathBuf::from("dist")
-            } else {
-                PathBuf::from("frontend/dist")
-            }
-        });
-    if !web_dir.exists() {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                for name in ["www", "dist"] {
-                    let candidate = dir.join(name);
-                    if candidate.exists() {
-                        web_dir = candidate;
-                        break;
-                    }
-                }
-            }
-        }
     }
     let api = Router::new()
         .route("/ws", get(ws_handler))
@@ -1464,14 +1623,46 @@ async fn main() {
         .route("/api/ready", post(ready))
         .route("/api/cli/open_paths", post(cli_open_paths))
         .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            access_middleware,
+        ))
         .layer(tower_http::cors::CorsLayer::permissive());
-    let app = if web_dir.exists() {
-        let index = web_dir.join("index.html");
-        let serve_dir = tower_http::services::ServeDir::new(&web_dir)
-            .not_found_service(tower_http::services::ServeFile::new(&index));
-        api.fallback_service(serve_dir)
-    } else {
-        api.fallback(serve_fallback)
+    #[cfg(feature = "embed-frontend")]
+    let app = api.fallback(serve_embedded);
+
+    #[cfg(not(feature = "embed-frontend"))]
+    let app = {
+        let mut web_dir = std::env::var("LOGLAYER_WEB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                if PathBuf::from("dist/index.html").exists() {
+                    PathBuf::from("dist")
+                } else {
+                    PathBuf::from("frontend/dist")
+                }
+            });
+        if !web_dir.exists() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    for name in ["www", "dist"] {
+                        let candidate = dir.join(name);
+                        if candidate.exists() {
+                            web_dir = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if web_dir.exists() {
+            let index = web_dir.join("index.html");
+            let serve_dir = tower_http::services::ServeDir::new(&web_dir)
+                .not_found_service(tower_http::services::ServeFile::new(&index));
+            api.fallback_service(serve_dir)
+        } else {
+            api.fallback(serve_fallback)
+        }
     };
     let addr = format!("{host}:{port}");
     let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -1482,15 +1673,24 @@ async fn main() {
         }
     };
     let url_host = if host == "0.0.0.0" { "127.0.0.1" } else { host.as_str() };
-    eprintln!("[LogLayer] native host listening on http://{url_host}:{port}");
+    let base_url = format!("http://{url_host}:{port}");
+    let access_url = url_with_token(&base_url, policy.token.as_deref());
+    eprintln!("[LogLayer] native host listening on {base_url}");
+    if policy.generated_token {
+        eprintln!(
+            "[Access] Non-loopback host without --token; generated access token is embedded in the URL."
+        );
+    }
+    if policy.token.is_some() {
+        eprintln!("[Access] Token required; open {access_url}");
+    }
     if !no_browser {
-        let url = format!("http://{url_host}:{port}");
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &access_url]).spawn();
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&url).spawn();
+        let _ = std::process::Command::new("open").arg(&access_url).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(&access_url).spawn();
     }
     axum::serve(listener, app).await.expect("server");
 }

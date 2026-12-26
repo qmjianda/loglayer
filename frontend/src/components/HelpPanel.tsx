@@ -67,8 +67,8 @@ export const HelpPanel: React.FC = () => {
             LogLayer 使用手册
           </h2>
           <p className="text-sm text-theme-secondary leading-relaxed">
-            LogLayer v{__APP_VERSION__} 是运行在本机的浏览器日志分析工具。它通过索引、虚拟化渲染和
-            ripgrep，帮助你浏览、搜索和标记大型日志文件；原始文件始终保持不变。
+            LogLayer v{__APP_VERSION__} 是运行在本机的浏览器日志分析工具。它通过 Rust 原生引擎的
+            稀疏块行目录、并行扫描与位图结果、虚拟化渲染，帮助你浏览、搜索和标记大型日志文件；原始文件始终保持不变。
           </p>
         </header>
 
@@ -81,7 +81,7 @@ export const HelpPanel: React.FC = () => {
             <p>
               打开文件夹会建立工作区并列出其中的日志文件；文件不会全部自动加载，点击需要分析的文件即可打开。
             </p>
-            <p>首次打开文件会建立行偏移索引，大文件可能需要等待；之后可复用工作区缓存。</p>
+            <p>首次打开文件会建立稀疏块行目录，大文件可能需要等待；追加更新只扫描新增字节。</p>
             <p>
               文件树支持右键打开、复制路径、刷新目录、关闭文件或从历史移除；行也可用 Enter/Space
               打开，用左右方向键展开或折叠文件夹。
@@ -177,12 +177,11 @@ export const HelpPanel: React.FC = () => {
             <div className="text-xs text-theme-secondary space-y-3 leading-relaxed">
               <p>
                 选择工作区后，文件历史、打开状态、图层、书签和编辑器布局会保存到工作区目录的
-                <code className="text-theme-success mx-1">.loglayer/workspace.db</code>。
+                <code className="text-theme-success mx-1">.loglayer/workspace.json</code>。
               </p>
               <p>
-                行偏移索引缓存位于同目录的{' '}
-                <code className="text-theme-success mx-1">.loglayer/cache.db</code>，可在设置的“高级
-                → 缓存”中调整上限或清空。清空缓存不会删除工作区配置。
+                查询结果缓存仅保存在内存中（按字节预算 LRU 淘汰），可在设置的“高级 →
+                缓存”中调整上限或清空。清空缓存不会删除工作区配置。
               </p>
               <p>
                 设置面板可调整主题、字体、行高、行号、虚拟行号、标尺、空白字符、搜索默认选项、搜索历史上限、缓存大小和调试模式；虚拟滚动下自动换行暂不可用。
@@ -219,17 +218,16 @@ export const HelpPanel: React.FC = () => {
             </h3>
             <div className="text-xs text-theme-secondary space-y-2 leading-relaxed">
               <p>
-                LogLayer 由本地 FastAPI 服务和浏览器前端组成。默认地址为
+                LogLayer 由本地 Rust 单二进制宿主提供内嵌前端与 REST/WebSocket 服务。默认地址为
                 <code className="text-theme-warning mx-1">http://127.0.0.1:12345</code>
                 ，开发前端地址为
                 <code className="text-theme-warning mx-1">http://127.0.0.1:3000</code>。
               </p>
               <p>
-                FastAPI 交互文档位于服务地址的{' '}
-                <code className="text-theme-warning mx-1">/docs</code>
-                ，备用文档位于
-                <code className="text-theme-warning mx-1">/redoc</code>；实时信号使用
-                <code className="text-theme-warning mx-1">/ws</code>。
+                REST 接口基路径为
+                <code className="text-theme-warning mx-1">/api</code>；实时信号使用
+                <code className="text-theme-warning mx-1">/ws</code>；诊断信息位于
+                <code className="text-theme-warning mx-1">/api/diagnostics</code>。
               </p>
               <p className="text-theme-warning/80">
                 默认服务只监听本机。使用 <code className="mx-1">--host 0.0.0.0</code>{' '}
@@ -258,11 +256,11 @@ export const HelpPanel: React.FC = () => {
                 <code className="text-theme-warning">jq -c . input.json &gt; output.jsonl</code>。
               </li>
               <li>
-                视图使用虚拟化渲染，但完整行偏移索引仍会占用内存；文件越大，建议预留更多内存。
+                视图使用虚拟化渲染；稀疏块行目录只保存约 1MiB
+                检查点，不保存随行数线性增长的全量行偏移；查询结果使用自适应位图。
               </li>
               <li>
-                搜索、过滤和等级匹配依赖 ripgrep。发布包自带对应平台二进制，源码运行需保留 bin
-                目录或让 rg 在 PATH 中可用。
+                搜索、过滤与等级匹配由内置 Rust 原生引擎完成，不依赖外部 ripgrep、Python 或 SQLite。
               </li>
               <li>打开文件夹不会自动载入所有文件；按需打开文件可以减少启动时的索引和内存压力。</li>
             </ul>

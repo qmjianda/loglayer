@@ -8,6 +8,9 @@ license.workspace = true
 name = "loglayer"
 path = "src/main.rs"
 
+[features]
+embed-frontend = []
+
 [dependencies]
 loglayer-core = { path = "../loglayer-core" }
 serde.workspace = true
@@ -17,6 +20,7 @@ axum.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

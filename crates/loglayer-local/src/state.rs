@@ -1,5 +1,6 @@
 //! 本地主机状态：会话、工作区文档、书签与版本化查询结果。
 
+use crate::access::AccessPolicy;
 use crate::cache::PlanCache;
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
@@ -328,6 +329,7 @@ pub struct AppState {
     pub cache_size_mb: Mutex<u64>,
     pub max_workers: Mutex<usize>,
     pub plan_cache: Mutex<PlanCache>,
+    pub access_policy: Mutex<AccessPolicy>,
     pub tx: broadcast::Sender<String>,
     pub pending_cli_paths: Mutex<Vec<String>>,
     pub generation: AtomicU64,
@@ -344,6 +346,7 @@ impl AppState {
             cache_size_mb: Mutex::new(DEFAULT_CACHE_MB),
             max_workers: Mutex::new(4),
             plan_cache: Mutex::new(PlanCache::new(DEFAULT_CACHE_MB * 1024 * 1024)),
+            access_policy: Mutex::new(AccessPolicy::default()),
             tx,
             pending_cli_paths: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
@@ -597,6 +600,18 @@ impl AppState {
         }
         let value = Value::Object(map).to_string();
         self.put_workspace_state(None, &key, &value);
+    }
+
+    pub fn access_policy(&self) -> AccessPolicy {
+        self.access_policy.lock().unwrap().clone()
+    }
+
+    pub fn set_access_policy(&self, policy: AccessPolicy) {
+        *self.access_policy.lock().unwrap() = policy;
+    }
+
+    pub fn path_allowed(&self, path: &str) -> bool {
+        self.access_policy().path_allowed(path)
     }
 
     pub fn get_session(&self, file_id: &str) -> Option<Arc<Mutex<Session>>> {

@@ -2,7 +2,7 @@
   {
     "type": "FILTER",
     "display_name": "过滤图层",
-    "description": "使用 ripgrep 进行高效文本过滤",
+    "description": "使用原生引擎进行高效文本过滤",
     "icon": "filter",
     "category": "filtering",
     "engine": "native",
