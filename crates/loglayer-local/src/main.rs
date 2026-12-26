@@ -248,30 +248,42 @@ async fn main() {
     }
     let _ = loglayer_core::parallel::configure_worker_limit(4);
     loglayer_core::text_validation::cleanup_startup_conversions();
-    for raw in &paths {
-        let expanded = expand_tilde(raw);
-        if !expanded.is_file() || expanded.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gz")).unwrap_or(false) {
+    let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
+    let mut allowed_paths: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if !policy.path_allowed(&raw) {
+            eprintln!("[CLI] Path outside allowed roots: {}", raw);
             continue;
         }
-        match loglayer_core::text_validation::validate_log_file(&expanded, None) {
-            Ok(inspection) if inspection.status == "valid" => {}
-            Ok(inspection) => {
-                let code = match inspection.status.as_str() {
-                    "binary" => "binary_file",
-                    "encoding_mismatch" => "encoding_mismatch",
-                    _ => "invalid_text_file",
-                };
-                eprintln!("[CLI] Invalid log file: {} ({code})", raw);
-                std::process::exit(1);
-            }
-            Err(error) => {
-                eprintln!("[CLI] Invalid log file: {} ({error})", raw);
-                std::process::exit(1);
+        let expanded = expand_tilde(&raw);
+        if expanded.is_file()
+            && !expanded
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("gz"))
+                .unwrap_or(false)
+        {
+            match loglayer_core::text_validation::validate_log_file(&expanded, None) {
+                Ok(inspection) if inspection.status == "valid" => {}
+                Ok(inspection) => {
+                    let code = match inspection.status.as_str() {
+                        "binary" => "binary_file",
+                        "encoding_mismatch" => "encoding_mismatch",
+                        _ => "invalid_text_file",
+                    };
+                    eprintln!("[CLI] Invalid log file: {} ({code})", raw);
+                    std::process::exit(1);
+                }
+                Err(error) => {
+                    eprintln!("[CLI] Invalid log file: {} ({error})", raw);
+                    std::process::exit(1);
+                }
             }
         }
+        allowed_paths.push(raw);
     }
+    let paths = allowed_paths;
     let state = Arc::new(AppState::new());
-    let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
     state.set_access_policy(policy.clone());
     let workspace_host = host::WorkspaceHost::spawn(state.clone());
     let rpc_router = rpc::rpc_router(workspace_host.clone());
