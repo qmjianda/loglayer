@@ -7,6 +7,7 @@
 use crate::encoding::{self, EncodingSpec};
 use crate::sha256::Sha256;
 use encoding_rs::CoderResult;
+use memmap2::MmapOptions;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -322,6 +323,20 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
         }
     }
 
+    fn apply_ascii_plain(&mut self, bytes: &[u8], newlines: u64, controls: u64) {
+        self.total_chars += bytes.len() as u64;
+        self.control_count += controls;
+        self.current_line += newlines;
+        self.output_bytes += bytes.len() as u64;
+        if self.preview_chars >= SAFE_PREVIEW_CHARS {
+            if !bytes.is_empty() {
+                self.preview_truncated = true;
+            }
+        } else if let Ok(text) = std::str::from_utf8(bytes) {
+            self.push_preview(text);
+        }
+    }
+
     fn emit_text(&mut self, text: &str) -> Result<(), ScanError> {
         if text.is_empty() {
             return Ok(());
@@ -455,10 +470,105 @@ fn valid_utf8_sequence_len(data: &[u8], index: usize) -> Option<usize> {
         .map(|_| len)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AsciiPlainStats {
+    newlines: u64,
+    controls: u64,
+}
+
+/// 仅接受“全部为 ASCII 且不含 NUL”的字节段，一趟向量化统计换行与非允许控制字符。
+/// 返回 None 时回退通用 UTF-8 容错路径（负字节/NUL/非法序列按原语义处理）。
+#[cfg(target_arch = "x86_64")]
+fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
+    use std::arch::x86_64::*;
+    let len = bytes.len();
+    let mut offset = 0usize;
+    let mut newlines = 0u64;
+    let mut controls = 0u64;
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let lt20 = _mm_set1_epi8(0x20);
+        let nl = _mm_set1_epi8(0x0a);
+        let tab = _mm_set1_epi8(0x09);
+        let ff = _mm_set1_epi8(0x0c);
+        let cr = _mm_set1_epi8(0x0d);
+        let esc = _mm_set1_epi8(0x1b);
+        while offset + 16 <= len {
+            let v = _mm_loadu_si128(bytes.as_ptr().add(offset) as *const __m128i);
+            // 高位（非 ASCII）或 NUL 任一出现即交给通用路径。
+            if _mm_movemask_epi8(v) != 0
+                || _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0
+            {
+                return None;
+            }
+            let nl_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, nl)) as u32;
+            newlines += nl_mask.count_ones() as u64;
+            let below = _mm_cmplt_epi8(v, lt20);
+            let allowed = _mm_or_si128(
+                _mm_cmpeq_epi8(v, tab),
+                _mm_or_si128(
+                    _mm_cmpeq_epi8(v, nl),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(v, ff),
+                        _mm_or_si128(_mm_cmpeq_epi8(v, cr), _mm_cmpeq_epi8(v, esc)),
+                    ),
+                ),
+            );
+            let ctrl = _mm_andnot_si128(allowed, below);
+            controls += (_mm_movemask_epi8(ctrl) as u32).count_ones() as u64;
+            offset += 16;
+        }
+    }
+    for &byte in &bytes[offset..] {
+        if byte == 0 || byte >= 0x80 {
+            return None;
+        }
+        if byte == b'\n' {
+            newlines += 1;
+        }
+        if byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) {
+            controls += 1;
+        }
+    }
+    Some(AsciiPlainStats {
+        newlines,
+        controls,
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
+    let mut newlines = 0u64;
+    let mut controls = 0u64;
+    for &byte in bytes {
+        if byte == 0 || byte >= 0x80 {
+            return None;
+        }
+        if byte == b'\n' {
+            newlines += 1;
+        }
+        if byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) {
+            controls += 1;
+        }
+    }
+    Some(AsciiPlainStats {
+        newlines,
+        controls,
+    })
+}
+
 fn scan_utf8_body(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), ScanError> {
     let base = processor.offset_base;
     let len = data.len();
     let mut index = 0usize;
+    // 校验/检查路径（无输出 writer、无输出哈希）：纯 ASCII 无 NUL 大段单趟 SIMD 统计。
+    if index < len && processor.writer.is_none() && processor.output_hasher.is_none() {
+        if let Some(stats) = scan_ascii_plain_fast(&data[index..]) {
+            processor.maybe_cancel(index)?;
+            processor.apply_ascii_plain(&data[index..], stats.newlines, stats.controls);
+            return Ok(());
+        }
+    }
     // 常见合法 UTF-8（大日志快路径）：无 NUL 且整段严格合法时一次 SIMD 校验 + 单次统计。
     if index < len && memchr::memchr(0, &data[index..]).is_none() {
         match std::str::from_utf8(&data[index..]) {
@@ -1116,21 +1226,19 @@ impl<'w, 'c> StreamScanner<'w, 'c> {
     }
 }
 
-fn scan_file_encoding(
-    resolved: &Path,
+/// 在只读映射/内存字节上按固定块扫描（无文件读拷贝，堆占用恒定）。
+fn scan_bytes_encoding(
+    data: &[u8],
     encoding_id: &str,
     cancel: Option<&dyn Fn() -> bool>,
     writer: Option<&mut dyn Write>,
 ) -> Result<ScanOutcome, ScanError> {
-    let mut file = File::open(resolved)?;
     let mut scanner = StreamScanner::new(encoding_id, writer, cancel)?;
-    let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        scanner.feed(&buffer[..read], false)?;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + STREAM_CHUNK_BYTES).min(data.len());
+        scanner.feed(&data[offset..end], false)?;
+        offset = end;
     }
     scanner.finish()
 }
@@ -1250,39 +1358,6 @@ fn classify_binary(scanner: &ScanOutcome, sample: &[u8]) -> (bool, &'static str)
     (false, "invalid_text")
 }
 
-/// 只读取用于编码探测/二进制分类的头部样本（≤64 KiB），不把整文件读入内存。
-fn read_preview_sample(path: &Path) -> Result<(fs::Metadata, Vec<u8>), io::Error> {
-    let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let want = metadata.len().min(65536) as usize;
-    let mut sample = vec![0u8; want];
-    let mut filled = 0usize;
-    while filled < want {
-        let read = file.read(&mut sample[filled..])?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-    }
-    sample.truncate(filled);
-    Ok((metadata, sample))
-}
-
-/// 分块读取计算 SHA-256（固定缓冲，堆占用恒定）。
-fn stream_sha256(path: &Path) -> Result<String, io::Error> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher.finalize_hex())
-}
-
 fn inspect_internal(
     path: &Path,
     requested_encoding: Option<&str>,
@@ -1299,8 +1374,17 @@ fn inspect_internal(
             Some(id)
         }
     };
-    let (metadata, sample_vec) = read_preview_sample(&resolved)?;
-    let sample = sample_vec.as_slice();
+    // 只读映射：校验/检查按数据访问，无需把整文件拷贝进堆缓冲；内存仍只保留 ≤64KiB 样本与固定输出缓冲。
+    let file = File::open(&resolved)?;
+    let metadata = file.metadata()?;
+    let mmap = if metadata.len() > 0 {
+        Some(unsafe { MmapOptions::new().map(&file)? })
+    } else {
+        None
+    };
+    let data: &[u8] = mmap.as_ref().map(|m| &m[..]).unwrap_or(&[]);
+    let sample_len = data.len().min(65536);
+    let sample = &data[..sample_len];
     let detected = if canonical_requested.is_none() {
         Some(encoding::detect_encoding(sample))
     } else {
@@ -1322,7 +1406,7 @@ fn inspect_internal(
     let requested_label = canonical_requested.unwrap_or("auto").to_string();
     let spec_by_id = |id: &str| -> EncodingSpec { encoding::spec(id) };
 
-    let primary_outcome = scan_file_encoding(&resolved, primary, cancel, None)?;
+    let primary_outcome = scan_bytes_encoding(data, primary, cancel, None)?;
 
     let make_result = |status: &str, encoding_id: &str, source: Option<&str>, outcome: &ScanOutcome, snapshot: Option<TextFileSnapshot>, extra: TextInspectionExtra| -> TextInspection {
         let sp = spec_by_id(encoding_id);
@@ -1351,11 +1435,13 @@ fn inspect_internal(
     };
 
     let snapshot = if compute_hash {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
         Some(snapshot_from_metadata(
             &resolved,
             &metadata,
             metadata.len(),
-            stream_sha256(&resolved)?,
+            hasher.finalize_hex(),
         ))
     } else {
         None
@@ -1421,7 +1507,7 @@ fn inspect_internal(
     let mut valid_alternates: Vec<String> = Vec::new();
     let mut first_alternate_outcome: Option<ScanOutcome> = None;
     for candidate in alternate_candidates {
-        let outcome = scan_file_encoding(&resolved, candidate, cancel, None)?;
+        let outcome = scan_bytes_encoding(data, candidate, cancel, None)?;
         if outcome.invalid_bytes == 0 && outcome.nul_count == 0 {
             valid_alternates.push(candidate.to_string());
             if canonical_requested.is_none() && first_alternate_outcome.is_none() {
@@ -2329,6 +2415,31 @@ mod tests {
         let more = encoding_rs::GBK.encode("继续正常日志 第二行\n").0.into_owned();
         gbk.extend_from_slice(&more);
         assert_stream_matches_whole("gbk", &gbk, "gbk", false);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_generic_scan_outcome() {
+        let part1: &[u8] = b"first line\twith tab\nsecond line\x0c form feed\nthird line\x1b esc";
+        let part2: &[u8] = b" tail\n\x81 invalid\n";
+        let mut scanner = StreamScanner::new("utf-8", None, None).unwrap();
+        scanner.feed(part1, false).unwrap();
+        scanner.feed(part2, false).unwrap();
+        let fast = scanner.finish().unwrap();
+
+        let mut data = Vec::new();
+        data.extend_from_slice(part1);
+        data.extend_from_slice(part2);
+        let mut out = Vec::new();
+        let reference = scan_with_encoding(&data, "utf-8", None, Some(&mut out)).unwrap();
+        assert_eq!(fast.invalid_bytes, reference.invalid_bytes);
+        assert_eq!(fast.nul_count, reference.nul_count);
+        assert_eq!(fast.total_chars, reference.total_chars);
+        assert_eq!(fast.control_count, reference.control_count);
+        assert_eq!(fast.preview, reference.preview);
+        assert_eq!(fast.preview_truncated, reference.preview_truncated);
+        assert_eq!(fast.output_bytes, reference.output_bytes);
+        assert_eq!(fast.samples, reference.samples);
+        assert_eq!(fast.samples[0].line, 4, "换行计数需跨快路径分块延续");
     }
 
     #[test]
