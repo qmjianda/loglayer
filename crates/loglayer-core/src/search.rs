@@ -70,25 +70,85 @@ impl LineMatcher {
     }
 
     pub fn matches_bytes(&self, bytes: &[u8], ascii_compatible: bool) -> bool {
-        let matched = if ascii_compatible {
-            if let Some(re) = &self.bytes {
-                if self.whole_word {
-                    re.find_iter(bytes).any(|m| {
-                        let before = m.start().checked_sub(1).map(|i| bytes[i]);
-                        let after = bytes.get(m.end()).copied();
-                        !before.map(is_word_byte).unwrap_or(false)
-                            && !after.map(is_word_byte).unwrap_or(false)
-                    })
-                } else {
-                    re.is_match(bytes)
-                }
-            } else {
-                self.matches_text(&String::from_utf8_lossy(bytes))
-            }
+        self.matches_bytes_with_encoding(bytes, ascii_compatible, "utf-8")
+    }
+
+    /// 按源编码匹配单行字节：多字节/单字节编码与非 UTF-8 整词边界解码后按文本语义匹配，
+    /// 仅在 UTF-8 或纯 ASCII 行等可安全按字节搜索的场景走字节正则快路径。
+    pub fn matches_bytes_with_encoding(
+        &self,
+        bytes: &[u8],
+        ascii_compatible: bool,
+        encoding: &str,
+    ) -> bool {
+        let Some(re) = &self.bytes else {
+            let text = crate::encoding::decode_cow(bytes, encoding);
+            return self.matches_text(&text);
+        };
+        let ascii_only = bytes.is_ascii();
+        let can_search_bytes = ascii_compatible
+            && match encoding {
+                "utf-8" => true,
+                "windows-1252" | "windows-1251" => ascii_only || !self.whole_word,
+                _ => ascii_only,
+            };
+        if !can_search_bytes {
+            let text = crate::encoding::decode_cow(bytes, encoding);
+            return self.matches_text(&text);
+        }
+        let matched = if self.whole_word {
+            re.find_iter(bytes).any(|m| {
+                !utf8_word_before(bytes, m.start()) && !utf8_word_after(bytes, m.end())
+            })
         } else {
-            self.matches_text(&String::from_utf8_lossy(bytes))
+            re.is_match(bytes)
         };
         if self.invert { !matched } else { matched }
+    }
+}
+
+fn ascii_byte_search_safe(encoding: &str) -> bool {
+    matches!(encoding, "utf-8" | "windows-1252" | "windows-1251")
+}
+
+/// 取 `pos` 之前的 UTF-8 字符并判断是否为词字符（无效字节保守视为词字符）。
+fn utf8_word_before(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let mut start = pos - 1;
+    while start > 0 && (bytes[start] & 0xC0) == 0x80 && pos - start < 4 {
+        start -= 1;
+    }
+    match std::str::from_utf8(&bytes[start..pos]) {
+        Ok(text) => text.chars().next_back().map(is_word_char).unwrap_or(false),
+        Err(_) => true,
+    }
+}
+
+/// 取 `pos` 处的 UTF-8 字符并判断是否为词字符（无效字节保守视为词字符）。
+fn utf8_word_after(bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() {
+        return false;
+    }
+    let lead = bytes[pos];
+    let width = if lead < 0x80 {
+        1
+    } else if lead >> 5 == 0b110 {
+        2
+    } else if lead >> 4 == 0b1110 {
+        3
+    } else if lead >> 3 == 0b11110 {
+        4
+    } else {
+        return true;
+    };
+    match bytes
+        .get(pos..pos + width)
+        .and_then(|slice| std::str::from_utf8(slice).ok())
+    {
+        Some(text) => text.chars().next().map(is_word_char).unwrap_or(false),
+        None => true,
     }
 }
 
@@ -133,7 +193,9 @@ pub fn search_lines_bitmap_with_progress(
         && matcher.bytes.is_some()
         && !matcher.regex
         && !matcher.invert
-        && !matcher.query.as_bytes().contains(&b'\n');
+        && !matcher.query.as_bytes().contains(&b'\n')
+        && ascii_byte_search_safe(&source.encoding)
+        && (!matcher.whole_word || source.encoding == "utf-8");
     let ranges = source.chunk_ranges_from(from_line);
     let total_chunks = ranges.len().max(1) as f32;
     let completed = std::sync::atomic::AtomicUsize::new(0);
@@ -164,14 +226,11 @@ pub fn search_lines_bitmap_with_progress(
                         line += memchr::memchr_iter(b'\n', &bytes[scan_pos..start]).count() as u64;
                         scan_pos = start;
                     }
-                    if matcher.whole_word {
-                        let before = start.checked_sub(1).map(|i| bytes[i]);
-                        let after = bytes.get(found.end()).copied();
-                        if before.map(is_word_byte).unwrap_or(false)
-                            || after.map(is_word_byte).unwrap_or(false)
-                        {
-                            continue;
-                        }
+                    if matcher.whole_word
+                        && (utf8_word_before(bytes, start)
+                            || utf8_word_after(bytes, found.end()))
+                    {
+                        continue;
                     }
                     if line >= from_line && line < range.line_end {
                         let local = (line - range.line_start) as usize;
@@ -198,7 +257,7 @@ pub fn search_lines_bitmap_with_progress(
                     continue;
                 }
                 let matched = if matcher.bytes.is_some() && ascii_compatible {
-                    matcher.matches_bytes(line_bytes, true)
+                    matcher.matches_bytes_with_encoding(line_bytes, true, &source.encoding)
                 } else {
                     let cow = source.decode_cow(line_bytes);
                     matcher.matches_text(&cow)
@@ -357,5 +416,37 @@ mod tests {
         let m = LineMatcher::compile("错误", false, false, false, false).unwrap();
         assert!(m.matches_text("发生错误了"));
         assert!(m.matches_bytes("发生错误了".as_bytes(), true));
+    }
+
+    #[test]
+    fn whole_word_uses_unicode_boundaries_and_encoding_aware_decode() {
+        use std::io::Write as _;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all("发生ERROR报错\n，ERROR！\nERROR_CODE\nERROR plain\n".as_bytes())
+            .unwrap();
+        f.flush().unwrap();
+        let source = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+        let matcher = LineMatcher::compile("ERROR", false, true, true, false).unwrap();
+        assert_eq!(
+            search_lines(&source, &matcher).unwrap(),
+            vec![1, 3],
+            "整词只应命中标点/空白边界行"
+        );
+        for (idx, bytes) in source.raw_lines() {
+            assert_eq!(
+                matcher.matches_bytes(bytes, true),
+                matcher.matches_text(&source.decode_cow(bytes)),
+                "line {idx} bytes/text whole-word result must match"
+            );
+        }
+
+        // GBK 日志的整词边界必须基于解码后的字符语义，不能把高字节一律当词字符。
+        let mut gbk = tempfile::NamedTempFile::new().unwrap();
+        let (encoded, _, _) = encoding_rs::GBK.encode("，ERROR！\nERROR_CODE\n");
+        gbk.write_all(&encoded).unwrap();
+        gbk.flush().unwrap();
+        let gbk_source =
+            SourceFile::open(gbk.path(), gbk.path(), false, Some("gbk"), 2).unwrap();
+        assert_eq!(search_lines(&gbk_source, &matcher).unwrap(), vec![0]);
     }
 }
