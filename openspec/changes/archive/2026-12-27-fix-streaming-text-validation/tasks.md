@@ -16,4 +16,4 @@
 - [x] 3.1 分块边界对拍单测（1 字节/2/非对齐/4096/64KiB/1MiB 块，多编码 + 1MiB 边界跨块多字节与代理）与整段扫描一致。
 - [x] 3.2 内存回归转绿：32MiB 文件峰值 validate≈2.1MiB、inspect≈2.1MiB、convert≈3.0MiB（预算 12MiB）。
 - [x] 3.3 `cargo test --workspace`、`cargo check --workspace` 通过（无新增 warning）。
-- [ ] 3.4 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.4 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
