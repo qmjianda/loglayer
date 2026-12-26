@@ -59,7 +59,7 @@ impl BlockTimeSummary {
     }
 }
 
-/// 与现有 `TIME_RANGE_FILTER.time_format` 语义一致：仅 "unix" 特殊，其余走自动解析。
+/// 归一化 `TIME_RANGE_FILTER.time_format` 为块时间摘要缓存键：iso/standard/unix/auto。
 pub fn time_format_key(time_format: &str) -> &'static str {
     match time_format {
         "iso" => "iso",
