@@ -1093,10 +1093,8 @@ async fn dispatch_mutation(
             };
             let (bookmarks, revision, changed) = {
                 let mut session = session_arc.lock().unwrap();
-                let line_count = session.source.line_count();
                 let mut changed = false;
-                if line_index >= 0 && (line_count == 0 || (line_index as u64) < line_count) {
-                    let idx = line_index as u64;
+                if let Some(idx) = session.valid_bookmark_index(line_index) {
                     if session.bookmarks.contains_key(&idx) {
                         session.bookmarks.remove(&idx);
                         session.bookmark_anchors.remove(&idx);
@@ -1178,8 +1176,8 @@ async fn dispatch_mutation(
             let (bookmarks, revision, changed) = {
                 let mut session = session_arc.lock().unwrap();
                 let mut changed = false;
-                if line_index >= 0 {
-                    if let Some(existing) = session.bookmarks.get_mut(&(line_index as u64)) {
+                if let Some(idx) = session.valid_bookmark_index(line_index) {
+                    if let Some(existing) = session.bookmarks.get_mut(&idx) {
                         if *existing != comment {
                             *existing = comment;
                             changed = true;
@@ -4432,6 +4430,126 @@ mod tests {
                 );
             }
             other => panic!("unexpected ready result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bookmark_index_visibility_and_validation_hide_dirty_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let state = Arc::new(AppState::new());
+        assert!(state.put_workspace_state(
+            Some(&root),
+            "bookmarks.app.log",
+            r#"{"-1":"bad","1":"ok","99":"dirty"}"#,
+        ));
+        let host = WorkspaceHost::spawn(state.clone());
+        let (_, opened) = host
+            .execute(
+                "bm-open",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "bm".into(),
+                    path: path.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match opened {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(
+                    file.bookmarks.len(),
+                    1,
+                    "恢复的越界书签不得出现在文件快照/书签列表: {:?}",
+                    file.bookmarks
+                );
+                assert_eq!(file.bookmarks[0].line_index, 1);
+                assert_eq!(file.bookmarks[0].comment, "ok");
+            }
+            other => panic!("unexpected open result: {other:?}"),
+        }
+
+        let (_, updated) = host
+            .execute(
+                "bm-comment",
+                None,
+                RpcCommand::UpdateBookmarkComment {
+                    file_id: "bm".into(),
+                    line_index: 99,
+                    comment: "hacked".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match updated {
+            RpcResult::Bookmarks { bookmarks } => {
+                assert_eq!(bookmarks.len(), 1);
+                assert_eq!(bookmarks[0].line_index, 1);
+                assert_eq!(bookmarks[0].comment, "ok");
+            }
+            other => panic!("unexpected bookmark update result: {other:?}"),
+        }
+        let stored = state.get_workspace_state("bookmarks.app.log", Some(&root));
+        let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(parsed["99"], "dirty", "越界书签的注释更新必须被忽略");
+        assert_ne!(parsed["99"], "hacked");
+
+        let (_, toggled) = host
+            .execute(
+                "bm-toggle-invalid",
+                None,
+                RpcCommand::ToggleBookmark {
+                    file_id: "bm".into(),
+                    line_index: 99,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match toggled {
+            RpcResult::Bookmarks { bookmarks } => {
+                assert_eq!(bookmarks.len(), 1);
+                assert_eq!(bookmarks[0].line_index, 1);
+            }
+            other => panic!("unexpected bookmark toggle result: {other:?}"),
+        }
+
+        let empty_path = dir.path().join("empty.log");
+        std::fs::write(&empty_path, "").unwrap();
+        host.execute(
+            "bm-empty-open",
+            None,
+            RpcCommand::OpenFile {
+                file_id: "empty".into(),
+                path: empty_path.to_string_lossy().to_string(),
+                encoding: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, toggled_empty) = host
+            .execute(
+                "bm-empty-toggle",
+                None,
+                RpcCommand::ToggleBookmark {
+                    file_id: "empty".into(),
+                    line_index: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match toggled_empty {
+            RpcResult::Bookmarks { bookmarks } => {
+                assert!(bookmarks.is_empty(), "空文件不得接受书签: {:?}", bookmarks);
+            }
+            other => panic!("unexpected empty bookmark result: {other:?}"),
         }
     }
 }
