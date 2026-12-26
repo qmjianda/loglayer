@@ -3447,6 +3447,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_ancestor_folder_filter_excluded_from_plan_and_watch() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("ERROR one\nINFO two\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let folder = loglayer_protocol::LayerDto {
+            id: "outer".into(),
+            kind: "FOLDER".into(),
+            name: "外层分组".into(),
+            enabled: false,
+            is_locked: None,
+            is_collapsed: Some(false),
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::new(),
+        };
+        let child = loglayer_protocol::LayerDto {
+            id: "child".into(),
+            kind: "FILTER".into(),
+            name: "错误过滤".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: Some("outer".into()),
+            config: BTreeMap::from([("query".to_string(), json!("ERROR"))]),
+        };
+        host.execute(
+            "dirty-view",
+            None,
+            view_layers(vec![folder, child.clone()], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let after_view = host.snapshot().await.unwrap();
+        assert_eq!(
+            after_view.open_files[0].visible_len, 2,
+            "祖先文件夹禁用时子过滤层不得生效"
+        );
+
+        // watch 追加后仍按规范化后的有效图层重算（不因脏数据重新启用子层）
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap()
+            .write_all(b"INFO three\n")
+            .unwrap();
+        host.execute(
+            "dirty-watch",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_watch = host.snapshot().await.unwrap();
+        assert_eq!(after_watch.open_files[0].visible_len, 3);
+        let (_, rows) = host
+            .execute(
+                "dirty-read",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 3,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                let contents: Vec<String> = lines
+                    .rows
+                    .into_iter()
+                    .filter_map(|row| row.map(|row| row.content))
+                    .collect();
+                assert_eq!(contents, vec!["ERROR one", "INFO two", "INFO three"]);
+            }
+            other => panic!("unexpected rows: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn plan_cache_reuses_result_across_render_layer_changes() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state.clone());

@@ -31,7 +31,12 @@ pub fn parse_layers(value: &Value) -> Result<Vec<LayerSpec>, CoreError> {
     let Some(array) = value.as_array() else {
         return Err(CoreError::InvalidData("layers_json must be a JSON array".into()));
     };
-    let mut out = Vec::new();
+    struct ParsedLayer {
+        spec: LayerSpec,
+        group_id: Option<String>,
+        is_system_managed: bool,
+    }
+    let mut raw = Vec::with_capacity(array.len());
     for entry in array {
         let Some(obj) = entry.as_object() else {
             return Err(CoreError::InvalidData("layer entry must be an object".into()));
@@ -50,9 +55,56 @@ pub fn parse_layers(value: &Value) -> Result<Vec<LayerSpec>, CoreError> {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        out.push(LayerSpec { id, kind, name, enabled, config });
+        let group_id = obj
+            .get("groupId")
+            .and_then(Value::as_str)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_string);
+        let is_system_managed = obj
+            .get("isSystemManaged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        raw.push(ParsedLayer {
+            spec: LayerSpec { id, kind, name, enabled, config },
+            group_id,
+            is_system_managed,
+        });
     }
-    Ok(out)
+    // 祖先文件夹链路任一禁用、祖先成环或系统托管图层均视为无效启用，
+    // 避免脏数据/旧持久化中“祖先禁用而子层 enabled=true”仍参与管线。
+    let by_id: std::collections::HashMap<&str, usize> = raw
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| !layer.spec.id.is_empty())
+        .map(|(index, layer)| (layer.spec.id.as_str(), index))
+        .collect();
+    fn effectively_enabled(
+        index: usize,
+        raw: &[ParsedLayer],
+        by_id: &std::collections::HashMap<&str, usize>,
+        depth: usize,
+    ) -> bool {
+        let layer = &raw[index];
+        if !layer.spec.enabled || layer.is_system_managed || depth > 64 {
+            return false;
+        }
+        let Some(parent_id) = layer.group_id.as_deref() else {
+            return true;
+        };
+        match by_id.get(parent_id) {
+            Some(&parent) => effectively_enabled(parent, raw, by_id, depth + 1),
+            None => true,
+        }
+    }
+    Ok(raw
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            let mut spec = layer.spec.clone();
+            spec.enabled = effectively_enabled(index, &raw, &by_id, 0);
+            spec
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1355,6 +1407,46 @@ mod tests {
             ),
             "uid=42 ok"
         );
+    }
+
+    #[test]
+    fn disabled_ancestor_folder_and_system_managed_layers_do_not_filter() {
+        let src = source_of("ERROR one\nINFO two\nERROR three\n", None);
+        let dirty = serde_json::json!([
+            {"id": "outer", "type": "FOLDER", "name": "outer", "enabled": false, "config": {}},
+            {"id": "inner", "type": "FOLDER", "name": "inner", "enabled": true, "groupId": "outer", "config": {}},
+            {
+                "id": "grandchild", "type": "FILTER", "name": "gc", "enabled": true,
+                "groupId": "inner", "config": {"query": "ERROR"}
+            }
+        ]);
+        let parsed = parse_layers(&dirty).unwrap();
+        assert_eq!(
+            compute_base_visible(&src, &parsed).unwrap(),
+            None,
+            "祖先文件夹禁用时孙层不得参与过滤"
+        );
+
+        let enabled = serde_json::json!([
+            {"id": "outer", "type": "FOLDER", "name": "outer", "enabled": true, "config": {}},
+            {"id": "inner", "type": "FOLDER", "name": "inner", "enabled": true, "groupId": "outer", "config": {}},
+            {
+                "id": "grandchild", "type": "FILTER", "name": "gc", "enabled": true,
+                "groupId": "inner", "config": {"query": "ERROR"}
+            }
+        ]);
+        let parsed = parse_layers(&enabled).unwrap();
+        assert_eq!(compute_base_visible(&src, &parsed).unwrap(), Some(vec![0, 2]));
+
+        // 祖孙成环按无效处理；系统托管层不参与处理管线
+        let broken = serde_json::json!([
+            {"id": "a", "type": "FOLDER", "name": "a", "enabled": true, "groupId": "b", "config": {}},
+            {"id": "b", "type": "FOLDER", "name": "b", "enabled": true, "groupId": "a", "config": {}},
+            {"id": "c", "type": "FILTER", "name": "c", "enabled": true, "groupId": "a", "config": {"query": "ERROR"}},
+            {"id": "sys", "type": "FILTER", "name": "sys", "enabled": true, "isSystemManaged": true, "config": {"query": "ERROR"}}
+        ]);
+        let parsed = parse_layers(&broken).unwrap();
+        assert_eq!(compute_base_visible(&src, &parsed).unwrap(), None);
     }
 
     #[test]
