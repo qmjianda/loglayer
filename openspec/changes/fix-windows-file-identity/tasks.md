@@ -6,8 +6,8 @@
 
 ## 2. 实现
 
-- [x] 2.1 `watch::read_meta` 增加 Windows `volume_serial_number`/`file_index` 分支。
-- [x] 2.2 `Session::open` 初始化 `file_dev/file_ino` 使用同一 Windows 身份。
+- [x] 2.1 `watch::read_meta` 增加 Windows `creation_time` 身份分支。
+- [x] 2.2 `Session::open` 初始化 `file_dev/file_ino` 使用同一 Windows creation_time 身份。
 - [x] 2.3 `text_validation::file_identity` 增加 Windows 分支。
 
 ## 3. 验证

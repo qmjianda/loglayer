@@ -1271,10 +1271,8 @@ fn file_identity(metadata: &fs::Metadata) -> (i64, i64) {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        (
-            metadata.volume_serial_number().map(i64::from).unwrap_or(0),
-            metadata.file_index().map(|value| value as i64).unwrap_or(0),
-        )
+        // std 尚未稳定 Windows 卷序列号/文件索引；creation_time 在新建替换时变化。
+        (metadata.creation_time() as i64, 0)
     }
     #[cfg(not(any(unix, windows)))]
     {

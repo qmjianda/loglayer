@@ -1433,12 +1433,7 @@ impl Session {
         let (file_dev, file_ino) = {
             use std::os::windows::fs::MetadataExt;
             fs::metadata(&source_path)
-                .map(|m| {
-                    (
-                        u64::from(m.volume_serial_number().unwrap_or(0)),
-                        m.file_index().unwrap_or(0),
-                    )
-                })
+                .map(|m| (m.creation_time(), 0))
                 .unwrap_or((0, 0))
         };
         #[cfg(not(any(unix, windows)))]

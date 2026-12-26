@@ -81,10 +81,8 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<WatchMeta> {
     #[cfg(windows)]
     let (dev, ino) = {
         use std::os::windows::fs::MetadataExt;
-        (
-            u64::from(meta.volume_serial_number().unwrap_or(0)),
-            meta.file_index().unwrap_or(0),
-        )
+        // std 尚未稳定 Windows 卷序列号/文件索引；creation_time 在新建替换时变化，作为稳定身份属性。
+        (meta.creation_time(), 0)
     };
     #[cfg(not(any(unix, windows)))]
     let (dev, ino) = (0u64, 0u64);
