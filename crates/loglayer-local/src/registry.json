@@ -1,0 +1,536 @@
+[
+  {
+    "type": "FILTER",
+    "display_name": "过滤图层",
+    "description": "使用 ripgrep 进行高效文本过滤",
+    "icon": "filter",
+    "category": "filtering",
+    "engine": "native",
+    "ui_schema": [
+      {
+        "name": "query",
+        "type": "search",
+        "display_name": "搜索模式",
+        "value": "",
+        "info": "支持正则表达式",
+        "regex": false,
+        "caseSensitive": false,
+        "wholeWord": false
+      },
+      {
+        "name": "invert",
+        "type": "bool",
+        "display_name": "排除模式",
+        "value": false,
+        "info": null
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "JSON_FIELD",
+    "display_name": "JSON Lines 字段过滤",
+    "description": "按 JSON 字段路径与值过滤 JSON Lines 行（仅支持每行一个完整 JSON 对象，不支持多行格式化 JSON）",
+    "icon": "json",
+    "category": "filtering",
+    "engine": "logic",
+    "ui_schema": [
+      {
+        "name": "field",
+        "type": "str",
+        "display_name": "字段路径",
+        "value": "",
+        "info": "点路径，如 context.user.id、items.0.id 或字面键 k8s.pod"
+      },
+      {
+        "name": "operator",
+        "type": "dropdown",
+        "display_name": "运算符",
+        "value": "equals",
+        "info": null,
+        "options": [
+          {
+            "label": "等于",
+            "value": "equals"
+          },
+          {
+            "label": "包含",
+            "value": "contains"
+          },
+          {
+            "label": "正则",
+            "value": "regex"
+          },
+          {
+            "label": "存在",
+            "value": "exists"
+          },
+          {
+            "label": "大于",
+            "value": "gt"
+          },
+          {
+            "label": "小于",
+            "value": "lt"
+          }
+        ]
+      },
+      {
+        "name": "value",
+        "type": "str",
+        "display_name": "匹配值",
+        "value": "",
+        "info": "gt/lt 按数值解析"
+      },
+      {
+        "name": "ignoreCase",
+        "type": "bool",
+        "display_name": "忽略大小写",
+        "value": false,
+        "info": null
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "JSON_FIELD_HIGHLIGHT",
+    "display_name": "JSON Lines 字段高亮",
+    "description": "按 JSON 字段条件给 JSON Lines 行着色（如 status=500 或 duration_ms>1000；仅支持每行一个完整 JSON 对象，不支持多行格式化 JSON）",
+    "icon": "json",
+    "category": "rendering",
+    "engine": "frontend",
+    "ui_schema": [
+      {
+        "name": "field",
+        "type": "str",
+        "display_name": "字段路径",
+        "value": "",
+        "info": "点路径，如 context.user.id、items.0.id 或字面键 k8s.pod"
+      },
+      {
+        "name": "operator",
+        "type": "dropdown",
+        "display_name": "运算符",
+        "value": "equals",
+        "info": null,
+        "options": [
+          {
+            "label": "等于",
+            "value": "equals"
+          },
+          {
+            "label": "包含",
+            "value": "contains"
+          },
+          {
+            "label": "正则",
+            "value": "regex"
+          },
+          {
+            "label": "存在",
+            "value": "exists"
+          },
+          {
+            "label": "大于",
+            "value": "gt"
+          },
+          {
+            "label": "小于",
+            "value": "lt"
+          }
+        ]
+      },
+      {
+        "name": "value",
+        "type": "str",
+        "display_name": "匹配值",
+        "value": "",
+        "info": "gt/lt 按数值解析"
+      },
+      {
+        "name": "ignoreCase",
+        "type": "bool",
+        "display_name": "忽略大小写",
+        "value": false,
+        "info": null
+      },
+      {
+        "name": "color",
+        "type": "color",
+        "display_name": "行背景色",
+        "value": "#ef4444",
+        "info": null
+      },
+      {
+        "name": "opacity",
+        "type": "range",
+        "display_name": "不透明度",
+        "value": 20,
+        "info": null,
+        "min": 5,
+        "max": 50
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "LEVEL",
+    "display_name": "等级图层",
+    "description": "按日志等级进行过滤",
+    "icon": "level",
+    "category": "filtering",
+    "engine": "native",
+    "ui_schema": [
+      {
+        "name": "levels",
+        "type": "multiselect",
+        "display_name": "选择等级",
+        "value": [
+          "INFO",
+          "WARN",
+          "ERROR",
+          "DEBUG",
+          "TRACE",
+          "FATAL"
+        ],
+        "info": null,
+        "options": [
+          "INFO",
+          "WARN",
+          "ERROR",
+          "DEBUG",
+          "TRACE",
+          "FATAL"
+        ]
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "TRANSFORM",
+    "display_name": "替换图层",
+    "description": "使用正则表达式替换内容",
+    "icon": "transform",
+    "category": "transform",
+    "engine": "logic",
+    "ui_schema": [
+      {
+        "name": "find",
+        "type": "search",
+        "display_name": "查找内容",
+        "value": "",
+        "info": "支持正则表达式",
+        "regex": false,
+        "caseSensitive": false,
+        "wholeWord": false
+      },
+      {
+        "name": "replace",
+        "type": "str",
+        "display_name": "替换为",
+        "value": null,
+        "info": "支持 $1, $2 引用"
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "RANGE",
+    "display_name": "范围图层",
+    "description": "显示指定行号范围内的内容",
+    "icon": "range",
+    "category": "filtering",
+    "engine": "logic",
+    "ui_schema": [
+      {
+        "name": "start",
+        "type": "int",
+        "display_name": "开始行号",
+        "value": 1,
+        "info": "起始行（包含）"
+      },
+      {
+        "name": "end",
+        "type": "int",
+        "display_name": "结束行号",
+        "value": 100,
+        "info": "结束行（包含）"
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "TIME_RANGE",
+    "display_name": "自定义时间范围",
+    "description": "按自定义时间正则与格式筛选日志（起止留空不限）",
+    "icon": "time",
+    "category": "filtering",
+    "engine": "logic",
+    "ui_schema": [
+      {
+        "name": "pattern",
+        "type": "str",
+        "display_name": "时间正则",
+        "value": "^(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2})",
+        "info": "需包含一个捕获组；无捕获组时使用整个匹配"
+      },
+      {
+        "name": "format",
+        "type": "str",
+        "display_name": "时间格式",
+        "value": "%Y-%m-%d %H:%M:%S",
+        "info": "Python strptime 格式"
+      },
+      {
+        "name": "start",
+        "type": "str",
+        "display_name": "开始时间",
+        "value": "",
+        "info": "留空表示不限"
+      },
+      {
+        "name": "end",
+        "type": "str",
+        "display_name": "结束时间",
+        "value": "",
+        "info": "留空表示不限"
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "TIME_RANGE_FILTER",
+    "display_name": "时间范围过滤",
+    "description": "按时间范围过滤日志",
+    "icon": "clock",
+    "category": "filtering",
+    "engine": "logic",
+    "ui_schema": [
+      {
+        "name": "start_time",
+        "type": "str",
+        "display_name": "开始时间 (ISO 格式)",
+        "value": "",
+        "info": "留空表示不限"
+      },
+      {
+        "name": "end_time",
+        "type": "str",
+        "display_name": "结束时间 (ISO 格式)",
+        "value": "",
+        "info": "留空表示不限"
+      },
+      {
+        "name": "time_format",
+        "type": "dropdown",
+        "display_name": "时间格式",
+        "value": "auto",
+        "info": null,
+        "options": [
+          {
+            "value": "auto",
+            "label": "自动检测"
+          },
+          {
+            "value": "iso",
+            "label": "ISO 8601"
+          },
+          {
+            "value": "standard",
+            "label": "标准格式"
+          },
+          {
+            "value": "unix",
+            "label": "Unix 时间戳"
+          }
+        ]
+      },
+      {
+        "name": "exclude_outside_range",
+        "type": "bool",
+        "display_name": "排除范围外的日志",
+        "value": true,
+        "info": null
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "RELATIVE_TIME_FILTER",
+    "display_name": "相对时间过滤",
+    "description": "过滤最近 N 小时/分钟/天的日志",
+    "icon": "history",
+    "category": "filtering",
+    "engine": "logic",
+    "ui_schema": [
+      {
+        "name": "unit",
+        "type": "dropdown",
+        "display_name": "时间单位",
+        "value": "hours",
+        "info": null,
+        "options": [
+          {
+            "value": "minutes",
+            "label": "分钟"
+          },
+          {
+            "value": "hours",
+            "label": "小时"
+          },
+          {
+            "value": "days",
+            "label": "天"
+          }
+        ]
+      },
+      {
+        "name": "value",
+        "type": "str",
+        "display_name": "数值",
+        "value": "1",
+        "info": null
+      },
+      {
+        "name": "anchor",
+        "type": "dropdown",
+        "display_name": "时间基准",
+        "value": "now",
+        "info": "历史归档日志建议选择最新日志时间",
+        "options": [
+          {
+            "value": "now",
+            "label": "当前时间"
+          },
+          {
+            "value": "latest",
+            "label": "最新日志时间"
+          }
+        ]
+      },
+      {
+        "name": "exclude_older",
+        "type": "bool",
+        "display_name": "排除更早的日志",
+        "value": true,
+        "info": null
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "HIGHLIGHT",
+    "display_name": "高亮图层",
+    "description": "对匹配文本进行着色",
+    "icon": "highlight",
+    "category": "rendering",
+    "engine": "frontend",
+    "ui_schema": [
+      {
+        "name": "query",
+        "type": "search",
+        "display_name": "高亮模式",
+        "value": "",
+        "info": null,
+        "regex": false,
+        "caseSensitive": false,
+        "wholeWord": false
+      },
+      {
+        "name": "color",
+        "type": "color",
+        "display_name": "颜色",
+        "value": "#3b82f6",
+        "info": null
+      },
+      {
+        "name": "opacity",
+        "type": "range",
+        "display_name": "不透明度",
+        "value": 100,
+        "info": null,
+        "min": 0,
+        "max": 100
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "ROWTINT",
+    "display_name": "行背景图层",
+    "description": "为匹配行添加背景色",
+    "icon": "rowtint",
+    "category": "rendering",
+    "engine": "frontend",
+    "ui_schema": [
+      {
+        "name": "query",
+        "type": "search",
+        "display_name": "匹配模式",
+        "value": "",
+        "info": null,
+        "regex": false,
+        "caseSensitive": false,
+        "wholeWord": false
+      },
+      {
+        "name": "color",
+        "type": "color",
+        "display_name": "背景颜色",
+        "value": "#ef4444",
+        "info": null
+      },
+      {
+        "name": "opacity",
+        "type": "range",
+        "display_name": "不透明度",
+        "value": 20,
+        "info": null,
+        "min": 5,
+        "max": 50
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": false
+  },
+  {
+    "type": "BOOKMARK",
+    "display_name": "书签图层",
+    "description": "为特定行添加书签标记",
+    "icon": "bookmark",
+    "category": "rendering",
+    "engine": "frontend",
+    "ui_schema": [
+      {
+        "name": "color",
+        "type": "color",
+        "display_name": "书签颜色",
+        "value": "#f59e0b",
+        "info": null
+      }
+    ],
+    "is_builtin": true,
+    "is_system_managed": true
+  },
+  {
+    "type": "demo.basics:anonymize",
+    "display_name": "Anonymizer",
+    "description": "Mask IPv4 addresses with [MASKED]",
+    "icon": "replace",
+    "category": "transform",
+    "engine": "logic",
+    "ui_schema": null,
+    "is_builtin": false,
+    "is_system_managed": false
+  }
+]

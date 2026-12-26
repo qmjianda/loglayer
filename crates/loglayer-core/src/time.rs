@@ -1,0 +1,332 @@
+//! 日志时间戳解析（对齐现有常见格式、Unix 与自定义格式语义）。
+
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use regex::Regex;
+use std::sync::OnceLock;
+
+fn common_patterns() -> &'static [Regex] {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+            r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)",
+            r"(\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2})",
+            r"(\d{2}:\d{2}:\d{2})",
+            r"(?:\b|^)(\d{13}|\d{10})(?:\b|$)",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).unwrap())
+        .collect()
+    })
+}
+
+fn parse_offset(s: &str) -> Option<(i64, &str)> {
+    let trimmed = s.trim();
+    if trimmed.ends_with('Z') || trimmed.ends_with('z') {
+        return Some((0, &trimmed[..trimmed.len() - 1]));
+    }
+    let bytes = trimmed.as_bytes();
+    let n = bytes.len();
+    if n >= 6 {
+        let tail = &trimmed[n - 6..];
+        if (tail.starts_with('+') || tail.starts_with('-')) && tail.as_bytes()[3] == b':' {
+            let sign = if tail.starts_with('-') { -1 } else { 1 };
+            let hh: i64 = tail[1..3].parse().ok()?;
+            let mm: i64 = tail[4..6].parse().ok()?;
+            return Some((sign * (hh * 3600 + mm * 60), &trimmed[..n - 6]));
+        }
+    }
+    if n >= 5 {
+        let tail = &trimmed[n - 5..];
+        if (tail.starts_with('+') || tail.starts_with('-')) && tail[1..].chars().all(|c| c.is_ascii_digit()) {
+            let sign = if tail.starts_with('-') { -1 } else { 1 };
+            let hh: i64 = tail[1..3].parse().ok()?;
+            let mm: i64 = tail[3..5].parse().ok()?;
+            return Some((sign * (hh * 3600 + mm * 60), &trimmed[..n - 5]));
+        }
+    }
+    None
+}
+
+fn parse_naive_core(text: &str) -> Option<NaiveDateTime> {
+    let normalized = text.trim().replace(',', ".");
+    let formats = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%m/%d/%Y %H:%M:%S",
+        "%Y-%m-%d",
+        "%m/%d/%Y",
+    ];
+    for fmt in formats {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&normalized, fmt) {
+            return Some(dt);
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0);
+    }
+    if let Ok(t) = NaiveTime::parse_from_str(&normalized, "%H:%M:%S") {
+        return Some(NaiveDate::from_ymd_opt(1900, 1, 1)?.and_time(t));
+    }
+    None
+}
+
+/// 解析 ISO / 常见日期时间 / 带时区 / Unix 秒/毫秒文本为 UTC naive。
+pub fn parse_datetime_text(text: &str) -> Option<NaiveDateTime> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 10 || s.len() == 13) {
+        return parse_unix_text(s);
+    }
+    let normalized = s.replace(',', ".");
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
+        return Some(dt.naive_utc());
+    }
+    if let Some((offset_secs, base)) = parse_offset(s) {
+        if let Some(dt) = parse_naive_core(base) {
+            return Some(dt - Duration::seconds(offset_secs));
+        }
+    }
+    if let Ok(dt) = DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f%z") {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S%.f%z") {
+        return Some(dt.naive_utc());
+    }
+    parse_naive_core(s)
+}
+
+pub fn parse_unix_text(text: &str) -> Option<NaiveDateTime> {
+    let digits = text.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let raw: i64 = digits.parse().ok()?;
+    let (secs, nanos) = if digits.len() >= 12 {
+        (raw / 1000, ((raw % 1000) * 1_000_000) as u32)
+    } else {
+        (raw, 0)
+    };
+    DateTime::from_timestamp(secs, nanos).map(|dt| dt.naive_utc())
+}
+
+pub fn parse_with_format(text: &str, format: &str) -> Option<NaiveDateTime> {
+    let fmt = format.trim();
+    if fmt.is_empty() || fmt == "unix" {
+        return parse_unix_text(text).or_else(|| parse_datetime_text(text));
+    }
+    let cleaned = text.trim().replace(',', ".");
+    let mut candidates: Vec<String> = vec![fmt.to_string()];
+    if !fmt.contains("%f") {
+        if cleaned.contains('.') {
+            candidates.push(fmt.replace("%S", "%S%.f"));
+        }
+    }
+    if !fmt.contains("%z") {
+        let with_z: Vec<String> = candidates.iter().map(|f| format!("{f}%z")).collect();
+        candidates.extend(with_z);
+    }
+    for cand in &candidates {
+        if let Ok(dt) = DateTime::parse_from_str(&cleaned, cand) {
+            return Some(dt.naive_utc());
+        }
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&cleaned, cand) {
+            return Some(dt);
+        }
+    }
+    parse_datetime_text(&cleaned)
+}
+
+
+fn digit_at(b: &[u8], idx: usize, count: usize) -> Option<u32> {
+    if idx + count > b.len() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &ch in &b[idx..idx + count] {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (ch - b'0') as u32;
+    }
+    Some(value)
+}
+
+fn fast_parse_date_at(line: &str, i: usize) -> Option<NaiveDateTime> {
+    let b = line.as_bytes();
+    if i + 19 > b.len() {
+        return None;
+    }
+    let y = digit_at(b, i, 4)?;
+    if b[i + 4] != b'-' || b[i + 7] != b'-' || b[i + 10] != b' ' && b[i + 10] != b'T' {
+        return None;
+    }
+    let mo = digit_at(b, i + 5, 2)?;
+    let d = digit_at(b, i + 8, 2)?;
+    if b[i + 13] != b':' || b[i + 16] != b':' {
+        return None;
+    }
+    let h = digit_at(b, i + 11, 2)?;
+    let mi = digit_at(b, i + 14, 2)?;
+    let sec = digit_at(b, i + 17, 2)?;
+    let mut pos = i + 19;
+    let mut nanos = 0u32;
+    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+        pos += 1;
+        let start = pos;
+        let mut scale = 100_000_000u32;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if pos - start < 9 {
+                nanos += (b[pos] - b'0') as u32 * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+    }
+    let date = NaiveDate::from_ymd_opt(y as i32, mo, d)?;
+    let time = NaiveTime::from_hms_nano_opt(h, mi, sec, nanos)?;
+    let mut dt = date.and_time(time);
+    if pos < b.len() && (b[pos] == b'Z' || b[pos] == b'z') {
+        return Some(dt);
+    }
+    if pos + 5 <= b.len() && (b[pos] == b'+' || b[pos] == b'-') {
+        let sign = if b[pos] == b'-' { -1 } else { 1 };
+        if let (Some(oh), Some(om)) = (digit_at(b, pos + 1, 2), digit_at(b, pos + 4, 2)) {
+            if b[pos + 3] == b':' {
+                dt = dt - Duration::seconds(sign as i64 * (oh as i64 * 3600 + om as i64 * 60));
+                return Some(dt);
+            }
+        }
+    }
+    Some(dt)
+}
+
+fn fast_parse_us_at(line: &str, i: usize) -> Option<NaiveDateTime> {
+    let b = line.as_bytes();
+    if i + 19 > b.len() || b[i + 2] != b'/' || b[i + 5] != b'/' || b[i + 10] != b' ' {
+        return None;
+    }
+    if b[i + 13] != b':' || b[i + 16] != b':' {
+        return None;
+    }
+    let mo = digit_at(b, i, 2)?;
+    let d = digit_at(b, i + 3, 2)?;
+    let y = digit_at(b, i + 6, 4)?;
+    let h = digit_at(b, i + 11, 2)?;
+    let mi = digit_at(b, i + 14, 2)?;
+    let sec = digit_at(b, i + 17, 2)?;
+    let date = NaiveDate::from_ymd_opt(y as i32, mo, d)?;
+    Some(date.and_hms_opt(h, mi, sec)?)
+}
+
+fn fast_parse_time_only_at(line: &str, i: usize) -> Option<NaiveDateTime> {
+    let b = line.as_bytes();
+    if i + 8 > b.len() || b[i + 2] != b':' || b[i + 5] != b':' {
+        return None;
+    }
+    let h = digit_at(b, i, 2)?;
+    let mi = digit_at(b, i + 3, 2)?;
+    let sec = digit_at(b, i + 6, 2)?;
+    Some(NaiveDate::from_ymd_opt(1900, 1, 1)?.and_hms_opt(h, mi, sec)?)
+}
+
+/// 快速扫描行内时间戳（避免逐行正则/多次格式解析）；覆盖内置常见格式。
+pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut time_only: Option<NaiveDateTime> = None;
+    let mut unix_candidate: Option<NaiveDateTime> = None;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let run_len = i - run_start;
+        if run_len == 10 || run_len == 13 {
+            let before_ok = run_start == 0 || !b[run_start - 1].is_ascii_digit();
+            let after_ok = i >= b.len() || !b[i].is_ascii_digit();
+            if before_ok && after_ok {
+                if unix_candidate.is_none() {
+                    unix_candidate = parse_unix_text(&line[run_start..i]);
+                }
+            }
+        }
+        if let Some(dt) = fast_parse_date_at(line, run_start) {
+            return Some(dt);
+        }
+        if let Some(dt) = fast_parse_us_at(line, run_start) {
+            return Some(dt);
+        }
+        if time_only.is_none() && run_len == 2 {
+            let before_ok = run_start == 0 || !b[run_start - 1].is_ascii_digit();
+            if before_ok {
+                if let Some(dt) = fast_parse_time_only_at(line, run_start) {
+                    time_only = Some(dt);
+                }
+            }
+        }
+    }
+    time_only.or(unix_candidate)
+}
+
+pub fn extract_auto_timestamp(line: &str) -> Option<NaiveDateTime> {
+    for pattern in common_patterns() {
+        for caps in pattern.captures_iter(line) {
+            let Some(m) = caps.get(1) else { continue };
+            let text = m.as_str();
+            if let Some(dt) = parse_datetime_text(text) {
+                return Some(dt);
+            }
+            if text.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(dt) = parse_unix_text(text) {
+                    return Some(dt);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn now_utc_naive() -> NaiveDateTime {
+    Utc::now().naive_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_formats() {
+        let base = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 45)
+            .unwrap();
+        assert_eq!(parse_datetime_text("2024-01-15 10:30:45"), Some(base));
+        assert_eq!(parse_datetime_text("2024-01-15T10:30:45"), Some(base));
+        assert_eq!(parse_datetime_text("2024-01-15T10:30:45.123Z"), Some(base + Duration::milliseconds(123)));
+        assert_eq!(parse_datetime_text("01/15/2024 10:30:45"), Some(base));
+        assert_eq!(parse_datetime_text("2024-01-15 10:30:45,123"), Some(base + Duration::milliseconds(123)));
+        assert_eq!(parse_datetime_text("10:30:45"), Some(NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_hms_opt(10, 30, 45).unwrap()));
+        assert_eq!(parse_unix_text("1705314645"), Some(base));
+        assert_eq!(parse_unix_text("1705314645123"), Some(base + Duration::milliseconds(123)));
+        assert_eq!(parse_datetime_text("2024-01-15T18:30:45+08:00"), Some(base));
+    }
+
+    #[test]
+    fn extracts_auto_timestamp_from_log_line() {
+        let found = extract_auto_timestamp("2024-01-15 10:30:45 INFO boot").unwrap();
+        assert_eq!(found.to_string(), "2024-01-15 10:30:45");
+        assert!(extract_auto_timestamp("no timestamp here").is_none());
+    }
+}

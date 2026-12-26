@@ -1,0 +1,701 @@
+//! 内置图层语义：过滤条件、搜索与显示替换（与既有内置行为对齐）。
+
+use crate::json_data::{parse_json_object, resolve_field_ref};
+use crate::search::LineMatcher;
+use crate::source::{CoreError, SourceFile};
+use crate::time::{
+    extract_auto_timestamp_fast, parse_datetime_text, parse_unix_text, parse_with_format,
+};
+use chrono::Duration;
+use regex::{Regex, RegexBuilder};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use rayon::prelude::*;
+
+#[derive(Debug, Clone)]
+pub struct LayerSpec {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub config: Map<String, Value>,
+}
+
+pub fn parse_layers(value: &Value) -> Result<Vec<LayerSpec>, CoreError> {
+    let Some(array) = value.as_array() else {
+        return Err(CoreError::InvalidData("layers_json must be a JSON array".into()));
+    };
+    let mut out = Vec::new();
+    for entry in array {
+        let Some(obj) = entry.as_object() else {
+            return Err(CoreError::InvalidData("layer entry must be an object".into()));
+        };
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::InvalidData("layer entry missing type".into()))?
+            .to_string();
+        let id = obj.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let config = obj
+            .get("config")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        out.push(LayerSpec { id, kind, name, enabled, config });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchConfig {
+    pub query: String,
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub mode: String,
+}
+
+pub fn parse_search_config(value: Option<&Value>) -> Result<Option<SearchConfig>, CoreError> {
+    let Some(value) = value else { return Ok(None) };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(CoreError::InvalidData("search_json must be a JSON object or null".into()));
+    };
+    let query = match obj.get("query") {
+        Some(Value::String(s)) => s.clone(),
+        None => String::new(),
+        _ => return Err(CoreError::InvalidData("search query must be a string".into())),
+    };
+    let get_bool = |name: &str| -> Result<bool, CoreError> {
+        match obj.get(name) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            _ => Err(CoreError::InvalidData(format!("search {name} must be a boolean"))),
+        }
+    };
+    let mode = match obj.get("mode") {
+        None => "highlight".to_string(),
+        Some(Value::String(s)) if s == "highlight" || s == "filter" => s.clone(),
+        _ => return Err(CoreError::InvalidData("search mode must be highlight or filter".into())),
+    };
+    Ok(Some(SearchConfig {
+        query,
+        regex: get_bool("regex")?,
+        case_sensitive: get_bool("caseSensitive")?,
+        whole_word: get_bool("wholeWord")?,
+        mode,
+    }))
+}
+
+fn str_field(config: &Map<String, Value>, key: &str) -> String {
+    match config.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn bool_field(config: &Map<String, Value>, key: &str, default: bool) -> bool {
+    config.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn int_field(config: &Map<String, Value>, key: &str, default: i64) -> i64 {
+    match config.get(key) {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn levels_from(config: &Map<String, Value>) -> Vec<String> {
+    config
+        .get("levels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug)]
+enum VisibilityCondition {
+    Filter(LineMatcher),
+    Level { levels: Vec<String> },
+    Range { start: i64, end: i64 },
+    JsonField(JsonFieldCondition, bool), // condition, active
+    TimeRangeCustom(TimeRangeCustomCondition),
+    TimeRangeFilter(TimeRangeFilterCondition),
+    RelativeTime(RelativeTimeCondition),
+}
+
+#[derive(Debug)]
+struct JsonFieldCondition {
+    field: String,
+    operator: String,
+    value: String,
+    ignore_case: bool,
+    regex: Option<Regex>,
+    number: Option<f64>,
+}
+
+#[derive(Debug)]
+struct TimeRangeCustomCondition {
+    pattern: Regex,
+    start: Option<chrono::NaiveDateTime>,
+    end: Option<chrono::NaiveDateTime>,
+    format: String,
+    needs_group1: bool,
+}
+
+#[derive(Debug)]
+struct TimeRangeFilterCondition {
+    start: Option<chrono::NaiveDateTime>,
+    end: Option<chrono::NaiveDateTime>,
+    time_format: String,
+    exclude_outside_range: bool,
+}
+
+#[derive(Debug)]
+struct RelativeTimeCondition {
+    cutoff: Option<chrono::NaiveDateTime>,
+    exclude_older: bool,
+}
+
+fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<VisibilityCondition>, CoreError> {
+    if !layer.enabled {
+        return Ok(None);
+    }
+    let c = &layer.config;
+    match layer.kind.as_str() {
+        "FILTER" => {
+            let query = str_field(c, "query");
+            if query.is_empty() {
+                return Ok(None);
+            }
+            let regex = bool_field(c, "regex", false);
+            let case_sensitive = bool_field(c, "caseSensitive", false);
+            let whole_word = bool_field(c, "wholeWord", false);
+            let invert = bool_field(c, "invert", false);
+            let matcher = LineMatcher::compile(&query, regex, case_sensitive, whole_word, invert)?;
+            Ok(Some(VisibilityCondition::Filter(matcher)))
+        }
+        "LEVEL" => {
+            let levels = levels_from(c);
+            Ok(Some(VisibilityCondition::Level { levels }))
+        }
+        "RANGE" => {
+            let start = int_field(c, "start", 1);
+            let end = int_field(c, "end", 100);
+            Ok(Some(VisibilityCondition::Range { start, end }))
+        }
+        "JSON_FIELD" => {
+            let field = str_field(c, "field");
+            let operator = str_field(c, "operator");
+            let value = str_field(c, "value");
+            let ignore_case = bool_field(c, "ignoreCase", false);
+            let active = !field.is_empty()
+                && matches!(
+                    operator.as_str(),
+                    "equals" | "contains" | "regex" | "exists" | "gt" | "lt"
+                )
+                && (operator == "exists" || !value.is_empty());
+            if !active {
+                return Ok(Some(VisibilityCondition::JsonField(
+                    JsonFieldCondition {
+                        field,
+                        operator,
+                        value,
+                        ignore_case,
+                        regex: None,
+                        number: None,
+                    },
+                    false,
+                )));
+            }
+            let mut cond = JsonFieldCondition {
+                field,
+                operator: operator.clone(),
+                value: value.clone(),
+                ignore_case,
+                regex: None,
+                number: None,
+            };
+            if operator == "regex" {
+                cond.regex = Regex::new(&value).ok();
+                if cond.regex.is_none() {
+                    return Ok(Some(VisibilityCondition::JsonField(cond, false)));
+                }
+            } else if operator == "gt" || operator == "lt" {
+                cond.number = value.trim().parse::<f64>().ok();
+                if cond.number.is_none() {
+                    return Ok(Some(VisibilityCondition::JsonField(cond, false)));
+                }
+            }
+            Ok(Some(VisibilityCondition::JsonField(cond, true)))
+        }
+        "TIME_RANGE" => {
+            let pattern = str_field(c, "pattern");
+            let format = str_field(c, "format");
+            let start_text = str_field(c, "start");
+            let end_text = str_field(c, "end");
+            if pattern.is_empty() || format.is_empty() || (start_text.trim().is_empty() && end_text.trim().is_empty()) {
+                return Ok(None);
+            }
+            let pattern_re = Regex::new(&pattern)
+                .map_err(|e| CoreError::InvalidPattern(e.to_string()))?;
+            let start = if start_text.trim().is_empty() {
+                None
+            } else {
+                parse_with_format(&start_text, &format)
+            };
+            let end = if end_text.trim().is_empty() {
+                None
+            } else {
+                parse_with_format(&end_text, &format)
+            };
+            if start.is_none() && end.is_none() {
+                return Ok(Some(VisibilityCondition::TimeRangeCustom(TimeRangeCustomCondition {
+                    pattern: pattern_re,
+                    start: None,
+                    end: None,
+                    format,
+                    needs_group1: false,
+                })));
+            }
+            Ok(Some(VisibilityCondition::TimeRangeCustom(TimeRangeCustomCondition {
+                pattern: pattern_re,
+                start,
+                end,
+                format,
+                needs_group1: true,
+            })))
+        }
+        "TIME_RANGE_FILTER" => {
+            let start_text = str_field(c, "start_time");
+            let end_text = str_field(c, "end_time");
+            if start_text.trim().is_empty() && end_text.trim().is_empty() {
+                return Ok(None);
+            }
+            let time_format = str_field(c, "time_format");
+            let exclude_outside_range = bool_field(c, "exclude_outside_range", true);
+            let start = if start_text.trim().is_empty() { None } else { parse_datetime_text(&start_text) };
+            let end = if end_text.trim().is_empty() { None } else { parse_datetime_text(&end_text) };
+            Ok(Some(VisibilityCondition::TimeRangeFilter(TimeRangeFilterCondition {
+                start,
+                end,
+                time_format,
+                exclude_outside_range,
+            })))
+        }
+        "RELATIVE_TIME_FILTER" => {
+            let unit = str_field(c, "unit");
+            let value_text = str_field(c, "value");
+            let value = value_text.trim().parse::<f64>().ok();
+            let anchor = str_field(c, "anchor");
+            let exclude_older = bool_field(c, "exclude_older", true);
+            if value_text.trim().is_empty() {
+                return Ok(None);
+            }
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            let base = if anchor == "latest" {
+                latest_timestamp(source)
+            } else {
+                Some(crate::time::now_utc_naive())
+            };
+            let cutoff = base.and_then(|base| {
+                let minutes = match unit.as_str() {
+                    "days" => value * 1440.0,
+                    "hours" => value * 60.0,
+                    _ => value,
+                };
+                if !minutes.is_finite() {
+                    return None;
+                }
+                Some(base - Duration::milliseconds((minutes * 60_000.0) as i64))
+            });
+            Ok(Some(VisibilityCondition::RelativeTime(RelativeTimeCondition {
+                cutoff,
+                exclude_older,
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn latest_timestamp(source: &SourceFile) -> Option<chrono::NaiveDateTime> {
+    let mut latest: Option<chrono::NaiveDateTime> = None;
+    for (_, bytes) in source.raw_lines() {
+        let text = source.decode_cow(bytes);
+        if let Some(ts) = extract_auto_timestamp_fast(&text) {
+            if latest.map(|l| ts > l).unwrap_or(true) {
+                latest = Some(ts);
+            }
+        }
+    }
+    latest
+}
+
+fn json_field_matches(cond: &JsonFieldCondition, active: bool, content: &str) -> bool {
+    if !active {
+        return true;
+    }
+    let Some(obj) = parse_json_object(content) else {
+        return false;
+    };
+    let value = Value::Object(obj);
+    let Some(found) = resolve_field_ref(&value, &cond.field) else {
+        return false;
+    };
+    match cond.operator.as_str() {
+        "exists" => true,
+        "equals" => {
+            let target = cond.value.as_str();
+            match found {
+                Value::String(s) => {
+                    if cond.ignore_case {
+                        s.to_lowercase() == target.to_lowercase()
+                    } else {
+                        s == target
+                    }
+                }
+                Value::Bool(b) => (*b && target.eq_ignore_ascii_case("true"))
+                    || (!*b && target.eq_ignore_ascii_case("false")),
+                Value::Null => target.eq_ignore_ascii_case("null"),
+                Value::Number(n) => n
+                    .as_f64()
+                    .zip(target.parse::<f64>().ok())
+                    .map(|(a, b)| a == b)
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        "contains" => match found {
+            Value::String(s) => {
+                let target = cond.value.as_str();
+                if cond.ignore_case {
+                    s.to_lowercase().contains(&target.to_lowercase())
+                } else {
+                    s.contains(target)
+                }
+            }
+            _ => false,
+        },
+        "regex" => match (found, &cond.regex) {
+            (Value::String(s), Some(re)) => re.is_match(s),
+            _ => false,
+        },
+        "gt" | "lt" => match (found, cond.number) {
+            (Value::Number(n), Some(threshold)) => n
+                .as_f64()
+                .map(|v| if cond.operator == "gt" { v > threshold } else { v < threshold })
+                .unwrap_or(false),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn custom_time_matches(cond: &TimeRangeCustomCondition, content: &str) -> bool {
+    if cond.start.is_none() && cond.end.is_none() {
+        return true;
+    }
+    let Some(caps) = cond.pattern.captures(content) else {
+        return false;
+    };
+    let text = caps
+        .get(1)
+        .or_else(|| caps.get(0))
+        .map(|m| m.as_str())
+        .unwrap_or("");
+    let Some(ts) = parse_with_format(text, &cond.format) else {
+        return false;
+    };
+    let _ = cond.needs_group1;
+    cond.start.map(|s| ts >= s).unwrap_or(true) && cond.end.map(|e| ts <= e).unwrap_or(true)
+}
+
+fn time_filter_matches(cond: &TimeRangeFilterCondition, content: &str) -> bool {
+    if cond.start.is_none() && cond.end.is_none() {
+        return true;
+    }
+    let ts = match cond.time_format.as_str() {
+        "unix" => {
+            let re = Regex::new(r"(?:^|\D)(\d{13}|\d{10})(?:\D|$)").unwrap();
+            re.captures(content)
+                .and_then(|c| c.get(1))
+                .and_then(|m| parse_unix_text(m.as_str()))
+        }
+        _ => extract_auto_timestamp_fast(content),
+    };
+    let Some(ts) = ts else {
+        return !cond.exclude_outside_range;
+    };
+    cond.start.map(|s| ts >= s).unwrap_or(true) && cond.end.map(|e| ts <= e).unwrap_or(true)
+}
+
+fn relative_matches(cond: &RelativeTimeCondition, content: &str) -> bool {
+    let Some(cutoff) = cond.cutoff else {
+        return true;
+    };
+    let Some(ts) = extract_auto_timestamp_fast(content) else {
+        return !cond.exclude_older;
+    };
+    if cond.exclude_older {
+        ts >= cutoff
+    } else {
+        ts < cutoff
+    }
+}
+
+fn eval_condition(cond: &VisibilityCondition, content: &str, line_number: i64) -> bool {
+    match cond {
+        VisibilityCondition::Filter(m) => m.matches_text(content),
+        VisibilityCondition::Level { levels } => {
+            if levels.is_empty() {
+                return false;
+            }
+            let pattern = format!(r"\b(?:{})\b", levels.iter().map(|l| regex::escape(l)).collect::<Vec<_>>().join("|"));
+            RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .map(|re| re.is_match(content))
+                .unwrap_or(false)
+        }
+        VisibilityCondition::Range { start, end } => line_number >= *start && line_number <= *end,
+        VisibilityCondition::JsonField(cond, active) => json_field_matches(cond, *active, content),
+        VisibilityCondition::TimeRangeCustom(cond) => custom_time_matches(cond, content),
+        VisibilityCondition::TimeRangeFilter(cond) => time_filter_matches(cond, content),
+        VisibilityCondition::RelativeTime(cond) => relative_matches(cond, content),
+    }
+}
+
+/// 计算过滤条件（AND）下的基础可见物理行集；没有任何过滤条件返回 None 表示全可见。
+pub fn compute_base_visible(
+    source: &SourceFile,
+    layers: &[LayerSpec],
+) -> Result<Option<Vec<u64>>, CoreError> {
+    let mut conditions = Vec::new();
+    for layer in layers {
+        if let Some(cond) = compile_condition(layer, source)? {
+            conditions.push(cond);
+        }
+    }
+    if conditions.is_empty() {
+        return Ok(None);
+    }
+    let lb = source.index.line_break;
+    let chunks = source.chunks();
+    let per_chunk: Vec<Vec<u64>> = chunks
+        .par_iter()
+        .map(|(line_start, bytes)| {
+            let mut local = Vec::new();
+            for (idx, raw) in SourceFile::chunk_iter(bytes, *line_start, lb) {
+                let line_number = idx as i64 + 1;
+                let content = source.decode_cow(raw);
+                if conditions.iter().all(|c| eval_condition(c, &content, line_number)) {
+                    local.push(idx);
+                }
+            }
+            local
+        })
+        .collect();
+    let mut visible = Vec::new();
+    for mut chunk in per_chunk {
+        visible.append(&mut chunk);
+    }
+    Ok(Some(visible))
+}
+
+pub fn has_filter_layers(layers: &[LayerSpec]) -> bool {
+    layers.iter().any(|l| {
+        l.enabled
+            && matches!(
+                l.kind.as_str(),
+                "FILTER"
+                    | "LEVEL"
+                    | "RANGE"
+                    | "JSON_FIELD"
+                    | "TIME_RANGE"
+                    | "TIME_RANGE_FILTER"
+                    | "RELATIVE_TIME_FILTER"
+            )
+    })
+}
+
+pub fn compute_search_matches(
+    source: &SourceFile,
+    search: &SearchConfig,
+) -> Result<Vec<u64>, CoreError> {
+    if search.query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let matcher = LineMatcher::compile(
+        &search.query,
+        search.regex,
+        search.case_sensitive,
+        search.whole_word,
+        false,
+    )?;
+    crate::search::search_lines(source, &matcher)
+}
+
+pub fn transform_content(content: &str, layers: &[LayerSpec]) -> String {
+    let mut current = content.to_string();
+    for layer in layers {
+        if !layer.enabled {
+            continue;
+        }
+        if layer.kind == "TRANSFORM" || layer.kind == "REPLACE" {
+            let find = str_field(&layer.config, "find");
+            let replace = str_field(&layer.config, "replace");
+            if find.is_empty() {
+                continue;
+            }
+            let raw_pattern = if bool_field(&layer.config, "find_regex", false) {
+                find
+            } else {
+                regex::escape(&find)
+            };
+            let mut pattern = raw_pattern;
+            if bool_field(&layer.config, "find_wholeWord", false) {
+                pattern = format!(r"\b(?:{pattern})\b");
+            }
+            let flags = !bool_field(&layer.config, "find_caseSensitive", false);
+            if let Ok(re) = RegexBuilder::new(&pattern).case_insensitive(flags).build() {
+                current = re.replace_all(&current, replace.as_str()).into_owned();
+            }
+        } else if layer.kind == "demo.basics:anonymize" {
+            if let Ok(re) = Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b") {
+                current = re.replace_all(&current, "[MASKED]").into_owned();
+            }
+        }
+    }
+    current
+}
+
+/// 测试/服务端辅助：按可见索引取窗口（None = 物理索引窗口）。
+pub fn visible_physical(
+    visible: Option<&[u64]>,
+    total_lines: u64,
+    start_visual: u64,
+    count: usize,
+) -> Vec<Option<(u64, u64)>> {
+    let mut out = Vec::with_capacity(count);
+    if let Some(indices) = visible {
+        for offset in 0..count {
+            let visual = start_visual + offset as u64;
+            match indices.get(visual as usize) {
+                Some(&physical) if physical < total_lines => out.push(Some((visual, physical))),
+                _ => out.push(None),
+            }
+        }
+    } else {
+        for offset in 0..count {
+            let visual = start_visual + offset as u64;
+            if visual < total_lines {
+                out.push(Some((visual, visual)));
+            } else {
+                out.push(None);
+            }
+        }
+    }
+    out
+}
+
+/// 诊断/API 用的 layer -> stats 占位（保持结果结构，不改变可见性语义）。
+pub fn layer_stats_map(layers: &[LayerSpec]) -> BTreeMap<String, (u64, Vec<u64>)> {
+    let mut map = BTreeMap::new();
+    for layer in layers {
+        if !layer.enabled || layer.id.is_empty() {
+            continue;
+        }
+        if matches!(layer.kind.as_str(), "FILTER" | "LEVEL" | "JSON_FIELD" | "HIGHLIGHT") {
+            map.insert(layer.id.clone(), (0, Vec::new()));
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::decode_bytes;
+    use std::io::Write;
+
+    fn source_of(content: &str, encoding: Option<&str>) -> SourceFile {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        SourceFile::open(f.path(), f.path(), false, encoding, 1).unwrap()
+    }
+
+    fn layer(kind: &str, config: Value) -> LayerSpec {
+        LayerSpec {
+            id: "l".into(),
+            kind: kind.into(),
+            name: "l".into(),
+            enabled: true,
+            config: config.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn filter_level_and_range_layers() {
+        let src = source_of("2024-01-01 INFO boot\n2024-01-02 ERROR fail\n2024-01-03 WARN slow\n", None);
+        let layers = vec![layer("LEVEL", serde_json::json!({"levels":["ERROR","WARN"]}))];
+        let visible = compute_base_visible(&src, &layers).unwrap().unwrap();
+        assert_eq!(visible, vec![1, 2]);
+
+        let range = vec![layer("RANGE", serde_json::json!({"start":2,"end":2}))];
+        assert_eq!(compute_base_visible(&src, &range).unwrap().unwrap(), vec![1]);
+
+        let filter = vec![layer("FILTER", serde_json::json!({"query":"fail","regex":false}))];
+        assert_eq!(compute_base_visible(&src, &filter).unwrap().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn time_and_json_layers() {
+        let jsonl = r#"{"a":1,"msg":"x"}
+{"a":2,"msg":"y"}
+{"a":3,"msg":"z"}
+"#;
+        let src = source_of(jsonl, None);
+        let layers = vec![layer("JSON_FIELD", serde_json::json!({"field":"a","operator":"gt","value":"1"}))];
+        let visible = compute_base_visible(&src, &layers).unwrap().unwrap();
+        assert_eq!(visible, vec![1, 2]);
+
+        let time_src = source_of("2024-01-15 10:00:00 INFO a\n2024-01-15 11:00:00 INFO b\n", None);
+        let layers = vec![layer(
+            "TIME_RANGE_FILTER",
+            serde_json::json!({"start_time":"2024-01-15 10:30:00","end_time":"","time_format":"auto"}),
+        )];
+        assert_eq!(compute_base_visible(&time_src, &layers).unwrap().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn transforms_replace() {
+        let layers = vec![layer(
+            "TRANSFORM",
+            serde_json::json!({"find":"secret","replace":"***"}),
+        )];
+        assert_eq!(transform_content("my secret value", &layers), "my *** value");
+        assert_eq!(transform_content("ip 192.168.1.42", &[layer("demo.basics:anonymize", serde_json::json!({}))]), "ip [MASKED]");
+    }
+
+    #[test]
+    fn encoding_decodes_lines() {
+        let bytes = b"a\nb\n";
+        assert_eq!(decode_bytes(bytes, "utf-8"), "a\nb\n");
+    }
+}

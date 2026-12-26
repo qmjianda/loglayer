@@ -4,6 +4,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
 WARN=0
 CRIT=0
 
@@ -12,7 +13,7 @@ warn() { printf '[e2e] [warn] %s\n' "$*"; WARN=1; }
 crit() { printf '[e2e] [crit] %s\n' "$*"; CRIT=1; }
 
 # --- 1. 基础命令 ---
-for cmd in python3 node npx; do
+for cmd in python3 node npx cargo; do
     command -v "$cmd" >/dev/null 2>&1 || crit "缺少命令: $cmd"
 done
 

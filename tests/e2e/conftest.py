@@ -22,8 +22,14 @@ import requests
 from playwright.sync_api import sync_playwright
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BACKEND_CMD = [sys.executable, "-m", "loglayer.cli", "--no-browser"]
-os.environ["PYTHONPATH"] = os.pathsep.join([os.path.join(PROJECT_ROOT, "backend"), os.environ.get("PYTHONPATH", "")])
+BACKEND_CMD = [
+    os.environ.get(
+        "LOGLAYER_BACKEND_BIN", os.path.join(PROJECT_ROOT, "target", "debug", "loglayer")
+    ),
+    "--no-browser",
+    "--port",
+    "12345",
+]
 BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = 12345
 VITE_PORT = 3000
@@ -143,7 +149,7 @@ def kill_existing_servers():
             print(f"[e2e] Killing existing server on port {port}: pid={pid}")
             _kill_process_tree(pid)
     # 兜底：明确按命令行匹配（可能未绑定端口但进程存在）
-    for name in ("loglayer.cli", "vite --port", "vite/bin/vite.js"):
+    for name in ("loglayer.cli", "target/debug/loglayer", "target/release/loglayer", "vite --port", "vite/bin/vite.js"):
         try:
             out = subprocess.run(
                 ["pgrep", "-f", name],

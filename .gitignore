@@ -11,6 +11,9 @@ pnpm-debug.log*
 !tests/logs/.gitkeep
 
 # Project specific
+/target/
+target/
+node_modules
 node_modules/
 dist/
 dist-ssr/

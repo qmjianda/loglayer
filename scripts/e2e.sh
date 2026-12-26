@@ -72,6 +72,13 @@ else
     MARK_EXPR="e2e and not heavy"
 fi
 
+# --- 3.5 构建 Rust 本地引擎（debug 即可，后端二进制由 conftest 启动） ---
+if [ "$REUSE" -ne 1 ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+    echo "[e2e] 构建 Rust 本地引擎..."
+    cargo build -p loglayer-local --manifest-path "$ROOT/Cargo.toml" || { echo "[e2e] cargo build 失败"; exit 2; }
+fi
+
 if [ "$VERBOSE" -eq 1 ]; then
     exec python3 -m pytest tests/e2e -m "$MARK_EXPR" -v
 else
