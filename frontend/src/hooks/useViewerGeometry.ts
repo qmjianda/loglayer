@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { LOG_VIEWER } from '../constants';
 import { rememberScrollPosition } from '../utils/scrollMemory';
 import { computeRenderWindow, computeScrollGeometry } from '../utils/viewerGeometry';
 import { wheelDeltaToLogicalPx } from '../utils/wheelDelta';
@@ -20,7 +19,6 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [windowStart, setWindowStart] = useState(0);
-  const { SCROLL_MARGIN } = LOG_VIEWER;
 
   // 同步 viewportHeight 到 ref，供原生 scroll 监听读取
   useEffect(() => {
@@ -84,12 +82,15 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
 
   const {
     realTotalHeight,
+    logicalTotalHeight,
     virtualTotalHeight,
+    bottomBlank,
     useScaling,
+    scrollTop: clampedScrollTop,
     maxPhysicalScroll,
     maxLogicalScroll,
     logicalScrollTop,
-  } = computeScrollGeometry(totalLines, lineHeight, viewportHeight, scrollTop, SCROLL_MARGIN);
+  } = computeScrollGeometry(totalLines, lineHeight, viewportHeight, scrollTop);
 
   const {
     topVisibleLine,
@@ -143,7 +144,7 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
 
   return {
     containerRef,
-    scrollTop,
+    scrollTop: clampedScrollTop,
     setScrollTop,
     viewportHeight,
     measureViewport,
@@ -152,7 +153,9 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     windowEnd,
     itemCount,
     realTotalHeight,
+    logicalTotalHeight,
     virtualTotalHeight,
+    bottomBlank,
     useScaling,
     maxPhysicalScroll,
     maxLogicalScroll,

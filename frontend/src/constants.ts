@@ -7,11 +7,11 @@ export const LOG_VIEWER = {
   MAX_CACHED_LINES: 5000,
   PREFETCH_BUFFER: 300,
   RULER_WIDTH: 12,
+  SCROLLBAR_WIDTH: 14,
   CHAR_WIDTH_DEFAULT: 7.22 as number,
   FONT: '12px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
   FONT_GUTTER: '10px "JetBrains Mono", monospace',
   WHEEL_LINES_PER_TICK: 3,
-  SCROLL_MARGIN: 100,
   CACHE_CLEAR_DISTANCE: 3000,
   FETCH_DEBOUNCE_MS: 50,
   // Performance tuning

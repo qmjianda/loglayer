@@ -19,6 +19,7 @@ import { useVirtualScroll } from '../hooks/useVirtualScroll';
 import { useViewerGeometry } from '../hooks/useViewerGeometry';
 import { readScrollPosition, rememberScrollPosition } from '../utils/scrollMemory';
 import { PerformanceIndicator } from './PerformanceIndicator';
+import { VirtualScrollbar } from './VirtualScrollbar';
 import { FILE_LOADING_MESSAGE, SEARCHING_MESSAGE } from '../constants/statusMessages';
 
 interface LogViewerProps {
@@ -229,6 +230,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     windowEnd,
     itemCount,
     realTotalHeight,
+    logicalTotalHeight,
     virtualTotalHeight,
     useScaling,
     maxPhysicalScroll,
@@ -727,153 +729,175 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const isEmptyView = !!fileId && totalLines === 0 && !isSearching;
   const showLoading = fileId && !isContentReady;
 
+  const handleScrollbarScrollTo = useCallback(
+    (position: number) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const next = Math.max(0, Math.min(position, maxPhysicalScroll));
+      if (Math.abs(el.scrollTop - next) < 0.5) return;
+      el.scrollTop = next;
+    },
+    [containerRef, maxPhysicalScroll],
+  );
+
   return (
-    <div className="flex-1 relative min-w-0 min-h-0">
-      {watching && isActive && (
-        <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2 rounded-md border border-theme-default bg-theme-surface px-2 py-1 text-xs text-theme-primary shadow-md">
-          <span role="status">
-            {watchStatus?.state === 'unavailable'
-              ? '暂无法更新 · 保留上次结果'
-              : !watchStatus || watchStatus.state === 'updating'
-                ? '更新中'
-                : pendingLines > 0
-                  ? `新增 ${pendingLines.toLocaleString()} 行（原始日志）`
-                  : tailChanged
-                    ? '末行已更新'
-                    : rebuildMessage || '监视中 · 已同步'}
-          </span>
-          <button
-            type="button"
-            aria-pressed={follow}
-            onClick={() => setFollow((value) => !value)}
-            className="cursor-pointer rounded px-2 py-1 hover:bg-theme-base focus-visible:outline focus-visible:outline-2"
-          >
-            自动跟随{follow ? '：开' : '：关'}
-          </button>
-          {totalLines > 0 && pendingLines > 0 && (
+    <div className="flex-1 relative min-w-0 min-h-0 flex">
+      <div className="relative flex-1 min-w-0 min-h-0">
+        {watching && isActive && (
+          <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2 rounded-md border border-theme-default bg-theme-surface px-2 py-1 text-xs text-theme-primary shadow-md">
+            <span role="status">
+              {watchStatus?.state === 'unavailable'
+                ? '暂无法更新 · 保留上次结果'
+                : !watchStatus || watchStatus.state === 'updating'
+                  ? '更新中'
+                  : pendingLines > 0
+                    ? `新增 ${pendingLines.toLocaleString()} 行（原始日志）`
+                    : tailChanged
+                      ? '末行已更新'
+                      : rebuildMessage || '监视中 · 已同步'}
+            </span>
             <button
               type="button"
-              onClick={jumpToTail}
+              aria-pressed={follow}
+              onClick={() => setFollow((value) => !value)}
               className="cursor-pointer rounded px-2 py-1 hover:bg-theme-base focus-visible:outline focus-visible:outline-2"
             >
-              回到末尾
+              自动跟随{follow ? '：开' : '：关'}
             </button>
-          )}
-        </div>
-      )}
-      <div
-        ref={containerRef}
-        data-logviewer="true"
-        className="h-full w-full overflow-auto relative custom-scrollbar select-text"
-        style={{ backgroundColor: colors.BACKGROUND }}
-        onContextMenu={handleContextMenu}
-        onClick={handleRowClick}
-        onDoubleClick={handleDoubleClick}
-      >
-        {/* 滚动 spacer：撑起滚动高度 */}
-        <div style={{ height: virtualTotalHeight, width: 1, pointerEvents: 'none' }} />
-
-        {/* 加载状态 */}
-        {showLoading && (
-          <div
-            className="absolute top-0 left-0 flex items-center justify-center text-theme-muted text-sm"
-            style={{ height: viewportHeight || 400, width: '100%' }}
-          >
-            {isIndexing ? (
-              <>
-                {FILE_LOADING_MESSAGE}... {Math.round(indexingProgress)}%
-              </>
-            ) : isSearching ? (
-              <>
-                {SEARCHING_MESSAGE}... {totalLines.toLocaleString()} 行待处理
-              </>
-            ) : (
-              <>{isEmptyView ? '没有可见的日志行' : '正在加载日志行...'}</>
+            {totalLines > 0 && pendingLines > 0 && (
+              <button
+                type="button"
+                onClick={jumpToTail}
+                className="cursor-pointer rounded px-2 py-1 hover:bg-theme-base focus-visible:outline focus-visible:outline-2"
+              >
+                回到末尾
+              </button>
             )}
           </div>
         )}
+        <div
+          ref={containerRef}
+          data-logviewer="true"
+          className="h-full w-full overflow-auto relative log-viewer-scroller select-text"
+          style={{ backgroundColor: colors.BACKGROUND, overflowAnchor: 'none' }}
+          onContextMenu={handleContextMenu}
+          onClick={handleRowClick}
+          onDoubleClick={handleDoubleClick}
+        >
+          {/* 滚动 spacer：撑起滚动高度 */}
+          <div style={{ height: virtualTotalHeight, width: 1, pointerEvents: 'none' }} />
 
-        {/* 内容视口：translateY(scrollTop) 抵消物理滚动使内容固定，窗口内行用绝对定位渲染 */}
-        {isContentReady && (
-          <div className="absolute top-0 left-0" style={{ height: viewportHeight, width: '100%' }}>
-            <ErrorBoundary>
-              {/* 滚动压缩下内容按逻辑滚动对齐（见 computeViewportTranslateY） */}
-              <div
-                style={{
-                  transform: `translateY(${computeViewportTranslateY(windowStart, lineHeight, logicalScrollTop, scrollTop)}px)`,
-                  height: itemCount * lineHeight,
-                  width: '100%',
-                  willChange: 'transform',
-                }}
-              >
-                {Array.from({ length: itemCount }, (_, i) => (
-                  <LogRow
-                    key={windowStart + i}
-                    index={windowStart + i}
-                    line={bridgedLines.get(windowStart + i)}
-                    layerPlan={layerPlan}
-                    bookmarks={bookmarks}
-                    colors={colors}
-                    lineHeight={lineHeight}
-                    gutterWidth={gutterWidth}
-                    showLineNumbers={showLineNumbers}
-                    showWhitespace={showWhitespace}
-                    fontSize={fontSize}
-                    isHighlighted={highlightedIndex === windowStart + i}
-                    wordWrap={wordWrap}
-                    fontFamily={fontFamily}
-                    searchQuery={searchQuery}
-                    searchConfig={searchConfig}
-                    rawLineCount={rawCount}
-                    totalLines={totalLines}
-                    showVirtualLineNumbers={showVirtualLineNumbers}
-                  />
-                ))}
-              </div>
-            </ErrorBoundary>
+          {/* 加载状态 */}
+          {showLoading && (
+            <div
+              className="absolute top-0 left-0 flex items-center justify-center text-theme-muted text-sm"
+              style={{ height: viewportHeight || 400, width: '100%' }}
+            >
+              {isIndexing ? (
+                <>
+                  {FILE_LOADING_MESSAGE}... {Math.round(indexingProgress)}%
+                </>
+              ) : isSearching ? (
+                <>
+                  {SEARCHING_MESSAGE}... {totalLines.toLocaleString()} 行待处理
+                </>
+              ) : (
+                <>{isEmptyView ? '没有可见的日志行' : '正在加载日志行...'}</>
+              )}
+            </div>
+          )}
+
+          {/* 内容视口：父层随物理 scrollTop 平移并裁剪到视口高度，避免变换后的内容撑大 scrollHeight；
+            内层行容器按逻辑窗口偏移连续对齐（见 computeViewportTranslateY） */}
+          {isContentReady && (
+            <div
+              className="absolute top-0 left-0"
+              style={{
+                top: scrollTop,
+                height: viewportHeight,
+                width: 'max-content',
+                minWidth: '100%',
+                overflow: 'clip',
+              }}
+            >
+              <ErrorBoundary>
+                <div
+                  style={{
+                    transform: `translateY(${computeViewportTranslateY(windowStart, lineHeight, logicalScrollTop)}px)`,
+                    height: itemCount * lineHeight,
+                    width: '100%',
+                    willChange: 'transform',
+                  }}
+                >
+                  {Array.from({ length: itemCount }, (_, i) => (
+                    <LogRow
+                      key={windowStart + i}
+                      index={windowStart + i}
+                      line={bridgedLines.get(windowStart + i)}
+                      layerPlan={layerPlan}
+                      bookmarks={bookmarks}
+                      colors={colors}
+                      lineHeight={lineHeight}
+                      gutterWidth={gutterWidth}
+                      showLineNumbers={showLineNumbers}
+                      showWhitespace={showWhitespace}
+                      fontSize={fontSize}
+                      isHighlighted={highlightedIndex === windowStart + i}
+                      wordWrap={wordWrap}
+                      fontFamily={fontFamily}
+                      searchQuery={searchQuery}
+                      searchConfig={searchConfig}
+                      rawLineCount={rawCount}
+                      totalLines={totalLines}
+                      showVirtualLineNumbers={showVirtualLineNumbers}
+                    />
+                  ))}
+                </div>
+              </ErrorBoundary>
+            </div>
+          )}
+
+          {/* FPS/内存调试指示器（仅 debugMode）：sticky 固定于视口右下角，不随内容滚动 */}
+          {debugMode && (
+            <div className="sticky bottom-2 z-20 flex justify-end pointer-events-none">
+              <PerformanceIndicator metrics={metrics} visible={true} />
+            </div>
+          )}
+
+          <LogViewerOverlays
+            contextMenu={contextMenu}
+            contextMenuPosition={contextMenuPosition}
+            contextMenuRef={contextMenuRef}
+            onContextMenuKeyDown={handleContextMenuKeyDown}
+            onCloseContextMenu={() => setContextMenu(null)}
+            onExpandJson={setExpandedJsonLine}
+            onAddLayer={onAddLayer}
+            onToggleBookmark={onToggleBookmark}
+            onUpdateBookmarkComment={onUpdateBookmarkComment}
+            bridgedLines={bridgedLines}
+            commentPopover={commentPopover}
+            onCloseComment={() => setCommentPopover(null)}
+            expandedJsonLine={expandedJsonLine}
+            onCloseJson={() => setExpandedJsonLine(null)}
+          />
+
+          <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+            {totalLines > 0 &&
+              `日志视图，共 ${totalLines.toLocaleString()} 行。当前显示第 ${windowStart + 1} 到 ${windowEnd} 行`}
           </div>
-        )}
-
-        {/* FPS/内存调试指示器（仅 debugMode）：sticky 固定于视口右下角，不随内容滚动 */}
-        {debugMode && (
-          <div className="sticky bottom-2 z-20 flex justify-end pointer-events-none">
-            <PerformanceIndicator metrics={metrics} visible={true} />
-          </div>
-        )}
-
-        <LogViewerOverlays
-          contextMenu={contextMenu}
-          contextMenuPosition={contextMenuPosition}
-          contextMenuRef={contextMenuRef}
-          onContextMenuKeyDown={handleContextMenuKeyDown}
-          onCloseContextMenu={() => setContextMenu(null)}
-          onExpandJson={setExpandedJsonLine}
-          onAddLayer={onAddLayer}
-          onToggleBookmark={onToggleBookmark}
-          onUpdateBookmarkComment={onUpdateBookmarkComment}
-          bridgedLines={bridgedLines}
-          commentPopover={commentPopover}
-          onCloseComment={() => setCommentPopover(null)}
-          expandedJsonLine={expandedJsonLine}
-          onCloseJson={() => setExpandedJsonLine(null)}
-        />
-
-        <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
-          {totalLines > 0 &&
-            `日志视图，共 ${totalLines.toLocaleString()} 行。当前显示第 ${windowStart + 1} 到 ${windowEnd} 行`}
         </div>
       </div>
 
-      {/* Overview Ruler（右侧分布标尺，移出滚动容器为兄弟节点，不贡献 scrollHeight） */}
+      {/* Overview Ruler（右侧独立列，不覆盖滚动条，不贡献 scrollHeight） */}
       {showRuler && totalLines > 0 && (
         <div
-          className="absolute right-0 top-0"
+          className="shrink-0 self-start relative"
+          data-log-ruler="true"
           style={{
-            width: 12,
+            width: LOG_VIEWER.RULER_WIDTH,
             height: viewportHeight,
             backgroundColor: colors.RULER,
             pointerEvents: 'none',
-            zIndex: 5,
             overflow: 'hidden',
           }}
         >
@@ -919,14 +943,27 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             style={{
               position: 'absolute',
               left: 0,
-              top: (logicalScrollTop / Math.max(1, realTotalHeight)) * viewportHeight,
-              height: Math.max(5, (viewportHeight / Math.max(1, realTotalHeight)) * viewportHeight),
+              top: (logicalScrollTop / Math.max(1, logicalTotalHeight)) * viewportHeight,
+              height: Math.max(
+                5,
+                (viewportHeight / Math.max(1, logicalTotalHeight)) * viewportHeight,
+              ),
               width: 12,
               border: '1px solid rgba(255,255,255,0.2)',
               boxSizing: 'border-box',
             }}
           />
         </div>
+      )}
+
+      {/* 自绘纵向滚动条（原生滑块最小长度无法控制；Chromium 隐藏原生纵向，Firefox 回退原生） */}
+      {maxPhysicalScroll > 0 && viewportHeight > 0 && (
+        <VirtualScrollbar
+          trackSize={viewportHeight}
+          scrollSize={virtualTotalHeight}
+          scrollPosition={scrollTop}
+          onScrollTo={handleScrollbarScrollTo}
+        />
       )}
     </div>
   );
