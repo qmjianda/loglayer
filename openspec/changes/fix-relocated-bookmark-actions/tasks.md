@@ -12,5 +12,5 @@
 ## 3. 验证
 
 - [x] 3.1 新测试（重定位→注释更新不新增项→toggle 清空）转绿；既有锚点/书签测试通过。
-- [ ] 3.2 `cargo test --workspace`、`cargo check --workspace`、`openspec-cn validate --strict` 通过。
-- [ ] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.2 `cargo test --workspace`、`cargo check --workspace`、`openspec-cn validate --strict` 通过。
+- [x] 3.3 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
