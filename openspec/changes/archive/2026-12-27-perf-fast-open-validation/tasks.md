@@ -15,4 +15,4 @@
 - [x] 3.1 新增 `ascii_fast_path_matches_generic_scan_outcome`（含控制符/多块/非法字节回退的行号与统计对拍）通过。
 - [x] 3.2 优化后基准：`validate#0` 330ms → 预热 245–330ms（原 537–561ms），`validate+index` 433ms（原约 833ms，≤0.5s）；内存回归 validate/inspect 峰值 2.17MB→1.05MB。
 - [x] 3.3 `cargo test --workspace` 136 passed、`cargo check --workspace` 无 warning、`openspec-cn validate --strict` 通过。
-- [ ] 3.4 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
+- [x] 3.4 推送分支、CI + light E2E 全绿后合并 PR，并归档本变更到主规范。
