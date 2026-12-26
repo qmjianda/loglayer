@@ -11,6 +11,8 @@ import { SettingsPanel } from '../SettingsPanel';
 import { DebugOverlay } from '../DebugOverlay';
 import { KeyboardShortcutsPanel } from '../KeyboardShortcutsPanel';
 import { EditorGoToLineWidget } from '../EditorGoToLineWidget';
+import { InvalidLogFileDialog } from '../InvalidLogFileDialog';
+import type { TextInspection } from '../../utils/invalidLogFile';
 
 interface DirectoryItemShape {
   name: string;
@@ -43,6 +45,13 @@ export interface AppOverlaysProps {
   totalLines: number;
   currentLine?: number;
   onGoToLine: (lineNum: number) => void;
+  invalidLog: {
+    path: string;
+    name: string;
+    inspection: TextInspection;
+  } | null;
+  onInvalidLogClose: () => void;
+  onInvalidLogOpenFile: (path: string, encoding: string | undefined, name: string) => void;
 }
 
 export const AppOverlays: React.FC<AppOverlaysProps> = ({
@@ -67,6 +76,9 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
   totalLines,
   currentLine,
   onGoToLine,
+  invalidLog,
+  onInvalidLogClose,
+  onInvalidLogOpenFile,
 }) => {
   return (
     <>
@@ -119,6 +131,17 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
         isOpen={isShortcutsVisible}
         onClose={() => setIsShortcutsVisible(false)}
       />
+
+      {invalidLog && (
+        <InvalidLogFileDialog
+          isOpen
+          path={invalidLog.path}
+          fileName={invalidLog.name}
+          inspection={invalidLog.inspection}
+          onClose={onInvalidLogClose}
+          onOpenFile={onInvalidLogOpenFile}
+        />
+      )}
     </>
   );
 };

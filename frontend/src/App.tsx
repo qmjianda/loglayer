@@ -109,6 +109,8 @@ const AppContent: React.FC = () => {
     handleFolderUpload,
     markFileLoaded,
     applyFileLoaded,
+    invalidLogFile,
+    clearInvalidLogFile,
   } = fileManagement;
 
   // dockview API ref（由 EditorArea onReady 注入）
@@ -117,6 +119,8 @@ const AppContent: React.FC = () => {
     { fileId: string; path: string; name: string }[]
   >([]);
   const pendingJumpRef = useRef<{ path: string; line: number } | null>(null);
+  // 索引进度态同步引用：索引期间忽略提前到达的 pipelineFinished，避免清零行数/隐藏进度
+  const indexingFileIdsRef = useRef<Set<string>>(new Set());
 
   // 便捷访问器：获取当前激活文件的基础统计信息
   const fileName = activeFile?.name || '';
@@ -390,6 +394,7 @@ const AppContent: React.FC = () => {
     // 当后端成功解析并建立文件索引后触发
     onFileLoaded: (fileId: string, info: FileLoadedInfo) => {
       timingLog('signal.fileLoaded', fileId, `lines=${info.lineCount}`);
+      indexingFileIdsRef.current.delete(fileId);
 
       // 状态更新器只做列表合并；副作用在 applyFileLoaded 内部、更新器之外执行。
       // 关闭文件/未知非 CLI 文件的迟到信号直接忽略，避免激活已关闭文件。
@@ -424,6 +429,10 @@ const AppContent: React.FC = () => {
     // 当后端 Pipeline 运行结束（过滤/搜索合并）后触发
     onPipelineFinished: (fileId, newTotal, matchCount) => {
       timingLog('signal.pipelineFinished', fileId, `total=${newTotal} matches=${matchCount}`);
+      if (indexingFileIdsRef.current.has(fileId)) {
+        logger.debug('App', `Ignoring pipelineFinished while indexing: ${fileId}`);
+        return;
+      }
       setBridgedCount(fileId, newTotal);
       setFiles((prev) => prev.map((f) => (f.id === fileId ? { ...f, lineCount: newTotal } : f)));
       setProcessedCache((prev) => {
@@ -479,6 +488,7 @@ const AppContent: React.FC = () => {
     onOperationStarted: (fileId, op) => {
       timingLog('signal.operationStarted', fileId, `op=${op}`);
       if (op === 'indexing') {
+        indexingFileIdsRef.current.add(fileId);
         setIndexingFileIds((prev) => new Set(prev).add(fileId));
       }
 
@@ -498,11 +508,14 @@ const AppContent: React.FC = () => {
     },
 
     onOperationError: (fileId, op, message) => {
+      if (op === 'indexing') {
+        indexingFileIdsRef.current.delete(fileId);
+        setIndexingFileIds((prev) => removeFromSet(prev, fileId));
+      }
       if (activeFileIdRef.current === fileId) {
         setOperationStatus({ op, progress: 0, error: message });
         setIsProcessing(false);
         setIsSearching(false);
-        setIndexingFileIds((prev) => removeFromSet(prev, fileId));
       }
     },
 
@@ -1093,6 +1106,20 @@ const AppContent: React.FC = () => {
         onGoToLine={(lineNum) => {
           handleJumpToLine(lineNum - 1, activeFile?.lineCount || 0);
           setIsGoToLineVisible(false);
+        }}
+        invalidLog={
+          invalidLogFile
+            ? {
+                path: invalidLogFile.path,
+                name: invalidLogFile.name,
+                inspection: invalidLogFile.inspection,
+              }
+            : null
+        }
+        onInvalidLogClose={clearInvalidLogFile}
+        onInvalidLogOpenFile={(path, encoding, name) => {
+          clearInvalidLogFile();
+          addNewFiles([{ name, path, encoding }], true);
         }}
       />
 

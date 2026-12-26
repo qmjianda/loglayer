@@ -7,6 +7,7 @@
 | 文档 | 描述 | 何时阅读 |
 |:-----|:-----|:----------|
 | **LAYER_DEV_GUIDE.md** | 图层/插件开发指南 | 新增或修改图层时 |
+| **INVALID_LOG_FILE_CONVERSION.md** | 非法日志文件严格校验、前端确认、受管转换与来源追溯 | 处理编码/非法文本/转换问题时 |
 | **INDEXING_OPTIMIZATION.md** | 索引性能优化方案 | 处理索引性能问题时 |
 | **TECHNICAL_DECISIONS.md** | 历史 ADR（已冻结，只读） | 查询早期技术决策背景 |
 | **BENCHMARKS.md** | 索引、搜索和端到端性能基准 | 发布前核对性能 |

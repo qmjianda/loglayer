@@ -26,6 +26,8 @@ class LogSession:
         self.watch_reader: WatchReader | None = None
         self.read_lock = threading.RLock()
         self.closed = False
+        self.indexing = False
+        self.pending_pipeline = False
         self.instance_id = uuid.uuid4().hex
         self.watch_task = None
         self.analysis_version = 0

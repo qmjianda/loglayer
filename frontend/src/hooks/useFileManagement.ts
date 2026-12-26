@@ -8,10 +8,18 @@
 import { logger } from '../utils/logger';
 import React, { useState, useCallback, useMemo, useRef } from 'react';
 import { LogLayer, LayerType } from '../types';
-import { openFile, closeFile, selectFiles, selectFolder, listLogsInFolder } from '../bridge_client';
+import {
+  openFile,
+  openFileDetailed,
+  closeFile,
+  selectFiles,
+  selectFolder,
+  listLogsInFolder,
+} from '../bridge_client';
+import type { OpenFileDetailedResult, TextInspection } from '../utils/invalidLogFile';
 import { basename, removeFromSet, addToSet } from '../utils';
 import { timingLog } from '../utils/timing';
-import type { FileLoadedInfo } from './useBridge';
+import type { ConvertedFromMetadata, FileLoadedInfo } from './useBridge';
 
 // File data interface - exported for use in other modules
 export interface FileData {
@@ -29,6 +37,8 @@ export interface FileData {
   jsonLines?: boolean;
   jsonFieldPaths?: string[];
   jsonFieldValues?: Record<string, string[]>;
+  isConverted?: boolean;
+  convertedFrom?: ConvertedFromMetadata;
   wasOpen?: boolean; // 文件当前是否在编辑区（用于工作区恢复）
   history?: {
     past: LogLayer[][];
@@ -54,8 +64,17 @@ export function clearBridgedCount(fileId: string): void {
   delete bridgedCounts[fileId];
 }
 
+export interface InvalidLogFileState {
+  fileId: string;
+  path: string;
+  name: string;
+  inspection: TextInspection;
+}
+
 export interface UseFileManagementReturn {
-  // File state
+  // 非法文本日志打开被阻断时的提示状态
+  invalidLogFile: InvalidLogFileState | null;
+  clearInvalidLogFile: () => void; // File state
   files: FileData[];
   setFiles: React.Dispatch<React.SetStateAction<FileData[]>>;
   activeFileId: string | null;
@@ -82,7 +101,7 @@ export interface UseFileManagementReturn {
   handleFileRemove: (fileId: string) => void;
   handleFileClosed: (fileId: string) => void;
   addNewFiles: (
-    files: { name: string; size?: number; path: string }[],
+    files: { name: string; size?: number; path: string; encoding?: string }[],
     autoActivateFirst?: boolean,
   ) => void;
   handleNativeFileSelect: () => Promise<void>;
@@ -140,6 +159,8 @@ export function mergeFileLoaded(
         jsonLines: info.jsonLines ?? false,
         jsonFieldPaths: info.jsonFieldPaths ?? [],
         jsonFieldValues: info.jsonFieldValues ?? {},
+        isConverted: info.isConverted === true && !!info.convertedFrom,
+        convertedFrom: info.isConverted === true ? info.convertedFrom : undefined,
         wasOpen: true,
         history: { past: [], future: [] },
       },
@@ -162,6 +183,8 @@ export function mergeFileLoaded(
     jsonLines: info.jsonLines ?? oldFile.jsonLines ?? false,
     jsonFieldPaths: info.jsonFieldPaths ?? oldFile.jsonFieldPaths ?? [],
     jsonFieldValues: info.jsonFieldValues ?? oldFile.jsonFieldValues ?? {},
+    isConverted: info.isConverted ?? oldFile.isConverted ?? false,
+    convertedFrom: info.convertedFrom ?? oldFile.convertedFrom,
     wasOpen: true,
   };
   return next;
@@ -223,6 +246,8 @@ export function useFileManagement(): UseFileManagementReturn {
 
   // Processed cache per file
   const [processedCache, setProcessedCache] = useState<Record<string, ProcessedCache>>({});
+  const [invalidLogFile, setInvalidLogFile] = useState<InvalidLogFileState | null>(null);
+  const clearInvalidLogFile = useCallback(() => setInvalidLogFile(null), []);
 
   // Update trigger for LogViewer
   const [bridgedUpdateTrigger, setBridgedUpdateTrigger] = useState(0);
@@ -257,15 +282,27 @@ export function useFileManagement(): UseFileManagementReturn {
     setLoadingFileIds((prev) => removeFromSet(prev, fileId));
   }, []);
 
+  const requestBackendOpen = useCallback(
+    async (fileId: string, path: string, encoding?: string): Promise<OpenFileDetailedResult> => {
+      // 旧单测只 mock openFile；新流程通过详细接口取得非法文本检查结果。
+      if (typeof openFileDetailed === 'function') {
+        return openFileDetailed(fileId, path, encoding);
+      }
+      return { ok: Boolean(await openFile(fileId, path)) };
+    },
+    [],
+  );
+
   // Activate file
   const handleFileActivate = useCallback(
     (fileId: string) => {
+      const previousActiveId = activeFileId;
+      const file = files.find((f) => f.id === fileId);
       // Change UI state if needed
       if (activeFileId !== fileId) {
         setActiveFileId(fileId);
       }
 
-      const file = files.find((f) => f.id === fileId);
       if (!file?.path) return;
 
       // 激活的文件视为在编辑区打开
@@ -279,16 +316,28 @@ export function useFileManagement(): UseFileManagementReturn {
         openingFileIdsRef.current.add(fileId);
         setLoadingFileIds((prev) => new Set(prev).add(fileId));
         timingLog('loading.start', fileId, 'activate');
-        openFile(fileId, file.path)
-          .then((ok) => {
-            // 打开失败（如文件不存在/路径已变更）：清除 loading 态，避免卡死
-            if (!ok) {
-              logger.error(
-                'useFileManagement',
-                `Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
+        requestBackendOpen(fileId, file.path)
+          .then((result) => {
+            if (result.ok) return;
+            clearFileLoading(fileId);
+            if (result.inspection) {
+              // 非法日志不成为活动文件，恢复之前的打开状态
+              setActiveFileId(previousActiveId);
+              setFiles((prev) =>
+                prev.map((f) => (f.id === fileId ? { ...f, wasOpen: file.wasOpen ?? false } : f)),
               );
-              clearFileLoading(fileId);
+              setInvalidLogFile({
+                fileId,
+                path: file.path || '',
+                name: file.name,
+                inspection: result.inspection,
+              });
+              return;
             }
+            logger.error(
+              'useFileManagement',
+              `Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
+            );
           })
           .catch((error) => {
             logger.error('useFileManagement', `Error opening file: ${file.path}`, error);
@@ -296,7 +345,7 @@ export function useFileManagement(): UseFileManagementReturn {
           });
       }
     },
-    [activeFileId, files, setActiveFileId, loadingFileIds, clearFileLoading],
+    [activeFileId, files, setActiveFileId, loadingFileIds, clearFileLoading, requestBackendOpen],
   );
 
   // Remove file（关闭）：不删除条目，仅置 wasOpen=false
@@ -353,7 +402,10 @@ export function useFileManagement(): UseFileManagementReturn {
 
   // Add new files (unified logic)
   const addNewFiles = useCallback(
-    (incomingFiles: { name: string; size?: number; path: string }[], autoActivateFirst = true) => {
+    (
+      incomingFiles: { name: string; size?: number; path: string; encoding?: string }[],
+      autoActivateFirst = true,
+    ) => {
       if (incomingFiles.length === 0) return;
 
       const newFiles: FileData[] = incomingFiles.map((f, i) => {
@@ -367,6 +419,7 @@ export function useFileManagement(): UseFileManagementReturn {
           layers: [],
           isBridged: true,
           path: f.path,
+          encoding: f.encoding,
           wasOpen: true,
           history: { past: [], future: [] },
         };
@@ -376,19 +429,31 @@ export function useFileManagement(): UseFileManagementReturn {
 
       if (autoActivateFirst) {
         const first = newFiles[0];
+        const previousActiveId = activeFileId;
         openingFileIdsRef.current.add(first.id);
         setActiveFileId(first.id);
         setLoadingFileIds((prev) => new Set(prev).add(first.id));
         timingLog('loading.start', first.id, 'add-new');
-        openFile(first.id, first.path!)
-          .then((ok) => {
-            if (!ok) {
-              logger.error(
-                'useFileManagement',
-                `Failed to open file: ${first.path} (可能路径已变更，请重新选择文件)`,
-              );
-              clearFileLoading(first.id);
+        requestBackendOpen(first.id, first.path!, first.encoding)
+          .then((result) => {
+            if (result.ok) return;
+            clearFileLoading(first.id);
+            if (result.inspection) {
+              // 非法日志不得留在工作区文件列表，也不得抢占当前激活文件
+              setFiles((prev) => prev.filter((f) => f.id !== first.id));
+              setActiveFileId(previousActiveId);
+              setInvalidLogFile({
+                fileId: first.id,
+                path: first.path || '',
+                name: first.name,
+                inspection: result.inspection,
+              });
+              return;
             }
+            logger.error(
+              'useFileManagement',
+              `Failed to open file: ${first.path} (可能路径已变更，请重新选择文件)`,
+            );
           })
           .catch((error) => {
             logger.error('useFileManagement', `Error opening file: ${first.path}`, error);
@@ -396,7 +461,7 @@ export function useFileManagement(): UseFileManagementReturn {
           });
       }
     },
-    [setActiveFileId, clearFileLoading],
+    [activeFileId, setActiveFileId, clearFileLoading, requestBackendOpen],
   );
 
   // Open file by path (checks for duplicates)
@@ -556,6 +621,8 @@ export function useFileManagement(): UseFileManagementReturn {
   return {
     files,
     setFiles,
+    invalidLogFile,
+    clearInvalidLogFile,
     activeFileId,
     activeFile,
     loadingFileIds,

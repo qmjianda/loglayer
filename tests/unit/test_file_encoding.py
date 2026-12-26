@@ -279,7 +279,8 @@ def test_search_matching_function_accepts_encoding(tmp_path, encoding, bom):
 
 def test_set_file_encoding_rebuilds_content_and_restores_auto(tmp_path):
     path = tmp_path / "switch.log"
-    path.write_bytes(_encode(TEXT, "utf-8"))
+    text = "2026-12-14 10:00:00 ERROR 测试日志 成功\n2026-12-14 10:00:01 INFO 正常 警告 失败\n"
+    path.write_bytes(_encode(text, "utf-8"))
     bridge = FileBridge()
     try:
         session, _ = _open_file(bridge, "switch", path)
@@ -304,7 +305,7 @@ def test_set_file_encoding_rebuilds_content_and_restores_auto(tmp_path):
         assert loaded[-1]["encodingSource"] == "user"
         # UTF-8 字节按 GBK 解码后内容发生变化，证明解码路径已切换
         rows = json.loads(bridge.read_processed_lines("switch", 0, 1))
-        assert rows[0]["content"].strip() != LINES[0]
+        assert rows[0]["content"].strip() != text.splitlines()[0]
 
         event.clear()
         loaded.clear()
@@ -317,8 +318,8 @@ def test_set_file_encoding_rebuilds_content_and_restores_auto(tmp_path):
         assert session.encoding == "utf-8"
         assert loaded[-1]["encoding"] == "utf-8"
         assert loaded[-1]["encodingSource"] != "user"
-        rows = json.loads(bridge.read_processed_lines("switch", 0, 4))
-        assert [row["content"].strip() for row in rows] == LINES
+        rows = json.loads(bridge.read_processed_lines("switch", 0, 2))
+        assert [row["content"].strip() for row in rows] == text.splitlines()
     finally:
         bridge.close_file("switch")
 
@@ -341,11 +342,11 @@ def test_set_file_encoding_rejects_unknown_without_changing_session(tmp_path):
 
 def test_set_file_encoding_invalidates_search_cache(tmp_path):
     path = tmp_path / "search-switch.log"
-    path.write_text("ERROR 错误\nINFO 正常\n", encoding="utf-8")
+    path.write_text("ERROR 测试日志\nINFO 正常\n", encoding="utf-8")
     bridge = FileBridge()
     try:
         session, _ = _open_file(bridge, "search-switch", path)
-        _sync_and_wait(bridge, "search-switch", [], _search_config("错误"))
+        _sync_and_wait(bridge, "search-switch", [], _search_config("测试日志"))
         assert list(session.search_matches) == [0]
 
         assert bridge.set_file_encoding("search-switch", "gbk") is True
@@ -368,21 +369,22 @@ def test_set_file_encoding_invalidates_search_cache(tmp_path):
 
 def test_offset_cache_is_isolated_by_encoding(tmp_path):
     path = tmp_path / "cache-encoding.log"
-    path.write_bytes(b"\xff\xfe" + "a\nb\n".encode("utf-16-le"))
+    # 同时是合法 UTF-16LE 与 UTF-16BE：LE 下有两行，BE 下无换行
+    path.write_bytes(b"\x61\x00\x0a\x00\x62\x00\x62\x00\x0a\x00")
     bridge = FileBridge()
     try:
-        session, _ = _open_file(bridge, "cache-encoding", path)
+        session, _ = _open_file(bridge, "cache-encoding", path, encoding="utf-16-le")
         assert session.encoding == "utf-16-le"
-        assert list(session.line_offsets) == [2, 6]
+        assert list(session.line_offsets) == [0, 4]
         bridge.close_file("cache-encoding")
 
-        # 同文件显式按 UTF-8 打开时，不得复用 UTF-16 偏移缓存
+        # 同一文件显式按 UTF-16BE 打开时，不得复用 UTF-16LE 偏移缓存
         session2, payload = _open_file(
-            bridge, "cache-encoding", path, encoding="utf-8"
+            bridge, "cache-encoding", path, encoding="utf-16-be"
         )
-        assert session2.encoding == "utf-8"
+        assert session2.encoding == "utf-16-be"
         assert payload["encodingSource"] == "user"
-        assert list(session2.line_offsets) == [0, 5, 9]
+        assert list(session2.line_offsets) != [0, 4]
     finally:
         bridge.close_file("cache-encoding")
 
@@ -517,7 +519,7 @@ def test_watch_replace_redetects_encoding_when_auto(tmp_path):
 
 def test_watch_replace_keeps_manual_encoding_override(tmp_path):
     path = tmp_path / "watch-manual.log"
-    path.write_bytes(_encode("2026-12-14 10:00:00 ERROR 旧行\n", "utf-8"))
+    path.write_bytes(b"2026-12-14 10:00:00 ERROR old line\n")
     bridge = FileBridge()
     try:
         session, _ = _open_file(bridge, "watch-manual", path)

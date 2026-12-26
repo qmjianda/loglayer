@@ -32,6 +32,8 @@ from loglayer import __version__
 from loglayer.access import AccessPolicy, url_with_token
 from loglayer.bridge import FileBridge
 from loglayer.paths import resolve_www_dir
+from loglayer.text_validation import inspect_log_file
+from loglayer.compressed import is_gzip_path
 
 # Global bridge instance
 bridge = FileBridge()
@@ -114,10 +116,22 @@ def apply_cli_paths(paths: list[str]) -> list[dict]:
         if os.path.isfile(abs_path):
             try:
                 # 工作区切换交给 open_file 在编码解析成功后执行，失败路径不留磁盘副作用
-                ok = bool(bridge.open_file(cli_file_id(abs_path), abs_path))
+                opened = bridge.open_file_detailed(cli_file_id(abs_path), abs_path)
+                ok = bool(opened.get("ok"))
                 if not ok:
-                    print(f"[CLI] Failed to open file: {abs_path}")
-                results.append({"path": abs_path, "kind": "file", "ok": ok})
+                    print(f"[CLI] Failed to open file: {abs_path} ({opened.get('code', 'open_failed')})")
+                    results.append(
+                        {
+                            "path": abs_path,
+                            "kind": "file",
+                            "ok": False,
+                            "error": opened.get("code", "open_failed"),
+                            "status": opened.get("status"),
+                            "inspection": opened.get("inspection"),
+                        }
+                    )
+                else:
+                    results.append({"path": abs_path, "kind": "file", "ok": True})
             except Exception as e:
                 print(f"[CLI] Failed to open file {abs_path}: {e}")
                 results.append({"path": abs_path, "kind": "file", "ok": False, "error": str(e)})
@@ -167,6 +181,7 @@ async def lifespan(app: FastAPI):
     main_loop = asyncio.get_running_loop()
     print("[Server] Event loop captured for signal broadcasting.")
     yield
+    bridge.shutdown_conversions()
     print("[Server] Shutting down.")
 
 
@@ -179,6 +194,10 @@ _PUBLIC_API_PATHS = {"/api/version"}
 # 只读模式拒绝的显式写入类端点（内部索引/搜索缓存不在此列）
 _READ_ONLY_BLOCKED = {
     ("POST", "/api/export_logs"),
+    ("POST", "/api/convert_log_file"),
+    ("POST", "/api/convert_invalid_log"),
+    ("POST", "/api/convert_log_file/cancel"),
+    ("POST", "/api/convert_invalid_log/cancel"),
     ("PUT", "/api/workspace/state"),
     ("PUT", "/api/workspace/files"),
     ("POST", "/api/workspace/files/remove"),
@@ -329,6 +348,26 @@ class SetFileEncodingRequest(BaseModel):
     encoding: str = "auto"
 
 
+class InspectTextFileRequest(BaseModel):
+    file_path: str
+    encoding: str | None = None
+
+
+class ConvertLogFileRequest(BaseModel):
+    file_path: str
+    encoding: str | None = None
+    policy_id: str | None = None
+    snapshot: dict[str, Any] | None = None
+
+
+class ConvertInvalidLogRequest(ConvertLogFileRequest):
+    pass
+
+
+class ConversionCancelRequest(BaseModel):
+    operation_id: str
+
+
 class SyncLayersRequest(BaseModel):
     file_id: str
     layers_json: str
@@ -463,7 +502,13 @@ def has_native_dialogs():
 @app.post("/api/open_file")
 def open_file(data: OpenFileRequest):
     _require_allowed_path(data.file_path)
-    return bridge.open_file(data.file_id, data.file_path, data.encoding)
+    result = bridge.open_file_detailed(data.file_id, data.file_path, data.encoding)
+    if result.get("ok"):
+        return True
+    # 保持旧接口兼容：不存在/非文件/无法解压/编码名无效仍返回 false。
+    if result.get("status") in {"not_found", "error", "invalid_encoding", "invalid_compressed"}:
+        return False
+    return JSONResponse(result, status_code=422)
 
 
 @app.post("/api/cli/open_paths")
@@ -494,7 +539,67 @@ def get_encodings():
 
 @app.post("/api/set_file_encoding")
 def set_file_encoding(data: SetFileEncodingRequest):
-    return bridge.set_file_encoding(data.file_id, data.encoding)
+    result = bridge.set_file_encoding_detailed(data.file_id, data.encoding)
+    if result.get("ok"):
+        return True
+    if result.get("status") in {"not_found", "invalid_encoding", "error"}:
+        return False
+    return JSONResponse(result, status_code=422)
+
+
+@app.post("/api/inspect_text_file")
+def inspect_text_file(data: InspectTextFileRequest):
+    """只读复查文本有效性；不改变任何会话、工作区或缓存状态。"""
+    _require_allowed_path(data.file_path)
+    try:
+        return inspect_log_file(data.file_path, data.encoding)
+    except ValueError as error:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_encoding", "error": str(error)},
+            status_code=422,
+        )
+    except OSError as error:
+        return JSONResponse(
+            {"ok": False, "code": "file_not_found", "error": str(error)},
+            status_code=404,
+        )
+
+
+@app.post("/api/convert_log_file")
+def convert_log_file(data: ConvertLogFileRequest):
+    _require_allowed_path(data.file_path)
+    return bridge.start_log_conversion(
+        data.file_path, data.encoding, data.policy_id, data.snapshot
+    )
+
+
+@app.post("/api/convert_invalid_log")
+def convert_invalid_log(data: ConvertInvalidLogRequest):
+    _require_allowed_path(data.file_path)
+    return bridge.start_log_conversion(
+        data.file_path, data.encoding, data.policy_id, data.snapshot
+    )
+
+
+@app.get("/api/convert_log_file/{operation_id}")
+def get_log_conversion(operation_id: str):
+    operation = bridge.get_log_conversion(operation_id)
+    if operation is None:
+        return JSONResponse({"detail": "Conversion operation not found"}, status_code=404)
+    return operation
+
+
+@app.post("/api/convert_log_file/cancel")
+def cancel_log_conversion(data: ConversionCancelRequest):
+    operation = bridge.cancel_log_conversion(data.operation_id)
+    if operation is None:
+        return JSONResponse({"detail": "Conversion operation not found"}, status_code=404)
+    return operation
+
+
+@app.post("/api/convert_invalid_log/cancel")
+def cancel_invalid_log_conversion(data: ConversionCancelRequest):
+    return cancel_log_conversion(data)
 
 
 @app.post("/api/sync_all")
@@ -983,27 +1088,53 @@ def main():
                 result = forward_cli_paths(port, cli_paths, token=policy.token)
                 if result.get("dispatched"):
                     failed = [
-                        item.get("path", "")
-                        for item in result.get("results", [])
-                        if not item.get("ok")
+                        item for item in result.get("results", []) if not item.get("ok")
                     ]
                     if failed:
+                        descriptions = [
+                            f"{item.get('path', '')} ({item.get('error', 'failed')})"
+                            for item in failed
+                        ]
                         print(
                             f"[CLI] Forwarded {len(cli_paths)} path(s); "
-                            f"failed: {', '.join(failed)}"
+                            f"failed: {', '.join(descriptions)}"
                         )
-                    else:
-                        print(f"[CLI] Forwarded {len(cli_paths)} path(s) to running instance.")
+                        sys.exit(1)
+                    print(f"[CLI] Forwarded {len(cli_paths)} path(s) to running instance.")
                 elif result.get("ok"):
                     print(
                         f"[CLI] Queued {len(cli_paths)} path(s) until the frontend is ready."
                     )
+                else:
+                    print("[CLI] Failed to forward paths to the running instance.")
+                    sys.exit(1)
             access_url = url_with_token(url, policy.token)
             if not args.no_browser:
                 webbrowser.open(access_url)
             return
         port = _pick_free_port()
         print(f"[Main] Port {args.port} is busy; using {port}")
+
+    # 非交互式 CLI 打开：非法文件立即报告稳定错误码并以非零状态退出，不自动转换。
+    for raw in cli_paths:
+        abs_path = os.path.abspath(os.path.expanduser(raw))
+        if not policy.path_allowed(abs_path) or not os.path.isfile(abs_path):
+            continue
+        if is_gzip_path(abs_path):
+            continue
+        try:
+            inspection = inspect_log_file(abs_path, None)
+        except Exception as error:
+            print(f"[CLI] Failed to inspect log file {abs_path}: {error}")
+            sys.exit(1)
+        if inspection.get("status") != "valid":
+            code = {
+                "invalid_text": "invalid_text_file",
+                "encoding_mismatch": "encoding_mismatch",
+                "binary": "binary_file",
+            }.get(inspection.get("status"), "invalid_log_file")
+            print(f"[CLI] Invalid log file: {abs_path} ({code})")
+            sys.exit(1)
 
     # 新实例：CLI 路径进入待处理队列，由前端 /api/ready 一次性消费，避免信号早于 WS 连接丢失。
     queue_cli_paths(cli_paths)

@@ -5,6 +5,7 @@ utils/cache/signal/search_matching/workers/session。
 """
 
 import os
+import sqlite3
 import bisect
 import inspect
 import mmap
@@ -45,6 +46,15 @@ from loglayer.workspace_store import WorkspaceStore
 from loglayer.cache_keys import compute_layers_hash, compute_query_hash
 from loglayer.layer_state import effectively_enabled_layer_configs
 from loglayer.compressed import is_gzip_path, materialize_gzip
+from loglayer.text_validation import (
+    ConversionOperationService,
+    ConversionCancelled,
+    cleanup_startup_conversions,
+    convert_log_file_snapshot,
+    converted_metadata_for,
+    inspect_log_file,
+    resolve_conversion_output_dir,
+)
 from loglayer.cache_store import CacheStore
 from loglayer.rg_command import build_command
 from loglayer.search_mixin import SearchPipeline, BookmarkPipeline
@@ -102,6 +112,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         super().__init__()
         self.fileWatchUpdated = Signal(object)
         self._sessions = {}
+        # 同一 file_id 的会话安装/关闭串行化；校验等慢操作不在锁内。
+        self._session_locks_guard = threading.Lock()
+        self._session_locks: dict[str, threading.RLock] = {}
         self._registry = LayerRegistry()
         self._rg_path = self._get_rg_path()
         # VFS 数据源抽象 + SQLite 元数据缓存（惰性初始化，随工作区确定存储位置）
@@ -116,6 +129,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         self._level_stats = LevelStatsService(self._scan_stats_compat)
         # 工作区统一持久化存储（`.loglayer/workspace.db`，惰性初始化随工作区切换）
         self._workspace_store = None
+        self._cache_unavailable_dir = None
+        self._workspace_store_unavailable_dir = None
         self._ensure_cache()
         # Dynamic worker pool sizing
         self._executor_max_workers = 4
@@ -125,6 +140,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         # 源码运行加载 examples/plugins；安装包由 entry point/用户目录提供插件。
         self._registry.plugin_dir = repo_root() / "examples" / "plugins"
         self._registry.discover_plugins()
+        self._conversion_service = ConversionOperationService()
+        try:
+            cleanup_startup_conversions()
+        except Exception as error:
+            print(f"[Conversion] Startup cleanup error: {error}")
 
     def _cache_db_path(self) -> str:
         """缓存数据库路径：一律存工作区 `.loglayer/cache.db`（不用全局目录）。"""
@@ -133,16 +153,27 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         return ""
 
     def _ensure_cache(self) -> None:
-        """确保缓存实例存在（惰性初始化 / 工作区已设置）。"""
+        """确保缓存实例存在（惰性初始化 / 工作区已设置）。
+
+        工作区 `.loglayer` 不可创建或数据库无法打开时降级为无缓存并记住该工作区，
+        避免打开文件因此失败或后续操作反复重试；切换工作区后重置标记。
+        """
         with self._workspace_lock:
             if self._cache is not None and self._cache.db_path:
+                return
+            if self._cache_unavailable_dir == self._workspace_dir:
                 return
             db_path = self._cache_db_path()
             if not db_path:
                 # 尚未设置工作区：缓存暂不落地（等 open_file 自动设置后构建）
                 return
-            self._cache = SqliteMetadataCache(db_path)
-            self._cache.set_cache_size(self._cache_size_mb * 1024 * 1024)
+            try:
+                self._cache = SqliteMetadataCache(db_path)
+                self._cache.set_cache_size(self._cache_size_mb * 1024 * 1024)
+            except (OSError, sqlite3.Error) as e:
+                self._cache = None
+                self._cache_unavailable_dir = self._workspace_dir
+                print(f"[Cache] Workspace cache unavailable ({self._workspace_dir}): {e}")
 
     def _build_cache(self):
         """按当前工作区构建缓存实例。"""
@@ -159,6 +190,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             if folder_path == self._workspace_dir:
                 return
             self._workspace_dir = folder_path
+            self._cache_unavailable_dir = None
+            self._workspace_store_unavailable_dir = None
             try:
                 if self._cache is not None:
                     self._cache.close()
@@ -181,7 +214,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             self._workspace_store = None
             if folder_path:
                 self._get_workspace_store(folder_path)
-                print(f"[Workspace] Workspace store switched to: {folder_path}")
+                if self._workspace_store is not None:
+                    print(f"[Workspace] Workspace store switched to: {folder_path}")
 
     def _cleanup_legacy_files(self, folder_path: str) -> None:
         """废弃旧持久化文件：`.loglayer/config.json` 一律删除；`cache.db` 仅首次迁移删除。
@@ -220,6 +254,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
         `folder_path` 为空时使用当前工作区目录；不同工作区则切换连接。
         旧持久化文件清理由 `set_workspace_dir` 负责，此处不做（避免二次删除）。
+        工作区不可写时返回 None 并记住失败工作区，避免反复重试。
         """
         with self._workspace_lock:
             root = folder_path or self._workspace_dir
@@ -228,12 +263,21 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             root = os.path.abspath(root)
             if self._workspace_store is not None and str(self._workspace_store.root) == root:
                 return self._workspace_store
+            if self._workspace_store_unavailable_dir == root:
+                return None
             if self._workspace_store is not None:
                 try:
                     self._workspace_store.close()
                 except Exception:
                     pass
-            self._workspace_store = WorkspaceStore(root)
+            self._workspace_store = None
+            try:
+                self._workspace_store = WorkspaceStore(root)
+            except (OSError, sqlite3.Error) as e:
+                self._workspace_store = None
+                self._workspace_store_unavailable_dir = root
+                print(f"[Workspace] Workspace store unavailable ({root}): {e}")
+                return None
             return self._workspace_store
 
     def _get_cache_store(self):
@@ -492,7 +536,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
 
     @staticmethod
     def _file_metadata_fields(session) -> dict:
-        return {
+        metadata = {
             **FileBridge._encoding_fields(session),
             "jsonLines": bool(getattr(session, "json_lines", False)),
             "jsonFieldPaths": list(getattr(session, "json_field_paths", []) or []),
@@ -501,6 +545,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 for path, values in (getattr(session, "json_field_values", {}) or {}).items()
             },
         }
+        converted_from = getattr(session, "converted_from", None)
+        if isinstance(converted_from, dict):
+            metadata["isConverted"] = True
+            metadata["convertedFrom"] = converted_from
+        return metadata
 
     @staticmethod
     def _session_prefix_bytes(session, limit: int) -> bytes:
@@ -607,30 +656,54 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             )
         return rg_path
 
+    @staticmethod
+    def _open_failure_from_inspection(inspection: dict) -> dict:
+        status = inspection.get("status")
+        code = {
+            "invalid_text": "invalid_text_file",
+            "encoding_mismatch": "encoding_mismatch",
+            "binary": "binary_file",
+        }.get(status, "invalid_log_file")
+        return {
+            "ok": False,
+            "code": code,
+            "status": status,
+            "inspection": inspection,
+        }
+
     def open_file(self, file_id: str, file_path: str, encoding: str | None = None) -> bool:
+        """兼容旧调用方的布尔入口；结构化失败细节由 open_file_detailed 提供。"""
+        return bool(self.open_file_detailed(file_id, file_path, encoding).get("ok"))
+
+    def open_file_detailed(
+        self, file_id: str, file_path: str, encoding: str | None = None
+    ) -> dict:
         t0_open = timing_start()
         try:
-            self.close_file(file_id)
-
             # 解析文件路径（Path 规范化 + 裸文件名基于 cwd 归一化）
             resolved_path = resolve_file_path(file_path)
 
             if not os.path.exists(resolved_path):
                 # 历史路径失效：非静默失败，不自动递归扫描工作区找同名文件
                 print(f"[Bridge] File not found: {resolved_path}")
-                return False
+                return {"ok": False, "code": "file_not_found", "status": "not_found"}
             if not os.path.isfile(resolved_path):
                 # 目录/特殊文件不是日志文件：拒绝打开且不产生工作区副作用
                 print(f"[Bridge] Not a file: {resolved_path}")
-                return False
+                return {"ok": False, "code": "not_a_file", "status": "not_found"}
 
             # 显式编码提前校验：无效编码必须在任何解压/缓存副作用之前失败
-            if encoding not in (None, "", "auto"):
+            requested_encoding = None if encoding in (None, "", "auto") else encoding
+            if requested_encoding is not None:
                 try:
-                    get_encoding_info(encoding)
+                    get_encoding_info(requested_encoding)
                 except ValueError as error:
                     print(f"[Bridge] Invalid encoding: {error}")
-                    return False
+                    return {
+                        "ok": False,
+                        "code": "invalid_encoding",
+                        "status": "invalid_encoding",
+                    }
 
             source_path = resolved_path
             read_path = source_path
@@ -641,7 +714,27 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     read_path = materialize_gzip(source_path, target_workspace)
                 except Exception as error:
                     print(f"[Compressed] Failed to decompress {source_path}: {error}")
-                    return False
+                    return {
+                        "ok": False,
+                        "code": "compressed_file_invalid",
+                        "status": "invalid_compressed",
+                    }
+
+            # 完整严格校验必须在改变任何会话/工作区/缓存状态之前完成。
+            try:
+                inspection = inspect_log_file(read_path, requested_encoding)
+            except ValueError as error:
+                print(f"[Bridge] Invalid encoding: {error}")
+                return {
+                    "ok": False,
+                    "code": "invalid_encoding",
+                    "status": "invalid_encoding",
+                }
+            if inspection.get("status") != "valid":
+                return self._open_failure_from_inspection(inspection)
+
+            # 校验通过后才替换旧会话，失败打开不会破坏当前已打开文件。
+            self.close_file(file_id)
 
             session = LogSession(
                 file_id, read_path, self._provider, source_path=source_path
@@ -650,22 +743,25 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.file_obj, session.mmap, session.size = self._provider.open_session_mapping(
                 read_path
             )
-            try:
-                sample = self._session_sample(session)
-                detection = resolve_encoding(encoding, sample)
-            except ValueError as error:
-                print(f"[Bridge] Invalid encoding: {error}")
-                session.close()
-                return False
-            session.encoding = detection.encoding
-            session.encoding_source = detection.source
-            session.encoding_override = detection.source == "user"
+            converted = converted_metadata_for(source_path)
+            if converted:
+                session.converted_from = converted["convertedFrom"]
+            session.encoding = inspection["encoding"]
+            session.encoding_source = inspection.get("encodingSource") or (
+                "user" if requested_encoding is not None else "fallback"
+            )
+            session.encoding_override = requested_encoding is not None
 
             # 仅在文件成功打开且编码有效后切换工作区/缓存，失败路径不留持久化副作用。
             # 锁内完成工作区初始化与缓存查询：防止并发自动保存切换工作区关闭本请求的缓存连接。
             with self._workspace_lock:
                 if not self._workspace_dir:
-                    self.set_workspace_dir(os.path.dirname(resolved_path))
+                    workspace_target = os.path.dirname(resolved_path)
+                    if converted:
+                        source_path_for_workspace = converted["convertedFrom"].get("sourcePath")
+                        if source_path_for_workspace:
+                            workspace_target = os.path.dirname(source_path_for_workspace)
+                    self.set_workspace_dir(workspace_target)
                 self._ensure_cache()
                 self._update_json_metadata(session)
 
@@ -684,7 +780,7 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 session.line_offsets = offsets[:]
                 session.from_cache = True
                 # 旧缓存只验证大小，不能作为追加监视的已知内容基线。
-                self._sessions[file_id] = session
+                self._register_session(file_id, session)
                 print(f"[Cache] Hit: {source_path} ({len(session.line_offsets)} lines)")
                 self.restore_bookmarks(file_id)
                 self.fileLoaded.emit(
@@ -700,12 +796,18 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     ),
                 )
                 timing("open_file.cache_hit", file_id, t0_hit)
-                return True
+                return {
+                    "ok": True,
+                    "fileId": file_id,
+                    "encoding": session.encoding,
+                    "encodingSource": session.encoding_source,
+                    "cacheHit": True,
+                }
 
             if session.size == 0:
                 session.watch_baseline = capture_index_baseline(session.file_obj, 0)
                 session.line_offsets = array.array("Q")
-                self._sessions[file_id] = session
+                self._register_session(file_id, session)
                 self.restore_bookmarks(file_id)
                 self.fileLoaded.emit(
                     file_id,
@@ -720,11 +822,18 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                     ),
                 )
                 timing("open_file.cache_hit", file_id, t0_open, "empty-file")
-                return True
+                return {
+                    "ok": True,
+                    "fileId": file_id,
+                    "encoding": session.encoding,
+                    "encodingSource": session.encoding_source,
+                    "cacheHit": True,
+                }
 
             t0_miss = timing_start()
             watch_baseline = capture_index_baseline(session.file_obj, session.size)
-            self._sessions[file_id] = session
+            session.indexing = True
+            self._register_session(file_id, session)
             self.restore_bookmarks(file_id)
             self.operationStarted.emit(file_id, "indexing")
 
@@ -745,15 +854,126 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
                 lambda p: self.operationProgress.emit(file_id, "indexing", p)
             )
             worker.error.connect(
-                lambda e: self.operationError.emit(file_id, "indexing", e)
+                lambda e: self._on_indexing_error(
+                    file_id, e, expected_session=session
+                )
             )
             timing("open_file.cache_miss", file_id, t0_miss)
             session.index_t0 = timing_start()
             worker.start()
-            return True
+            return {
+                "ok": True,
+                "fileId": file_id,
+                "encoding": session.encoding,
+                "encodingSource": session.encoding_source,
+                "cacheHit": False,
+            }
         except Exception as e:
             print(f"[Bridge] Error opening file: {e}")
-            return False
+            return {"ok": False, "code": "open_failed", "status": "error"}
+
+    def start_log_conversion(
+        self,
+        file_path: str,
+        encoding: str | None = None,
+        policy_id: str | None = None,
+        snapshot: dict | None = None,
+    ) -> dict:
+        """提交非法文本日志的后台转换；确认前不写任何派生文件。"""
+        from loglayer.text_validation import DEFAULT_POLICY_ID, POLICIES
+
+        policy = policy_id or DEFAULT_POLICY_ID
+        if policy not in POLICIES:
+            return {"ok": False, "code": "unsupported_policy", "status": "invalid_request"}
+        resolved_path = resolve_file_path(file_path)
+        if not os.path.isfile(resolved_path):
+            return {"ok": False, "code": "file_not_found", "status": "not_found"}
+        if snapshot is None:
+            try:
+                inspection = inspect_log_file(resolved_path, encoding)
+            except ValueError:
+                return {"ok": False, "code": "invalid_encoding", "status": "invalid_encoding"}
+            if inspection.get("status") != "invalid_text" or not inspection.get("convertible"):
+                return {
+                    "ok": False,
+                    "code": "not_convertible",
+                    "status": inspection.get("status"),
+                    "inspection": inspection,
+                }
+            snapshot = inspection["snapshot"]
+            encoding = inspection.get("encoding") or encoding
+        else:
+            if not isinstance(snapshot, dict):
+                return {"ok": False, "code": "invalid_snapshot", "status": "invalid_request"}
+            try:
+                cutoff = int(snapshot.get("cutoffByte", -1))
+                digest = str(snapshot.get("sha256", ""))
+            except (TypeError, ValueError):
+                return {"ok": False, "code": "invalid_snapshot", "status": "invalid_request"}
+            if (
+                cutoff < 0
+                or len(digest) != 64
+                or any(ch not in "0123456789abcdefABCDEF" for ch in digest)
+            ):
+                return {"ok": False, "code": "invalid_snapshot", "status": "invalid_request"}
+            try:
+                get_encoding_info(encoding or "utf-8")
+            except ValueError:
+                return {"ok": False, "code": "invalid_encoding", "status": "invalid_encoding"}
+            encoding = encoding or "utf-8"
+            try:
+                inspection = inspect_log_file(resolved_path, encoding)
+            except ValueError:
+                return {"ok": False, "code": "invalid_encoding", "status": "invalid_encoding"}
+            except Exception as error:
+                print(f"[Conversion] Inspect error: {error}")
+                return {"ok": False, "code": "conversion_check_failed", "status": "error"}
+            if inspection.get("status") != "invalid_text" or not inspection.get("convertible"):
+                return {
+                    "ok": False,
+                    "code": "not_convertible",
+                    "status": inspection.get("status"),
+                    "inspection": inspection,
+                }
+        try:
+            output_dir = resolve_conversion_output_dir(resolved_path)
+        except OSError as error:
+            print(f"[Conversion] Output directory unavailable: {error}")
+            return {"ok": False, "code": "output_unavailable", "status": "error"}
+        try:
+            operation = self._conversion_service.submit(
+                resolved_path,
+                snapshot,
+                encoding,
+                policy,
+                output_dir,
+                progress_callback=lambda op_id, phase, fraction: self.operationProgress.emit(
+                    op_id, phase, fraction
+                ),
+            )
+        except RuntimeError:
+            return {"ok": False, "code": "conversion_queue_full", "status": "busy"}
+        return {"ok": True, "operation": operation}
+
+    def get_log_conversion(self, operation_id: str) -> dict | None:
+        return self._conversion_service.get(operation_id)
+
+    def cancel_log_conversion(self, operation_id: str) -> dict | None:
+        return self._conversion_service.cancel(operation_id)
+
+    def shutdown_conversions(self) -> None:
+        self._conversion_service.shutdown()
+
+    def _on_indexing_error(self, file_id, error, *, expected_session=None):
+        session = self._sessions.get(file_id)
+        if (
+            session is not None
+            and not session.closed
+            and (expected_session is None or session is expected_session)
+        ):
+            session.indexing = False
+            session.pending_pipeline = False
+        self.operationError.emit(file_id, "indexing", error)
 
     def _on_indexing_finished(self, file_id, result, *, expected_session=None, watch_baseline=None):
         t0 = timing_start()
@@ -832,6 +1052,15 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             f"lines={line_count}",
         )
         timing("indexing.notify", file_id, t0)
+
+        # fileLoaded 发出后再解除延迟并执行期间积压的管线/刷新，保证 signal 顺序
+        with session.read_lock:
+            if not session.closed and self._sessions.get(file_id) is session:
+                session.indexing = False
+                has_pending = session.pending_pipeline
+                session.pending_pipeline = False
+                if has_pending:
+                    self._start_pipeline(file_id, session.layer_instances)
 
         # 未命中缓存：后台写回 SQLite（序列化+压缩耗时，不阻塞 fileLoaded）。
         # 全部使用 emit 前捕获的快照值，不再访问可能已关闭的 session。
@@ -1023,7 +1252,8 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         except Exception as e:
             print(f"[Bridge] Sync layers error: {file_id}: {e}")
             self.operationError.emit(file_id, "sync", str(e))
-            self.operationStatusChanged.emit(file_id, "ready", 100)
+            if not getattr(session, "indexing", False):
+                self.operationStatusChanged.emit(file_id, "ready", 100)
             return False
 
     def _emit_refresh_signal(self, file_id: str):
@@ -1034,6 +1264,9 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if file_id not in self._sessions:
             return
         session = self._sessions[file_id]
+        if getattr(session, "indexing", False):
+            session.pending_pipeline = True
+            return
         indices_len = (
             len(session.visible_indices)
             if session.visible_indices is not None
@@ -1079,6 +1312,12 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             session.layers = next_layers
             session.rendering_instances = next_rendering_instances
 
+            # 索引期间延迟刷新与统计，待 fileLoaded 后统一触发，避免提前发出 0 行信号
+            if getattr(session, "indexing", False):
+                session.rendering_cache.clear()
+                session.pending_pipeline = True
+                return True
+
             # 退役旧统计 worker，避免连续同步时进程/线程累积与过期统计覆盖
             self._retire_worker(session.workers.pop("stats", None))
 
@@ -1117,6 +1356,11 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         if file_id not in self._sessions:
             return
         session = self._sessions[file_id]
+        if getattr(session, "indexing", False):
+            # 索引尚未完成（行偏移为空/不完整）：延迟到 _on_indexing_finished 后执行
+            session.pending_pipeline = True
+            return
+        session.pending_pipeline = False
         session.analysis_version += 1
         if session.watch_reader is not None:
             session.watch_dirty = True
@@ -1555,30 +1799,52 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
         return json.dumps(list_encoding_options(), ensure_ascii=False)
 
     def set_file_encoding(self, file_id: str, encoding: str = "auto") -> bool:
-        """切换会话编码；"auto" 恢复自动检测。切换后重建偏移/缓存并刷新视图。"""
+        """兼容旧调用方的布尔入口；结构化失败细节由 set_file_encoding_detailed 提供。"""
+        return bool(self.set_file_encoding_detailed(file_id, encoding).get("ok"))
+
+    def set_file_encoding_detailed(
+        self, file_id: str, encoding: str = "auto"
+    ) -> dict:
+        """完整严格校验通过后才切换编码；失败时保留原编码与原会话数据。"""
         session = self._sessions.get(file_id)
         if session is None:
-            return False
-        with session.read_lock:
-            if session.closed:
-                return False
-            try:
-                sample = self._session_sample(session)
-                detection = resolve_encoding(encoding, sample)
-            except ValueError:
-                return False
-            except Exception as error:
-                print(f"[Bridge] Encoding switch error: {error}")
-                return False
+            return {"ok": False, "code": "session_not_found", "status": "not_found"}
+        if session.closed:
+            return {"ok": False, "code": "session_closed", "status": "not_found"}
+        requested = None if encoding in (None, "", "auto") else encoding
+        # 校验不持有会话读锁/桥接锁，慢校验不阻塞其他读取。
+        try:
+            inspection = inspect_log_file(session.path, requested)
+        except ValueError:
+            return {"ok": False, "code": "invalid_encoding", "status": "invalid_encoding"}
+        except Exception as error:
+            print(f"[Bridge] Encoding switch error: {error}")
+            return {"ok": False, "code": "encoding_check_failed", "status": "error"}
+        if inspection.get("status") != "valid":
+            return {
+                "ok": False,
+                "code": {
+                    "invalid_text": "invalid_text_file",
+                    "encoding_mismatch": "encoding_mismatch",
+                    "binary": "binary_file",
+                }.get(inspection.get("status"), "invalid_log_file"),
+                "status": inspection.get("status"),
+                "inspection": inspection,
+            }
 
+        with session.read_lock:
+            if session.closed or self._sessions.get(file_id) is not session:
+                return {"ok": False, "code": "session_closed", "status": "not_found"}
             old_encoding = session.encoding
-            session.encoding = detection.encoding
-            session.encoding_source = detection.source
-            session.encoding_override = detection.source == "user"
+            session.encoding = inspection["encoding"]
+            session.encoding_source = inspection.get("encodingSource") or (
+                "user" if requested is not None else "detected"
+            )
+            session.encoding_override = requested is not None
             session.time_index_cache.clear()
             session.processing_cache.clear()
             session.rendering_cache.clear()
-            encoding_changed = detection.encoding != old_encoding
+            encoding_changed = session.encoding != old_encoding
 
             if encoding_changed:
                 session.line_offsets = self._scan_session_offsets(session)
@@ -1611,7 +1877,12 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             )
             if encoding_changed:
                 self._start_pipeline(file_id, session.layer_instances)
-            return True
+            return {
+                "ok": True,
+                "fileId": file_id,
+                "encoding": session.encoding,
+                "encodingSource": session.encoding_source,
+            }
 
     def _apply_search_filter(self, session):
         """按搜索过滤模式收敛最终可见行集（fix-search-mode-parity D1）。
@@ -2256,8 +2527,25 @@ class FileBridge(SearchPipeline, BookmarkPipeline):
             self._start_pipeline(file_id, session.layer_instances)
         return True
 
+    def _session_lock_for(self, file_id: str) -> threading.RLock:
+        with self._session_locks_guard:
+            lock = self._session_locks.get(file_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._session_locks[file_id] = lock
+            return lock
+
+    def _register_session(self, file_id: str, session) -> None:
+        """原子安装新会话并关闭被替换的旧会话，避免并发打开泄漏/半初始化。"""
+        with self._session_lock_for(file_id):
+            previous = self._sessions.get(file_id)
+            self._sessions[file_id] = session
+        if previous is not None and previous is not session:
+            previous.close(self)
+
     def close_file(self, file_id: str):
-        session = self._sessions.pop(file_id, None)
+        with self._session_lock_for(file_id):
+            session = self._sessions.pop(file_id, None)
         if session is not None:
             session.close(self)
 
