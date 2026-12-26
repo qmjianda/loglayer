@@ -1429,7 +1429,14 @@ impl Session {
                 .map(|m| (m.dev(), m.ino()))
                 .unwrap_or((0, 0))
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let (file_dev, file_ino) = {
+            use std::os::windows::fs::MetadataExt;
+            fs::metadata(&source_path)
+                .map(|m| (m.creation_time(), 0))
+                .unwrap_or((0, 0))
+        };
+        #[cfg(not(any(unix, windows)))]
         let (file_dev, file_ino) = (0u64, 0u64);
         let last_size = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
         let line_count = source.line_count();

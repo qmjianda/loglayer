@@ -1268,7 +1268,13 @@ fn file_identity(metadata: &fs::Metadata) -> (i64, i64) {
         use std::os::unix::fs::MetadataExt;
         (metadata.dev() as i64, metadata.ino() as i64)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // std 尚未稳定 Windows 卷序列号/文件索引；creation_time 在新建替换时变化。
+        (metadata.creation_time() as i64, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = metadata;
         (0, 0)
@@ -2629,5 +2635,16 @@ mod tests {
         gbk.extend_from_slice("中文错误日志".as_bytes());
         gbk.extend_from_slice(&vec![b'y'; STREAM_CHUNK_BYTES + 1]);
         assert_stream_matches_whole("gbk-1mib-boundary", &gbk, "gbk", false);
+    }
+
+    #[test]
+    fn file_identity_is_available_on_supported_platforms() {
+        let (_dir, path) = write_temp("identity.log", b"hello\n");
+        let meta = fs::metadata(&path).unwrap();
+        let (device, inode) = file_identity(&meta);
+        assert!(
+            device != 0 || inode != 0,
+            "file identity must be available on this platform (device={device}, inode={inode})"
+        );
     }
 }
