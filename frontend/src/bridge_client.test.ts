@@ -17,6 +17,7 @@ import {
   resetRpcClientForTests,
   searchWorkspace,
   setFileEncoding,
+  syncAll,
   toggleBookmark,
 } from './bridge_client';
 import { useWorkspaceProjection } from './store/workspaceProjection';
@@ -361,5 +362,33 @@ describe('类型化 RPC 桥接适配', () => {
     await expect(openFile('f1', '/tmp/missing.log')).resolves.toBe(false);
     await expect(getOpenFileIds()).resolves.toBeNull();
     await expect(readProcessedLines('f1', 0, 10)).resolves.toEqual([]);
+  });
+
+  it('syncAll 在前端早于宿主提交时静默跳过 not_found 而不报错', async () => {
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type === 'request' && frame.command.kind === 'apply_view') {
+        socket.respondError(id, 'not_found', 'file is not open');
+      }
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+    const onError = vi.fn();
+    api.operationError.connect(onError);
+
+    const controller = syncAll('not-open-yet', [], null);
+    await waitFor(() => socket.sent.some((f) => f.type === 'request'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(controller).toBeInstanceOf(AbortController);
+    expect(onError).not.toHaveBeenCalled();
   });
 });

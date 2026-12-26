@@ -436,6 +436,12 @@ export function syncAll(
     { signal: effectiveSignal },
   ).catch((error: unknown) => {
     if (isSilentError(error)) return;
+    // 打开/重开大文件时前端可能先于宿主提交发出首次同步；宿主返回 not_found 时静默跳过，
+    // 待 fileLoaded 更新行数后由 effect 重新触发同步。
+    if (error instanceof RpcClientError && error.code === 'not_found') {
+      logger.debug('Bridge', 'syncAll skipped (file not open yet):', error);
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     emitSyncError(fileId, search ? 'searching' : 'filtering', message);
     logger.error('Bridge', 'syncAll error:', error);
