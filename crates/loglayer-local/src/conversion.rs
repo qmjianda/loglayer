@@ -134,6 +134,16 @@ impl ConversionOperationState {
 }
 
 static OP_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// 已完成/取消操作保留上限；超出时淘汰编号最旧的非活动操作，活动操作与最新操作保留。
+const MAX_RETAINED_OPERATIONS: usize = 64;
+
+fn operation_order(operation_id: &str) -> u64 {
+    operation_id
+        .strip_prefix("conv-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|counter| counter.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
 
 fn operation_id() -> String {
     let mut bytes = [0u8; 8];
@@ -226,6 +236,7 @@ impl ConversionService {
         }));
         let dto = state.lock().unwrap().dto();
         operations.insert(id.clone(), state.clone());
+        Self::prune_finished_operations(&mut operations);
         drop(operations);
 
         std::thread::spawn(move || {
@@ -302,6 +313,33 @@ impl ConversionService {
         Ok(dto)
     }
 
+    /// 淘汰超出上限的最旧非活动操作，避免已完成操作表随转换次数无界增长。
+    fn prune_finished_operations(
+        operations: &mut HashMap<String, Arc<Mutex<ConversionOperationState>>>,
+    ) {
+        if operations.len() <= MAX_RETAINED_OPERATIONS {
+            return;
+        }
+        let mut finished: Vec<(u64, String)> = Vec::new();
+        for (id, entry) in operations.iter() {
+            if let Ok(op) = entry.lock() {
+                if op.status != "queued" && op.status != "running" {
+                    finished.push((operation_order(id), id.clone()));
+                }
+            }
+        }
+        finished.sort_unstable_by_key(|(order, _)| *order);
+        let mut excess = operations.len().saturating_sub(MAX_RETAINED_OPERATIONS);
+        for (_, id) in finished {
+            if excess == 0 {
+                break;
+            }
+            if operations.remove(&id).is_some() {
+                excess -= 1;
+            }
+        }
+    }
+
     pub fn get(&self, operation_id: &str) -> Option<ConversionOperationDto> {
         let operations = self.operations.lock().unwrap();
         operations
@@ -329,4 +367,65 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn fake_state(id: &str, status: &str) -> Arc<Mutex<ConversionOperationState>> {
+        Arc::new(Mutex::new(ConversionOperationState {
+            operation_id: id.to_string(),
+            status: status.to_string(),
+            progress: if status == "succeeded" { 1.0 } else { 0.0 },
+            file_id: None,
+            source_path: "/tmp/fake.log".into(),
+            encoding: Some("utf-8".into()),
+            policy_id: "replace-invalid-nul-v1".into(),
+            result: None,
+            error: None,
+            code: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+
+    #[test]
+    fn finished_operations_are_pruned_but_active_and_newest_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.log");
+        std::fs::write(&path, b"ERROR bad \x81 byte\n").unwrap();
+        let inspection =
+            loglayer_core::text_validation::inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        let snapshot = inspection.snapshot.unwrap();
+        let service = ConversionService::new();
+        {
+            let mut ops = service.operations.lock().unwrap();
+            for i in 1..=80 {
+                let id = format!("conv-{i}-deadbeef");
+                ops.insert(id.clone(), fake_state(&id, "succeeded"));
+            }
+            ops.insert("conv-0-active".into(), fake_state("conv-0-active", "queued"));
+        }
+        let started = service
+            .submit(
+                None,
+                path.to_string_lossy().to_string(),
+                snapshot,
+                Some("utf-8".into()),
+                "replace-invalid-nul-v1".into(),
+            )
+            .unwrap();
+        let ops = service.operations.lock().unwrap();
+        assert!(
+            ops.len() <= 64,
+            "finished operations must be pruned to bounded window, got {}",
+            ops.len()
+        );
+        assert!(ops.contains_key("conv-0-active"), "active/queued operations must be retained");
+        assert!(ops.contains_key("conv-80-deadbeef"), "newest finished operations should be retained");
+        assert!(!ops.contains_key("conv-1-deadbeef"), "oldest finished operations should be pruned");
+        drop(ops);
+        let _ = service.cancel(&started.operation_id);
+    }
 }
