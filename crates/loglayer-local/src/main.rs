@@ -342,7 +342,9 @@ async fn main() {
         }
     };
     let url_host = if host == "0.0.0.0" { "127.0.0.1" } else { host.as_str() };
-    let base_url = format!("http://{url_host}:{port}");
+    // `--port 0` 由系统分配临时端口；日志/令牌 URL/浏览器打开必须使用实际绑定端口。
+    let actual_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(port);
+    let base_url = format!("http://{url_host}:{actual_port}");
     let access_url = url_with_token(&base_url, policy.token.as_deref());
     eprintln!("[LogLayer] native host listening on {base_url}");
     if policy.generated_token {
