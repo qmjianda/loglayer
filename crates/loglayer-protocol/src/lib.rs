@@ -1,62 +1,15 @@
 //! LogLayer 类型化协议与领域标识（local/team 宿主共享的单一契约）。
 
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+mod domain;
+mod error;
+mod rpc;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-pub struct SourceId(pub String);
+pub use domain::*;
+pub use error::*;
+pub use rpc::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-pub struct SourceVersion {
-    pub source_id: SourceId,
-    pub generation: u64,
-    pub size: u64,
-    pub fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-pub struct ContentAnchor {
-    pub source_id: SourceId,
-    pub source_version: SourceVersion,
-    pub byte_start: u64,
-    pub byte_end: u64,
-    pub quote_hash: String,
-    #[serde(default)]
-    pub quote: String,
-    #[serde(default)]
-    pub context_before: String,
-    #[serde(default)]
-    pub context_after: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RpcErrorCode {
-    InvalidInput,
-    NotFound,
-    Unavailable,
-    Cancelled,
-    Stale,
-    Conflict,
-    Unauthorized,
-    Internal,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RpcError {
-    pub code: RpcErrorCode,
-    pub message: String,
-    #[serde(default)]
-    pub request_id: Option<String>,
-    #[serde(default)]
-    pub context: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RevisionEnvelope<T> {
-    pub workspace_revision: u64,
-    pub payload: T,
-}
+/// 协议版本：客户端与服务端握手时校验；结构不兼容变更必须递增。
+pub const RPC_PROTOCOL_VERSION: u32 = 1;
 
 #[cfg(test)]
 mod tests {
@@ -68,7 +21,7 @@ mod tests {
             code: RpcErrorCode::InvalidInput,
             message: "bad".into(),
             request_id: Some("r1".into()),
-            context: BTreeMap::new(),
+            context: std::collections::BTreeMap::new(),
         };
         let json = serde_json::to_string(&err).unwrap();
         let back: RpcError = serde_json::from_str(&json).unwrap();

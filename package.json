@@ -12,6 +12,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "protocol:generate": "cargo run --quiet -p loglayer-protocol --bin export-ts -- frontend/src/generated",
+    "protocol:check": "bash scripts/check-protocol-types.sh",
     "coverage": "node scripts/prepare-coverage.mjs && vitest run --coverage --maxWorkers=2",
     "coverage:changed": "npm run coverage && node scripts/check-changed-coverage.mjs",
     "lint": "eslint frontend/src --quiet",
