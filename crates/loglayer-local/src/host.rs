@@ -3438,6 +3438,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_cache_reuses_result_across_render_layer_changes() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha one\nbeta two\nalpha three\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let filter = layer_filter("alpha");
+        let highlight = loglayer_protocol::LayerDto {
+            id: "hl".into(),
+            kind: "HIGHLIGHT".into(),
+            name: "高亮".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([
+                ("query".to_string(), json!("alpha")),
+                ("color".to_string(), json!("#ef4444")),
+                ("opacity".to_string(), json!(100)),
+            ]),
+        };
+        host.execute(
+            "view-render-1",
+            None,
+            view_layers(vec![filter.clone(), highlight.clone()], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let first = diagnostics_via_host(&host).await;
+        assert_eq!(first.cache_stats["pipeline"].computed, 1);
+        assert_eq!(first.cache_stats["pipeline"].memory_hit, 0);
+
+        // 仅修改渲染层（高亮词/颜色、行着色、JSON 字段高亮等）不改变可见性/匹配计划，
+        // 必须复用计划缓存，同时新渲染配置必须作用于后续读取的行。
+        let mut restyled = highlight;
+        restyled.name = "高亮改名".into();
+        restyled
+            .config
+            .insert("query".to_string(), json!("one"));
+        restyled
+            .config
+            .insert("color".to_string(), json!("#00ff00"));
+        let rowtint = loglayer_protocol::LayerDto {
+            id: "rt".into(),
+            kind: "ROWTINT".into(),
+            name: "行着色".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([
+                ("query".to_string(), json!("three")),
+                ("color".to_string(), json!("#ff0000")),
+                ("opacity".to_string(), json!(30)),
+            ]),
+        };
+        host.execute(
+            "view-render-2",
+            None,
+            view_layers(vec![filter.clone(), restyled, rowtint], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let second = diagnostics_via_host(&host).await;
+        assert_eq!(
+            second.cache_stats["pipeline"].computed, 1,
+            "仅渲染层配置变化不得导致计划重算"
+        );
+        assert_eq!(second.cache_stats["pipeline"].memory_hit, 1);
+
+        let (_, rows) = host
+            .execute(
+                "read-restyled",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 2,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                let first_row = lines.rows[0].as_ref().expect("row 0");
+                assert!(
+                    first_row
+                        .segments
+                        .iter()
+                        .any(|segment| segment.style_token.contains("#00ff00")),
+                    "缓存命中后仍须应用新的高亮配置: {:?}",
+                    first_row.segments
+                );
+                let second_row = lines.rows[1].as_ref().expect("row 1");
+                let background = second_row
+                    .row_style
+                    .as_ref()
+                    .and_then(|style| style.background_token.as_deref())
+                    .unwrap_or("");
+                assert!(
+                    background.contains("rowtint|#ff0000|30"),
+                    "缓存命中后仍须应用新的行背景配置: {background}"
+                );
+            }
+            other => panic!("unexpected lines: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn plan_cache_reuses_result_across_ui_metadata_changes() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state.clone());

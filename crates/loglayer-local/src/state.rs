@@ -1287,14 +1287,29 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
-/// 规范化图层功能键：仅包含影响结果的功能字段（类型/启用/配置，按原顺序），
-/// 忽略 id/name/折叠/锁定/分组等 UI 元数据，并对配置对象键排序。
+/// 仅渲染显示、不影响计划可见性/匹配结果的图层类型。
+fn layer_affects_plan(layer: &LayerSpec) -> bool {
+    !matches!(
+        layer.kind.as_str(),
+        "HIGHLIGHT"
+            | "ROWTINT"
+            | "JSON_FIELD_HIGHLIGHT"
+            | "JSON_STRUCTURED"
+            | "BOOKMARK"
+            | "FOLDER"
+    )
+}
+
+/// 规范化图层功能键：仅包含影响计划结果的功能图层（类型/启用/配置，按原顺序），
+/// 忽略纯渲染层以及 id/name/折叠/锁定/分组等 UI 元数据，并对配置对象键排序。
 pub fn canonical_layers_key(layers: &[LayerSpec]) -> String {
     let mut out = String::from("[");
-    for (index, layer) in layers.iter().enumerate() {
-        if index > 0 {
+    let mut first = true;
+    for layer in layers.iter().filter(|layer| layer_affects_plan(layer)) {
+        if !first {
             out.push(',');
         }
+        first = false;
         let entry = json!({
             "type": layer.kind,
             "enabled": layer.enabled,
@@ -1975,6 +1990,27 @@ mod plan_cache_policy_tests {
             "config": {"query": "WARN", "regex": false, "extra": {"a": 1, "b": 2}}
         }]));
         assert_ne!(canonical_layers_key(&a), canonical_layers_key(&changed));
+
+        // 仅渲染层（HIGHLIGHT/ROWTINT 等）配置变化不影响计划，不进入计划缓存键
+        let with_render = layers(serde_json::json!([
+            {"id": "a", "type": "FILTER", "name": "f", "enabled": true, "config": {"query": "ERROR"}},
+            {"id": "h", "type": "HIGHLIGHT", "name": "h", "enabled": true, "config": {"query": "ERR", "color": "#ff0000"}}
+        ]));
+        let restyled = layers(serde_json::json!([
+            {"id": "a2", "type": "FILTER", "name": "f2", "enabled": true, "config": {"query": "ERROR"}},
+            {"id": "h2", "type": "HIGHLIGHT", "name": "h2", "enabled": true, "config": {"query": "OR", "color": "#00ff00"}},
+            {"id": "r", "type": "ROWTINT", "name": "r", "enabled": true, "config": {"query": "x", "color": "#123456"}}
+        ]));
+        assert_eq!(canonical_layers_key(&with_render), canonical_layers_key(&restyled));
+
+        // LEVEL 同时影响可见性，其配置变化必须使计划键不同
+        let level_error = layers(serde_json::json!([
+            {"id": "l", "type": "LEVEL", "name": "l", "enabled": true, "config": {"levels": ["ERROR"]}}
+        ]));
+        let level_warn = layers(serde_json::json!([
+            {"id": "l", "type": "LEVEL", "name": "l", "enabled": true, "config": {"levels": ["WARN"]}}
+        ]));
+        assert_ne!(canonical_layers_key(&level_error), canonical_layers_key(&level_warn));
     }
 
     #[test]
