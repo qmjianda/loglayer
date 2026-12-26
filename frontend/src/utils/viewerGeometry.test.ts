@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_SCROLL_HEIGHT, computeRenderWindow, computeScrollGeometry } from './viewerGeometry';
+import {
+  MAX_SCROLL_HEIGHT,
+  computeRenderWindow,
+  computeRulerGeometry,
+  computeScrollGeometry,
+  rulerPointerYToScrollTop,
+} from './viewerGeometry';
 
 describe('computeScrollGeometry 缩放几何', () => {
   it('0 行文件不产生滚动范围', () => {
@@ -71,5 +77,47 @@ describe('computeRenderWindow 渲染窗口', () => {
     expect(window.windowBuffer).toBe(50);
     expect(window.windowSize).toBe(140);
     expect(window.desiredWindowStart).toBe(499_950);
+  });
+});
+
+describe('computeRulerGeometry / rulerPointerYToScrollTop 标尺几何', () => {
+  it('空文件与零视口返回零几何', () => {
+    expect(computeRulerGeometry(0, 0, 0, 0)).toEqual({ thumbHeight: 0, thumbTop: 0 });
+    expect(computeRulerGeometry(100, 0, 500, 0)).toEqual({ thumbHeight: 0, thumbTop: 0 });
+    expect(rulerPointerYToScrollTop(100, 0, 5, 1000)).toBe(0);
+    expect(rulerPointerYToScrollTop(100, 500, 5, 0)).toBe(0);
+  });
+
+  it('普通文件指示条按物理滚动比例移动', () => {
+    const geo = computeRulerGeometry(800, 1600, 500, 2000);
+
+    expect(geo.thumbHeight).toBe(125);
+    expect(geo.thumbTop).toBeCloseTo(187.5, 6);
+  });
+
+  it('超大缩放文件指示条到达底部且不低于最小高度', () => {
+    const maxPhysical = MAX_SCROLL_HEIGHT + 100 - 800;
+    const realTotal = 3_000_000 * 20;
+    expect(computeRulerGeometry(0, maxPhysical, 800, realTotal).thumbTop).toBe(0);
+
+    const bottom = computeRulerGeometry(maxPhysical, maxPhysical, 800, realTotal);
+    expect(bottom.thumbHeight).toBe(5);
+    expect(bottom.thumbTop).toBe(795);
+  });
+
+  it('越界 scrollTop 被夹取', () => {
+    const geo = computeRulerGeometry(99999, 1600, 500, 2000);
+    expect(geo.thumbTop).toBe(500 - geo.thumbHeight);
+    expect(computeRulerGeometry(-50, 1600, 500, 2000).thumbTop).toBe(0);
+  });
+
+  it('指针位置映射全量滚动范围且中心跟随', () => {
+    expect(rulerPointerYToScrollTop(0, 500, 125, 1600)).toBe(0);
+    expect(rulerPointerYToScrollTop(250, 500, 125, 1600)).toBeCloseTo(800, 6);
+    expect(rulerPointerYToScrollTop(500, 500, 125, 1600)).toBeCloseTo(1600, 6);
+
+    const maxPhysical = MAX_SCROLL_HEIGHT + 100 - 800;
+    expect(rulerPointerYToScrollTop(0, 800, 5, maxPhysical)).toBe(0);
+    expect(rulerPointerYToScrollTop(800, 800, 5, maxPhysical)).toBe(maxPhysical);
   });
 });

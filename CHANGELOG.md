@@ -4,6 +4,20 @@
 首发版本说明按当前可发布能力整理；后续版本可使用 git-cliff 生成，版本号与
 package.json / backend/loglayer/__init__.py 手工同步。
 
+## [0.5.0] - 2026-12-26
+
+### 🚀 Features
+
+- 非法日志文件确认与转换
+
+### 🐛 Bug Fixes
+
+- 只读工作区大文件打开与概览标尺交互
+
+### 📚 Documentation
+
+- 建立 AI 开发者评估基准
+
 ## [0.4.0] - 2026-12-19
 
 ### 🚀 Features

@@ -19,6 +19,7 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
   const viewportHeightRef = useRef(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
+  const [scrollbarWidth, setScrollbarWidth] = useState(0);
   const [windowStart, setWindowStart] = useState(0);
   const { SCROLL_MARGIN } = LOG_VIEWER;
 
@@ -32,6 +33,7 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     if (!el) return;
     const h = el.clientHeight;
     if (h > 0) setViewportHeight(h);
+    setScrollbarWidth(Math.max(0, el.offsetWidth - el.clientWidth));
   }, []);
 
   // === 尺寸监听：useLayoutEffect 同步测量确保 viewportHeight 立即可用 ===
@@ -55,6 +57,11 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
       clearTimeout(timerId);
     };
   }, [measureViewport]);
+
+  // 行数/行高变化会改变滚动条出现与宽度：补测一次让 ruler 让出原生滚动条
+  useLayoutEffect(() => {
+    measureViewport();
+  }, [totalLines, lineHeight, measureViewport]);
 
   // === 原生 scroll 监听：dockview 中 React onScroll 合成事件不可靠，
   // 改用原生 addEventListener 绑定容器，滚动事件经 rAF 同步到 state ===
@@ -146,6 +153,7 @@ export function useViewerGeometry({ totalLines, lineHeight, scrollKey }: UseView
     scrollTop,
     setScrollTop,
     viewportHeight,
+    scrollbarWidth,
     measureViewport,
     windowStart,
     setWindowStart,

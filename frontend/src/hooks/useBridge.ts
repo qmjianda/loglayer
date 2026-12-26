@@ -11,6 +11,18 @@ import { initBridge } from '../bridge_client';
 import { FileBridgeAPI } from '../types';
 
 // Types for bridge callbacks
+export interface ConvertedFromMetadata {
+  sourcePath: string;
+  sourceName?: string;
+  encoding?: string;
+  policyId?: string;
+  convertedAt?: number;
+  sourceSha256?: string;
+  outputSha256?: string;
+  replacements?: Record<string, number>;
+  recordPath?: string;
+}
+
 export interface FileLoadedInfo {
   name: string;
   size: number;
@@ -22,6 +34,35 @@ export interface FileLoadedInfo {
   jsonLines?: boolean;
   jsonFieldPaths?: string[];
   jsonFieldValues?: Record<string, string[]>;
+  isConverted?: boolean;
+  convertedFrom?: ConvertedFromMetadata;
+}
+
+function normalizeConvertedFrom(value: unknown): ConvertedFromMetadata | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.sourcePath !== 'string' || !record.sourcePath) return undefined;
+  return {
+    sourcePath: record.sourcePath,
+    sourceName: typeof record.sourceName === 'string' ? record.sourceName : undefined,
+    encoding: typeof record.encoding === 'string' ? record.encoding : undefined,
+    policyId: typeof record.policyId === 'string' ? record.policyId : undefined,
+    convertedAt:
+      typeof record.convertedAt === 'number' && Number.isFinite(record.convertedAt)
+        ? record.convertedAt
+        : undefined,
+    sourceSha256: typeof record.sourceSha256 === 'string' ? record.sourceSha256 : undefined,
+    outputSha256: typeof record.outputSha256 === 'string' ? record.outputSha256 : undefined,
+    replacements:
+      record.replacements && typeof record.replacements === 'object'
+        ? Object.fromEntries(
+            Object.entries(record.replacements as Record<string, unknown>).filter(
+              (entry): entry is [string, number] => typeof entry[1] === 'number',
+            ),
+          )
+        : undefined,
+    recordPath: typeof record.recordPath === 'string' ? record.recordPath : undefined,
+  };
 }
 
 export interface PipelineResult {
@@ -87,6 +128,10 @@ export function useBridge(callbacks: BridgeCallbacks): UseBridgeReturn {
     const onFileLoaded = (fileId: string, rawInfo: any) => {
       try {
         const info = typeof rawInfo === 'string' ? JSON.parse(rawInfo) : rawInfo;
+        if (info && typeof info === 'object') {
+          info.convertedFrom = normalizeConvertedFrom(info.convertedFrom);
+          if (!info.convertedFrom) info.isConverted = false;
+        }
         callbacksRef.current.onFileLoaded?.(fileId, info);
       } catch (e) {
         logger.error('useBridge', 'Failed to parse fileLoaded info:', e);

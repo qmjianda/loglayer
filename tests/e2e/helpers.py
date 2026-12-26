@@ -103,12 +103,8 @@ def active_log_view(page, file_path: str, timeout: int = 60000):
     return panel.locator('[data-logviewer="true"]')
 
 
-def open_file_via_picker(page, file_path: str, timeout: int = 60000):
-    """通过前端 UI（远程路径选择器）打开指定文件。
-
-    流程：点击"浏览并打开" → 输入框填入文件所在目录 → 点击文件项。
-    等待选择器关闭、目标文件面板 ready 可见，再返回。
-    """
+def choose_file_via_picker(page, file_path: str, timeout: int = 60000):
+    """通过前端 UI 选择文件路径，但不等待文件面板就绪（用于非法文件/错误场景）。"""
     page.locator('button:has-text("浏览并打开")').first.click(timeout=10000)
     page.wait_for_selector('.rpp-input', timeout=10000)
 
@@ -124,10 +120,19 @@ def open_file_via_picker(page, file_path: str, timeout: int = 60000):
     item = page.locator(f'.rpp-item:has-text("{file_name}")').first
     item.wait_for(state="visible", timeout=15000)
 
-    # 点击文件项
+    # 点击文件项并等待选择器关闭，避免下一次打开/点击被遮罩拦截
     item.click(timeout=15000)
-    # 等待选择器关闭，避免下一次打开/点击被遮罩拦截
     page.wait_for_selector('.rpp-input', state='detached', timeout=10000)
+    return file_name
+
+
+def open_file_via_picker(page, file_path: str, timeout: int = 60000):
+    """通过前端 UI（远程路径选择器）打开指定文件。
+
+    流程：点击"浏览并打开" → 输入框填入文件所在目录 → 点击文件项。
+    等待选择器关闭、目标文件面板 ready 可见，再返回。
+    """
+    file_name = choose_file_via_picker(page, file_path, timeout=timeout)
     wait_for_active_file(page, file_path, timeout=timeout)
     wait_for_log_canvas(page, timeout=timeout)
     wait_for_tab(page, file_name, timeout=timeout)

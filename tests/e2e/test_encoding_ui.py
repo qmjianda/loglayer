@@ -36,12 +36,18 @@ def test_gbk_file_switches_encoding_and_appends(page, gbk_log, frontend_errors):
     expect(select).to_have_value("auto")
     expect(select.locator('option[value="auto"]')).to_contain_text("GBK", timeout=15000)
 
-    # 手动切到 UTF-8：GBK 字节按 UTF-8 解码，中文内容消失
+    # 手动切到 UTF-8：GBK 字节无法严格按 UTF-8 解码，后端拒绝切换并给出候选编码
     select.select_option("utf-8")
-    expect(select).to_have_value("utf-8", timeout=15000)
-    expect(view.get_by_text("数据库连接失败")).to_have_count(0, timeout=15000)
+    expect(page.get_by_text("编码不匹配")).to_be_visible(timeout=10000)
+    expect(select).to_have_value("auto", timeout=10000)
+    expect(view.get_by_text("数据库连接失败")).to_be_visible(timeout=10000)
 
-    # 切回自动检测：重新识别 GBK，中文恢复
+    # 显式选择 GBK 可以切换成功并保持内容
+    select.select_option("gbk")
+    expect(select).to_have_value("gbk", timeout=15000)
+    expect(view.get_by_text("数据库连接失败")).to_be_visible(timeout=10000)
+
+    # 切回自动检测：重新识别 GBK
     select.select_option("auto")
     expect(select).to_have_value("auto", timeout=15000)
     expect(view.get_by_text("数据库连接失败")).to_be_visible(timeout=15000)
@@ -54,4 +60,5 @@ def test_gbk_file_switches_encoding_and_appends(page, gbk_log, frontend_errors):
     expect(page.get_by_text("新增 1 行（原始日志）", exact=True)).to_be_visible(timeout=10000)
     expect(view.get_by_text("追加 中文")).to_be_visible(timeout=10000)
 
-    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+    unexpected = [e for e in frontend_errors if "status of 422" not in e]
+    assert not unexpected, f"前端出现错误: {unexpected}"

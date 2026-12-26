@@ -233,7 +233,11 @@ def test_cli_open_corrupt_gzip_failure_has_no_workspace_side_effects(isolated_cl
 
     results = main.apply_cli_paths([str(bad)])
 
-    assert results == [{"path": str(bad), "kind": "file", "ok": False}]
+    assert len(results) == 1
+    assert results[0]["path"] == str(bad)
+    assert results[0]["kind"] == "file"
+    assert results[0]["ok"] is False
+    assert results[0]["error"] == "compressed_file_invalid"
     assert bridge._sessions == {}
     assert bridge._workspace_dir is None
     assert not (tmp_path / ".loglayer").exists()

@@ -2,6 +2,18 @@ import { logger } from './utils/logger';
 import { FileBridgeAPI } from './types';
 import { timingLog } from './utils/timing';
 import { apiFetch, authWebSocketUrl } from './utils/auth';
+import {
+  normalizeConversionOperation,
+  normalizeEncodingOptions,
+  normalizeOpenFileResult,
+  normalizeStartConversionResult,
+  normalizeTextInspection,
+  type ConversionOperation,
+  type EncodingOption,
+  type OpenFileDetailedResult,
+  type StartConversionResult,
+  type TextInspection,
+} from './utils/invalidLogFile';
 
 // Connection state types
 export type ConnectionState = 'connected' | 'connecting' | 'disconnected' | 'reconnecting';
@@ -707,6 +719,149 @@ export async function openFile(fileId: string, path: string): Promise<boolean> {
   return fileBridge.open_file(fileId, path);
 }
 
+async function readJsonBody(response: Response, endpoint: string): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    throw new BridgeHttpError(
+      response.status,
+      endpoint,
+      `Bridge response is not JSON: ${endpoint}`,
+    );
+  }
+}
+
+/** 打开文件并保留非法文本的结构化检查结果；旧调用方继续使用 openFile。 */
+export async function openFileDetailed(
+  fileId: string,
+  path: string,
+  encoding?: string,
+): Promise<OpenFileDetailedResult> {
+  timingLog('open_file.request', fileId);
+  const endpoint = 'open_file';
+  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      file_id: fileId,
+      file_path: path,
+      ...(encoding ? { encoding } : {}),
+    }),
+  });
+  if (response.status === 422) {
+    return normalizeOpenFileResult(await readJsonBody(response, endpoint));
+  }
+  if (!response.ok) {
+    throw new BridgeHttpError(
+      response.status,
+      endpoint,
+      `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
+    );
+  }
+  return normalizeOpenFileResult(await readJsonBody(response, endpoint));
+}
+
+/** 只读复查文件文本合法性，不修改后端会话或工作区。 */
+export async function inspectTextFile(path: string, encoding?: string): Promise<TextInspection> {
+  const endpoint = 'inspect_text_file';
+  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file_path: path, ...(encoding ? { encoding } : {}) }),
+  });
+  if (!response.ok) {
+    const body = await readJsonBody(response, endpoint).catch(() => null);
+    const error = asErrorText(body);
+    throw new BridgeHttpError(
+      response.status,
+      endpoint,
+      error || `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
+    );
+  }
+  const inspection = normalizeTextInspection(await readJsonBody(response, endpoint));
+  if (!inspection) {
+    throw new BridgeHttpError(
+      response.status,
+      endpoint,
+      `Invalid inspection response: ${endpoint}`,
+    );
+  }
+  return inspection;
+}
+
+function asErrorText(value: unknown): string | undefined {
+  if (value && typeof value === 'object' && 'error' in value) {
+    const error = (value as { error?: unknown }).error;
+    return typeof error === 'string' ? error : undefined;
+  }
+  return undefined;
+}
+
+export async function fetchEncodings(): Promise<EncodingOption[]> {
+  const response = await apiFetch(`${BACKEND_URL}/api/encodings`);
+  if (!response.ok) {
+    throw new BridgeHttpError(response.status, 'encodings', 'Failed to load encodings');
+  }
+  return normalizeEncodingOptions(await readJsonBody(response, 'encodings'));
+}
+
+export async function startInvalidLogConversion(
+  path: string,
+  inspection: TextInspection,
+  policyId: string,
+): Promise<StartConversionResult> {
+  if (!inspection.snapshot) {
+    return { ok: false, code: 'invalid_snapshot' };
+  }
+  const endpoint = 'convert_invalid_log';
+  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      file_path: path,
+      encoding: inspection.encoding,
+      policy_id: policyId,
+      snapshot: inspection.snapshot,
+    }),
+  });
+  if (!response.ok) {
+    throw new BridgeHttpError(
+      response.status,
+      endpoint,
+      `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
+    );
+  }
+  return normalizeStartConversionResult(await readJsonBody(response, endpoint));
+}
+
+export async function getInvalidLogConversion(operationId: string): Promise<ConversionOperation> {
+  const endpoint = `convert_log_file/${encodeURIComponent(operationId)}`;
+  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`);
+  if (!response.ok) {
+    throw new BridgeHttpError(response.status, endpoint, 'Conversion status request failed');
+  }
+  const operation = normalizeConversionOperation(await readJsonBody(response, endpoint));
+  if (!operation) {
+    throw new BridgeHttpError(response.status, endpoint, 'Invalid conversion response');
+  }
+  return operation;
+}
+
+export async function cancelInvalidLogConversion(
+  operationId: string,
+): Promise<ConversionOperation | null> {
+  const endpoint = 'convert_invalid_log/cancel';
+  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operation_id: operationId }),
+  });
+  if (!response.ok) {
+    throw new BridgeHttpError(response.status, endpoint, 'Conversion cancel request failed');
+  }
+  return normalizeConversionOperation(await readJsonBody(response, endpoint));
+}
+
 /** 查询后端当前会话 file_id 列表；失败返回 null（调用方跳过恢复，不抛错）。 */
 export async function getOpenFileIds(): Promise<string[] | null> {
   if (!fileBridge) return null;
@@ -726,6 +881,30 @@ export async function setFileEncoding(fileId: string, encoding: string): Promise
     logger.error('Bridge', 'setFileEncoding error:', e);
     return false;
   }
+}
+
+/** 切换编码并保留结构化失败检查（422），用于提示候选编码而不仅返回布尔值。 */
+export async function setFileEncodingDetailed(
+  fileId: string,
+  encoding: string,
+): Promise<OpenFileDetailedResult> {
+  const endpoint = 'set_file_encoding';
+  const response = await apiFetch(`${BACKEND_URL}/api/${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file_id: fileId, encoding }),
+  });
+  if (response.status === 422) {
+    return normalizeOpenFileResult(await readJsonBody(response, endpoint));
+  }
+  if (!response.ok) {
+    throw new BridgeHttpError(
+      response.status,
+      endpoint,
+      `Bridge request failed: ${endpoint} (HTTP ${response.status})`,
+    );
+  }
+  return normalizeOpenFileResult(await readJsonBody(response, endpoint));
 }
 
 export async function closeFile(fileId: string): Promise<void> {
