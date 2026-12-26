@@ -234,6 +234,11 @@ impl WorkspaceHost {
     }
 }
 
+/// 单次可见行读取上限，防止超大窗口请求造成无界分配/序列化。
+const MAX_VISIBLE_LINE_WINDOW: usize = 2_000;
+/// 单次搜索匹配范围请求上限。
+const MAX_SEARCH_MATCHES_RANGE: usize = 10_000;
+
 /// 执行路由分类：返回 true 的命令直接走无锁读路径，其余进入单写者 actor。
 /// 注意：该分类包含若干“非写入但需串行化”的命令（如 `Ready`/`GetSnapshot`/`OpenFile`/`Search`），
 /// 不可用于只读模式门禁；只读模式见 `command_blocked_in_read_only`。
@@ -1885,7 +1890,8 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                 }
             }
             let render_started = Instant::now();
-            let raw = session.read_visible_lines(start_line, count.max(0) as usize);
+            let bounded_count = (count.max(0) as usize).min(MAX_VISIBLE_LINE_WINDOW);
+            let raw = session.read_visible_lines(start_line, bounded_count);
             let rows = raw
                 .into_iter()
                 .map(|value| {
@@ -1946,12 +1952,16 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let ranks = match state.get_session(&file_id) {
                 Some(arc) => {
                     let session = arc.lock().unwrap();
+                    let start = usize::try_from(start_rank).unwrap_or(usize::MAX);
+                    let take = usize::try_from(count)
+                        .unwrap_or(usize::MAX)
+                        .min(MAX_SEARCH_MATCHES_RANGE);
                     session
                         .result
                         .matches
                         .iter()
-                        .skip(start_rank as usize)
-                        .take(count as usize)
+                        .skip(start)
+                        .take(take)
                         .collect::<Vec<u64>>()
                 }
                 None => Vec::new(),
@@ -4009,6 +4019,97 @@ mod tests {
                 assert!(result.files.iter().all(|f| f.name != "bad.log.gz"));
             }
             other => panic!("unexpected workspace search result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_visible_lines_and_search_range_clamp_oversized_requests() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..12_000 {
+            content.push_str(&format!("match line {i}\n"));
+        }
+        let file = temp_log(&content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let (_, read_result) = host
+            .execute(
+                "read-huge-window",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 1_000_000,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let rows = match read_result {
+            RpcResult::VisibleLines { lines } => lines.rows,
+            other => panic!("unexpected visible lines result: {other:?}"),
+        };
+        assert_eq!(rows.len(), 2_000, "超大可见行窗口必须限制在 2000 行");
+
+        let (_, normal_result) = host
+            .execute(
+                "read-normal-window",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 3,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match normal_result {
+            RpcResult::VisibleLines { lines } => assert_eq!(lines.rows.len(), 3),
+            other => panic!("unexpected visible lines result: {other:?}"),
+        }
+
+        host.execute(
+            "search-view",
+            None,
+            view_layers(
+                vec![],
+                Some(SearchConfigDto {
+                    query: "match".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                }),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, range_result) = host
+            .execute(
+                "search-range-huge",
+                None,
+                RpcCommand::GetSearchMatchesRange {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 1_000_000,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match range_result {
+            RpcResult::SearchRanks { ranks } => {
+                assert_eq!(ranks.len(), 10_000, "超大搜索范围请求必须限制在 10000 条");
+                assert_eq!(ranks.first().copied(), Some(0));
+            }
+            other => panic!("unexpected search ranks result: {other:?}"),
         }
     }
 
