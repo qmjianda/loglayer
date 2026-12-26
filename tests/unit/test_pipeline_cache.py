@@ -34,7 +34,7 @@ def _wait_loaded(bridge, file_id, timeout=10):
     deadline = time.time() + timeout
     while time.time() < deadline:
         s = bridge._sessions.get(file_id)
-        if s is not None and len(s.line_offsets) > 0:
+        if s is not None and len(s.line_offsets) > 0 and not s.indexing:
             return True
         time.sleep(0.05)
     return False

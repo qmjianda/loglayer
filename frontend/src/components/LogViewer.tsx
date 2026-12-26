@@ -15,6 +15,8 @@ import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRan
 import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
 import { buildLayerPlan } from '../rendering/layerPlan';
 import { computeViewportTranslateY } from '../utils/viewportTranslate';
+import { computeRulerGeometry, rulerPointerYToScrollTop } from '../utils/viewerGeometry';
+import { wheelDeltaToLogicalPx } from '../utils/wheelDelta';
 import { useVirtualScroll } from '../hooks/useVirtualScroll';
 import { useViewerGeometry } from '../hooks/useViewerGeometry';
 import { readScrollPosition, rememberScrollPosition } from '../utils/scrollMemory';
@@ -105,6 +107,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   isActive = true,
 }) => {
   const [follow, setFollow] = useState(false);
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const rulerDraggingRef = useRef(false);
   const [pendingLines, setPendingLines] = useState(0);
   const [tailChanged, setTailChanged] = useState(false);
   const [rebuildMessage, setRebuildMessage] = useState('');
@@ -223,6 +227,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     scrollTop,
     setScrollTop,
     viewportHeight,
+    scrollbarWidth,
     measureViewport,
     windowStart,
     setWindowStart,
@@ -722,6 +727,100 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     if (rowEl) onLineClick?.(Number(rowEl.dataset.logIndex));
   };
 
+  // === Overview Ruler 几何与交互（不遮挡原生滚动条，拖动覆盖全量范围） ===
+  const rulerGeometry = computeRulerGeometry(
+    scrollTop,
+    maxPhysicalScroll,
+    viewportHeight,
+    realTotalHeight,
+  );
+
+  const scrollToRulerPointer = useCallback(
+    (clientY: number) => {
+      const ruler = rulerRef.current;
+      const container = containerRef.current;
+      if (!ruler || !container) return;
+      const rect = ruler.getBoundingClientRect();
+      const trackHeight = rect.height || viewportHeight;
+      const { thumbHeight } = computeRulerGeometry(
+        container.scrollTop,
+        maxPhysicalScroll,
+        trackHeight,
+        realTotalHeight,
+      );
+      const nextTop = rulerPointerYToScrollTop(
+        clientY - rect.top,
+        trackHeight,
+        thumbHeight,
+        maxPhysicalScroll,
+      );
+      container.scrollTop = nextTop;
+      setScrollTop(nextTop);
+    },
+    [containerRef, maxPhysicalScroll, realTotalHeight, viewportHeight, setScrollTop],
+  );
+
+  const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    rulerDraggingRef.current = true;
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      /* jsdom/旧浏览器无 pointer capture */
+    }
+    scrollToRulerPointer(e.clientY);
+  };
+
+  const handleRulerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!rulerDraggingRef.current) return;
+    e.preventDefault();
+    scrollToRulerPointer(e.clientY);
+  };
+
+  const handleRulerPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    rulerDraggingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {
+      /* 已释放或未捕获 */
+    }
+  };
+
+  useEffect(() => {
+    const ruler = rulerRef.current;
+    const container = containerRef.current;
+    if (!ruler || !container || !showRuler || totalLines <= 0) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) {
+        container.scrollLeft = Math.max(0, container.scrollLeft + e.deltaX);
+        return;
+      }
+      const logicalPx = wheelDeltaToLogicalPx(e.deltaY, e.deltaMode, lineHeight, viewportHeight);
+      const physicalPx = useScaling
+        ? maxLogicalScroll > 0
+          ? (logicalPx * maxPhysicalScroll) / maxLogicalScroll
+          : logicalPx
+        : logicalPx;
+      const nextTop = Math.max(0, Math.min(container.scrollTop + physicalPx, maxPhysicalScroll));
+      container.scrollTop = nextTop;
+      setScrollTop(nextTop);
+    };
+    ruler.addEventListener('wheel', onWheel, { passive: false });
+    return () => ruler.removeEventListener('wheel', onWheel);
+  }, [
+    showRuler,
+    totalLines,
+    useScaling,
+    maxPhysicalScroll,
+    maxLogicalScroll,
+    lineHeight,
+    viewportHeight,
+    containerRef,
+    setScrollTop,
+  ]);
+
   // === 渲染 ===
   const isContentReady = fileId && totalLines > 0 && viewportHeight > 0;
   const isEmptyView = !!fileId && totalLines === 0 && !isSearching;
@@ -867,15 +966,24 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       {/* Overview Ruler（右侧分布标尺，移出滚动容器为兄弟节点，不贡献 scrollHeight） */}
       {showRuler && totalLines > 0 && (
         <div
-          className="absolute right-0 top-0"
+          ref={rulerRef}
+          data-logviewer-ruler="true"
+          className="absolute top-0"
           style={{
+            right: scrollbarWidth,
             width: 12,
             height: viewportHeight,
             backgroundColor: colors.RULER,
-            pointerEvents: 'none',
             zIndex: 5,
             overflow: 'hidden',
+            cursor: 'pointer',
+            touchAction: 'none',
+            userSelect: 'none',
           }}
+          onPointerDown={handleRulerPointerDown}
+          onPointerMove={handleRulerPointerMove}
+          onPointerUp={handleRulerPointerEnd}
+          onPointerCancel={handleRulerPointerEnd}
         >
           {Object.entries(layerStats).map(([id, stats]: [string, any]) => {
             const color = id === 'search' ? colors.SEARCH_HIGHLIGHT : colors.LAYER_HIGHLIGHT;
@@ -919,11 +1027,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             style={{
               position: 'absolute',
               left: 0,
-              top: (logicalScrollTop / Math.max(1, realTotalHeight)) * viewportHeight,
-              height: Math.max(5, (viewportHeight / Math.max(1, realTotalHeight)) * viewportHeight),
+              top: rulerGeometry.thumbTop,
+              height: rulerGeometry.thumbHeight,
               width: 12,
               border: '1px solid rgba(255,255,255,0.2)',
               boxSizing: 'border-box',
+              pointerEvents: 'none',
             }}
           />
         </div>
