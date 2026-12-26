@@ -13,6 +13,11 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 
+/// 与 registry/旧 Component 默认值一致的图层缺省配置（仅当配置键缺失时生效，显式空值仍表示未启用）。
+const DEFAULT_LEVELS: [&str; 6] = ["INFO", "WARN", "ERROR", "DEBUG", "TRACE", "FATAL"];
+const DEFAULT_TIME_RANGE_PATTERN: &str = r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})";
+const DEFAULT_TIME_RANGE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
 #[derive(Debug, Clone)]
 pub struct LayerSpec {
     pub id: String,
@@ -222,7 +227,10 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
             Ok(Some(VisibilityCondition::Filter(matcher)))
         }
         "LEVEL" => {
-            let levels = levels_from(c);
+            let levels: Vec<String> = match c.get("levels") {
+                None => DEFAULT_LEVELS.iter().map(|level| (*level).to_string()).collect(),
+                Some(_) => levels_from(c),
+            };
             if levels.is_empty() {
                 return Ok(Some(VisibilityCondition::Level { regex: None }));
             }
@@ -296,8 +304,14 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
             Ok(Some(VisibilityCondition::JsonField(cond, true)))
         }
         "TIME_RANGE" => {
-            let pattern = str_field(c, "pattern");
-            let format = str_field(c, "format");
+            let pattern = match c.get("pattern") {
+                None => DEFAULT_TIME_RANGE_PATTERN.to_string(),
+                Some(_) => str_field(c, "pattern"),
+            };
+            let format = match c.get("format") {
+                None => DEFAULT_TIME_RANGE_FORMAT.to_string(),
+                Some(_) => str_field(c, "format"),
+            };
             let start_text = str_field(c, "start");
             let end_text = str_field(c, "end");
             if pattern.is_empty() || format.is_empty() || (start_text.trim().is_empty() && end_text.trim().is_empty()) {
@@ -1264,6 +1278,37 @@ mod tests {
         assert!(
             rendered.row_style.is_some(),
             "高亮数值 equals 已 trim 空白，过滤必须保持一致"
+        );
+    }
+
+    #[test]
+    fn missing_layer_config_keys_use_schema_defaults() {
+        let time_src = source_of(
+            "2024-12-31 23:59:59 INFO old\n2025-01-01 00:00:00 ERROR boundary\n2026-06-01 12:00:00 plain late\n",
+            None,
+        );
+        let time_layer = vec![layer(
+            "TIME_RANGE",
+            serde_json::json!({"start": "2025-01-01 00:00:00"}),
+        )];
+        assert_eq!(
+            compute_base_visible(&time_src, &time_layer).unwrap().unwrap(),
+            vec![1, 2],
+            "TIME_RANGE 缺少 pattern/format 时应使用 schema 默认值"
+        );
+
+        let level_src = source_of("INFO boot\nplain line\nERROR fail\n", None);
+        let default_levels = vec![layer("LEVEL", serde_json::json!({}))];
+        assert_eq!(
+            compute_base_visible(&level_src, &default_levels).unwrap().unwrap(),
+            vec![0, 2],
+            "LEVEL 缺少 levels 时应默认全部等级"
+        );
+        let empty_levels = vec![layer("LEVEL", serde_json::json!({"levels": []}))];
+        assert_eq!(
+            compute_base_visible(&level_src, &empty_levels).unwrap().unwrap(),
+            Vec::<u64>::new(),
+            "显式空 levels 数组必须隐藏全部行"
         );
     }
 
