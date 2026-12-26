@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 pub const DEFAULT_CACHE_MB: u64 = 2048;
+/// 工作区文档 schema 版本；升级时在 normalize 中迁移旧结构。
+pub const WORKSPACE_DOC_VERSION: u32 = 2;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceDoc {
@@ -35,7 +37,7 @@ pub struct WorkspaceDoc {
 }
 
 fn default_version() -> u32 {
-    2
+    WORKSPACE_DOC_VERSION
 }
 
 pub struct Session {
@@ -597,35 +599,185 @@ impl AppState {
         root.join(".loglayer").join("workspace.json")
     }
 
-    fn load_doc(root: &Path) -> WorkspaceDoc {
-        let path = Self::doc_path(root);
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(doc) = serde_json::from_str::<WorkspaceDoc>(&text) {
-                return doc;
-            }
-            // 损坏时保留备份并回退为空文档
-            let backup = path.with_extension("corrupt.json");
-            let _ = fs::rename(&path, backup);
-        }
+    fn backup_path(root: &Path) -> PathBuf {
+        root.join(".loglayer").join("workspace.bak.json")
+    }
+
+    fn corrupt_path(root: &Path) -> PathBuf {
+        root.join(".loglayer").join("workspace.corrupt.json")
+    }
+
+    fn empty_doc() -> WorkspaceDoc {
         WorkspaceDoc {
-            version: 2,
+            version: WORKSPACE_DOC_VERSION,
             kv: BTreeMap::new(),
             files: Vec::new(),
         }
     }
 
-    fn persist_doc(root: &Path, doc: &WorkspaceDoc) {
-        let log_dir = root.join(".loglayer");
-        if fs::create_dir_all(&log_dir).is_err() {
-            return;
+    /// 解析并规范化工作区文档：
+    /// - 返回 `None` 表示顶层结构/版本不可恢复；
+    /// - 返回 `Some((doc, repaired))`，`repaired=true` 表示丢弃了坏条目或迁移了旧 schema。
+    fn normalize_doc_value(value: &Value) -> Option<(WorkspaceDoc, bool)> {
+        let obj = value.as_object()?;
+        let mut repaired = false;
+        let version = match obj.get("version") {
+            None | Some(Value::Null) => {
+                repaired = true;
+                WORKSPACE_DOC_VERSION
+            }
+            Some(Value::Number(number)) => {
+                let version = number.as_u64()?;
+                if version > WORKSPACE_DOC_VERSION as u64 {
+                    return None;
+                }
+                if version != WORKSPACE_DOC_VERSION as u64 {
+                    repaired = true;
+                }
+                WORKSPACE_DOC_VERSION
+            }
+            Some(_) => return None,
+        };
+
+        let mut kv = BTreeMap::new();
+        match obj.get("kv") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (key, value) in map {
+                    if let Value::String(text) = value {
+                        kv.insert(key.clone(), text.clone());
+                    } else {
+                        repaired = true;
+                    }
+                }
+            }
+            Some(_) => repaired = true,
         }
-        let path = log_dir.join("workspace.json");
-        let tmp = log_dir.join("workspace.json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(doc) {
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(&tmp, &path);
+
+        let mut files = Vec::new();
+        match obj.get("files") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if !item.is_object() {
+                        repaired = true;
+                        continue;
+                    }
+                    match item.get("path") {
+                        Some(Value::String(path)) if !path.trim().is_empty() => {
+                            files.push(item.clone())
+                        }
+                        None => files.push(item.clone()),
+                        _ => repaired = true,
+                    }
+                }
+            }
+            Some(_) => repaired = true,
+        }
+
+        Some((
+            WorkspaceDoc {
+                version,
+                kv,
+                files,
+            },
+            repaired,
+        ))
+    }
+
+    fn parse_doc_text(text: &str) -> Result<(WorkspaceDoc, bool), String> {
+        let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        Self::normalize_doc_value(&value).ok_or_else(|| "invalid workspace document".to_string())
+    }
+
+    fn write_atomic(path: &Path, text: &str) -> bool {
+        use std::io::Write;
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+        let tmp = path.with_extension("tmp");
+        let Ok(mut file) = fs::File::create(&tmp) else {
+            return false;
+        };
+        if file.write_all(text.as_bytes()).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if file.sync_all().is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        drop(file);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    fn write_doc_file(root: &Path, doc: &WorkspaceDoc) -> bool {
+        let Ok(text) = serde_json::to_string_pretty(doc) else {
+            return false;
+        };
+        Self::write_atomic(&Self::doc_path(root), &text)
+    }
+
+    fn quarantine_raw(root: &Path, raw: &str) {
+        let _ = Self::write_atomic(&Self::corrupt_path(root), raw);
+    }
+
+    fn load_doc(root: &Path) -> WorkspaceDoc {
+        let path = Self::doc_path(root);
+        let backup_path = Self::backup_path(root);
+        let raw = fs::read_to_string(&path).ok();
+        if let Some(text) = raw.as_deref() {
+            match Self::parse_doc_text(text) {
+                Ok((doc, false)) => return doc,
+                Ok((doc, true)) => {
+                    // 部分损坏/旧 schema：隔离原始坏数据，写回清洗后的文档。
+                    Self::quarantine_raw(root, text);
+                    let _ = Self::write_doc_file(root, &doc);
+                    return doc;
+                }
+                Err(_) => {
+                    // 截断/非法 JSON：优先回退到上一次有效备份。
+                    if let Ok(backup_text) = fs::read_to_string(&backup_path) {
+                        if let Ok((doc, _)) = Self::parse_doc_text(&backup_text) {
+                            Self::quarantine_raw(root, text);
+                            let _ = Self::write_doc_file(root, &doc);
+                            return doc;
+                        }
+                    }
+                    // 无可用备份：隔离坏文件并回退空文档，不阻断启动。
+                    let _ = fs::write(&path, "")
+                        .and_then(|_| fs::remove_file(&path));
+                    Self::quarantine_raw(root, text);
+                    return Self::empty_doc();
+                }
             }
         }
+        // 主文档缺失（或不可读）：尝试恢复备份。
+        if let Ok(backup_text) = fs::read_to_string(&backup_path) {
+            if let Ok((doc, _)) = Self::parse_doc_text(&backup_text) {
+                let _ = Self::write_doc_file(root, &doc);
+                return doc;
+            }
+        }
+        Self::empty_doc()
+    }
+
+    fn persist_doc(root: &Path, doc: &WorkspaceDoc) {
+        let path = Self::doc_path(root);
+        // 仅将有效且无需修复的上一版文档轮换为备份，避免坏数据覆盖备份。
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if let Ok((_, false)) = Self::parse_doc_text(&existing) {
+                let _ = Self::write_atomic(&Self::backup_path(root), &existing);
+            }
+        }
+        let _ = Self::write_doc_file(root, doc);
     }
 
     pub fn with_workspace<F, R>(&self, folder_path: Option<&str>, f: F) -> Option<R>
@@ -973,4 +1125,205 @@ pub fn build_registry() -> Value {
 
 pub fn build_widgets() -> Value {
     serde_json::from_str(include_str!("widgets.json")).unwrap_or_else(|_| json!([]))
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    fn workspace_root(dir: &tempfile::TempDir) -> String {
+        dir.path().to_string_lossy().to_string()
+    }
+
+    fn doc_dir(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join(".loglayer")
+    }
+
+    #[test]
+    fn workspace_doc_roundtrip_survives_restart_and_keeps_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let state = AppState::new();
+        assert!(state.put_workspace_state(Some(&root), "k1", "v1"));
+        assert!(state.put_workspace_state(Some(&root), "k2", "v2"));
+        let config = json!({
+            "version": 2,
+            "lastModified": "",
+            "files": [{
+                "path": "logs/app.log",
+                "name": "app.log",
+                "size": 12,
+                "layers": [],
+                "wasOpen": true,
+            }],
+            "activeFilePath": "logs/app.log",
+        });
+        assert!(state.save_workspace_config(&root, &config.to_string()));
+
+        let restarted = AppState::new();
+        assert_eq!(restarted.get_workspace_state("k1", Some(&root)), "v1");
+        assert_eq!(restarted.get_workspace_state("k2", Some(&root)), "v2");
+        let loaded: Value =
+            serde_json::from_str(&restarted.load_workspace_config(&root)).unwrap();
+        assert_eq!(loaded["activeFilePath"], "logs/app.log");
+        assert_eq!(loaded["files"][0]["path"], "logs/app.log");
+        assert_eq!(loaded["files"][0]["name"], "app.log");
+
+        let dir_path = doc_dir(&dir);
+        assert!(!dir_path.join("workspace.json.tmp").exists());
+        let raw = fs::read_to_string(dir_path.join("workspace.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["version"], WORKSPACE_DOC_VERSION);
+        assert!(dir_path.join("workspace.bak.json").exists());
+    }
+
+    #[test]
+    fn truncated_json_falls_back_to_backup_and_quarantines_corrupt_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let state = AppState::new();
+        assert!(state.put_workspace_state(Some(&root), "k", "v1"));
+        assert!(state.put_workspace_state(Some(&root), "k", "v2"));
+        let main = doc_dir(&dir).join("workspace.json");
+        fs::write(&main, "{\"version\":2,\"kv\":{\"k\":\"partial\"").unwrap();
+
+        let restarted = AppState::new();
+        assert_eq!(restarted.get_workspace_state("k", Some(&root)), "v1");
+        let corrupt = fs::read_to_string(doc_dir(&dir).join("workspace.corrupt.json")).unwrap();
+        assert!(corrupt.contains("partial"));
+        let restored: Value =
+            serde_json::from_str(&fs::read_to_string(&main).unwrap()).unwrap();
+        assert_eq!(restored["kv"]["k"], "v1");
+    }
+
+    #[test]
+    fn partial_corruption_isolates_bad_entries_and_repairs_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        let raw = json!({
+            "version": 2,
+            "kv": {
+                "good": "yes",
+                "badNumber": 7,
+                "badNull": null,
+                "nested": {"a": 1}
+            },
+            "files": [
+                {"path": "a.log", "name": "a.log"},
+                null,
+                "oops",
+                {"path": 7},
+                {"path": ""},
+                {"path": "b.log", "name": "b.log"}
+            ]
+        });
+        fs::write(log_dir.join("workspace.json"), raw.to_string()).unwrap();
+
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("good", Some(&root)), "yes");
+        assert_eq!(state.get_workspace_state("badNumber", Some(&root)), "");
+        let files = state.get_workspace_files(Some(&root));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "a.log");
+        assert_eq!(files[1]["path"], "b.log");
+
+        let corrupt = fs::read_to_string(log_dir.join("workspace.corrupt.json")).unwrap();
+        assert!(corrupt.contains("badNumber"));
+        let repaired: Value =
+            serde_json::from_str(&fs::read_to_string(log_dir.join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(repaired["version"], WORKSPACE_DOC_VERSION);
+        assert_eq!(repaired["kv"]["good"], "yes");
+        assert!(repaired["kv"].get("badNumber").is_none());
+        assert_eq!(repaired["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn future_schema_version_is_quarantined_and_falls_back_to_safe_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("workspace.json"),
+            json!({"version": 99, "kv": {"k": "future"}, "files": []}).to_string(),
+        )
+        .unwrap();
+
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("k", Some(&root)), "");
+        let corrupt = fs::read_to_string(log_dir.join("workspace.corrupt.json")).unwrap();
+        assert!(corrupt.contains("\"version\":99"));
+        let sanitized: Value =
+            serde_json::from_str(&fs::read_to_string(log_dir.join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(sanitized["version"], WORKSPACE_DOC_VERSION);
+    }
+
+    #[test]
+    fn old_schema_version_is_migrated_without_dropping_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("workspace.json"),
+            json!({
+                "version": 1,
+                "kv": {"k": "v"},
+                "files": [{"path": "a.log", "name": "a.log"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = AppState::new();
+        assert_eq!(state.get_workspace_state("k", Some(&root)), "v");
+        assert_eq!(state.get_workspace_files(Some(&root)).len(), 1);
+        let migrated: Value =
+            serde_json::from_str(&fs::read_to_string(log_dir.join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(migrated["version"], WORKSPACE_DOC_VERSION);
+        assert!(log_dir.join("workspace.corrupt.json").exists());
+    }
+
+    #[test]
+    fn concurrent_saves_remain_serialized_and_document_stays_parseable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let state = Arc::new(AppState::new());
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let state = state.clone();
+            let root = root.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..15 {
+                    assert!(state.put_workspace_state(
+                        Some(&root),
+                        &format!("k{i}"),
+                        &format!("v{j}"),
+                    ));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(doc_dir(&dir).join("workspace.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["kv"].as_object().unwrap().len(), 8);
+        let restarted = AppState::new();
+        for i in 0..8 {
+            assert_eq!(
+                restarted.get_workspace_state(&format!("k{i}"), Some(&root)),
+                "v14"
+            );
+        }
+        assert!(!doc_dir(&dir).join("workspace.json.tmp").exists());
+    }
 }
