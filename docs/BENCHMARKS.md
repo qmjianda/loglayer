@@ -81,29 +81,6 @@ npm run e2e                            # light Playwright E2E（Rust 宿主 + Vi
 npm run e2e -- --heavy                 # heavy 1.3GB E2E（需大 fixture 与足够内存）
 ```
 
-## 1.3GB 历史基线（已归档的 Python 实现）
-
-以下数据来自重写前的 Python/FastAPI 实现，仅用于对比背景；源码已从主线移除：
-
-- fixture：`large_test.log`，1,311,409,579 bytes，22,919,353 行
-- mmap 行偏移索引：约 2.7–4.3 s（全量行偏移占约 183MB）
-- `ripgrep` 搜索 `ERROR` / `FATAL`：约 1.0 s / 0.84 s
-- 稠密时间戳 1.3GB fixture 首次时间过滤：约 28.4 s
-
-1.3GB / 1.3GB 稠密 fixture 的原生正式基准门禁仍属后续任务；生成方法：
-
-```bash
-python3 scripts/gen_big_file.py tests/logs/large_test.log
-```
-
-## 回归检查
-
-```bash
-cargo test --workspace                 # 引擎位图/增量目录/计划/缓存/访问控制等单测
-npm run e2e                            # light Playwright E2E（Rust 宿主 + Vite）
-npm run e2e -- --heavy                 # heavy 1.3GB E2E（需大 fixture 与足够内存）
-```
-
 ## 性能门禁（确定性小 fixture / 1.3GB）
 
 ```bash
@@ -111,9 +88,9 @@ npm run e2e -- --heavy                 # heavy 1.3GB E2E（需大 fixture 与足
 cargo run --release --quiet -p loglayer-core --example perf_gate
 
 # 1.3GB dense fixture 门禁（nightly/手动）
-python3 scripts/gen_dense_fixture.py /tmp/loglayer_dense_1300.log 1.3
-cargo run --release --quiet -p loglayer-core --example perf_gate -- --full /tmp/loglayer_dense_1300.log
+python3 scripts/gen_dense_fixture.py /tmp/opencode/time_dense_1300.log 1.3
+cargo run --release --quiet -p loglayer-core --example perf_gate -- --full /tmp/opencode/time_dense_1300.log
 ```
 
-- 首次小 fixture 基线 JSON 见 `docs/bench-baseline.json`。
-- 统一本地验证入口：`npm run verify`（执行 Rust/pytest 全套检查、协议生成校验、tsc、lint、格式、Vitest 与前端构建）。
+- 首次小 fixture 基线 JSON 见 `docs/bench-baseline.json`；完整 1.3GB 基准对照见上文预算表。
+- 统一本地验证入口：`npm run verify`（cargo test、协议校验、tsc、lint、格式、Vitest 与前端构建）。
