@@ -196,6 +196,14 @@ describe('SearchPanel 查询语义', () => {
     }
   });
 
+  it('未定义的 Alt 组合不切换选项且不阻止默认行为', () => {
+    const setConfig = vi.fn();
+    render(<SearchPanel onSearch={vi.fn()} config={config} setConfig={setConfig} />);
+    const input = screen.getByPlaceholderText('搜索日志...');
+    expect(fireEvent.keyDown(input, { key: 'x', code: 'KeyX', altKey: true })).toBe(true);
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
   it('Alt+C / Alt+W / Alt+R 切换选项并阻止默认输入', () => {
     const setConfig = vi.fn();
     render(<SearchPanel onSearch={vi.fn()} config={config} setConfig={setConfig} />);

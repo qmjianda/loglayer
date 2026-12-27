@@ -93,18 +93,21 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent) => {
     // 处理快捷键
     if (e.altKey) {
-      // macOS 上 Option + 字母会改变 event.key，优先用物理键 code 判断
-      e.preventDefault();
+      // macOS 上 Option + 字母会改变 event.key，优先用物理键 code 判断；
+      // 仅命中已定义快捷键时才阻止默认行为，其他 Alt 组合保持输入法/浏览器默认行为。
       const code = e.code || '';
       if (code === 'KeyC' || e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
         setConfig((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }));
         return;
       }
       if (code === 'KeyW' || e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
         setConfig((prev) => ({ ...prev, wholeWord: !prev.wholeWord }));
         return;
       }
       if (code === 'KeyR' || e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
         setConfig((prev) => ({ ...prev, regex: !prev.regex }));
         return;
       }
