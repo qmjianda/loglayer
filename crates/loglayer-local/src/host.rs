@@ -2035,13 +2035,21 @@ fn spawn_watch_job(
             && meta.ino == snapshot.file_ino;
         let ctime_same = meta.ctime_ns == snapshot.last_ctime_ns;
         // 文件从 unavailable 恢复时（例如原样移回），rename 会更新 ctime；
-        // 仍按身份/size/mtime 走快速恢复并同步新 ctime 基线；正常监视下 ctime 变化必须刷新内容。
+        // 仅在内容指纹仍与快照一致时允许快速恢复并同步新 ctime 基线（避免 rename 改 ctime
+        // 触发无谓重建）；同大小同 mtime 但内容已被改写时必须走刷新流程重建源与计划。
         let recovering_unavailable = !ctime_same
             && state_for_job
                 .get_session(&file_id)
                 .map(|arc| arc.lock().unwrap().watch_state == WatchState::Unavailable)
                 .unwrap_or(false);
-        if core_meta_same && (ctime_same || recovering_unavailable) {
+        let unchanged_content = if recovering_unavailable {
+            loglayer_core::source::file_content_fingerprint(&snapshot.source_path)
+                .map(|fingerprint| fingerprint == snapshot.source.content_fingerprint())
+                .unwrap_or(false)
+        } else {
+            ctime_same
+        };
+        if core_meta_same && unchanged_content {
             let (status, changed) = state_for_job
                 .get_session(&file_id)
                 .map(|arc| {
@@ -3815,6 +3823,93 @@ mod tests {
                 && ready_events[0].sequence > first[0].sequence,
             "恢复事件必须携带递增的 session revision/sequence"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unavailable_recovery_refreshes_same_size_mtime_rewrite() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let hidden = dir.path().join("app.log.hidden");
+        std::fs::write(&path, "alpha\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // 暂时不可访问：移走后 metadata 读取失败，状态持久化为 unavailable。
+        std::fs::rename(&path, &hidden).unwrap();
+        let (_, missing) = host
+            .execute(
+                "watch-missing-before-rewrite",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match missing {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Unavailable);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+
+        // 不可访问期间同 inode 改写为同大小内容并恢复 mtime；移回后仅 ctime 与内容变化。
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&hidden, "bravo\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&hidden)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::fs::rename(&hidden, &path).unwrap();
+
+        let (_, recovered) = host
+            .execute(
+                "watch-recovered-after-rewrite",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match recovered {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Ready);
+                assert_eq!(
+                    status.change, "rewrite",
+                    "恢复后同大小同 mtime 但内容变化必须按 rewrite 刷新而非快速返回旧内容"
+                );
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let (_, rows) = host
+            .execute(
+                "read-after-unavailable-rewrite",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                assert_eq!(
+                    lines.rows[0].as_ref().unwrap().content,
+                    "bravo",
+                    "从 unavailable 恢复时同大小同 mtime 改写必须重建内容"
+                );
+            }
+            other => panic!("unexpected rows result: {other:?}"),
+        }
     }
 
     #[cfg(unix)]
