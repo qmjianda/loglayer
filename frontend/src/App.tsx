@@ -9,6 +9,7 @@
  */
 
 import { logger } from './utils/logger';
+import { applyStatsFinished } from './utils/layerStats';
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Columns2, Search } from 'lucide-react';
 import { DockviewApi } from 'dockview-react';
@@ -479,14 +480,7 @@ const AppContent: React.FC = () => {
     // 当后端各图层统计数据计算完成后触发
     onStatsFinished: (fileId, stats) => {
       timingLog('signal.statsFinished', fileId);
-      setProcessedCache((prev) => {
-        const newCache = { ...prev };
-        newCache[fileId] = {
-          ...(prev[fileId] || { layerStats: {}, searchMatchCount: 0 }),
-          layerStats: { ...prev[fileId]?.layerStats, ...stats },
-        };
-        return newCache;
-      });
+      setProcessedCache((prev) => applyStatsFinished(prev, fileId, stats));
     },
 
     // 监听各种后台任务的进度（Indexing, Pipeline, Searching 等）
