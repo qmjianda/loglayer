@@ -1297,6 +1297,27 @@ impl AppState {
         self.sessions.lock().unwrap().get(file_id).cloned()
     }
 
+    /// 目标路径是否与任一已打开会话的源文件同身份（含原路径、别名与 gzip 解压派生源）。
+    /// 写入用户可控输出前必须先检查，避免截断仍被只读 mmap 映射的源文件触发 SIGBUS
+    /// 或其他会话读取到陈旧/损坏内容。锁外逐个会话比较，不持有 sessions 锁做 I/O。
+    pub fn any_open_source_matches(&self, target: &Path) -> bool {
+        let sessions: Vec<Arc<Mutex<Session>>> = {
+            let guard = self.sessions.lock().unwrap();
+            guard.values().cloned().collect()
+        };
+        for arc in sessions {
+            let Ok(session) = arc.lock() else {
+                continue;
+            };
+            if crate::access::paths_refer_to_same_file(target, &session.source_path)
+                || crate::access::paths_refer_to_same_file(target, &session.source.path)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
 }
 
 fn to_stored_path(root: &Path, abs_path: &str) -> String {
