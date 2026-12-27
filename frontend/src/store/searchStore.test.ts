@@ -77,6 +77,30 @@ describe('面板级独立搜索状态', () => {
     expect(config.regex).toBe(false); // 其余字段保留默认
   });
 
+  it('setConfig 实际变更配置时重置当前匹配 rank/index，仅影响目标面板', () => {
+    const store = useSearchStore.getState();
+    store.ensureTab('panel-A');
+    store.ensureTab('panel-B');
+    store.setQuery('panel-A', 'ERROR');
+    store.setQuery('panel-B', 'INFO');
+    store.setCurrentMatch('panel-A', 90, 900);
+    store.setCurrentMatch('panel-B', 3, 30);
+
+    store.setConfig('panel-A', { caseSensitive: true });
+    expect(useSearchStore.getState().tabs['panel-A'].config.caseSensitive).toBe(true);
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(-1);
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchIndex).toBe(-1);
+    expect(useSearchStore.getState().tabs['panel-B'].currentMatchRank).toBe(3);
+
+    // 相同值 patch 不构成配置变化，保留导航位置；模式变化也要重置。
+    store.setCurrentMatch('panel-A', 2, 20);
+    store.setConfig('panel-A', { caseSensitive: true });
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(2);
+    store.setConfig('panel-A', { mode: 'filter' });
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(-1);
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchIndex).toBe(-1);
+  });
+
   it('setFindVisible 按面板记忆', () => {
     useSearchStore.getState().ensureTab('panel-A');
     useSearchStore.getState().ensureTab('panel-B');

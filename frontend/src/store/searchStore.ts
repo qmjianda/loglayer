@@ -116,10 +116,23 @@ export const useSearchStore = create<SearchStore>()((set, get) => ({
     set((state) => {
       const tab = state.tabs[panelId];
       if (!tab) return state;
+      const config = { ...tab.config, ...patch };
+      const changed =
+        config.regex !== tab.config.regex ||
+        config.caseSensitive !== tab.config.caseSensitive ||
+        config.wholeWord !== tab.config.wholeWord ||
+        config.mode !== tab.config.mode;
+      if (!changed) return state;
+      // 同一查询下搜索配置变化会改变匹配集：重置当前匹配，等待新管线完成后自动定位首条。
       return {
         tabs: {
           ...state.tabs,
-          [panelId]: { ...tab, config: { ...tab.config, ...patch } },
+          [panelId]: {
+            ...tab,
+            config,
+            currentMatchRank: -1,
+            currentMatchIndex: -1,
+          },
         },
       };
     }),

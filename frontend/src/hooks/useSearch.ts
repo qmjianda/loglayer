@@ -5,7 +5,7 @@
  * Includes local state management and F3 keyboard shortcuts.
  */
 
-import React, { useCallback, useMemo, useEffect } from 'react';
+import React, { useCallback, useMemo, useEffect, useRef } from 'react';
 import { syncAll, getSearchMatchIndex, getNearestSearchRank } from '../bridge_client';
 import { LogLayer } from '../types';
 import type { SearchConfig, SearchMode } from '../types';
@@ -99,6 +99,22 @@ export function useSearch({
   const currentMatchRank = tab?.currentMatchRank ?? -1;
   const currentMatchIndex = tab?.currentMatchIndex ?? -1;
   const isSearching = tab?.isSearching ?? false;
+
+  // 匹配总数收缩时旧 rank 可能越界：同一文件/面板上下文内收敛为无当前匹配，
+  // 避免界面显示 “rank > 总数” 或导航到已不存在的匹配；切换文件/面板时保留各自状态。
+  const lastMatchCountRef = useRef(searchMatchCount);
+  const matchCountScopeRef = useRef(`${activeFileId ?? ''}|${activePanelId ?? ''}`);
+  useEffect(() => {
+    const scope = `${activeFileId ?? ''}|${activePanelId ?? ''}`;
+    const contextChanged = matchCountScopeRef.current !== scope;
+    const previousCount = lastMatchCountRef.current;
+    matchCountScopeRef.current = scope;
+    lastMatchCountRef.current = searchMatchCount;
+    if (contextChanged || previousCount === searchMatchCount || !activePanelId) return;
+    const stale =
+      searchMatchCount <= 0 ? currentMatchRank !== -1 : currentMatchRank >= searchMatchCount;
+    if (stale) setCurrentMatch(activePanelId, -1, -1);
+  }, [searchMatchCount, activeFileId, activePanelId, currentMatchRank, setCurrentMatch]);
 
   // Sync with backend when layers or search changes
   // 统一单层防抖（D5）：searchQuery 经 250ms 防抖后驱动同步，所有搜索入口延迟一致。
