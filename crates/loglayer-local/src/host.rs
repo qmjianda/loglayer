@@ -2767,6 +2767,11 @@ fn export_logs(
     result
 }
 
+/// 工作区搜索服务端资源上限：结果条数上限与单次枚举文件数上限。
+/// 任一上限导致结果不完整时都必须返回 `truncated: true`。
+const WORKSPACE_SEARCH_MAX_RESULTS: u64 = 5000;
+const WORKSPACE_SEARCH_MAX_FILES: usize = 2000;
+
 async fn search_workspace_impl(
     root: String,
     query: String,
@@ -2779,7 +2784,8 @@ async fn search_workspace_impl(
     if root.is_empty() || !Path::new(&root).is_dir() {
         return Err(RpcError::invalid_input("workspace directory does not exist"));
     }
-    let max_results = max_results.clamp(1, 5000) as usize;
+    // 请求上限允许为 0（返回空结果并按实际匹配标记截断），仅对上限做服务端资源封顶。
+    let max_results = max_results.min(WORKSPACE_SEARCH_MAX_RESULTS) as usize;
     if query.is_empty() {
         return Ok(WorkspaceSearchResultDto {
             root: Some(root),
@@ -2801,10 +2807,14 @@ async fn search_workspace_impl(
                 other => map_core_error(other, ""),
             })?;
         let mut paths = Vec::new();
-        crate::walk_workspace_files(Path::new(&root), &mut paths, 2000);
+        let file_scan_truncated = crate::walk_workspace_files(
+            Path::new(&root),
+            &mut paths,
+            WORKSPACE_SEARCH_MAX_FILES,
+        );
         let mut files = Vec::new();
         let mut total = 0usize;
-        let mut truncated = false;
+        let mut truncated = file_scan_truncated;
         let mut generation = 0u64;
         for path in paths {
             generation += 1;
@@ -6618,6 +6628,107 @@ mod tests {
             RpcResult::WorkspaceSearch { result } => {
                 assert_eq!(result.total, 1);
                 assert!(result.truncated, "存在超过上限的匹配时必须标记 truncated");
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_search_zero_max_results_returns_empty_and_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.log"), "needle here\nplain\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, zero) = host
+            .execute(
+                "ws-limit-zero",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "needle".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match zero {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(result.total, 0, "max_results=0 时不得返回任何匹配: {:?}", result);
+                assert!(result.files.is_empty(), "max_results=0 时文件分组也必须为空: {:?}", result);
+                assert!(result.truncated, "仍有匹配未返回时必须标记 truncated: {:?}", result);
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+
+        // 没有匹配时 max_results=0 不应误报截断。
+        let empty_dir = tempfile::tempdir().unwrap();
+        std::fs::write(empty_dir.path().join("a.log"), "plain only\n").unwrap();
+        let (_, no_match) = host
+            .execute(
+                "ws-limit-zero-nomatch",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: empty_dir.path().to_string_lossy().to_string(),
+                    query: "needle".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match no_match {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(result.total, 0);
+                assert!(!result.truncated, "无匹配时不得误报截断: {:?}", result);
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_search_file_scan_cap_marks_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..=2000 {
+            std::fs::write(dir.path().join(format!("f{i:04}.log")), "needle\n").unwrap();
+        }
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, capped) = host
+            .execute(
+                "ws-file-cap",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "needle".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results: 5000,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match capped {
+            RpcResult::WorkspaceSearch { result } => {
+                assert!(
+                    result.truncated,
+                    "工作区文件数超过枚举上限时必须标记 truncated，不得静默漏搜: total={} files={}",
+                    result.total,
+                    result.files.len()
+                );
+                assert!(
+                    result.total >= 1 && result.total <= 2000,
+                    "文件枚举上限内结果仍应返回: total={}",
+                    result.total
+                );
             }
             other => panic!("unexpected workspace search result: {other:?}"),
         }

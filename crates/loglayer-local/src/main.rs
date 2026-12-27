@@ -123,15 +123,14 @@ pub(crate) fn collect_log_files(folder: &Path, out: &mut Vec<Value>) {
     }
 }
 
-pub(crate) fn walk_workspace_files(root: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
-    if out.len() >= max_files {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(root) else { return };
+/// 递归收集工作区可搜索日志文件，最多写入 `max_files` 个；
+/// 返回 `true` 表示存在因达到上限而未收集的日志文件（调用方必须向用户标记结果不完整），
+/// 恰好等于上限且无更多日志时返回 `false`。
+pub(crate) fn walk_workspace_files(root: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
     for entry in entries.flatten() {
-        if out.len() >= max_files {
-            return;
-        }
         let name = entry.file_name().to_string_lossy().to_string();
         if name == ".loglayer" || name == ".git" || name == "node_modules" {
             continue;
@@ -139,22 +138,28 @@ pub(crate) fn walk_workspace_files(root: &Path, out: &mut Vec<PathBuf>, max_file
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            walk_workspace_files(&path, out, max_files);
+            if walk_workspace_files(&path, out, max_files) {
+                return true;
+            }
         } else if meta.is_file() {
             let lower = name.to_lowercase();
-            if lower.ends_with(".log")
+            let searchable = lower.ends_with(".log")
                 || lower.ends_with(".txt")
                 || lower.ends_with(".json")
                 || lower.ends_with(".jsonl")
                 || lower.ends_with(".csv")
                 || lower.ends_with(".md")
                 || lower.ends_with(".gz")
-                || !name.contains('.')
-            {
+                || !name.contains('.');
+            if searchable {
+                if out.len() >= max_files {
+                    return true;
+                }
                 out.push(path);
             }
         }
     }
+    false
 }
 
 pub(crate) fn simple_hash(text: &str) -> String {
@@ -410,5 +415,24 @@ mod tests {
         assert_eq!(format_url_host("0.0.0.0"), "127.0.0.1");
         assert_eq!(format_url_host("::"), "[::1]");
         assert_eq!(format_url_host("[::]"), "[::1]");
+    }
+
+    #[test]
+    fn walk_workspace_files_reports_truncation_only_when_extra_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("a.log"), "a\n").unwrap();
+        std::fs::write(dir.path().join("nested").join("b.log"), "b\n").unwrap();
+        std::fs::write(dir.path().join("notes.bin"), "ignored\n").unwrap();
+
+        let mut all = Vec::new();
+        let capped = walk_workspace_files(dir.path(), &mut all, 2);
+        assert!(!capped, "恰好达到上限且没有更多日志不算截断");
+        assert_eq!(all.len(), 2);
+
+        let mut limited = Vec::new();
+        let capped = walk_workspace_files(dir.path(), &mut limited, 1);
+        assert!(capped, "存在超过上限的日志文件时必须报告截断");
+        assert_eq!(limited.len(), 1);
     }
 }

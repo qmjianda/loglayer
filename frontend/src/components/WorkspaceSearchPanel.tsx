@@ -241,7 +241,14 @@ export const WorkspaceSearchPanel: React.FC<WorkspaceSearchPanelProps> = ({
             结果按文件分组，点击可直接定位。
           </div>
         ) : result && result.total === 0 ? (
-          <div className="py-10 text-center text-[12px] text-theme-muted">没有找到匹配</div>
+          <div className="py-10 px-4 text-center text-[12px] text-theme-muted">
+            <div>没有找到匹配</div>
+            {result.truncated && (
+              <div className="mt-2 text-[11px] text-theme-warning">
+                部分文件未搜索，结果可能不完整，请缩小工作区范围。
+              </div>
+            )}
+          </div>
         ) : result ? (
           <div className="py-1">
             <div className="px-3 py-1 text-[11px] text-theme-muted sticky top-0 bg-theme-surface z-10">

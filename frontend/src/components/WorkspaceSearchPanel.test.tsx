@@ -138,6 +138,20 @@ describe('WorkspaceSearchPanel', () => {
     expect(await screen.findByText(/仅显示前 1 条/)).toBeTruthy();
   });
 
+  it('零结果但结果不完整时显示截断提示而非静默空态', async () => {
+    vi.mocked(searchWorkspace).mockResolvedValue({
+      files: [],
+      total: 0,
+      truncated: true,
+    });
+    render(<WorkspaceSearchPanel workspaceRoot={root} onOpenResult={vi.fn()} />);
+    const input = screen.getByLabelText('搜索工作区日志');
+    fireEvent.change(input, { target: { value: 'needle' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByText('没有找到匹配')).toBeTruthy();
+    expect(screen.getByText(/部分文件未搜索/)).toBeTruthy();
+  });
+
   it('显示错误与重试', async () => {
     vi.mocked(searchWorkspace).mockResolvedValue({
       files: [],
