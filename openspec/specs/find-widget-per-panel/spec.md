@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by syncing change per-tab-find-widget. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: 每面板独立渲染 find widget 实例
 
 系统 SHALL 在每个 dockview 面板（tab）内独立渲染一个 find widget 实例，定位在该面板右上角；各实例读写各自面板的搜索状态（词/配置/可见性/当前匹配），互不干扰。
@@ -176,3 +178,23 @@ find widget 已打开时再次按下 Ctrl+F SHALL 使输入框重新获得焦点
 - **WHEN** 焦点位于其他输入控件（如图层配置表单），用户按下 Ctrl+F
 - **THEN** find widget 仍按上述语义打开/聚焦（全局快捷键优先级不受 isInput 守卫影响的行为保持明确）
 
+### Requirement: 搜索过滤模式匹配集与可见集收敛一致
+
+当搜索处于过滤模式且查询非空时，`PlanResult.matches` MUST 等于 `base_visible ∩ raw_matches`（与 `visible` 为同一集合），被 FILTER/LEVEL/JSON_FIELD/TIME 等基础过滤隐藏的搜索命中 MUST NOT 计入匹配计数、rank 导航或结果分页。高亮模式 MUST 保持全文件原始匹配集且 `visible` 为基础过滤集。增量追加后的过滤模式匹配集 MUST 与全量重算一致。
+
+#### Scenario: 过滤模式下图层隐藏全部命中
+
+- **WHEN** FILTER 图层保留 `ERROR` 行，搜索 `INFO` 且模式为过滤
+- **THEN** 可见集为空且 `matches` 为空
+- **AND** 匹配计数为 0
+
+#### Scenario: 过滤模式保留交集命中
+
+- **WHEN** FILTER 图层保留 `ERROR` 行，搜索 `alpha`（仅命中 `ERROR alpha`）且模式为过滤
+- **THEN** 可见集与 `matches` 均为 `[0]`
+
+#### Scenario: 高亮模式不收敛匹配集
+
+- **WHEN** 同样 FILTER(`ERROR`) 图层下搜索 `INFO` 但模式为高亮
+- **THEN** 可见集为 `ERROR` 行 `[0,2,4]`
+- **AND** `matches` 仍为全文件原始命中 `[1,3,5]`
