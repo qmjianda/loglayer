@@ -3,6 +3,8 @@
 use std::io::{self, Write};
 
 pub const DEFAULT_EXPORT_WINDOW_LINES: usize = 1024;
+/// 导出可见视图的规范行数上限：浏览器导出与宿主导出到文件必须使用同一上限。
+pub const MAX_EXPORT_LINES: u64 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {

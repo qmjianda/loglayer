@@ -14,7 +14,9 @@ use crate::state::{
 use crate::watch;
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::is_gzip_path;
-use loglayer_core::export::{write_export, ExportFormat as CoreExportFormat, ExportOptions};
+use loglayer_core::export::{
+    write_export, ExportFormat as CoreExportFormat, ExportOptions, MAX_EXPORT_LINES,
+};
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
 use loglayer_core::layers::{
     parse_layers, required_time_summary_formats, LayerSpec, SearchConfig,
@@ -2557,7 +2559,7 @@ fn export_visible(
     let result = match write_export(
         &mut buffer,
         snapshot.visible_len,
-        Some(100_000),
+        Some(MAX_EXPORT_LINES),
         &options,
         |start, count| Ok(snapshot.rows_window(start, count)),
     ) {
@@ -2596,6 +2598,15 @@ fn export_logs(
         return Err(RpcError::not_found("file is not open").with_context("fileId", file_id));
     };
     let snapshot = session_arc.lock().unwrap().export_snapshot();
+    // 写目标若指向当前打开的源文件（含相对段/符号链接/硬链接别名），
+    // File::create 会截断源文件并使只读 mmap 读取触发 SIGBUS，必须在校验阶段拒绝。
+    if crate::access::paths_refer_to_same_file(&resolved_path, &snapshot.source_path)
+        || crate::access::paths_refer_to_same_file(&resolved_path, &snapshot.source.path)
+    {
+        return Err(RpcError::invalid_input(
+            "cannot export over the opened source file",
+        ));
+    }
     let export_started = Instant::now();
     let file = fs::File::create(&resolved_path)
         .map_err(|e| RpcError::invalid_input(format!("cannot create export file: {e}")))?;
@@ -2614,7 +2625,7 @@ fn export_logs(
     let result = match write_export(
         &mut writer,
         snapshot.visible_len,
-        None,
+        Some(MAX_EXPORT_LINES),
         &options,
         |start, count| Ok(snapshot.rows_window(start, count)),
     ) {
@@ -6483,6 +6494,116 @@ mod tests {
             state.current_workspace_dir().as_deref(),
             Some(allowed.path()),
             "打开白名单内文件后工作区应为其父目录"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_logs_rejects_overwriting_opened_source_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("app.log");
+        let original = "alpha\nbeta\n";
+        std::fs::write(&source_path, original).unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", source_path.to_str().unwrap()).await;
+
+        let error = host
+            .execute(
+                "export-self",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "f".into(),
+                    output_path: source_path.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: true,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            RpcErrorCode::InvalidInput,
+            "导出不得覆盖当前打开日志源文件: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source_path).unwrap(),
+            original,
+            "拒绝导出后源日志内容必须保持不变"
+        );
+
+        // 同目录下的等价路径（含 ./）必须识别为同一源文件。
+        let alias_path = dir.path().join(".").join("app.log");
+        let error = host
+            .execute(
+                "export-self-alias",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "f".into(),
+                    output_path: alias_path.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Json,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&source_path).unwrap(), original);
+
+        #[cfg(unix)]
+        {
+            let symlink_path = dir.path().join("link.log");
+            std::os::unix::fs::symlink(&source_path, &symlink_path).unwrap();
+            let error = host
+                .execute(
+                    "export-self-symlink",
+                    None,
+                    RpcCommand::ExportLogs {
+                        file_id: "f".into(),
+                        output_path: symlink_path.to_string_lossy().to_string(),
+                        format: ProtoExportFormat::Csv,
+                        include_line_numbers: true,
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, RpcErrorCode::InvalidInput);
+            assert_eq!(std::fs::read_to_string(&source_path).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn export_logs_applies_spec_line_limit() {
+        let total = 100_001usize;
+        let content = "x\n".repeat(total);
+        let file = temp_log(&content);
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_path = out_dir.path().join("out.txt");
+        let (_, result) = host
+            .execute(
+                "export-limit",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "f".into(),
+                    output_path: out_path.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RpcResult::ExportLogs { success: true, .. }));
+        let exported = std::fs::read_to_string(&out_path).unwrap();
+        assert_eq!(
+            exported.lines().count(),
+            100_000,
+            "export_logs 必须与规范一致只导出前 100000 行"
         );
     }
 }
