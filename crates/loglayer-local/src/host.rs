@@ -1458,7 +1458,7 @@ async fn dispatch_mutation(
                 .plan_cache
                 .lock()
                 .unwrap()
-                .set_capacity_bytes(size * 1024 * 1024);
+                .set_capacity_bytes(size.saturating_mul(1024 * 1024));
             let revision = state.bump_workspace_revision();
             let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
         }
@@ -2199,7 +2199,9 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                 }
             }
             let render_started = Instant::now();
-            let bounded_count = (count.max(0) as usize).min(MAX_VISIBLE_LINE_WINDOW);
+            let bounded_count = usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .min(MAX_VISIBLE_LINE_WINDOW);
             let raw = session.read_visible_lines(start_line, bounded_count);
             let rows = raw
                 .into_iter()
@@ -2261,17 +2263,27 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let ranks = match state.get_session(&file_id) {
                 Some(arc) => {
                     let session = arc.lock().unwrap();
-                    let start = usize::try_from(start_rank).unwrap_or(usize::MAX);
-                    let take = usize::try_from(count)
-                        .unwrap_or(usize::MAX)
-                        .min(MAX_SEARCH_MATCHES_RANGE);
-                    session
-                        .result
-                        .matches
-                        .iter()
-                        .skip(start)
-                        .take(take)
-                        .collect::<Vec<u64>>()
+                    let matches = &session.result.matches;
+                    // 先校验起点是否存在，再从位图按 rank 直接 select，避免 `.iter().skip(huge)`
+                    // 在持锁期间线性扫过全部匹配造成超长退化；越界起点 O(1) 返回空。
+                    if start_rank >= matches.count() {
+                        Vec::new()
+                    } else {
+                        let take = count.min(MAX_SEARCH_MATCHES_RANGE as u64);
+                        let mut ranks = Vec::with_capacity(
+                            take.min(matches.count().saturating_sub(start_rank)) as usize,
+                        );
+                        for offset in 0..take {
+                            let Some(rank) = start_rank.checked_add(offset) else {
+                                break;
+                            };
+                            let Some(line) = matches.select(rank) else {
+                                break;
+                            };
+                            ranks.push(line);
+                        }
+                        ranks
+                    }
                 }
                 None => Vec::new(),
             };
@@ -5919,6 +5931,27 @@ mod tests {
         };
         assert_eq!(rows.len(), 2_000, "超大可见行窗口必须限制在 2000 行");
 
+        // 极大 u64 在 32/64 位平台都必须安全钳制，不得因 usize 截断改变上限。
+        let (_, read_max_result) = host
+            .execute(
+                "read-u64-max-window",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: u64::MAX,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match read_max_result {
+            RpcResult::VisibleLines { lines } => assert_eq!(lines.rows.len(), 2_000),
+            other => panic!("unexpected visible lines result: {other:?}"),
+        }
+
         let (_, normal_result) = host
             .execute(
                 "read-normal-window",
@@ -5976,6 +6009,148 @@ mod tests {
             }
             other => panic!("unexpected search ranks result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_numeric_bounds_clamp_negative_zero_and_overflow_requests() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..12_000 {
+            content.push_str(&format!("match line {i}\n"));
+        }
+        let file = temp_log(&content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        host.execute(
+            "search-view",
+            None,
+            view_layers(
+                vec![],
+                Some(SearchConfigDto {
+                    query: "match".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                }),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+
+        for (id, start_rank, count) in [
+            ("range-zero-count", 0u64, 0u64),
+            ("range-out-of-range", 12_000u64, 5u64),
+            ("range-huge-start", u64::MAX, 5u64),
+        ] {
+            let (_, result) = host
+                .execute(
+                    id,
+                    None,
+                    RpcCommand::GetSearchMatchesRange {
+                        file_id: "f".into(),
+                        start_rank,
+                        count,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            match result {
+                RpcResult::SearchRanks { ranks } => assert!(
+                    ranks.is_empty(),
+                    "{id}: 非法/越界范围必须返回空结果，实际 {} 条",
+                    ranks.len()
+                ),
+                other => panic!("unexpected search ranks result: {other:?}"),
+            }
+        }
+
+        let (_, normal_range) = host
+            .execute(
+                "range-normal-slice",
+                None,
+                RpcCommand::GetSearchMatchesRange {
+                    file_id: "f".into(),
+                    start_rank: 10,
+                    count: 3,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match normal_range {
+            RpcResult::SearchRanks { ranks } => assert_eq!(ranks, vec![10, 11, 12]),
+            other => panic!("unexpected search ranks result: {other:?}"),
+        }
+
+        let (_, normal_page) = host
+            .execute(
+                "page-normal-slice",
+                None,
+                RpcCommand::GetSearchResultsPage {
+                    file_id: "f".into(),
+                    start_rank: 2,
+                    count: 2,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match normal_page {
+            RpcResult::SearchPage { rows } => assert_eq!(rows.len(), 2),
+            other => panic!("unexpected search page result: {other:?}"),
+        }
+
+        for (id, start_rank, count) in [
+            ("page-zero-count", 0i64, 0i64),
+            ("page-negative-count", 0, -2),
+            ("page-negative-start", -1, 5),
+            ("page-huge-start", i64::MAX, 5),
+        ] {
+            let (_, result) = host
+                .execute(
+                    id,
+                    None,
+                    RpcCommand::GetSearchResultsPage {
+                        file_id: "f".into(),
+                        start_rank,
+                        count,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            match result {
+                RpcResult::SearchPage { rows } => assert!(
+                    rows.is_empty(),
+                    "{id}: 非正 count / 负起点 / 越界起点必须返回空页，实际 {} 行",
+                    rows.len()
+                ),
+                other => panic!("unexpected search page result: {other:?}"),
+            }
+        }
+
+        let overflow = host
+            .execute(
+                "cache-overflow",
+                None,
+                RpcCommand::SetCacheConfig {
+                    cache_size_mb: u64::MAX,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            overflow.is_ok(),
+            "超大缓存配置必须饱和钳制而不是溢出崩溃: {overflow:?}"
+        );
+        let (_, ping) = host
+            .execute("ping-after-overflow", None, RpcCommand::Ping, None)
+            .await
+            .unwrap();
+        assert!(matches!(ping, RpcResult::Pong { .. }));
     }
 
     #[tokio::test]

@@ -558,9 +558,12 @@ impl Session {
 
     pub fn search_results_page(&self, start_rank: i64, count: i64) -> Vec<Value> {
         let matches = &self.result.matches;
-        let start = start_rank.max(0) as u64;
-        let limit = count.clamp(1, 200) as u64;
-        let end = (start + limit).min(matches.count());
+        if start_rank < 0 || count <= 0 {
+            return Vec::new();
+        }
+        let start = start_rank as u64;
+        let limit = (count as u64).min(200);
+        let end = start.saturating_add(limit).min(matches.count());
         let mut rows = Vec::new();
         for rank in start..end {
             let Some(physical) = matches.select(rank) else {
