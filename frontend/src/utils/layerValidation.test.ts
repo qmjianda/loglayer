@@ -80,6 +80,15 @@ describe('getLayerConfigIssues JSON 字段图层', () => {
         value: ' 12.5 ',
       }),
     ).toEqual([]);
+    for (const overflow of ['1e999', '-1e999', '+1E999', '1e309']) {
+      expect(
+        getLayerConfigIssues(LayerType.JSON_FIELD, {
+          field: 'duration',
+          operator: 'gt',
+          value: overflow,
+        }),
+      ).toEqual(['大于/小于需要有效数值']);
+    }
     expect(
       getLayerConfigIssues(LayerType.JSON_FIELD, {
         field: 'level',
@@ -209,6 +218,11 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     expect(
       getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, { unit: 'hours', value: 'abc' }),
     ).toEqual(['时间数值需为正数']);
+    for (const overflow of ['1e999', '-1e999', '1e309']) {
+      expect(
+        getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, { unit: 'hours', value: overflow }),
+      ).toEqual(['时间数值需为正数']);
+    }
     expect(
       getLayerConfigIssues(LayerType.RELATIVE_TIME_FILTER, { unit: 'weeks', value: '2' }),
     ).toEqual(['时间单位无效']);

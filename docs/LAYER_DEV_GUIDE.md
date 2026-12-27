@@ -12,7 +12,7 @@ LogLayer 的图层执行已迁移到 Rust 原生引擎（`crates/loglayer-core/s
 | 过滤 | `FILTER` | `query`、`regex`、`caseSensitive`、`wholeWord`、`invert` |
 | 过滤 | `LEVEL` | `levels`（ERROR/WARN/INFO/DEBUG/TRACE/FATAL，按词边界大小写不敏感） |
 | 过滤 | `RANGE` | `start`/`end`（物理行号闭区间） |
-| 过滤 | `JSON_FIELD` | `field`（点路径/字面点号键/数组下标）、`operator`（equals/contains/regex/exists/gt/lt）、`value`、`ignoreCase` |
+| 过滤 | `JSON_FIELD` | `field`（点路径/字面点号键/数组下标）、`operator`（equals/contains/regex/exists/gt/lt）、`value`、`ignoreCase`；`gt`/`lt` 与数值 `equals` 的阈值必须为有限数值（`1e999`/`inf`/`NaN` 按无效配置 no-op，前端校验同步提示） |
 | 过滤 | `TIME_RANGE` | `pattern`、`format`、`start`/`end`（自定义正则捕获 + 时间格式） |
 | 过滤 | `TIME_RANGE_FILTER` | `start_time`/`end_time`、`time_format`（auto/unix）、`exclude_outside_range` |
 | 过滤 | `RELATIVE_TIME_FILTER` | `value`、`unit`（minutes/hours/days）、`anchor`（latest/now）、`exclude_older` |

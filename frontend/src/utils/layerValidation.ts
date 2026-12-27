@@ -1,7 +1,7 @@
 import { LayerType, type LayerConfig } from '../types';
+import { parseFiniteNumberText } from './numberText';
 
 const JSON_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
-const NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 // 后端时间边界仅把 10 位秒 / 13 位毫秒 Unix 时间戳解析为时间；其他数字不得静默通过校验。
 const UNIX_BOUND_PATTERN = /^(?:\d{10}|\d{13})$/;
 const RELATIVE_UNITS = new Set(['minutes', 'hours', 'days']);
@@ -93,7 +93,7 @@ function jsonFieldIssues(config: ConfigRecord, jsEngine = true): string[] {
   }
   if (operator === 'regex' && regexInvalid(value, jsEngine)) {
     issues.push('正则表达式无效');
-  } else if ((operator === 'gt' || operator === 'lt') && !NUMBER_PATTERN.test(value.trim())) {
+  } else if ((operator === 'gt' || operator === 'lt') && parseFiniteNumberText(value) === null) {
     issues.push('大于/小于需要有效数值');
   }
   return issues;
@@ -209,8 +209,8 @@ export function getLayerConfigIssues(
     case LayerType.RELATIVE_TIME_FILTER: {
       const issues: string[] = [];
       const rawValue = cfg.value === undefined || cfg.value === null ? '1' : String(cfg.value);
-      const numeric = rawValue.trim();
-      if (!NUMBER_PATTERN.test(numeric) || !(Number(numeric) > 0)) {
+      const numeric = parseFiniteNumberText(rawValue);
+      if (numeric === null || !(numeric > 0)) {
         issues.push('时间数值需为正数');
       }
       const unit = cfg.unit === undefined || cfg.unit === null ? 'hours' : String(cfg.unit);

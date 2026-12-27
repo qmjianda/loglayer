@@ -4,7 +4,7 @@
 //! 前端只负责把 token 映射为主题 CSS，不重新执行规则或解析不可见行。
 
 use crate::json_data::resolve_field_ref;
-use crate::layers::{transform_content, LayerSpec};
+use crate::layers::{parse_finite_f64, transform_content, LayerSpec};
 use crate::plan::PlanResult;
 use crate::search::word_boundary_ok;
 use crate::source::{CoreError, SourceFile};
@@ -144,7 +144,7 @@ pub fn normalize_tint_opacity(raw: Option<&Value>) -> u32 {
         Value::Null => return 20,
         Value::Number(n) => n.as_f64(),
         Value::String(s) if s.trim().is_empty() => return 20,
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::String(s) => parse_finite_f64(s),
         _ => None,
     };
     match value {
@@ -409,7 +409,7 @@ fn equals_json_value(actual: &Value, target: &str, ignore_case: bool) -> bool {
         Value::Null => target.eq_ignore_ascii_case("null"),
         Value::Number(n) => n
             .as_f64()
-            .zip(target.trim().parse::<f64>().ok())
+            .zip(parse_finite_f64(target))
             .map(|(a, b)| a == b)
             .unwrap_or(false),
         _ => false,
@@ -443,9 +443,9 @@ fn render_json_field_highlight(content: &str, config: &Map<String, Value>) -> (V
         None
     };
     let number = if operator == "gt" || operator == "lt" {
-        match value.trim().parse::<f64>() {
-            Ok(n) if n.is_finite() => Some(n),
-            _ => return (Vec::new(), None),
+        match parse_finite_f64(&value) {
+            Some(n) => Some(n),
+            None => return (Vec::new(), None),
         }
     } else {
         None
