@@ -453,16 +453,20 @@ async fn run_actor(
                 };
                 if !pending_matches {
                     cleanup_failed_open(&session);
-                    let _ = reply.send(Err(RpcError::cancelled("open cancelled")
-                        .with_context("fileId", &file_id)));
+                    let error = RpcError::cancelled("open cancelled")
+                        .with_context("fileId", &file_id);
+                    emit_operation_error(&state, &file_id, "indexing", &error);
+                    let _ = reply.send(Err(error));
                     continue;
                 }
                 if open_epoch != workspace_epoch {
                     cleanup_failed_open(&session);
-                    let _ = reply.send(Err(RpcError::stale(
+                    let error = RpcError::stale(
                         "workspace changed while opening file",
                     )
-                    .with_context("fileId", &file_id)));
+                    .with_context("fileId", &file_id);
+                    emit_operation_error(&state, &file_id, "indexing", &error);
+                    let _ = reply.send(Err(error));
                     continue;
                 }
                 let source_parent = session
@@ -688,6 +692,19 @@ async fn run_actor(
     }
 }
 
+fn emit_operation_error(
+    state: &AppState,
+    file_id: &str,
+    operation: &str,
+    error: &RpcError,
+) {
+    state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationError {
+        file_id: file_id.to_string(),
+        operation: operation.to_string(),
+        error: error.clone(),
+    });
+}
+
 fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_count: u64, revision: u64) {
     state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationStatusChanged {
         file_id: file_id.to_string(),
@@ -868,6 +885,7 @@ async fn dispatch_mutation(
             let epoch = *workspace_epoch;
             let open_request_id = request_id.clone();
             let open_cancel = register_pending_open(state, &file_id, &open_request_id);
+            let emitter = ProgressEmitter::new(state.clone(), file_id.clone(), "indexing");
             let state_for_job = state.clone();
             let state_for_pending = state.clone();
             let tx = host_tx.clone();
@@ -875,8 +893,17 @@ async fn dispatch_mutation(
             tokio::spawn(async move {
                 let file_id_for_open = file_id.clone();
                 let open_started = Instant::now();
+                let emitter_for_open = emitter.clone();
                 let joined = tokio::task::spawn_blocking(move || {
-                    Session::open(&state_for_job, &file_id_for_open, &path, encoding.as_deref())
+                    let progress_emitter = emitter_for_open;
+                    let progress = move |pct: u32| progress_emitter.emit_percent(pct as u64);
+                    Session::open_with_progress(
+                        &state_for_job,
+                        &file_id_for_open,
+                        &path,
+                        encoding.as_deref(),
+                        Some(&progress),
+                    )
                 })
                 .await;
                 let duration_ms = open_started.elapsed().as_millis() as u64;
@@ -885,9 +912,11 @@ async fn dispatch_mutation(
                         cleanup_failed_open(session);
                     }
                     clear_pending_open(&state_for_pending, &file_id, &open_request_id);
-                    let _ = reply.send(Err(RpcError::cancelled("cancelled")
+                    let error = RpcError::cancelled("cancelled")
                         .with_request_id(&job_request_id)
-                        .with_context("fileId", &file_id)));
+                        .with_context("fileId", &file_id);
+                    emit_operation_error(&state_for_pending, &file_id, "indexing", &error);
+                    let _ = reply.send(Err(error));
                     return;
                 }
                 match joined {
@@ -905,15 +934,19 @@ async fn dispatch_mutation(
                     }
                     Ok(Err(error)) => {
                         clear_pending_open(&state_for_pending, &file_id, &open_request_id);
-                        let _ = reply.send(Err(map_core_error(error, &job_request_id)
-                            .with_context("fileId", &file_id)));
+                        let error = map_core_error(error, &job_request_id)
+                            .with_context("fileId", &file_id);
+                        emit_operation_error(&state_for_pending, &file_id, "indexing", &error);
+                        let _ = reply.send(Err(error));
                     }
                     Err(error) => {
                         clear_pending_open(&state_for_pending, &file_id, &open_request_id);
-                        let _ = reply.send(Err(RpcError::internal(format!(
+                        let error = RpcError::internal(format!(
                             "open job failed: {error}"
                         ))
-                        .with_request_id(&job_request_id)));
+                        .with_request_id(&job_request_id);
+                        emit_operation_error(&state_for_pending, &file_id, "indexing", &error);
+                        let _ = reply.send(Err(error));
                     }
                 }
             });
@@ -2840,6 +2873,102 @@ mod tests {
             layers,
             search,
         }
+    }
+
+    #[tokio::test]
+    async fn open_file_emits_indexing_progress_and_failure_error() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nbeta\n");
+        let mut events = state.rpc_events.subscribe();
+        let (_, opened) = host
+            .execute(
+                "open-progress",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "f".into(),
+                    path: file.path().to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(opened, RpcResult::FileInfo { .. }));
+        let mut indexing_started = false;
+        let mut percents = Vec::new();
+        let mut file_loaded = false;
+        while let Ok(event) = events.try_recv() {
+            match event.event {
+                loglayer_protocol::RpcEventKind::OperationStarted { file_id, operation }
+                    if file_id == "f" && operation == "indexing" =>
+                {
+                    indexing_started = true;
+                }
+                loglayer_protocol::RpcEventKind::OperationProgress {
+                    file_id,
+                    operation,
+                    percent,
+                } if file_id == "f" && operation == "indexing" => {
+                    percents.push(percent);
+                }
+                loglayer_protocol::RpcEventKind::FileLoaded { file, .. }
+                    if file.file_id == "f" =>
+                {
+                    file_loaded = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(indexing_started, "打开文件必须发出 operationStarted(indexing)");
+        assert!(file_loaded, "打开成功必须发出 fileLoaded");
+        assert_eq!(
+            percents.last().copied(),
+            Some(100),
+            "索引进度必须到达 100%: {percents:?}"
+        );
+        assert!(
+            percents.windows(2).all(|pair| pair[0] <= pair[1]),
+            "索引进度必须单调不减: {percents:?}"
+        );
+
+        // 打开失败也必须发 operationError(indexing)，前端据此清除索引进度态。
+        let mut failed_events = state.rpc_events.subscribe();
+        let missing = host
+            .execute(
+                "open-missing-progress",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "missing".into(),
+                    path: file.path().with_file_name("missing.log").to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await;
+        assert!(missing.is_err());
+        let mut failed_started = false;
+        let mut failed_error = false;
+        while let Ok(event) = failed_events.try_recv() {
+            match event.event {
+                loglayer_protocol::RpcEventKind::OperationStarted { file_id, operation }
+                    if file_id == "missing" && operation == "indexing" =>
+                {
+                    failed_started = true;
+                }
+                loglayer_protocol::RpcEventKind::OperationError {
+                    file_id,
+                    operation,
+                    error,
+                } if file_id == "missing" && operation == "indexing" => {
+                    failed_error = error.message.contains("file not found")
+                        || error.context.get("fileId").map(String::as_str) == Some("missing");
+                }
+                _ => {}
+            }
+        }
+        assert!(failed_started, "失败路径也应先发 operationStarted(indexing)");
+        assert!(failed_error, "失败路径必须发 operationError(indexing) 清理索引状态");
     }
 
     #[tokio::test]

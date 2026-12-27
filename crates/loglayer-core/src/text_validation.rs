@@ -1251,13 +1251,21 @@ fn scan_bytes_encoding(
     encoding_id: &str,
     cancel: Option<&dyn Fn() -> bool>,
     writer: Option<&mut dyn Write>,
+    progress: Option<&dyn Fn(u32)>,
 ) -> Result<ScanOutcome, ScanError> {
     let mut scanner = StreamScanner::new(encoding_id, writer, cancel)?;
     let mut offset = 0usize;
+    if let Some(callback) = progress {
+        callback(0);
+    }
     while offset < data.len() {
         let end = (offset + STREAM_CHUNK_BYTES).min(data.len());
         scanner.feed(&data[offset..end], false)?;
         offset = end;
+        if let Some(callback) = progress {
+            let pct = (((offset as u128) * 100) / data.len().max(1) as u128).min(100) as u32;
+            callback(pct);
+        }
     }
     scanner.finish()
 }
@@ -1388,6 +1396,7 @@ fn inspect_internal(
     requested_encoding: Option<&str>,
     compute_hash: bool,
     cancel: Option<&dyn Fn() -> bool>,
+    progress: Option<&dyn Fn(u32)>,
 ) -> Result<TextInspection, ValidationError> {
     let resolved = fs::canonicalize(path)?;
     let canonical_requested = match requested_encoding {
@@ -1431,7 +1440,7 @@ fn inspect_internal(
     let requested_label = canonical_requested.unwrap_or("auto").to_string();
     let spec_by_id = |id: &str| -> EncodingSpec { encoding::spec(id) };
 
-    let primary_outcome = scan_bytes_encoding(data, primary, cancel, None)?;
+    let primary_outcome = scan_bytes_encoding(data, primary, cancel, None, progress)?;
 
     let make_result = |status: &str, encoding_id: &str, source: Option<&str>, outcome: &ScanOutcome, snapshot: Option<TextFileSnapshot>, extra: TextInspectionExtra| -> TextInspection {
         let sp = spec_by_id(encoding_id);
@@ -1532,7 +1541,7 @@ fn inspect_internal(
     let mut valid_alternates: Vec<String> = Vec::new();
     let mut first_alternate_outcome: Option<ScanOutcome> = None;
     for candidate in alternate_candidates {
-        let outcome = scan_bytes_encoding(data, candidate, cancel, None)?;
+        let outcome = scan_bytes_encoding(data, candidate, cancel, None, None)?;
         if outcome.invalid_bytes == 0 && outcome.nul_count == 0 {
             valid_alternates.push(candidate.to_string());
             if canonical_requested.is_none() && first_alternate_outcome.is_none() {
@@ -1661,7 +1670,7 @@ pub fn inspect_log_file(
     requested_encoding: Option<&str>,
     cancel: Option<&dyn Fn() -> bool>,
 ) -> Result<TextInspection, ValidationError> {
-    inspect_internal(path, requested_encoding, true, cancel)
+    inspect_internal(path, requested_encoding, true, cancel, None)
 }
 
 /// 打开文件前的快速严格校验：合法时无需计算快照哈希；非法时返回完整检查结果。
@@ -1669,11 +1678,48 @@ pub fn validate_log_file(
     path: &Path,
     requested_encoding: Option<&str>,
 ) -> Result<TextInspection, ValidationError> {
-    let quick = inspect_internal(path, requested_encoding, false, None)?;
-    if quick.status == "valid" {
-        return Ok(quick);
+    validate_log_file_with_progress(path, requested_encoding, None)
+}
+
+/// 带扫描进度回调的严格校验（进度 0..=100；快速扫描合法时到 85，完整路径到 95，
+/// 剩余 5% 由调用方在索引构建完成后补 100）。
+pub fn validate_log_file_with_progress(
+    path: &Path,
+    requested_encoding: Option<&str>,
+    progress: Option<&dyn Fn(u32)>,
+) -> Result<TextInspection, ValidationError> {
+    if let Some(callback) = progress {
+        let quick_progress = |pct: u32| callback((pct.min(100) as u64 * 85 / 100) as u32);
+        let quick = inspect_internal(
+            path,
+            requested_encoding,
+            false,
+            None,
+            Some(&quick_progress),
+        )?;
+        if quick.status == "valid" {
+            callback(85);
+            return Ok(quick);
+        }
+        let full_progress = |pct: u32| {
+            callback(85 + (pct.min(100) as u64 * 10 / 100) as u32);
+        };
+        let full = inspect_internal(
+            path,
+            requested_encoding,
+            true,
+            None,
+            Some(&full_progress),
+        )?;
+        callback(95);
+        Ok(full)
+    } else {
+        let quick = inspect_internal(path, requested_encoding, false, None, None)?;
+        if quick.status == "valid" {
+            return Ok(quick);
+        }
+        inspect_internal(path, requested_encoding, true, None, None)
     }
-    inspect_internal(path, requested_encoding, true, None)
 }
 
 
