@@ -2419,6 +2419,17 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             };
             Ok(RpcResult::VisualIndex { visual_index })
         }
+
+        RpcCommand::VisualToPhysicalIndex {
+            file_id,
+            visual_index,
+        } => {
+            let physical_index = match state.get_session(&file_id) {
+                Some(arc) => arc.lock().unwrap().visual_to_physical(visual_index),
+                None => -1,
+            };
+            Ok(RpcResult::PhysicalIndex { physical_index })
+        }
         RpcCommand::GetBookmarks { file_id } => {
             let bookmarks = match state.get_session(&file_id) {
                 Some(arc) => arc.lock().unwrap().bookmarks_dto(),
@@ -6888,6 +6899,122 @@ mod tests {
             }
             other => panic!("unexpected search ranks result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_view_maps_physical_and_visual_line_indexes_both_ways() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let mut content = String::new();
+        for i in 0..100 {
+            let tag = if i % 10 == 0 { "ERROR" } else { "INFO" };
+            content.push_str(&format!("{tag} line {i}\n"));
+        }
+        let file = temp_log(&content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        // 过滤前：物理行号与可视索引一一对应。
+        let (_, unfiltered) = host
+            .execute(
+                "v2p-unfiltered",
+                None,
+                RpcCommand::VisualToPhysicalIndex {
+                    file_id: "f".into(),
+                    visual_index: 7,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match unfiltered {
+            RpcResult::PhysicalIndex { physical_index } => assert_eq!(physical_index, 7),
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // 仅保留 ERROR（物理行 0,10,...,90），验证物理 <-> 可视双向换算。
+        host.execute(
+            "filter",
+            None,
+            view_layers(vec![layer_filter("ERROR")], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, forward) = host
+            .execute(
+                "p2v",
+                None,
+                RpcCommand::PhysicalToVisualIndex {
+                    file_id: "f".into(),
+                    physical_index: 90,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match forward {
+            RpcResult::VisualIndex { visual_index } => assert_eq!(visual_index, 9),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        for (visual, physical) in [(0u64, 0i64), (1, 10), (9, 90)] {
+            let (_, backwards) = host
+                .execute(
+                    &format!("v2p-{visual}"),
+                    None,
+                    RpcCommand::VisualToPhysicalIndex {
+                        file_id: "f".into(),
+                        visual_index: visual,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            match backwards {
+                RpcResult::PhysicalIndex { physical_index } => {
+                    assert_eq!(physical_index, physical)
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        let (_, out_of_range) = host
+            .execute(
+                "v2p-oob",
+                None,
+                RpcCommand::VisualToPhysicalIndex {
+                    file_id: "f".into(),
+                    visual_index: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                out_of_range,
+                RpcResult::PhysicalIndex {
+                    physical_index: -1
+                }
+            ),
+            "越界可视索引必须返回 -1: {out_of_range:?}"
+        );
+        let (_, missing_file) = host
+            .execute(
+                "v2p-missing",
+                None,
+                RpcCommand::VisualToPhysicalIndex {
+                    file_id: "missing".into(),
+                    visual_index: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            missing_file,
+            RpcResult::PhysicalIndex {
+                physical_index: -1
+            }
+        ));
     }
 
     #[tokio::test]

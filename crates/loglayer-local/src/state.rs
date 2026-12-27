@@ -405,6 +405,24 @@ impl Session {
         }
     }
 
+    /// 过滤视图下的可视行索引 -> 物理行号逆变换；越界返回 -1。
+    /// 无过滤视图可视索引与物理行号一致（0-based），越界返回 -1。
+    pub fn visual_to_physical(&self, visual: u64) -> i64 {
+        match &self.result.visible {
+            Some(visible) => visible
+                .select(visual)
+                .map(|physical| physical as i64)
+                .unwrap_or(-1),
+            None => {
+                if visual < self.source.line_count() {
+                    visual as i64
+                } else {
+                    -1
+                }
+            }
+        }
+    }
+
     pub fn search_match_rank_to_visual(&self, rank: i64) -> i64 {
         if rank < 0 {
             return -1;

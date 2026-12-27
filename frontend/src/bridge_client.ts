@@ -1232,6 +1232,19 @@ export async function physicalToVisualIndex(
   }
 }
 
+export async function visualToPhysicalIndex(fileId: string, visualIndex: number): Promise<number> {
+  try {
+    const result = await callAndPick(
+      { kind: 'visual_to_physical_index', fileId, visualIndex },
+      'physical_index',
+    );
+    return result.physicalIndex;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'visualToPhysicalIndex error:', error);
+    return -1;
+  }
+}
+
 // 额外类型化 RPC 入口：供仍直接调用旧 HTTP 端点的 hooks 迁移使用。
 export async function checkFileWatch(
   fileId: string,

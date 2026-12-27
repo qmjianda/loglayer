@@ -21,7 +21,8 @@ interface SearchResultsPanelProps {
   searchConfig?: SearchConfig;
   /** 后端处理结果更新版本号；可见行集/内容变化时递增以刷新 hidden 与预览 */
   pipelineRevision?: number;
-  onJumpToLine: (visualIndex: number) => void;
+  /** 点击可见结果：传出匹配 rank（由上层换算为可视行索引并跳转） */
+  onJumpToRank: (rank: number) => void;
 }
 
 interface ResultRow {
@@ -46,7 +47,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
   currentRank,
   searchConfig,
   pipelineRevision = 0,
-  onJumpToLine,
+  onJumpToRank,
 }) => {
   const [results, setResults] = useState<ResultRow[]>([]);
   const [loadedCount, setLoadedCount] = useState(0);
@@ -215,7 +216,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
               <button
                 key={row.rank}
                 onClick={() => {
-                  if (!row.hidden) onJumpToLine(row.rank);
+                  if (!row.hidden) onJumpToRank(row.rank);
                 }}
                 disabled={row.hidden}
                 className={`w-full text-left px-3 py-1 border-b border-theme-subtle transition-colors ${
