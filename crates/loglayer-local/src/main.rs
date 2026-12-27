@@ -196,6 +196,35 @@ async fn serve_embedded(uri: axum::http::Uri) -> Response {
     }
 }
 
+/// IPv6 字面量在 listen 地址与 HTTP URL 中必须用方括号包裹；保留已带方括号的输入。
+fn format_host_for_url(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return trimmed.to_string();
+    }
+    if trimmed.contains(':') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_listen_addr(host: &str, port: u16) -> String {
+    format!("{}:{}", format_host_for_url(host), port)
+}
+
+/// 浏览器访问地址中的主机：未指定地址映射到回环 IPv4/IPv6。
+fn format_url_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else if matches!(trimmed, "::" | "[::]") {
+        "[::1]".to_string()
+    } else {
+        format_host_for_url(trimmed)
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let mut port: u16 = 12345;
@@ -333,7 +362,7 @@ async fn main() {
                 .layer(middleware::from_fn(reject_removed_legacy_http))
         }
     };
-    let addr = format!("{host}:{port}");
+    let addr = format_listen_addr(&host, port);
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(err) => {
@@ -341,7 +370,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let url_host = if host == "0.0.0.0" { "127.0.0.1" } else { host.as_str() };
+    let url_host = format_url_host(&host);
     // `--port 0` 由系统分配临时端口；日志/令牌 URL/浏览器打开必须使用实际绑定端口。
     let actual_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(port);
     let base_url = format!("http://{url_host}:{actual_port}");
@@ -364,4 +393,22 @@ async fn main() {
         let _ = std::process::Command::new("xdg-open").arg(&access_url).spawn();
     }
     axum::serve(listener, app).await.expect("server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_hosts_are_bracketed_in_listen_and_url_addresses() {
+        assert_eq!(format_host_for_url("127.0.0.1"), "127.0.0.1");
+        assert_eq!(format_host_for_url("localhost"), "localhost");
+        assert_eq!(format_host_for_url("::1"), "[::1]");
+        assert_eq!(format_host_for_url("[::1]"), "[::1]");
+        assert_eq!(format_listen_addr("::1", 12345), "[::1]:12345");
+        assert_eq!(format_url_host("::1"), "[::1]");
+        assert_eq!(format_url_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(format_url_host("::"), "[::1]");
+        assert_eq!(format_url_host("[::]"), "[::1]");
+    }
 }
