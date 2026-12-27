@@ -62,4 +62,20 @@ describe('isLayerEffectivelyEnabled 文件夹级联（图层选中与重命名�
     const byId = buildLayersById(layers);
     expect(isLayerEffectivelyEnabled(layers[0], byId)).toBe(true);
   });
+
+  it('循环分组/自引用脏数据 → 视为无效且不得栈溢出', () => {
+    const cyc = [folder('a', true), folder('b', true), layer('l1', true, 'a')];
+    cyc[0] = { ...cyc[0], groupId: 'b' };
+    cyc[1] = { ...cyc[1], groupId: 'a' };
+    const byId = buildLayersById(cyc);
+    expect(() => isLayerEffectivelyEnabled(cyc[0], byId)).not.toThrow();
+    expect(isLayerEffectivelyEnabled(cyc[0], byId)).toBe(false);
+    expect(isLayerEffectivelyEnabled(cyc[2], byId)).toBe(false);
+
+    const self = folder('self', true);
+    self.groupId = 'self';
+    const selfById = buildLayersById([self]);
+    expect(() => isLayerEffectivelyEnabled(self, selfById)).not.toThrow();
+    expect(isLayerEffectivelyEnabled(self, selfById)).toBe(false);
+  });
 });
