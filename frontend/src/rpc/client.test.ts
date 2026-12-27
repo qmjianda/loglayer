@@ -322,6 +322,45 @@ describe('RpcClient 类型化传输', () => {
     await expect(call).resolves.toMatchObject({ kind: 'pong' });
   });
 
+  it('建连超时后拒绝请求并继续自动重连而非卡在 connecting', async () => {
+    vi.useFakeTimers();
+    const { client, sockets } = makeClient();
+    const states: string[] = [];
+    client.onConnectionState((state) => states.push(state));
+
+    const call = client.call({ kind: 'ping' });
+    const outcome = call.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(sockets).toHaveLength(1);
+    expect(client.state).toBe('connecting');
+    await vi.advanceTimersByTimeAsync(1000);
+    const error = await outcome;
+    expect(error).toMatchObject({
+      kind: 'connection_lost',
+      message: 'WebSocket connection timed out',
+    });
+    expect(sockets[0].closed).toBe(true);
+    expect(client.state).toBe('reconnecting');
+    expect(states).toContain('reconnecting');
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(client.state).toBe('connected');
+
+    // 已连接后的重连尝试再次超时，也必须继续下一次自动重连。
+    sockets[1].drop();
+    expect(client.state).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sockets).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.state).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(sockets).toHaveLength(4);
+  });
+
   it('未连接且禁用自动连接时返回连接中断错误而非空结果', async () => {
     const sockets: FakeSocket[] = [];
     const client = new RpcClient({

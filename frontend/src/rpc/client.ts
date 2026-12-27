@@ -350,12 +350,18 @@ export class RpcClient {
         reject(error);
       };
       timer = setTimeout(() => {
-        failOpen(
-          new RpcClientError('connection_lost', 'WebSocket connection timed out', {
-            method: 'connect',
-          }),
-        );
+        const error = new RpcClientError('connection_lost', 'WebSocket connection timed out', {
+          method: 'connect',
+        });
+        failOpen(error);
         this.teardownSocket(socket);
+        this.rejectAllPending(error);
+        if (this.manualClose) {
+          this.setState('disconnected');
+          return;
+        }
+        // 与 onclose 一致：超时也是连接丢失，必须继续自动重连，不能停在 connecting/reconnecting。
+        this.scheduleReconnect();
       }, this.options.connectionTimeoutMs);
 
       socket.onopen = () => {
@@ -401,13 +407,14 @@ export class RpcClient {
   }
 
   private teardownSocket(socket: WebSocketLike): void {
+    // 先摘除当前 socket 再 close，避免 close 同步触发 onclose 时重复调度重连。
+    if (this.ws === socket) {
+      this.ws = null;
+    }
     try {
       socket.close();
     } catch {
       // ignore close errors
-    }
-    if (this.ws === socket) {
-      this.ws = null;
     }
   }
 
