@@ -128,6 +128,106 @@ interface RemotePathPickerProps {
   listDirectory: (path: string) => Promise<DirectoryItem[]>;
 }
 
+export interface RemoteBreadcrumb {
+  name: string;
+  path: string;
+}
+
+/** 规范化远程路径：Windows 统一反斜杠并保留 UNC 前缀，Unix 合并连续斜杠并保留 ~ 家目录前缀。 */
+export function normalizeRemotePath(path: string, isWindows: boolean): string {
+  const p = path.trim();
+  if (isWindows) {
+    const slashes = p.replace(/\//g, '\\');
+    if (slashes.startsWith('\\\\')) {
+      return '\\\\' + slashes.replace(/^\\+/, '').replace(/\\+/g, '\\');
+    }
+    return slashes.replace(/\\+/g, '\\');
+  }
+  return p.replace(/\/+/g, '/');
+}
+
+/** 计算远程路径父目录；根目录与 ~ 家目录保持自身（不显示可点击的 ..）。 */
+export function getRemoteParentPath(path: string, isWindows: boolean): string {
+  const normalized = normalizeRemotePath(path, isWindows);
+  if (!normalized) return '';
+  if (isWindows) {
+    if (/^[A-Za-z]:\\?$/.test(normalized)) return `${normalized.slice(0, 2)}\\`;
+    const trimmed = normalized.endsWith('\\') ? normalized.slice(0, -1) : normalized;
+    const lastSep = trimmed.lastIndexOf('\\');
+    if (lastSep <= 2) {
+      return trimmed.length >= 2 && trimmed[1] === ':' ? `${trimmed.slice(0, 2)}\\` : trimmed;
+    }
+    return trimmed.slice(0, lastSep);
+  }
+  const trimmed =
+    normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+  if (trimmed === '~' || trimmed === '/') return trimmed;
+  const lastSep = trimmed.lastIndexOf('/');
+  if (lastSep < 0) return trimmed;
+  if (lastSep === 0) return '/';
+  return trimmed.slice(0, lastSep);
+}
+
+/** 构建面包屑路径；保留 Unix ~ 家目录与 Windows 盘符根路径前缀，避免拼出 /~ 或 C:\\Users。 */
+export function buildRemoteBreadcrumbs(
+  currentPath: string,
+  isWindows: boolean,
+): RemoteBreadcrumb[] {
+  const normalized = normalizeRemotePath(currentPath, isWindows);
+  if (!normalized) return [];
+  const crumbs: RemoteBreadcrumb[] = [];
+  if (isWindows) {
+    if (normalized.startsWith('\\\\')) {
+      const parts = normalized.slice(2).split('\\').filter(Boolean);
+      if (parts.length >= 2) {
+        const server = parts[0];
+        const share = parts[1];
+        const root = `\\\\${server}\\${share}`;
+        crumbs.push({ name: `\\\\${server}`, path: `\\\\${server}` });
+        crumbs.push({ name: share, path: root });
+        let acc = root;
+        for (const part of parts.slice(2)) {
+          acc = `${acc}\\${part}`;
+          crumbs.push({ name: part, path: acc });
+        }
+        return crumbs;
+      }
+    }
+    const drive = normalized.match(/^([A-Za-z]:)(?:\\|$)(.*)$/);
+    if (drive) {
+      const root = `${drive[1]}\\`;
+      crumbs.push({ name: drive[1], path: root });
+      let acc = root;
+      for (const part of drive[2].split('\\').filter(Boolean)) {
+        acc = acc.endsWith('\\') ? `${acc}${part}` : `${acc}\\${part}`;
+        crumbs.push({ name: part, path: acc });
+      }
+      return crumbs;
+    }
+    let acc = '';
+    for (const part of normalized.split('\\').filter(Boolean)) {
+      acc = acc ? `${acc}\\${part}` : part;
+      crumbs.push({ name: part, path: acc });
+    }
+    return crumbs;
+  }
+  if (normalized === '~' || normalized.startsWith('~/')) {
+    crumbs.push({ name: '~', path: '~' });
+    let acc = '~';
+    for (const part of normalized.slice(1).split('/').filter(Boolean)) {
+      acc = `${acc}/${part}`;
+      crumbs.push({ name: part, path: acc });
+    }
+    return crumbs;
+  }
+  let acc = '';
+  for (const part of normalized.split('/').filter(Boolean)) {
+    acc = `${acc}/${part}`;
+    crumbs.push({ name: part, path: acc });
+  }
+  return crumbs;
+}
+
 /**
  * 远程路径选择器组件
  *
@@ -176,41 +276,14 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
 
   // 规范化路径
   const normalizePath = useCallback(
-    (path: string): string => {
-      const p = path.trim(); // 自动清理前后空格
-      if (isWindows) {
-        // Windows 路径规范化
-        return p.replace(/\//g, '\\').replace(/\\+/g, '\\');
-      }
-      // Unix 路径规范化 (保留 ~ 开头支持家目录)
-      return p.replace(/\/+/g, '/');
-    },
+    (path: string): string => normalizeRemotePath(path, isWindows),
     [isWindows],
   );
 
   // 获取父目录
   const getParentPath = useCallback(
-    (path: string): string => {
-      const normalized = normalizePath(path);
-      const separator = isWindows ? '\\' : '/';
-
-      // 去掉末尾的分隔符
-      const trimmed = normalized.endsWith(separator) ? normalized.slice(0, -1) : normalized;
-
-      const lastSep = trimmed.lastIndexOf(separator);
-      if (lastSep <= 0) {
-        // 已经到根目录
-        return isWindows ? trimmed.slice(0, 3) : '/'; // C:\ 或 /
-      }
-
-      // Windows 特殊处理：C:\ 的父目录还是 C:\
-      if (isWindows && lastSep === 2) {
-        return trimmed.slice(0, 3);
-      }
-
-      return trimmed.slice(0, lastSep) || (isWindows ? '' : '/');
-    },
-    [normalizePath],
+    (path: string): string => getRemoteParentPath(path, isWindows),
+    [isWindows],
   );
 
   // 加载目录内容
@@ -383,23 +456,10 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
   };
 
   // 面包屑导航
-  const breadcrumbs = useMemo(() => {
-    const separator = isWindows ? '\\' : '/';
-    const parts = currentPath.split(separator).filter(Boolean);
-
-    const crumbs: { name: string; path: string }[] = [];
-    let accPath = '';
-
-    for (const part of parts) {
-      accPath += (isWindows && !accPath ? '' : separator) + part;
-      if (isWindows && !crumbs.length) {
-        accPath = part + '\\';
-      }
-      crumbs.push({ name: part, path: accPath });
-    }
-
-    return crumbs;
-  }, [currentPath]);
+  const breadcrumbs = useMemo(
+    () => buildRemoteBreadcrumbs(currentPath, isWindows),
+    [currentPath, isWindows],
+  );
 
   // 打开时记录触发元素，关闭/卸载后还回焦点（键盘可访问性）。
   // 需在渲染阶段捕获：输入框 autoFocus 会在提交阶段先夺走焦点。
@@ -472,7 +532,7 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
           <div className="rpp-breadcrumb">
             {breadcrumbs.map((crumb, idx) => (
               <React.Fragment key={crumb.path}>
-                {idx > 0 && <span className="rpp-breadcrumb-sep">/</span>}
+                {idx > 0 && <span className="rpp-breadcrumb-sep">{isWindows ? '\\' : '/'}</span>}
                 <button
                   className="rpp-breadcrumb-item"
                   onClick={() => {
