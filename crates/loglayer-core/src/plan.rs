@@ -48,13 +48,21 @@ impl PlanResult {
         let filter_mode = search
             .map(|cfg| cfg.mode == "filter" && !cfg.query.is_empty())
             .unwrap_or(false);
-        let visible = if filter_mode {
+        // 过滤模式：匹配集同步收敛到可见集（base ∩ matches），保证计数/导航与可见行一致，
+        // 被过滤层隐藏的搜索命中不得继续占用 rank。
+        let (matches, visible) = if filter_mode {
             match &base {
-                Some(base_bitmap) => Some(Arc::new(base_bitmap.and(&matches))),
-                None => Some(matches.clone()),
+                Some(base_bitmap) => {
+                    let visible = Arc::new(base_bitmap.and(&matches));
+                    (visible.clone(), Some(visible))
+                }
+                None => {
+                    let visible = Some(matches.clone());
+                    (matches, visible)
+                }
             }
         } else {
-            base.clone()
+            (matches, base.clone())
         };
         let visible_len = match &visible {
             Some(bitmap) => bitmap.count(),
@@ -379,6 +387,54 @@ mod tests {
             extended.visible.as_ref().map(|v| v.to_vec()),
             full.visible.as_ref().map(|v| v.to_vec())
         );
+    }
+
+    #[test]
+    fn filter_mode_matches_exclude_layer_hidden_hits() {
+        // 旧 Python `_apply_search_filter`：切换过滤模式时 search_matches 同步收敛到可见集，
+        // 被 FILTER 图层隐藏的匹配不得计入匹配计数/导航。
+        let content = "ERROR alpha\nINFO beta\nERROR gamma\nINFO delta\nERROR epsilon\nINFO zeta\n";
+        let file = write_source(content.as_bytes());
+        let src = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+        let layers = parse_layers(&json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"ERROR","regex":false}}
+        ]))
+        .unwrap();
+        let search = SearchConfig {
+            query: "INFO".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: "filter".into(),
+        };
+        let plan = compute_plan(&src, &layers, Some(&search), None).unwrap();
+        assert_eq!(plan.visible_len, 0, "过滤模式可见集应为空");
+        assert_eq!(
+            plan.matches.to_vec(),
+            Vec::<u64>::new(),
+            "过滤模式下被图层隐藏的搜索匹配不得保留在 matches 中"
+        );
+
+        let search_visible = SearchConfig {
+            query: "alpha".into(),
+            ..search.clone()
+        };
+        let plan_visible = compute_plan(&src, &layers, Some(&search_visible), None).unwrap();
+        assert_eq!(plan_visible.visible.as_ref().unwrap().to_vec(), vec![0]);
+        assert_eq!(plan_visible.matches.to_vec(), vec![0]);
+
+        let highlight = SearchConfig {
+            query: "INFO".into(),
+            mode: "highlight".into(),
+            ..search
+        };
+        let plan_highlight = compute_plan(&src, &layers, Some(&highlight), None).unwrap();
+        assert_eq!(
+            plan_highlight.matches.to_vec(),
+            vec![1, 3, 5],
+            "高亮模式保持全文件原始匹配集"
+        );
+        assert_eq!(plan_highlight.visible.as_ref().unwrap().to_vec(), vec![0, 2, 4]);
     }
 
     #[test]
