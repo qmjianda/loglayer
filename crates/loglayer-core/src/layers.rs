@@ -1980,6 +1980,36 @@ mod tests {
     }
 
     #[test]
+    fn line_leading_bom_is_content_for_filter_and_transform() {
+        let src = source_of("first\n\u{feff}ERROR alpha\nINFO beta\n", None);
+        let filter = vec![layer(
+            "FILTER",
+            serde_json::json!({"query":"^\u{feff}ERROR","regex":true}),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &filter).unwrap().unwrap(),
+            vec![1],
+            "行首 U+FEFF 是行内容，不应被后续 NFA/过滤解码剥离"
+        );
+
+        let ordered = vec![
+            layer(
+                "TRANSFORM",
+                serde_json::json!({"find":"^\u{feff}ERROR","replace":"WARN","regex":true}),
+            ),
+            layer(
+                "FILTER",
+                serde_json::json!({"query":"WARN alpha","regex":false}),
+            ),
+        ];
+        assert_eq!(
+            compute_base_visible(&src, &ordered).unwrap().unwrap(),
+            vec![1],
+            "有序 TRANSFORM 与后续 FILTER 使用同一行内容语义"
+        );
+    }
+
+    #[test]
     fn level_stats_use_highest_priority_per_line() {
         let source = source_of(
             "WARN slow then ERROR boom\nERROR ERROR repeated\nfatal lower case\nINFO ok\nDEBUG trace TRACE\nplain line\n",

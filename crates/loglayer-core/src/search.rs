@@ -520,6 +520,40 @@ mod tests {
     }
 
     #[test]
+    fn search_preserves_line_leading_bom_bytes_and_text_consistently() {
+        use std::io::Write as _;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(b"first\n\xef\xbb\xbfERROR beta\n").unwrap();
+        f.flush().unwrap();
+        let source = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+        let literal = LineMatcher::compile("\u{feff}ERROR", false, true, false, false).unwrap();
+        assert_eq!(search_lines(&source, &literal).unwrap(), vec![1]);
+        for (idx, bytes) in source.raw_lines() {
+            assert_eq!(
+                literal.matches_bytes(bytes, true),
+                literal.matches_text(&source.decode_cow(bytes)),
+                "line {idx} 字节快路径与解码文本匹配必须一致"
+            );
+        }
+
+        let mut utf16 = Vec::new();
+        for unit in "first\n\u{feff}ERROR beta\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut u = tempfile::NamedTempFile::new().unwrap();
+        u.write_all(&utf16).unwrap();
+        u.flush().unwrap();
+        let u_source =
+            SourceFile::open(u.path(), u.path(), false, Some("utf-16-le"), 2).unwrap();
+        let u_literal = LineMatcher::compile("\u{feff}ERROR", false, true, false, false).unwrap();
+        assert_eq!(search_lines(&u_source, &u_literal).unwrap(), vec![1]);
+        assert_eq!(
+            u_source.read_physical(1).as_deref(),
+            Some("\u{feff}ERROR beta")
+        );
+    }
+
+    #[test]
     fn whole_word_uses_unicode_boundaries_and_encoding_aware_decode() {
         use std::io::Write as _;
         let mut f = tempfile::NamedTempFile::new().unwrap();
