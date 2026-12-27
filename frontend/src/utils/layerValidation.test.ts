@@ -182,6 +182,17 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
         end_time: '2024-01-01T24:00:00',
       }),
     ).toEqual(['结束时间格式无效']);
+    // 数值边界仅接受后端支持的 10 位秒 / 13 位毫秒 Unix 时间戳，任意数字不得静默通过
+    for (const validUnix of ['1705312200', '1705312245123']) {
+      expect(getLayerConfigIssues(LayerType.TIME_RANGE_FILTER, { start_time: validUnix })).toEqual(
+        [],
+      );
+    }
+    for (const invalidNumeric of ['123', '1.5', '-1705312200', '1e9', '17053122000']) {
+      expect(
+        getLayerConfigIssues(LayerType.TIME_RANGE_FILTER, { start_time: invalidNumeric }),
+      ).toEqual(['开始时间格式无效']);
+    }
   });
 
   it('RELATIVE_TIME_FILTER 数值与单位校验', () => {
