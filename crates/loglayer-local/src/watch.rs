@@ -32,7 +32,7 @@ pub struct WatchSnapshot {
     pub old_result: Arc<PlanResult>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct WatchMeta {
     pub size: u64,
     pub mtime_ns: i128,

@@ -379,8 +379,9 @@ pub(crate) fn content_fingerprint(data: &[u8]) -> String {
 
 /// 与 `content_fingerprint` 采样策略一致的文件级指纹（不映射/不整读大文件）：
 /// ≤512KiB 全量哈希；更大文件按头尾 + 32 个均匀窗口采样。供派生缓存（如 gzip 解压缓存）
-/// 判断源内容是否发生变化，避免只依赖 mtime/size 导致同大小同 mtime 改写命中陈旧缓存。
-pub(crate) fn file_content_fingerprint(path: &Path) -> std::io::Result<String> {
+/// 判断源内容是否发生变化，避免只依赖 mtime/size 导致同大小同 mtime 改写命中陈旧缓存；
+/// 同时供导出一致性校验等需要“打开时内容 = 当前磁盘内容”的快照基线复用。
+pub fn file_content_fingerprint(path: &Path) -> std::io::Result<String> {
     use crate::sha256::Sha256;
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path)?;
@@ -617,6 +618,11 @@ impl SourceFile {
             Backing::Memory(bytes) => &bytes[..max.min(bytes.len())],
             Backing::Empty => &[],
         }
+    }
+
+    /// 打开时记录的内容采样指纹；用于导出等操作校验磁盘视图仍与当前快照一致。
+    pub fn content_fingerprint(&self) -> &str {
+        &self.content_fingerprint
     }
 
     pub fn line_count(&self) -> u64 {
