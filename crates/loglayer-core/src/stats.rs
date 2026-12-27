@@ -173,6 +173,19 @@ mod tests {
     }
 
     #[test]
+    fn stats_match_crlf_lines_with_anchored_regex() {
+        let src = source_of(b"ERROR alpha\r\nINFO beta\r\nERROR gamma\r\n", "utf-8");
+        let layers = parse_layers(&json!([
+            {"id":"h1","type":"HIGHLIGHT","name":"alpha","enabled":true,"config":{"query":"ERROR alpha$","regex":true}},
+            {"id":"f1","type":"FILTER","name":"gamma","enabled":true,"config":{"query":"ERROR gamma$","regex":true}}
+        ]))
+        .unwrap();
+        let stats = compute_layer_stats(&src, &layers, None);
+        assert_eq!(stats.get("h1").unwrap().count, 1);
+        assert_eq!(stats.get("f1").unwrap().count, 1);
+    }
+
+    #[test]
     fn stats_counts_include_parent_filters_and_search_distribution() {
         let src = source_of(
             b"ERROR Database Timeout\nERROR Database\nINFO Database\nERROR Timeout\nERROR Other\n",

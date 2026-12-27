@@ -692,12 +692,19 @@ impl SourceFile {
         self.index.line_of_offset(self.data(), offset.min(self.size) as usize)
     }
 
-    pub fn decode_line(&self, bytes: &[u8]) -> String {
-        encoding::decode_bytes(bytes, &self.encoding)
+    /// 物理行内容字节（去掉 CRLF 切分后残留的行尾 CR，与显示/导出/搜索共享同一语义）。
+    pub fn line_content_bytes<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        encoding::trim_line_cr(bytes, &self.encoding)
     }
 
+    /// 解码物理行内容（不包含行尾 CR）。
+    pub fn decode_line(&self, bytes: &[u8]) -> String {
+        encoding::decode_bytes(self.line_content_bytes(bytes), &self.encoding)
+    }
+
+    /// 零拷贝解码物理行内容（不包含行尾 CR）。
     pub fn decode_cow<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, str> {
-        encoding::decode_cow(bytes, &self.encoding)
+        encoding::decode_cow(self.line_content_bytes(bytes), &self.encoding)
     }
 
     /// 按检查点切分独立的行块（每块包含首行号与字节范围），供并行扫描。
@@ -939,6 +946,41 @@ mod tests {
         assert_eq!(src.line_count(), 2);
         assert_eq!(src.read_physical(0).unwrap(), "hello");
         assert_eq!(src.read_physical(1).unwrap(), "world");
+    }
+
+    #[test]
+    fn crlf_line_content_contract_applies_to_decode_and_physical_reads() {
+        let f = temp_file(b"alpha\r\nbeta\r\n\r\n");
+        let src = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+        assert_eq!(src.line_count(), 3);
+        assert_eq!(src.read_physical(0).as_deref(), Some("alpha"));
+        assert_eq!(src.read_physical(1).as_deref(), Some("beta"));
+        assert_eq!(src.read_physical(2).as_deref(), Some(""));
+        assert_eq!(src.read_physical_trimmed(1).as_deref(), Some("beta"));
+        assert_eq!(
+            src.read_physical_window(0, 3),
+            vec![
+                Some("alpha".to_string()),
+                Some("beta".to_string()),
+                Some(String::new())
+            ]
+        );
+        // raw lines 仍保留原始字节，但内容解码与匹配字节契约去除 CRLF 的行尾 CR
+        assert_eq!(src.raw_line(0), Some(&b"alpha\r"[..]));
+        assert_eq!(src.line_content_bytes(&b"alpha\r"[..]), b"alpha");
+        assert_eq!(src.decode_line(&b"alpha\r"[..]), "alpha");
+        assert_eq!(src.decode_cow(&b"alpha\r"[..]), "alpha");
+
+        let utf16: Vec<u8> = "alpha\r\nbeta\r\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let uf = temp_file(&utf16);
+        let usrc =
+            SourceFile::open(uf.path(), uf.path(), false, Some("utf-16-be"), 2).unwrap();
+        assert_eq!(usrc.line_count(), 2);
+        assert_eq!(usrc.read_physical(0).as_deref(), Some("alpha"));
+        assert_eq!(usrc.read_physical(1).as_deref(), Some("beta"));
     }
 
     #[test]

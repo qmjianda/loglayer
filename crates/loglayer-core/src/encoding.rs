@@ -76,6 +76,31 @@ pub fn encoding_rs_for(id: &str) -> &'static Encoding {
     }
 }
 
+/// 去掉 CRLF 物理行在按 `\n`（或 UTF-16 码元换行 `\n\0` / `\0\n`）切分后残留的行尾 CR。
+/// 所有行匹配/行摘要/工作区搜索内容应与显示、导出保持同一行内容语义。
+pub fn trim_line_cr<'a>(bytes: &'a [u8], encoding: &str) -> &'a [u8] {
+    let id = normalize_encoding(encoding).unwrap_or("utf-8");
+    if id == "utf-16-le" {
+        return if bytes.ends_with(b"\r\0") {
+            &bytes[..bytes.len() - 2]
+        } else {
+            bytes
+        };
+    }
+    if id == "utf-16-be" {
+        return if bytes.ends_with(b"\0\r") {
+            &bytes[..bytes.len() - 2]
+        } else {
+            bytes
+        };
+    }
+    if bytes.last() == Some(&b'\r') {
+        &bytes[..bytes.len() - 1]
+    } else {
+        bytes
+    }
+}
+
 pub fn decode_bytes(data: &[u8], encoding: &str) -> String {
     decode_cow(data, encoding).into_owned()
 }
@@ -528,5 +553,19 @@ mod tests {
             detect_encoding(&GBK.encode("错误 警告 日志 测试 中文 内容\n").0).encoding,
             "gbk"
         );
+    }
+
+    #[test]
+    fn trim_line_cr_handles_empty_single_and_double_byte_encodings() {
+        assert_eq!(trim_line_cr(b"", "utf-8"), b"");
+        assert_eq!(trim_line_cr(b"line", "utf-8"), b"line");
+        assert_eq!(trim_line_cr(b"line\r", "utf-8"), b"line");
+        assert_eq!(trim_line_cr(b"line\r", "gbk"), b"line");
+        assert_eq!(trim_line_cr(b"\r", "windows-1252"), b"");
+        // UTF-16 仅在完整结尾 CR 码元时才剥离，不误删普通字节
+        assert_eq!(trim_line_cr(b"A\0\r\0", "utf-16-le"), b"A\0");
+        assert_eq!(trim_line_cr(b"\0A\0\r", "utf-16-be"), b"\0A");
+        assert_eq!(trim_line_cr(b"A\0\r", "utf-16-le"), b"A\0\r");
+        assert_eq!(trim_line_cr(b"\r\0A\0", "utf-16-le"), b"\r\0A\0");
     }
 }

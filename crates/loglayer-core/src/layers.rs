@@ -1950,6 +1950,36 @@ mod tests {
     }
 
     #[test]
+    fn crlf_filter_and_ordered_transform_match_without_trailing_cr() {
+        let src = source_of("ERROR alpha\r\nINFO beta\r\nERROR gamma\r\n", None);
+        let filter = vec![layer(
+            "FILTER",
+            serde_json::json!({"query":"ERROR alpha$","regex":true}),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &filter).unwrap().unwrap(),
+            vec![0],
+            "普通 FILTER 正则锚定不得被行尾 \\r 阻断"
+        );
+
+        let ordered = vec![
+            layer(
+                "TRANSFORM",
+                serde_json::json!({"find":"alpha","replace":"omega","regex":false,"caseSensitive":true}),
+            ),
+            layer(
+                "FILTER",
+                serde_json::json!({"query":"omega$","regex":true}),
+            ),
+        ];
+        assert_eq!(
+            compute_base_visible(&src, &ordered).unwrap().unwrap(),
+            vec![0],
+            "TRANSFORM 后置过滤使用同一行内容语义"
+        );
+    }
+
+    #[test]
     fn level_stats_use_highest_priority_per_line() {
         let source = source_of(
             "WARN slow then ERROR boom\nERROR ERROR repeated\nfatal lower case\nINFO ok\nDEBUG trace TRACE\nplain line\n",
