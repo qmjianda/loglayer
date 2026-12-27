@@ -1,7 +1,9 @@
 //! 日志时间戳解析（对齐现有常见格式、Unix 与自定义格式语义）。
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 fn common_patterns() -> &'static [Regex] {
@@ -130,38 +132,164 @@ pub fn parse_unix_text(text: &str) -> Option<NaiveDateTime> {
     DateTime::from_timestamp(secs, nanos).map(|dt| dt.naive_utc())
 }
 
-/// 将 Python strptime 格式中的 `%z`/`%f` 差异转换为 chrono 可严格解析的格式。
-/// 返回 (chrono 格式, 小数分隔符是否需要从逗号替换为点)。
-fn translate_python_format(fmt: &str) -> (String, bool) {
-    let mut translated = fmt.to_string();
-    let mut comma_fraction = false;
-    if translated.contains(",%f") {
-        translated = translated.replace(",%f", "%.f");
-        comma_fraction = true;
-    }
-    translated = translated.replace(".%f", "%.f");
-    // Python `%z` 接受 `Z` 与 +HHMM/+HH:MM；chrono 需 `%#z` 才接受 `Z`。
-    // 跳过转义 `%%`，避免把字面量 `%z` 当指令改写。
-    let mut out = String::with_capacity(translated.len() + 4);
-    let mut chars = translated.chars().peekable();
+/// 预编译的自定义时间格式计划：chrono 格式串与（含 `%f` 时）定位小数位的 Python 正则。
+struct FormatPlan {
+    chrono_fmt: String,
+    fraction_regex: Option<Regex>,
+}
+
+thread_local! {
+    static FORMAT_PLANS: RefCell<HashMap<String, FormatPlan>> = RefCell::new(HashMap::new());
+}
+
+fn with_format_plan<T>(fmt: &str, f: impl FnOnce(&FormatPlan) -> T) -> T {
+    FORMAT_PLANS.with(|cache| {
+        let mut plans = cache.borrow_mut();
+        if !plans.contains_key(fmt) {
+            if plans.len() >= 128 {
+                plans.clear();
+            }
+            plans.insert(fmt.to_string(), build_format_plan(fmt));
+        }
+        let plan = plans.get(fmt).expect("format plan inserted");
+        f(plan)
+    })
+}
+
+/// Python strptime 格式的 chrono 等价翻译：`%f` 改为定宽 6 位微秒占位（输入先由正则右补零），
+/// `%z` 改为接受 `Z` 的 `%#z`；其他字面/指令保持不变，兼容原有严格解析。
+fn build_format_plan(fmt: &str) -> FormatPlan {
+    let mut chrono_fmt = String::with_capacity(fmt.len() + 4);
+    let mut fraction_count = 0usize;
+    let mut chars = fmt.chars();
     while let Some(ch) = chars.next() {
         if ch != '%' {
-            out.push(ch);
+            chrono_fmt.push(ch);
             continue;
         }
-        match chars.peek().copied() {
-            Some('%') => {
-                out.push_str("%%");
-                chars.next();
+        match chars.next() {
+            Some('%') => chrono_fmt.push_str("%%"),
+            Some('f') => {
+                chrono_fmt.push_str("%6f");
+                fraction_count += 1;
             }
-            Some('z') => {
-                out.push_str("%#z");
-                chars.next();
+            Some('z') => chrono_fmt.push_str("%#z"),
+            Some(other) => {
+                chrono_fmt.push('%');
+                chrono_fmt.push(other);
             }
-            _ => out.push('%'),
+            None => chrono_fmt.push('%'),
         }
     }
-    (out, comma_fraction)
+    let fraction_regex = if fraction_count > 0 {
+        build_python_fraction_regex(fmt)
+    } else {
+        None
+    };
+    FormatPlan {
+        chrono_fmt,
+        fraction_regex,
+    }
+}
+
+const PY_DAY: &str = r"(?:3[0-1]|[1-2][0-9]|0[1-9]|[1-9]| [1-9])";
+const PY_MONTH: &str = r"(?:1[0-2]|0[1-9]|[1-9])";
+const PY_HOUR: &str = r"(?:2[0-3]|[0-1][0-9]|[0-9])";
+const PY_MINUTE: &str = r"(?:[0-5][0-9]|[0-9])";
+const PY_SECOND: &str = r"(?:6[0-1]|[0-5][0-9]|[0-9])";
+const PY_MONTH_SHORT: &str = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)";
+const PY_WEEKDAY_SHORT: &str = r"(?:mon|tue|wed|thu|fri|sat|sun)";
+const PY_TIME: &str = r"(?:2[0-3]|[0-1][0-9]|[0-9]):(?:[0-5][0-9]|[0-9]):(?:6[0-1]|[0-5][0-9]|[0-9])";
+
+/// 与 Python `_strptime.TimeRE` 对齐的指令正则（仅用于定位 `%f` 捕获位置与长度约束）。
+fn python_directive_regex(directive: char) -> Option<&'static str> {
+    Some(match directive {
+        'a' => PY_WEEKDAY_SHORT,
+        'A' => "(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)",
+        'b' => PY_MONTH_SHORT,
+        'B' => "(?:january|february|march|april|may|june|july|august|september|october|november|december)",
+        'c' => r"(?:mon|tue|wed|thu|fri|sat|sun)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(?:3[0-1]|[1-2][0-9]|0[1-9]|[1-9]| [1-9])\s+(?:2[0-3]|[0-1][0-9]|[0-9]):(?:[0-5][0-9]|[0-9]):(?:6[0-1]|[0-5][0-9]|[0-9])\s+[0-9]{4}",
+        'd' => PY_DAY,
+        'G' => "[0-9]{4}",
+        'H' => PY_HOUR,
+        'I' => r"(?:1[0-2]|0[1-9]|[1-9])",
+        'j' => r"(?:36[0-6]|3[0-5][0-9]|[1-2][0-9][0-9]|0[1-9][0-9]|00[1-9]|[1-9][0-9]|0[1-9]|[1-9])",
+        'm' => PY_MONTH,
+        'M' => PY_MINUTE,
+        'p' => "(?:am|pm)",
+        'S' => PY_SECOND,
+        'U' | 'W' => r"(?:5[0-3]|[0-4][0-9]|[0-9])",
+        'V' => r"(?:5[0-3]|0[1-9]|[1-4][0-9]|[0-9])",
+        'w' => "[0-6]",
+        'u' => "[1-7]",
+        'x' => r"(?:1[0-2]|0[1-9]|[1-9])/(?:3[0-1]|[1-2][0-9]|0[1-9]|[1-9]| [1-9])/[0-9]{2}",
+        'X' => PY_TIME,
+        'y' => "[0-9]{2}",
+        'Y' => "[0-9]{4}",
+        'z' => r"(?:[+-][0-9]{2}:?[0-5][0-9](?::?[0-5][0-9](?:\.[0-9]{1,6})?)?|[zZ])",
+        'Z' => "(?:cst|gmt|utc)",
+        _ => return None,
+    })
+}
+
+fn build_python_fraction_regex(fmt: &str) -> Option<Regex> {
+    let mut pattern = String::from("^");
+    let mut chars = fmt.chars().peekable();
+    let mut groups = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            let directive = chars.next()?;
+            if directive == '%' {
+                pattern.push('%');
+            } else if directive == 'f' {
+                pattern.push_str("([0-9]{1,6})");
+                groups += 1;
+            } else {
+                pattern.push_str(python_directive_regex(directive)?);
+            }
+        } else if ch.is_whitespace() {
+            while chars.peek().is_some_and(|next| next.is_whitespace()) {
+                chars.next();
+            }
+            pattern.push_str(r"\s+");
+        } else {
+            if matches!(
+                ch,
+                '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            ) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+    }
+    if groups == 0 {
+        return None;
+    }
+    pattern.push('$');
+    RegexBuilder::new(&pattern)
+        .case_insensitive(true)
+        .build()
+        .ok()
+}
+
+fn parse_with_plan(text: &str, plan: &FormatPlan) -> Option<NaiveDateTime> {
+    let Some(regex) = plan.fraction_regex.as_ref() else {
+        return parse_translated_datetime(text, &plan.chrono_fmt);
+    };
+    let captures = regex.captures(text)?;
+    let mut normalized = String::with_capacity(text.len() + 6);
+    let mut last = 0usize;
+    for matched in captures.iter().skip(1).flatten() {
+        normalized.push_str(&text[last..matched.start()]);
+        let digits = matched.as_str();
+        normalized.push_str(digits);
+        for _ in digits.len()..6 {
+            normalized.push('0');
+        }
+        last = matched.end();
+    }
+    normalized.push_str(&text[last..]);
+    parse_translated_datetime(&normalized, &plan.chrono_fmt)
 }
 
 fn parse_translated_datetime(text: &str, fmt: &str) -> Option<NaiveDateTime> {
@@ -217,23 +345,8 @@ pub fn parse_with_format(text: &str, format: &str) -> Option<NaiveDateTime> {
     if fmt == "unix" || fmt == "%s" {
         return parse_unix_flexible(text);
     }
-    let (chrono_fmt, comma_fraction) = translate_python_format(fmt);
-    if !comma_fraction {
-        return parse_translated_datetime(text, &chrono_fmt);
-    }
-    // Python 格式 `,%f` 只接受逗号小数；转换为 chrono `%.f` 后逐个把候选逗号换成点。
-    for (idx, _) in text.match_indices(',') {
-        let mut candidate = String::with_capacity(text.len());
-        candidate.push_str(&text[..idx]);
-        candidate.push('.');
-        candidate.push_str(&text[idx + 1..]);
-        if let Some(dt) = parse_translated_datetime(&candidate, &chrono_fmt) {
-            return Some(dt);
-        }
-    }
-    None
+    with_format_plan(fmt, |plan| parse_with_plan(text, plan))
 }
-
 
 fn digit_at(b: &[u8], idx: usize, count: usize) -> Option<u32> {
     if idx + count > b.len() {
@@ -545,6 +658,68 @@ mod tests {
             parse_with_format("2024-01-15T10:30:45Z", "%Y-%m-%dT%H:%M:%S%z"),
             Some(base),
             "显式 %z 格式解析 Z 时区"
+        );
+    }
+
+    #[test]
+    fn parse_with_format_percent_f_matches_python_microseconds() {
+        let base = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 45)
+            .unwrap();
+        let dot_fmt = "%Y-%m-%d %H:%M:%S.%f";
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45.5", dot_fmt),
+            Some(base + Duration::milliseconds(500)),
+            "1 位小数按右补零到微秒"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45.123456", dot_fmt),
+            Some(base + Duration::microseconds(123_456))
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45.1234567", dot_fmt),
+            None,
+            "Python %f 最多 6 位小数，7 位必须拒绝"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45", dot_fmt),
+            None,
+            "格式含字面点与 %f 时必须提供小数部分"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15T10:30:45.1234567Z", "%Y-%m-%dT%H:%M:%S.%f%z"),
+            None,
+            "带时区的 7 位小数同样必须拒绝"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45,5", "%Y-%m-%d %H:%M:%S,%f"),
+            Some(base + Duration::milliseconds(500)),
+            "逗号小数格式保留"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45.5", "%Y-%m-%d %H:%M:%S,%f"),
+            None,
+            "逗号格式不接受点小数"
+        );
+        let bare_fmt = "%Y-%m-%d %H:%M:%S%f";
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45123", bare_fmt),
+            Some(base + Duration::microseconds(123_000)),
+            "裸 %f 应按微秒右补零，而不是纳秒整数值"
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:45123456", bare_fmt),
+            Some(base + Duration::microseconds(123_456))
+        );
+        assert_eq!(
+            parse_with_format("2024-01-15 10:30:451234567", bare_fmt),
+            None
+        );
+        assert_eq!(
+            parse_with_format("20240115103045123", "%Y%m%d%H%M%S%f"),
+            Some(base + Duration::microseconds(123_000)),
+            "紧凑格式中 %f 与前一数字指令相邻"
         );
     }
 

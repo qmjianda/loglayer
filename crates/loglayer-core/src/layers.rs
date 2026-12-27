@@ -1425,6 +1425,31 @@ mod tests {
     }
 
     #[test]
+    fn time_range_percent_f_uses_python_microsecond_semantics() {
+        let content = concat!(
+            "2024-01-15 11:00:00.5 half\n",
+            "2024-01-15 11:00:00.123456 full\n",
+            "2024-01-15 11:00:00.1234567 too-many\n",
+            "2024-01-15 11:00:00 missing\n",
+        );
+        let src = source_of(content, None);
+        let layers = vec![layer(
+            "TIME_RANGE",
+            serde_json::json!({
+                "pattern": r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)",
+                "format": "%Y-%m-%d %H:%M:%S.%f",
+                "start": "2024-01-15 11:00:00.1",
+                "end": ""
+            }),
+        )];
+        assert_eq!(
+            compute_base_visible(&src, &layers).unwrap().unwrap(),
+            vec![0, 1],
+            "%f 应接受 1..6 位并右补零到微秒，拒绝缺失小数与 7 位小数"
+        );
+    }
+
+    #[test]
     fn transform_whole_word_uses_unicode_word_boundaries_for_punctuation_and_cjk() {
         let run = |find: &str, content: &str| {
             transform_content(
