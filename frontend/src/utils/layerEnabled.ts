@@ -9,11 +9,21 @@ export function isLayerEffectivelyEnabled(
   layer: LogLayer,
   layersById: Map<string, LogLayer>,
 ): boolean {
-  if (!layer.enabled || layer.isSystemManaged) return false;
-  if (!layer.groupId) return true;
-  const parent = layersById.get(layer.groupId);
-  if (!parent) return true;
-  return isLayerEffectivelyEnabled(parent, layersById);
+  let current: LogLayer | undefined = layer;
+  const visited = new Set<LogLayer>();
+  let depth = 0;
+  while (current) {
+    // 与后端有效启用一致：任一层禁用/系统托管、祖先成环或深度超过 64 均视为无效。
+    if (depth > 64 || !current.enabled || current.isSystemManaged) return false;
+    if (!current.groupId) return true;
+    const parent = layersById.get(current.groupId);
+    if (!parent) return true;
+    if (visited.has(current)) return false;
+    visited.add(current);
+    current = parent;
+    depth += 1;
+  }
+  return true;
 }
 
 export function buildLayersById(layers: LogLayer[]): Map<string, LogLayer> {
