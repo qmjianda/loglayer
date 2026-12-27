@@ -1149,8 +1149,10 @@ impl AppState {
         };
         let mut out = BTreeMap::new();
         for (k, v) in map {
-            if let (Ok(idx), Some(comment)) = (k.parse::<u64>(), v.as_str()) {
-                out.insert(idx, comment.to_string());
+            if let Ok(idx) = k.parse::<u64>() {
+                // 旧 Python 恢复语义：非字符串注释归一为空字符串，而不是丢弃整条书签。
+                let comment = v.as_str().unwrap_or("").to_string();
+                out.insert(idx, comment);
             }
         }
         out

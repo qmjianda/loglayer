@@ -6137,6 +6137,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bookmark_restore_normalizes_non_string_comments_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let state = Arc::new(AppState::new());
+        assert!(state.put_workspace_state(
+            Some(&root),
+            "bookmarks.app.log",
+            r#"{"0":null,"1":"keep","2":42}"#,
+        ));
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        let bookmarks = bookmarks_via_host(&host).await;
+        let comments: Vec<(u64, &str)> = bookmarks
+            .iter()
+            .map(|entry| (entry.line_index, entry.comment.as_str()))
+            .collect();
+        assert_eq!(
+            comments,
+            vec![(0, ""), (1, "keep"), (2, "")],
+            "恢复书签时非字符串注释必须归一为空字符串，字符串注释保留，不能丢弃整条书签"
+        );
+    }
+
+    #[tokio::test]
     async fn cli_paths_outside_allowed_roots_are_skipped_by_ready() {
         let allowed = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
