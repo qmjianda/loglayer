@@ -111,11 +111,91 @@ fn find_next(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     memchr::memmem::find(&haystack[from..], needle).map(|offset| from + offset)
 }
 
+fn anchor_context<'a>(anchor: &'a AnchorRecord) -> (&'a [u8], &'a [u8]) {
+    let before: &[u8] = if anchor.context_before_raw.is_empty() {
+        anchor.context_before.as_bytes()
+    } else {
+        anchor.context_before_raw.as_slice()
+    };
+    let after: &[u8] = if anchor.context_after_raw.is_empty() {
+        anchor.context_after.as_bytes()
+    } else {
+        anchor.context_after_raw.as_slice()
+    };
+    (before, after)
+}
+
+fn empty_line_before_matches(data: &[u8], pos: usize, expected_before: &[u8]) -> bool {
+    if expected_before.is_empty() {
+        if pos == 0 {
+            return true;
+        }
+        let prev = data[pos - 1];
+        return prev == b'\n' || prev == b'\r' || prev == 0;
+    }
+    let start = pos.saturating_sub(ANCHOR_CONTEXT_BYTES);
+    data[start..pos].ends_with(expected_before)
+}
+
+fn resolve_empty_line_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
+    let (expected_before, expected_after) = anchor_context(anchor);
+    if let (Ok(start), Ok(end)) = (
+        usize::try_from(anchor.byte_start),
+        usize::try_from(anchor.byte_end),
+    ) {
+        if start == end && end <= data.len() {
+            let (before, after) = context_slices(data, start, start);
+            let before_ok = if expected_before.is_empty() {
+                start == 0 || empty_line_before_matches(data, start, expected_before)
+            } else {
+                before.ends_with(expected_before)
+            };
+            if before_ok && after.starts_with(expected_after) {
+                return AnchorResolution::Exact {
+                    byte_start: anchor.byte_start,
+                    byte_end: anchor.byte_end,
+                };
+            }
+        }
+    }
+    // 空行没有引文可搜索：用原上下文后段字节定位候选空行，并校验前上下文后缀，
+    // 多个候选无法消歧时悬空，避免静默跳到不同位置。
+    if expected_after.is_empty() || expected_after.len() > data.len() {
+        return AnchorResolution::Dangling;
+    }
+    let mut found: Option<usize> = None;
+    let mut search_from = 0usize;
+    let mut checked = 0usize;
+    while let Some(pos) = find_next(data, expected_after, search_from) {
+        checked += 1;
+        if checked > 256 {
+            return AnchorResolution::Dangling;
+        }
+        if empty_line_before_matches(data, pos, expected_before) {
+            if found.is_some() {
+                return AnchorResolution::Dangling;
+            }
+            found = Some(pos);
+        }
+        search_from = pos + 1;
+    }
+    match found {
+        Some(pos) => AnchorResolution::Relocated {
+            byte_start: pos as u64,
+            byte_end: pos as u64,
+        },
+        None => AnchorResolution::Dangling,
+    }
+}
+
 /// 解析锚点：
 /// - 原字节范围内容哈希一致 => Exact；
 /// - 否则在数据中查找引文（校验引文哈希），结合上下文匹配消除歧义；
 /// - 未找到或候选歧义且无上下文匹配 => Dangling（保留原记录，不静默指向其他内容）。
 pub fn resolve_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
+    if anchor.quote_raw.is_empty() && anchor.quote.is_empty() {
+        return resolve_empty_line_anchor(data, anchor);
+    }
     if let (Ok(start), Ok(end)) = (
         usize::try_from(anchor.byte_start),
         usize::try_from(anchor.byte_end),
@@ -324,6 +404,40 @@ mod tests {
             }
             other => panic!("expected relocated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn empty_line_anchor_relocates_instead_of_matching_stale_empty_slice() {
+        let original = b"alpha\n\nomega\n";
+        let source = memory_source(original);
+        let (start, end) = source.line_byte_range(1).unwrap();
+        assert_eq!((start, end), (6, 6), "空行锚点是空字节范围");
+        let anchor = anchor_for_range(original, start, end).unwrap();
+        assert!(anchor.quote.is_empty());
+        assert_eq!(
+            resolve_anchor(original, &anchor),
+            AnchorResolution::Exact {
+                byte_start: 6,
+                byte_end: 6
+            }
+        );
+
+        let inserted = b"header\nalpha\n\nomega\n";
+        assert_eq!(
+            resolve_anchor(inserted, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: 13,
+                byte_end: 13
+            },
+            "空行锚点不得因空切片哈希恒等而停留在旧偏移"
+        );
+
+        let rewritten = b"alpha\nX\nomega\n";
+        assert_eq!(
+            resolve_anchor(rewritten, &anchor),
+            AnchorResolution::Dangling,
+            "空行被非空内容替换时必须悬空，不得静默标记其他行"
+        );
     }
 
     #[test]
