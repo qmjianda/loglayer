@@ -3886,6 +3886,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gzip_open_rebuilds_cache_after_same_size_same_mtime_content_change() {
+        use std::io::Write as _;
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let gz_path = workspace_dir.path().join("app.log.gz");
+        let encode = |content: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(content).unwrap();
+            encoder.finish().unwrap()
+        };
+        let first = encode(b"first line\n");
+        let second = encode(b"other line\n");
+        assert_eq!(first.len(), second.len());
+        std::fs::write(&gz_path, &first).unwrap();
+        let original_mtime = std::fs::metadata(&gz_path).unwrap().modified().unwrap();
+
+        open_via_host(&host, "gz1", gz_path.to_str().unwrap()).await;
+        let (_, rows) = host
+            .execute(
+                "gz-read-first",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "gz1".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                assert_eq!(lines.rows[0].as_ref().unwrap().content, "first line");
+            }
+            other => panic!("unexpected rows result: {other:?}"),
+        }
+
+        // 同大小内容重新压缩并恢复 mtime：重新打开必须读取新内容，不得复用旧解压缓存。
+        std::fs::write(&gz_path, &second).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gz_path)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        let meta = std::fs::metadata(&gz_path).unwrap();
+        assert_eq!(meta.len(), first.len() as u64);
+        assert_eq!(meta.modified().unwrap(), original_mtime);
+
+        open_via_host(&host, "gz2", gz_path.to_str().unwrap()).await;
+        let (_, rows) = host
+            .execute(
+                "gz-read-second",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "gz2".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                assert_eq!(
+                    lines.rows[0].as_ref().unwrap().content,
+                    "other line",
+                    "同大小同 mtime 的 gzip 内容变化必须使解压缓存失效"
+                );
+            }
+            other => panic!("unexpected rows result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn valid_gzip_failing_validation_or_encoding_cleans_decompressed_cache() {
         use std::io::Write as _;
         let state = Arc::new(AppState::new());
