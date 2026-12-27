@@ -11,8 +11,7 @@
 import { logger } from './utils/logger';
 import { applyStatsFinished } from './utils/layerStats';
 import { pathsEqual } from './utils/pathIdentity';
-import { gotoLineTotalLines, resolveGotoLineVisualIndex } from './utils/lineCoordinates';
-import { useHighlightedPhysicalLine } from './hooks/useHighlightedPhysicalLine';
+import { gotoLineTotalLines } from './utils/lineCoordinates';
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Columns2, Search } from 'lucide-react';
 import { DockviewApi } from 'dockview-react';
@@ -32,14 +31,14 @@ import {
   openFile,
   syncAll,
   toggleBookmark,
-  getNearestBookmarkIndex,
   getLinesByIndices,
   setCacheConfig,
   setWorkerConfig,
   removeWorkspaceFile,
-  physicalToVisualIndex,
 } from './bridge_client';
 import { makeEncodingChangeHandler } from './utils/encoding';
+import { applyDisplayLayoutFields } from './utils/displayLayout';
+import type { DisplayLayout } from './generated/rpc';
 import { basename, panelIdForFile, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
 import { splitActivePanel, closeActivePanel } from './utils/editorPanels';
@@ -72,6 +71,7 @@ import { useCommands } from './hooks/useCommands';
 import { useSettings, SettingsProvider } from './hooks/useSettings';
 import { useResponsive } from './hooks/useResponsive';
 import { useFileWatch } from './hooks/useFileWatch';
+import { useDisplayNavigation } from './hooks/useDisplayNavigation';
 import { FILE_LOADING_MESSAGE } from './constants/statusMessages';
 
 const AppContent: React.FC = () => {
@@ -295,6 +295,8 @@ const AppContent: React.FC = () => {
     setScrollToIndex,
     highlightedIndex,
     setHighlightedIndex,
+    highlightedPhysical,
+    setHighlightedPhysical,
     isProcessing,
     setIsProcessing,
     loadingProgress,
@@ -309,12 +311,17 @@ const AppContent: React.FC = () => {
   // ===== 文件监视 (File Watch) =====
   const { watched, statuses, startWatching, stopWatching } = useFileWatch(
     files.filter((file) => file.wasOpen !== false).map((file) => file.id),
-    ({ fileId, lineCount, rawLineCount, matchCount, size, generation, change }) => {
+    ({ fileId, lineCount, rawLineCount, matchCount, displayLayout, size, generation, change }) => {
       if (generation > 0 && change !== 'append') invalidateBookmarkCache(fileId);
       setBridgedCount(fileId, lineCount);
       setFiles((prev) =>
         prev.map((file) =>
-          file.id === fileId ? { ...file, lineCount, rawCount: rawLineCount, size } : file,
+          file.id === fileId
+            ? applyDisplayLayoutFields(
+                { ...file, lineCount, rawCount: rawLineCount, size },
+                displayLayout,
+              )
+            : file,
         ),
       );
       setProcessedCache((prev) => {
@@ -353,24 +360,64 @@ const AppContent: React.FC = () => {
     jumpTo: handleJumpToBookmark,
   } = useBookmarks(activeFileId, activeWatch?.generation);
 
+  // 折叠布局变化时同步有效搜索匹配数（状态栏计数与结果列表据此刷新）
+  const handleDisplayLayoutApplied = useCallback(
+    (fileId: string, layout: DisplayLayout) => {
+      setProcessedCache((prev) => {
+        const existing = prev[fileId];
+        if (existing?.searchMatchCount === layout.searchMatchCount) return prev;
+        return {
+          ...prev,
+          [fileId]: {
+            ...(existing ?? { layerStats: {}, searchMatchCount: 0 }),
+            searchMatchCount: layout.searchMatchCount,
+          },
+        };
+      });
+    },
+    [setProcessedCache],
+  );
+
+  // ===== 折叠显示布局与物理行导航 =====
+  const {
+    activeFileIdLiveRef,
+    applyDisplayLayout,
+    revealPhysicalAndJump,
+    toggleHiddenRun,
+    collapseAllHiddenRuns,
+    findNextSearchMatchWithJump,
+    jumpToPhysical,
+    jumpToLineNumber,
+    jumpToBookmarkIndex,
+    selectLine,
+  } = useDisplayNavigation({
+    activeFileId,
+    setFiles,
+    highlightedPhysical,
+    findNextSearchMatch,
+    handleJumpToLine,
+    handleJumpToBookmark,
+    setHighlightedIndex,
+    setHighlightedPhysical,
+    onDisplayLayoutApplied: handleDisplayLayoutApplied,
+  });
+
+  const handleCollapseAllHiddenRuns = useCallback(() => {
+    void collapseAllHiddenRuns();
+  }, [collapseAllHiddenRuns]);
+
   // ===== 书签快捷键导航 (Bookmark Shortcuts) =====
   useBookmarkLogic({
     activeFileId,
-    highlightedIndex,
+    highlightedPhysical,
     setHighlightedIndex,
+    setHighlightedPhysical,
     setScrollToIndex,
+    onDisplayLayoutObserved: applyDisplayLayout,
   });
 
-  // 过滤视图下 highlightedIndex 是可视索引；当前行显示与跳转框预填必须使用物理行号。
-  const highlightedPhysicalLine = useHighlightedPhysicalLine(
-    activeFileId,
-    highlightedIndex,
-    `${activeFile?.lineCount ?? 0}|${activeFile?.rawCount ?? 0}|${bridgedUpdateTrigger}`,
-  );
-  const currentLineNumber =
-    highlightedPhysicalLine !== null ? highlightedPhysicalLine + 1 : undefined;
-  const lineJumpFileIdRef = useRef<string | null>(activeFileId);
-  lineJumpFileIdRef.current = activeFileId;
+  // 折叠/过滤视图下 highlightedIndex 是显示行索引；当前行显示与跳转框预填统一使用物理行号。
+  const currentLineNumber = highlightedPhysical !== null ? highlightedPhysical + 1 : undefined;
   // F2/Shift+F2 快捷键跳转到上/下一个书签
   const [isLayerProcessing, setIsLayerProcessing] = React.useState(false);
 
@@ -390,19 +437,6 @@ const AppContent: React.FC = () => {
     activeFilePath: activeFile?.path,
     handleFileActivate,
   });
-
-  // 导航到下一个搜索匹配项，并自动滚动到底部/指定行
-  const findNextSearchMatchWithJump = useCallback(
-    async (direction: 'next' | 'prev') => {
-      // [OPTIMIZATION] Nearest neighbor jumping
-      // If we have a highlighted index (user click or previous jump), we find the match nearest to it.
-      const nextIdx = await findNextSearchMatch(direction, highlightedIndex);
-      if (nextIdx !== -1) {
-        handleJumpToLine(nextIdx, activeFile?.lineCount || 0);
-      }
-    },
-    [findNextSearchMatch, handleJumpToLine, activeFile?.lineCount, highlightedIndex],
-  );
 
   // ===== 桥接层集成 (Bridge Integration) =====
   // 监听来自 Python 后端的信号（文件加载完成、搜索完成、统计完成等）。
@@ -436,9 +470,8 @@ const AppContent: React.FC = () => {
       if (pendingJump) {
         if (info.path && pathsEqual(info.path, pendingJump.path)) {
           pendingJumpRef.current = null;
-          setTimeout(async () => {
-            const visual = await physicalToVisualIndex(fileId, pendingJump.line - 1);
-            handleJumpToLine(visual >= 0 ? visual : pendingJump.line - 1, info.lineCount);
+          setTimeout(() => {
+            void revealPhysicalAndJump(fileId, pendingJump.line - 1);
           }, 0);
         }
       }
@@ -446,14 +479,20 @@ const AppContent: React.FC = () => {
     },
 
     // 当后端 Pipeline 运行结束（过滤/搜索合并）后触发
-    onPipelineFinished: (fileId, newTotal, matchCount) => {
+    onPipelineFinished: (fileId, newTotal, matchCount, displayLayout) => {
       timingLog('signal.pipelineFinished', fileId, `total=${newTotal} matches=${matchCount}`);
       if (indexingFileIdsRef.current.has(fileId)) {
         logger.debug('App', `Ignoring pipelineFinished while indexing: ${fileId}`);
         return;
       }
       setBridgedCount(fileId, newTotal);
-      setFiles((prev) => prev.map((f) => (f.id === fileId ? { ...f, lineCount: newTotal } : f)));
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.id === fileId
+            ? applyDisplayLayoutFields({ ...f, lineCount: newTotal }, displayLayout)
+            : f,
+        ),
+      );
       setProcessedCache((prev) => {
         const newCache = { ...prev };
         newCache[fileId] = {
@@ -618,8 +657,9 @@ const AppContent: React.FC = () => {
   // 切换文件时清除上一文件的行号指示，避免空文件状态栏显示旧行号。
   useEffect(() => {
     setHighlightedIndex(null);
+    setHighlightedPhysical(null);
     setScrollToIndex(null);
-  }, [activeFileId, setHighlightedIndex, setScrollToIndex]);
+  }, [activeFileId, setHighlightedIndex, setHighlightedPhysical, setScrollToIndex]);
 
   useEffect(() => {
     setClosedPanels([]);
@@ -758,10 +798,8 @@ const AppContent: React.FC = () => {
       }
       if (existing) {
         handleFileActivateWithLoad(existing.id);
-        if (existing.lineCount > 0) {
-          void physicalToVisualIndex(existing.id, line - 1).then((visual) => {
-            handleJumpToLine(visual >= 0 ? visual : line - 1, existing.lineCount);
-          });
+        if ((existing.rawCount ?? existing.lineCount) > 0) {
+          void revealPhysicalAndJump(existing.id, line - 1);
         } else {
           pendingJumpRef.current = { path, line };
         }
@@ -770,7 +808,7 @@ const AppContent: React.FC = () => {
       pendingJumpRef.current = { path, line };
       handleOpenFileByPath(path, basename(path));
     },
-    [files, handleFileActivateWithLoad, handleJumpToLine, handleOpenFileByPath],
+    [files, handleFileActivateWithLoad, handleOpenFileByPath, revealPhysicalAndJump],
   );
 
   const handleEditorFileClosed = useCallback(
@@ -816,6 +854,7 @@ const AppContent: React.FC = () => {
     canReopenClosed: closedPanels.length > 0,
     onReopenClosed: handleReopenClosedPanel,
     onExportVisible: handleExportVisible,
+    onCollapseAllHiddenRuns: handleCollapseAllHiddenRuns,
   });
 
   return (
@@ -944,6 +983,7 @@ const AppContent: React.FC = () => {
           searchMatchCount={searchMatchCount}
           currentMatchNumber={currentMatchNumber}
           pipelineRevision={bridgedUpdateTrigger}
+          layoutRevision={activeFile?.layoutRevision ?? 0}
           isWatching={isWatching}
           hasNewContent={false}
           onToggleWatch={handleToggleWatch}
@@ -954,7 +994,7 @@ const AppContent: React.FC = () => {
           onFileRemove={handleFileRemove}
           onFileRemoveFromHistory={handleFileRemoveFromHistory}
           onFindNavigate={findNextSearchMatchWithJump}
-          onJumpToLine={(idx) => handleJumpToLine(idx, activeFile?.lineCount || 0)}
+          onJumpToLine={jumpToPhysical}
           onJumpToRank={jumpToRank}
           onWorkspaceResult={handleWorkspaceResult}
           recentFiles={recentFiles}
@@ -983,6 +1023,9 @@ const AppContent: React.FC = () => {
                   onSelectLayer={handleSelectFilterLayer}
                   onRemoveLayer={handleRemoveFilterLayer}
                   onClearSearchFilter={handleClearSearchFilter}
+                  hiddenRunCount={activeFile.hiddenRunCount ?? 0}
+                  expandedRunCount={activeFile.expandedRunCount ?? 0}
+                  onCollapseAll={handleCollapseAllHiddenRuns}
                 />
               )}
               {/* 中间编辑器区域（dockview 分屏承载） */}
@@ -1007,7 +1050,9 @@ const AppContent: React.FC = () => {
                 bookmarks={bookmarks}
                 restoreState={restoreState}
                 onOpen={handleOpenFolder}
-                onLineClick={(idx) => setHighlightedIndex(idx)}
+                onLineClick={selectLine}
+                onToggleHiddenRun={toggleHiddenRun}
+                onDisplayLayoutObserved={applyDisplayLayout}
                 onAddLayer={(type, config) => addLayer(type, config)}
                 onToggleBookmark={handleToggleBookmark}
                 onUpdateBookmarkComment={handleUpdateBookmarkComment}
@@ -1050,7 +1095,9 @@ const AppContent: React.FC = () => {
           }
           onLayerDrop={(draggedId, targetId, position) => handleDrop(draggedId, targetId, position)}
           onAddLayer={addLayer}
-          onJumpToLine={(idx) => handleJumpToLine(idx, activeFile?.lineCount || 0)}
+          onJumpToLine={(idx) =>
+            handleJumpToLine(idx, activeFile?.displayCount ?? activeFile?.lineCount ?? 0)
+          }
           onUndo={undo}
           onRedo={redo}
           onPresetApply={applyPreset}
@@ -1058,11 +1105,7 @@ const AppContent: React.FC = () => {
           onSavePresetWithName={handleSavePresetWithName}
           onToggleBookmark={handleToggleBookmark}
           onClearBookmarks={handleClearBookmarks}
-          onJumpToBookmark={(idx) =>
-            handleJumpToBookmark(idx, (visualIdx) =>
-              handleJumpToLine(visualIdx, activeFile?.lineCount || 0),
-            )
-          }
+          onJumpToBookmark={jumpToBookmarkIndex}
         />
       </div>
 
@@ -1075,6 +1118,7 @@ const AppContent: React.FC = () => {
         isSearching={isSearching}
         operationStatus={operationStatus}
         searchMatchCount={searchMatchCount}
+        hiddenRunCount={activeFile?.hiddenRunCount ?? 0}
         currentLine={currentLineNumber}
         selectionStats={selectionStats}
         hasActiveFile={Boolean(activeFile)}
@@ -1117,13 +1161,7 @@ const AppContent: React.FC = () => {
         currentLine={currentLineNumber}
         onGoToLine={(lineNum) => {
           setIsGoToLineVisible(false);
-          if (!activeFileId) return;
-          const requestFileId = activeFileId;
-          const visibleCount = activeFile?.lineCount || 0;
-          void resolveGotoLineVisualIndex(requestFileId, lineNum).then((visual) => {
-            if (visual < 0 || lineJumpFileIdRef.current !== requestFileId) return;
-            handleJumpToLine(visual, visibleCount);
-          });
+          jumpToLineNumber(lineNum);
         }}
         invalidLog={
           invalidLogFile

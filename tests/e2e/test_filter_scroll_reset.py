@@ -41,8 +41,11 @@ def _logviewer_state(page):
             const status = el.querySelector('[role="status"]');
             const totalText = status ? status.textContent : '';
             const m = totalText.match(/共\\s*([\\d,]+)\\s*行/);
-            const row0 = document.querySelector('.log-row[data-log-index="0"]');
-            const row0Top = row0 ? row0.getBoundingClientRect().top : null;
+            // 过滤后首行可能是前导折叠占位行（.log-fold-placeholder）或第一条真实日志行
+            const firstRow =
+                document.querySelector('.log-fold-placeholder') ||
+                document.querySelector('.log-row');
+            const row0Top = firstRow ? firstRow.getBoundingClientRect().top : null;
             return {
                 scrollTop: el.scrollTop,
                 scrollHeight: el.scrollHeight,

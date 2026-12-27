@@ -58,6 +58,7 @@ const DEFAULT_CONFIG: SearchConfig = {
   caseSensitive: false,
   wholeWord: false,
   mode: 'highlight',
+  includeHidden: false,
 };
 
 function defaultTabState(): TabSearchState {
@@ -121,7 +122,8 @@ export const useSearchStore = create<SearchStore>()((set, get) => ({
         config.regex !== tab.config.regex ||
         config.caseSensitive !== tab.config.caseSensitive ||
         config.wholeWord !== tab.config.wholeWord ||
-        config.mode !== tab.config.mode;
+        config.mode !== tab.config.mode ||
+        Boolean(config.includeHidden) !== Boolean(tab.config.includeHidden);
       if (!changed) return state;
       // 同一查询下搜索配置变化会改变匹配集：重置当前匹配，等待新管线完成后自动定位首条。
       return {

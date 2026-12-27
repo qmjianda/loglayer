@@ -1,9 +1,20 @@
 import React from 'react';
-import { Braces, Clock3, Filter, Layers, ListFilter, Replace, Search, X } from 'lucide-react';
+import {
+  Braces,
+  Clock3,
+  Filter,
+  FoldVertical,
+  Layers,
+  ListFilter,
+  Replace,
+  Search,
+  X,
+} from 'lucide-react';
 import type { LayerRegistryEntry, LogLayer, SearchConfig } from '../types';
 import { LayerType } from '../types';
 import { getQuickLevels, isFilteringLayer, isQuickLevelLayer } from '../utils/levelFilter';
 import { buildLayersById, isLayerEffectivelyEnabled } from '../utils/layerEnabled';
+import { formatShortcut } from '../constants/shortcuts';
 
 interface FilterBarProps {
   layers: LogLayer[];
@@ -13,6 +24,11 @@ interface FilterBarProps {
   onSelectLayer: (id: string) => void;
   onRemoveLayer: (id: string) => void;
   onClearSearchFilter: () => void;
+  /** 当前文件隐藏段数量（>0 时显示全部折叠按钮） */
+  hiddenRunCount?: number;
+  /** 当前已展开隐藏段数量（0 时按钮禁用） */
+  expandedRunCount?: number;
+  onCollapseAll?: () => void;
 }
 
 const LAYER_ICONS: Partial<Record<LayerType, React.ReactNode>> = {
@@ -125,6 +141,9 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   onSelectLayer,
   onRemoveLayer,
   onClearSearchFilter,
+  hiddenRunCount = 0,
+  expandedRunCount = 0,
+  onCollapseAll,
 }) => {
   const layersById = buildLayersById(layers);
   const activeLayers = layers.filter(
@@ -192,6 +211,20 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           </button>
         </span>
       ))}
+
+      {hiddenRunCount > 0 && (
+        <button
+          type="button"
+          onClick={() => onCollapseAll?.()}
+          disabled={expandedRunCount === 0}
+          aria-label="全部折叠隐藏段"
+          title={`全部折叠隐藏段 (${formatShortcut('Mod+Alt+[')})`}
+          className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 shrink-0 cursor-pointer text-theme-secondary hover:bg-theme-hover hover:text-theme-primary disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-theme-focus"
+        >
+          <FoldVertical size={11} aria-hidden="true" />
+          <span>全部折叠</span>
+        </button>
+      )}
     </div>
   );
 };

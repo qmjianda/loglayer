@@ -60,8 +60,12 @@ export interface UseUIStateReturn {
   // Scroll/highlight
   scrollToIndex: number | null;
   setScrollToIndex: (index: number | null) => void;
+  /** 当前高亮行在显示行坐标中的索引（滚动/高亮渲染用） */
   highlightedIndex: number | null;
   setHighlightedIndex: (index: number | null) => void;
+  /** 当前高亮行对应的原始物理行号（状态栏/搜索/书签导航基准） */
+  highlightedPhysical: number | null;
+  setHighlightedPhysical: (index: number | null) => void;
 
   // Processing status
   isProcessing: boolean;
@@ -75,8 +79,8 @@ export interface UseUIStateReturn {
   workspaceRoot: { path: string; name: string } | null;
   setWorkspaceRoot: (root: { path: string; name: string } | null) => void;
 
-  // Jump to line helper
-  handleJumpToLine: (index: number, totalLines: number) => void;
+  // Jump to line helper（display index + display total；可选物理行号）
+  handleJumpToLine: (index: number, totalLines: number, physicalIndex?: number | null) => void;
 
   // Log viewer interaction handler
   handleLogViewerInteraction: () => void;
@@ -126,6 +130,7 @@ export function useUIState({
   // Scroll/highlight
   const [scrollToIndex, setScrollToIndex] = useState<number | null>(null);
   const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null);
+  const [highlightedPhysical, setHighlightedPhysical] = useState<number | null>(null);
 
   // Processing status
   const [isProcessing, setIsProcessing] = useState(false);
@@ -269,22 +274,28 @@ export function useUIState({
     },
     [],
   );
-  const handleJumpToLine = useCallback((index: number, totalLines: number) => {
-    if (totalLines === 0) return;
+  const handleJumpToLine = useCallback(
+    (index: number, totalLines: number, physicalIndex?: number | null) => {
+      if (totalLines === 0) return;
 
-    const boundedIndex = Math.max(0, Math.min(index, totalLines - 1));
+      const boundedIndex = Math.max(0, Math.min(index, totalLines - 1));
 
-    setScrollToIndex(boundedIndex);
-    setHighlightedIndex(boundedIndex);
+      setScrollToIndex(boundedIndex);
+      setHighlightedIndex(boundedIndex);
+      if (physicalIndex !== undefined) {
+        setHighlightedPhysical(physicalIndex);
+      }
 
-    // 先清空上一跳的清空定时器，防止快速连续跳转时旧定时器清除新滚动信号
-    if (scrollResetTimerRef.current !== null) {
-      clearTimeout(scrollResetTimerRef.current);
-    }
-    scrollResetTimerRef.current = window.setTimeout(() => {
-      setScrollToIndex(null);
-    }, 150);
-  }, []);
+      // 先清空上一跳的清空定时器，防止快速连续跳转时旧定时器清除新滚动信号
+      if (scrollResetTimerRef.current !== null) {
+        clearTimeout(scrollResetTimerRef.current);
+      }
+      scrollResetTimerRef.current = window.setTimeout(() => {
+        setScrollToIndex(null);
+      }, 150);
+    },
+    [],
+  );
 
   // Handle log viewer interaction (clears highlight when user interacts)
   const handleLogViewerInteraction = useCallback(() => {
@@ -315,6 +326,8 @@ export function useUIState({
     setScrollToIndex,
     highlightedIndex,
     setHighlightedIndex,
+    highlightedPhysical,
+    setHighlightedPhysical,
     isProcessing,
     setIsProcessing,
     loadingProgress,

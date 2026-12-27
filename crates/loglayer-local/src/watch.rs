@@ -134,7 +134,7 @@ pub fn try_commit_refresh(
     } = refresh;
     session.source = source;
     session.json_info = json_info;
-    session.result = plan;
+    session.replace_result(plan);
     session.watch_state = WatchState::Ready;
     // 纯追加保留并增量扩展块时间摘要；touched_last_line/截断/替换/重写清空缓存（旧规范口径）。
     if change == "append" && !touched_last_line {
@@ -326,7 +326,7 @@ mod tests {
         let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
         session.layers = layers;
         session.search_config = search;
-        session.result = Arc::new(plan);
+        session.replace_result(Arc::new(plan));
         session
     }
 
@@ -444,6 +444,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "highlight".into(),
+            include_hidden: false,
         });
         let snapshot = open_with_plan(&file, layers_value, search.clone());
         let old_lines = snapshot.source.line_count();

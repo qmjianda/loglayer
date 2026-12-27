@@ -11,7 +11,7 @@ pub use invalid_log::*;
 pub use rpc::*;
 
 /// 协议版本：客户端与服务端握手时校验；结构不兼容变更必须递增。
-pub const RPC_PROTOCOL_VERSION: u32 = 1;
+pub const RPC_PROTOCOL_VERSION: u32 = 3;
 
 #[cfg(test)]
 mod tests {

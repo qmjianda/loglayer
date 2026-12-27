@@ -113,4 +113,42 @@ describe('StatusBar', () => {
     expect(screen.getByText('1,234 条匹配')).toBeTruthy();
     expect(screen.queryByText(/matches/)).toBeNull();
   });
+
+  it('展示可见命中/原始总行与隐藏段数，不暴露显示行数', () => {
+    const { rerender } = renderBar({
+      lines: 1458,
+      totalLines: 20000,
+      hiddenRunCount: 1358,
+    });
+    expect(screen.getByTestId('status-line-counts').textContent).toBe('1,458/20,000');
+    expect(screen.getByTestId('status-hidden-runs').textContent).toBe('隐藏 1,358 段');
+    expect(screen.queryByText(/显示/)).toBeNull();
+
+    // 展开/折叠改变宿主显示行数但状态栏计数仍保持同一组 props
+    rerender(
+      <SettingsProvider>
+        <StatusBar
+          lines={1458}
+          totalLines={20000}
+          hiddenRunCount={1358}
+          size={1024}
+          hasActiveFile
+          encoding="utf-8"
+          encodingLabel="UTF-8"
+          encodingSource="bom"
+          onGoToLine={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenShortcuts={vi.fn()}
+        />
+      </SettingsProvider>,
+    );
+    expect(screen.getByTestId('status-line-counts').textContent).toBe('1,458/20,000');
+    expect(screen.getByTestId('status-hidden-runs').textContent).toBe('隐藏 1,358 段');
+  });
+
+  it('无隐藏段时不显示隐藏段计数，当前行显示物理行号', () => {
+    renderBar({ hiddenRunCount: 0, currentLine: 17777 });
+    expect(screen.queryByTestId('status-hidden-runs')).toBeNull();
+    expect(screen.getByTitle('跳转到行 (Ctrl+G)').textContent).toContain('行 17777');
+  });
 });

@@ -7,10 +7,10 @@ import {
   updateBookmarkComment as apiUpdateComment,
   clearBookmarks as apiClearBookmarks,
   getLinesByIndices,
-  physicalToVisualIndex,
+  revealPhysicalLine,
 } from '../bridge_client';
 import { beginRequest, isRequestCurrent, useRequestScope } from '../store/requestScope';
-import type { ContentAnchor } from '../generated/rpc';
+import type { ContentAnchor, DisplayLayout } from '../generated/rpc';
 
 export interface BookmarkPreview {
   index: number;
@@ -215,13 +215,16 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
   }, [activeFileId, writeCache]);
 
   const jumpTo = useCallback(
-    async (lineIndex: number, onJump: (visualIdx: number) => void) => {
+    async (
+      lineIndex: number,
+      onJump: (displayIndex: number, layout: DisplayLayout, physicalIndex: number) => void,
+    ) => {
       if (!activeFileId) return;
       const token = beginRequest('bookmarks-jump');
-      const visualIdx = await physicalToVisualIndex(activeFileId, lineIndex);
+      const revealed = await revealPhysicalLine(activeFileId, lineIndex);
       // 等待期间已切换文件/卸载：丢弃旧文件跳转结果，避免滚动到新文件错误行
-      if (!isRequestCurrent(token)) return;
-      onJump(visualIdx);
+      if (!isRequestCurrent(token) || !revealed || revealed.displayIndex < 0) return;
+      onJump(revealed.displayIndex, revealed.layout, lineIndex);
     },
     [activeFileId],
   );

@@ -1,6 +1,7 @@
 mod access;
 mod cache;
 mod conversion;
+mod display_view;
 mod export_view;
 mod host;
 mod rpc;

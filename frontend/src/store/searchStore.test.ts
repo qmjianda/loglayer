@@ -25,6 +25,7 @@ describe('TabState 生命周期', () => {
       caseSensitive: false,
       wholeWord: false,
       mode: 'highlight',
+      includeHidden: false,
     });
     expect(tab.currentMatchRank).toBe(-1);
     expect(tab.currentMatchIndex).toBe(-1);
@@ -97,6 +98,21 @@ describe('面板级独立搜索状态', () => {
     store.setConfig('panel-A', { caseSensitive: true });
     expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(2);
     store.setConfig('panel-A', { mode: 'filter' });
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(-1);
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchIndex).toBe(-1);
+  });
+
+  it('includeHidden 配置变化重置当前匹配，相同值不重置', () => {
+    const store = useSearchStore.getState();
+    store.ensureTab('panel-A');
+    store.setQuery('panel-A', 'ERROR');
+    store.setCurrentMatch('panel-A', 2, 20);
+
+    store.setConfig('panel-A', { includeHidden: false });
+    expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(2);
+
+    store.setConfig('panel-A', { includeHidden: true });
+    expect(useSearchStore.getState().tabs['panel-A'].config.includeHidden).toBe(true);
     expect(useSearchStore.getState().tabs['panel-A'].currentMatchRank).toBe(-1);
     expect(useSearchStore.getState().tabs['panel-A'].currentMatchIndex).toBe(-1);
   });

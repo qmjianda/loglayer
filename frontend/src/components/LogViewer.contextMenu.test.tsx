@@ -9,6 +9,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { LogViewer } from './LogViewer';
 
+vi.mock('../bridge_client', () => ({
+  readDisplayRows: vi.fn(async () => null),
+}));
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();

@@ -42,6 +42,12 @@ export const SHORTCUTS: ShortcutDefinition[] = [
   { id: 'panel.splitDown', keys: 'Mod+Shift+\\', description: '向下分屏', category: '面板' },
   { id: 'panel.close', keys: 'Alt+W', description: '关闭当前面板', category: '面板' },
   {
+    id: 'view.collapseAll',
+    keys: 'Mod+Alt+[',
+    description: '全部折叠隐藏段',
+    category: '面板',
+  },
+  {
     id: 'panel.reopenClosed',
     keys: 'Mod+Alt+T',
     description: '重新打开关闭的标签',
@@ -125,6 +131,9 @@ function keyMatches(event: KeyboardEvent, key: string): boolean {
   }
   if (normalized === '-') {
     return event.key === '-' || event.key === '_';
+  }
+  if (normalized === '[') {
+    return event.key === '[' || event.code === 'BracketLeft';
   }
   if (normalized.length === 1) {
     if (event.key.toLowerCase() === normalized) return true;

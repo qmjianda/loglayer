@@ -6,7 +6,7 @@ import { HighlightColorMenu } from './HighlightColorMenu';
 import { detectJson } from '../../utils/jsonTree';
 import { copyTextWithFeedback } from '../../utils/clipboard';
 import { LayerType } from '../../types';
-import type { LogLine } from '../../types';
+import type { DisplayRow } from '../../generated/rpc';
 
 export interface ContextMenuState {
   x: number;
@@ -33,7 +33,7 @@ interface LogViewerOverlaysProps {
   onAddLayer?: (type: LayerType, config?: any) => void;
   onToggleBookmark?: (lineIndex: number) => void;
   onUpdateBookmarkComment?: (lineIndex: number, comment: string) => void | Promise<void>;
-  bridgedLines: Map<number, LogLine | string>;
+  displayRows: Map<number, DisplayRow>;
   commentPopover: CommentPopoverState | null;
   onCloseComment: () => void;
   expandedJsonLine: number | null;
@@ -51,12 +51,18 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
   onAddLayer,
   onToggleBookmark,
   onUpdateBookmarkComment,
-  bridgedLines,
+  displayRows,
   commentPopover,
   onCloseComment,
   expandedJsonLine,
   onCloseJson,
 }) => {
+  const lineAt = (index: number | undefined): { index: number; content: string } | null => {
+    if (index === undefined) return null;
+    const row = displayRows.get(index);
+    if (!row || row.kind !== 'line') return null;
+    return { index: row.index, content: row.content };
+  };
   return (
     <>
       {contextMenu &&
@@ -124,12 +130,8 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
               role="menuitem"
               className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
               onClick={() => {
-                const line = bridgedLines.get(contextMenu.lineIndex!);
-                const phys =
-                  line && typeof line !== 'string'
-                    ? (line as LogLine).index
-                    : contextMenu.lineIndex!;
-                onToggleBookmark?.(phys);
+                const line = lineAt(contextMenu.lineIndex);
+                onToggleBookmark?.(line?.index ?? contextMenu.lineIndex!);
                 onCloseContextMenu();
               }}
             >
@@ -139,9 +141,8 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
               role="menuitem"
               className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
               onClick={() => {
-                const line = bridgedLines.get(contextMenu.lineIndex!);
-                const text = typeof line === 'string' ? line : (line as LogLine)?.content || '';
-                void copyTextWithFeedback(text, '已复制整行');
+                const line = lineAt(contextMenu.lineIndex);
+                void copyTextWithFeedback(line?.content ?? '', '已复制整行');
                 onCloseContextMenu();
               }}
             >
@@ -151,12 +152,9 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
               role="menuitem"
               className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
               onClick={() => {
-                const line = bridgedLines.get(contextMenu.lineIndex!);
-                const content = typeof line === 'string' ? line : (line as LogLine)?.content || '';
-                const physical =
-                  line && typeof line !== 'string'
-                    ? (line as LogLine).index
-                    : (contextMenu.lineIndex ?? 0);
+                const line = lineAt(contextMenu.lineIndex);
+                const content = line?.content ?? '';
+                const physical = line?.index ?? contextMenu.lineIndex ?? 0;
                 void copyTextWithFeedback(`${physical + 1}: ${content}`, '已复制整行（含行号）');
                 onCloseContextMenu();
               }}
@@ -211,8 +209,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
             </div>
             <div className="p-2">
               {(() => {
-                const line = bridgedLines.get(expandedJsonLine);
-                const content = typeof line === 'string' ? line : (line as LogLine)?.content || '';
+                const content = lineAt(expandedJsonLine)?.content ?? '';
                 const { valid, data } = detectJson(content);
                 if (!valid) return <div className="text-theme-danger">无效的 JSON</div>;
                 return <JsonTreeView jsonString={JSON.stringify(data, null, 2)} />;

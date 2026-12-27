@@ -12,6 +12,33 @@ describe('shortcuts registry', () => {
     expect(ids).toContain('panel.close');
     expect(ids).toContain('command.palette');
     expect(ids).toContain('command.shortcuts');
+    expect(ids).toContain('view.collapseAll');
+  });
+
+  it('全部折叠快捷键按平台显示并兼容物理键 BracketLeft', () => {
+    expect(formatShortcut('Mod+Alt+[', true)).toBe('⌘ + ⌥ + [');
+    expect(formatShortcut('Mod+Alt+[', false)).toBe('Ctrl + Alt + [');
+    expect(
+      matchesShortcut(
+        keyEvent({ key: '{', code: 'BracketLeft', ctrlKey: true, altKey: true }),
+        'Mod+Alt+[',
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      matchesShortcut(
+        keyEvent({ key: '“', code: 'BracketLeft', metaKey: true, altKey: true }),
+        'Mod+Alt+[',
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      matchesShortcut(
+        keyEvent({ key: 'x', code: 'KeyX', ctrlKey: true, altKey: true }),
+        'Mod+Alt+[',
+        false,
+      ),
+    ).toBe(false);
   });
 
   it('macOS 使用 Command 符号，其他平台使用 Ctrl', () => {

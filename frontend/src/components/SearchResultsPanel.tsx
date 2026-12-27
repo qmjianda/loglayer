@@ -21,7 +21,9 @@ interface SearchResultsPanelProps {
   searchConfig?: SearchConfig;
   /** 后端处理结果更新版本号；可见行集/内容变化时递增以刷新 hidden 与预览 */
   pipelineRevision?: number;
-  /** 点击可见结果：传出匹配 rank（由上层换算为可视行索引并跳转） */
+  /** 折叠布局修订号：有效匹配随展开/折叠变化时刷新结果列表 */
+  layoutRevision?: number;
+  /** 点击匹配：传出匹配 rank（由上层解析物理行，必要时自动展开隐藏段并跳转） */
   onJumpToRank: (rank: number) => void;
 }
 
@@ -47,6 +49,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
   currentRank,
   searchConfig,
   pipelineRevision = 0,
+  layoutRevision = 0,
   onJumpToRank,
 }) => {
   const [results, setResults] = useState<ResultRow[]>([]);
@@ -64,6 +67,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
         regex: false,
         caseSensitive: false,
         wholeWord: false,
+        includeHidden: false,
       },
     [searchConfig],
   );
@@ -115,7 +119,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     }
   }, [fileId, query, matchCount]);
 
-  const searchConfigKey = `${!!config.regex}${!!config.caseSensitive}${!!config.wholeWord}${config.mode ?? 'highlight'}`;
+  const searchConfigKey = `${!!config.regex}${!!config.caseSensitive}${!!config.wholeWord}${config.mode ?? 'highlight'}${!!config.includeHidden}`;
 
   const resetPagination = useCallback(() => {
     seqRef.current += 1;
@@ -127,10 +131,10 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     setError(null);
   }, []);
 
-  // 查询/文件/搜索配置/管线结果变化：清空旧页并只加载第一页；后续页由 Virtuoso endReached 触发
+  // 查询/文件/搜索配置/管线结果/折叠布局变化：清空旧页并只加载第一页；后续页由 Virtuoso endReached 触发
   useEffect(() => {
     resetPagination();
-  }, [fileId, query, searchConfigKey, pipelineRevision, resetPagination]);
+  }, [fileId, query, searchConfigKey, pipelineRevision, layoutRevision, resetPagination]);
 
   // 匹配总数收缩（例如过滤/搜索配置变化）：已加载 rank 可能越界或内容过期，重置重载
   useEffect(() => {
@@ -146,7 +150,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
     if (loadedCountRef.current === 0) {
       void loadMore();
     }
-  }, [fileId, query, matchCount, searchConfigKey, pipelineRevision, loadMore]);
+  }, [fileId, query, matchCount, searchConfigKey, pipelineRevision, layoutRevision, loadMore]);
 
   // 当前匹配变化时滚动到可见位置（只滚动已加载的 rank）
   useEffect(() => {
@@ -215,18 +219,13 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
             itemContent={(_index, row) => (
               <button
                 key={row.rank}
-                onClick={() => {
-                  if (!row.hidden) onJumpToRank(row.rank);
-                }}
-                disabled={row.hidden}
-                className={`w-full text-left px-3 py-1 border-b border-theme-subtle transition-colors ${
-                  row.hidden
-                    ? 'opacity-60 cursor-not-allowed'
-                    : 'hover:bg-theme-hover cursor-pointer'
+                onClick={() => onJumpToRank(row.rank)}
+                className={`w-full text-left px-3 py-1 border-b border-theme-subtle transition-colors cursor-pointer hover:bg-theme-hover ${
+                  row.hidden ? 'opacity-75' : ''
                 } ${row.rank === currentRank ? 'bg-theme-accent/10' : ''}`}
                 title={
                   row.hidden
-                    ? `该匹配被当前过滤层隐藏\n${row.line}`
+                    ? `该匹配被当前过滤层隐藏，点击将展开所在隐藏段并跳转\n${row.line}`
                     : `跳转到第 ${row.rank + 1} 个匹配\n${row.line}`
                 }
               >

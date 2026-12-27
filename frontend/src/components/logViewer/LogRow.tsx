@@ -1,4 +1,5 @@
 import React, { memo, useMemo } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { LogLine, SearchConfig } from '../../types';
 import { LOG_VIEWER_COLORS } from '../../theme';
 import { renderLayers, renderWithIsolation } from '../../rendering/registry';
@@ -6,12 +7,19 @@ import { mapEngineSegments, parseRowBackgroundToken } from '../../rendering/styl
 import { EMPTY_LAYER_PLAN, LayerPlan } from '../../rendering/layerPlan';
 import type { RenderResult } from '../../rendering/types';
 import {
-  computeGutterWidth,
+  FOLD_COLUMN_WIDTH,
   gutterDigits,
   gutterCharWidth,
   gutterStarSlot,
   GUTTER_PADDING,
 } from '../../constants';
+import { foldToggleAriaLabel, foldToggleTitle } from '../../utils/foldLabels';
+
+export interface LogRowFoldControl {
+  runStart: number;
+  runLen: number;
+  expanded: boolean;
+}
 
 interface HighlightSegment {
   start: number;
@@ -47,6 +55,14 @@ interface LogRowProps {
   totalLines: number;
   /** 设置项：显示虚拟行号（默认 true） */
   showVirtualLineNumbers?: boolean;
+  /** 可见结果中的稳定虚拟序号；显式 null 表示上下文/占位行（虚拟列留空） */
+  visualIndex?: number | null;
+  /** 是否为被过滤隐藏、当前临时展开的上下文行 */
+  hiddenContext?: boolean;
+  /** 相邻隐藏段折叠控制（折叠/展开锚点或前导展开段首行） */
+  foldControl?: LogRowFoldControl | null;
+  /** 点击折叠/展开控制回调 */
+  onToggleFold?: (runStart: number, expanded: boolean) => void;
 }
 
 interface ActiveHighlight {
@@ -242,6 +258,10 @@ export const LogRow: React.FC<LogRowProps> = memo(
     rawLineCount,
     totalLines,
     showVirtualLineNumbers = true,
+    visualIndex,
+    hiddenContext = false,
+    foldControl = null,
+    onToggleFold,
   }) => {
     const logLine = line && typeof line !== 'string' ? (line as LogLine) : null;
     const content = typeof line === 'string' ? line : logLine?.content || '';
@@ -249,8 +269,12 @@ export const LogRow: React.FC<LogRowProps> = memo(
     const physIndex = logLine?.index ?? index;
     const isMarked = bookmarks[physIndex] !== undefined;
     const isLoaded = line !== undefined;
+    const hasHidden = rawLineCount > totalLines;
     // 虚拟列仅在有过滤且设置开启时展开
-    const virtualVisible = showVirtualLineNumbers && rawLineCount > totalLines;
+    const virtualVisible = showVirtualLineNumbers && hasHidden;
+    // 折叠列在存在隐藏行时预留；未隐藏时保持既有布局
+    const showFoldColumn = hasHidden;
+    const virtualNumber = visualIndex === undefined ? index : visualIndex;
     // 字符宽/星标槽按实际字号计算（等宽字体 ch≈0.6em），字号变化时随重渲染自动跟随
     const charWidth = gutterCharWidth(fontSize);
     const starSlot = gutterStarSlot(fontSize);
@@ -306,10 +330,15 @@ export const LogRow: React.FC<LogRowProps> = memo(
 
     const rowBackground = isHighlighted
       ? colors.HIGHLIGHT_LINE
-      : layerResult.rowStyle?.backgroundColor ||
-        (isMarked ? colors.BOOKMARK_BACKGROUND : 'transparent');
+      : hiddenContext
+        ? colors.FOLD_CONTEXT_BACKGROUND
+        : layerResult.rowStyle?.backgroundColor ||
+          (isMarked ? colors.BOOKMARK_BACKGROUND : 'transparent');
 
-    const textColor = layerResult.rowStyle?.color || colors.TEXT;
+    const textColor =
+      hiddenContext && !isHighlighted
+        ? colors.FOLD_CONTEXT_TEXT
+        : layerResult.rowStyle?.color || colors.TEXT;
 
     const rowStyleCSS: React.CSSProperties = {
       height: lineHeight,
@@ -323,23 +352,42 @@ export const LogRow: React.FC<LogRowProps> = memo(
       wordBreak: wordWrap ? 'break-all' : undefined,
     };
 
+    const gutterBackground = isHighlighted
+      ? colors.HIGHLIGHT_LINE
+      : hiddenContext
+        ? colors.FOLD_CONTEXT_BACKGROUND
+        : colors.GUTTER;
+
     const gutterStyle: React.CSSProperties = {
       position: 'sticky',
       left: 0,
       zIndex: 2,
       width: gutterWidth,
       flexShrink: 0,
-      backgroundColor: isHighlighted ? colors.HIGHLIGHT_LINE : colors.GUTTER,
-      color: isHighlighted ? colors.CURRENT_LINE : colors.GUTTER_TEXT,
+      backgroundColor: gutterBackground,
+      color: isHighlighted
+        ? colors.CURRENT_LINE
+        : hiddenContext
+          ? colors.FOLD_CONTEXT_TEXT
+          : colors.GUTTER_TEXT,
       cursor: 'pointer',
       userSelect: 'none',
       borderRight: `1px solid ${colors.RULER}`,
     };
 
+    const foldAriaLabel = foldControl
+      ? foldToggleAriaLabel(foldControl.runStart, foldControl.runLen, foldControl.expanded)
+      : undefined;
+    const foldTitle = foldControl
+      ? foldToggleTitle(foldControl.runStart, foldControl.runLen, foldControl.expanded)
+      : undefined;
+
     return (
       <div
-        className="log-row"
+        className={`log-row${hiddenContext ? ' log-row-context' : ''}`}
         data-log-index={index}
+        data-physical-index={logLine ? physIndex : undefined}
+        data-log-context={hiddenContext ? 'true' : undefined}
         data-highlighted={isHighlighted ? 'true' : undefined}
         style={rowStyleCSS}
       >
@@ -399,8 +447,46 @@ export const LogRow: React.FC<LogRowProps> = memo(
                   transition: 'width 150ms ease, opacity 150ms ease',
                 }}
               >
-                {(index + 1).toLocaleString()}
+                {virtualNumber != null ? (virtualNumber + 1).toLocaleString() : ''}
               </span>
+              {showFoldColumn && (
+                <span
+                  className="gutter-fold"
+                  style={{
+                    width: FOLD_COLUMN_WIDTH,
+                    flexShrink: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {foldControl && (
+                    <button
+                      type="button"
+                      className="log-fold-button"
+                      data-fold-action={foldControl.expanded ? 'collapse' : 'expand'}
+                      data-run-start={foldControl.runStart}
+                      aria-expanded={foldControl.expanded}
+                      aria-label={foldAriaLabel}
+                      title={foldTitle}
+                      style={{
+                        color: colors.FOLD_CONTROL,
+                        height: Math.min(20, lineHeight),
+                      }}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onToggleFold?.(foldControl.runStart, !foldControl.expanded);
+                      }}
+                    >
+                      {foldControl.expanded ? (
+                        <ChevronDown size={14} aria-hidden="true" />
+                      ) : (
+                        <ChevronRight size={14} aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                </span>
+              )}
             </span>
           </span>
         )}
@@ -455,6 +541,30 @@ export const LogRow: React.FC<LogRowProps> = memo(
               }}
             />
           </span>
+        )}
+        {isLoaded && foldControl && !foldControl.expanded && (
+          <button
+            type="button"
+            className="log-fold-badge"
+            data-fold-action="expand"
+            data-run-start={foldControl.runStart}
+            aria-label={foldAriaLabel}
+            title={foldTitle}
+            style={{
+              backgroundColor: colors.FOLD_BADGE_BACKGROUND,
+              color: colors.FOLD_BADGE_TEXT,
+              borderColor: colors.RULER,
+              marginRight: 8,
+              alignSelf: 'center',
+              height: Math.min(17, Math.max(12, lineHeight - 2)),
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleFold?.(foldControl.runStart, true);
+            }}
+          >
+            ⋯
+          </button>
         )}
       </div>
     );

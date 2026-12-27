@@ -80,6 +80,9 @@ pub struct SearchConfigDto {
     pub whole_word: bool,
     #[serde(default)]
     pub mode: SearchMode,
+    /// 是否搜索当前处于折叠状态的隐藏段（默认关闭）。
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -188,6 +191,7 @@ pub struct FileWatchStatus {
     pub raw_line_count: u64,
     pub line_count: u64,
     pub match_count: u64,
+    pub display_layout: DisplayLayout,
     pub size: u64,
 }
 
@@ -214,6 +218,8 @@ pub struct FileSnapshot {
     pub search: Option<SearchConfigDto>,
     pub revision: u64,
     pub bookmarks: Vec<BookmarkEntry>,
+    /// 折叠显示布局（隐藏段数、展开段数、显示行总数与布局修订号）。
+    pub display_layout: DisplayLayout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<FileWatchStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,6 +289,72 @@ pub struct VisibleLines {
     pub rows: Vec<Option<LineRow>>,
     pub session_id: String,
     pub revision: u64,
+}
+
+/// 折叠显示布局元数据（宿主权威；展开状态为会话内临时状态）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayLayout {
+    /// 当前显示行总数（可见行 + 展开的上下文行 + 前导折叠占位行）。
+    pub display_len: u64,
+    /// 当前可见集合下的连续隐藏段数量（不随展开变化）。
+    pub hidden_run_count: u64,
+    /// 当前已展开的隐藏段数量。
+    pub expanded_run_count: u64,
+    /// 布局修订号：每次隐藏段展开状态或计划重置变化时单调递增。
+    pub layout_revision: u64,
+    /// 当前有效搜索匹配数（受 includeHidden 与已展开段影响，随布局同步）。
+    pub search_match_count: u64,
+}
+
+/// 附着于真实日志行上的相邻隐藏段折叠控制元数据。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(rename_all = "camelCase")]
+pub struct FoldInfo {
+    pub run_start: u64,
+    pub run_len: u64,
+    pub expanded: bool,
+}
+
+/// 显示行：真实日志行（可见行或展开的隐藏上下文行）或前导折叠占位行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum DisplayRow {
+    Line {
+        /// 物理行号（0-based）。
+        index: u64,
+        content: String,
+        #[serde(default)]
+        segments: Vec<RenderSegment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row_style: Option<RowStyleTokens>,
+        /// 可见行在可见结果中的 0-based 虚拟序号；展开的上下文行为 None。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visual_index: Option<u64>,
+        /// 是否为被过滤隐藏、当前临时展开的上下文行。
+        #[serde(default)]
+        hidden: bool,
+        /// 相邻隐藏段折叠控制（折叠/展开的可见锚点行，或前导展开段首行）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fold: Option<FoldInfo>,
+    },
+    FoldPlaceholder {
+        run_start: u64,
+        run_len: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export_to = "rpc/")]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayRows {
+    pub rows: Vec<Option<DisplayRow>>,
+    pub session_id: String,
+    pub revision: u64,
+    pub layout: DisplayLayout,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -459,6 +531,7 @@ pub struct SessionDiagnostic {
     pub sequence: u64,
     pub visible_len: u64,
     pub match_count: u64,
+    pub display_layout: DisplayLayout,
     pub encoding: String,
     pub size: u64,
     pub watch_state: WatchState,
@@ -562,11 +635,40 @@ pub enum RpcCommand {
         #[serde(default)]
         revision: Option<u64>,
     },
+    ReadDisplayRows {
+        file_id: String,
+        start_row: u64,
+        count: u64,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        revision: Option<u64>,
+        #[serde(default)]
+        layout_revision: Option<u64>,
+    },
+    SetHiddenRunExpanded {
+        file_id: String,
+        run_start: u64,
+        expanded: bool,
+    },
+    CollapseAllHiddenRuns {
+        file_id: String,
+    },
+    RevealPhysicalLine {
+        file_id: String,
+        physical_index: u64,
+    },
     GetLinesByIndices { file_id: String, indices: Vec<u64> },
     GetSearchMatchIndex { file_id: String, rank: i64 },
+    GetSearchMatchPhysical { file_id: String, rank: i64 },
     GetNearestSearchRank {
         file_id: String,
         current_index: i64,
+        direction: NavigationDirection,
+    },
+    GetNearestSearchRankAtPhysical {
+        file_id: String,
+        physical_index: i64,
         direction: NavigationDirection,
     },
     GetSearchMatchesRange {
@@ -592,6 +694,11 @@ pub enum RpcCommand {
     GetNearestBookmarkIndex {
         file_id: String,
         current_index: i64,
+        direction: NavigationDirection,
+    },
+    GetNearestBookmarkPhysical {
+        file_id: String,
+        physical_index: i64,
         direction: NavigationDirection,
     },
     CheckFileWatch { file_id: String },
@@ -700,11 +807,24 @@ pub enum RpcResult {
     VisibleLines {
         lines: VisibleLines,
     },
+    DisplayRows {
+        lines: DisplayRows,
+    },
+    DisplayLayout {
+        layout: DisplayLayout,
+    },
+    RevealLine {
+        display_index: i64,
+        layout: DisplayLayout,
+    },
     LinesByIndices {
         rows: Vec<LineByIndex>,
     },
     SearchMatchIndex {
         visual_index: i64,
+    },
+    SearchMatchPhysical {
+        physical_index: i64,
     },
     SearchRank {
         rank: i64,
@@ -726,6 +846,9 @@ pub enum RpcResult {
     },
     NearestBookmarkIndex {
         visual_index: i64,
+    },
+    NearestBookmarkPhysical {
+        physical_index: i64,
     },
     FileWatch {
         status: FileWatchStatus,
@@ -853,6 +976,7 @@ pub enum RpcEventKind {
         visible_len: u64,
         match_count: u64,
         revision: u64,
+        display_layout: DisplayLayout,
     },
     StatsFinished {
         file_id: String,

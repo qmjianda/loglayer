@@ -9,6 +9,7 @@ import { logger } from '../utils/logger';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { initBridge } from '../bridge_client';
 import { FileBridgeAPI } from '../types';
+import type { DisplayLayout } from '../generated/rpc';
 
 // Types for bridge callbacks
 export interface ConvertedFromMetadata {
@@ -34,6 +35,7 @@ export interface FileLoadedInfo {
   jsonLines?: boolean;
   jsonFieldPaths?: string[];
   jsonFieldValues?: Record<string, string[]>;
+  displayLayout?: DisplayLayout;
   isConverted?: boolean;
   convertedFrom?: ConvertedFromMetadata;
 }
@@ -86,7 +88,12 @@ export interface OperationStatus {
 
 export interface BridgeCallbacks {
   onFileLoaded?: (fileId: string, info: FileLoadedInfo) => void;
-  onPipelineFinished?: (fileId: string, newTotal: number, matchCount: number) => void;
+  onPipelineFinished?: (
+    fileId: string,
+    newTotal: number,
+    matchCount: number,
+    displayLayout?: DisplayLayout,
+  ) => void;
   onStatsFinished?: (fileId: string, stats: LayerStats) => void;
   onOperationStarted?: (fileId: string, op: string) => void;
   onOperationProgress?: (fileId: string, op: string, progress: number) => void;
@@ -137,8 +144,13 @@ export function useBridge(callbacks: BridgeCallbacks): UseBridgeReturn {
         logger.error('useBridge', 'Failed to parse fileLoaded info:', e);
       }
     };
-    const onPipelineFinished = (fileId: string, newTotal: number, matchCount: number) => {
-      callbacksRef.current.onPipelineFinished?.(fileId, newTotal, matchCount);
+    const onPipelineFinished = (
+      fileId: string,
+      newTotal: number,
+      matchCount: number,
+      displayLayout?: DisplayLayout,
+    ) => {
+      callbacksRef.current.onPipelineFinished?.(fileId, newTotal, matchCount, displayLayout);
     };
     const onStatsFinished = (fileId: string, statsJson: string) => {
       try {

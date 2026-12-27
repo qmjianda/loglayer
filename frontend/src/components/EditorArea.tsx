@@ -31,6 +31,7 @@ import { LayerType } from '../types';
 import { panelIdForFile } from '../utils';
 import { useSearchStore } from '../store/searchStore';
 import { RestoreState } from '../hooks/useWorkspaceConfig';
+import type { DisplayLayout } from '../generated/rpc';
 
 const SAVE_DELAY_MS = 500;
 
@@ -63,7 +64,9 @@ interface EditorAreaData {
   bookmarks: Record<number, string>;
   restoreState: RestoreState;
   onOpen: () => void;
-  onLineClick: (idx: number) => void;
+  onLineClick: (idx: number, physicalIndex?: number) => void;
+  onToggleHiddenRun?: (runStart: number, expanded: boolean) => void | Promise<void>;
+  onDisplayLayoutObserved?: (fileId: string, layout: DisplayLayout) => void;
   onAddLayer: (type: LayerType, config?: any) => void;
   onToggleBookmark: (lineIndex: number) => void;
   onUpdateBookmarkComment: (lineIndex: number, comment: string) => void;
@@ -166,6 +169,7 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
       caseSensitive: false,
       wholeWord: false,
       mode: 'highlight' as const,
+      includeHidden: false,
     };
     const matchCount = data.processedCache[fileId]?.searchMatchCount ?? 0;
     const currentMatchNumber = tab && tab.currentMatchRank >= 0 ? tab.currentMatchRank + 1 : 0;
@@ -190,12 +194,14 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
       <div
         data-find-widget-host="true"
         data-log-panel-file={panelFile}
-        data-log-panel-state={file.lineCount === 0 ? 'empty' : 'ready'}
+        data-log-panel-state={(file.displayCount ?? file.lineCount) === 0 ? 'empty' : 'ready'}
         className="h-full w-full flex flex-col relative min-h-0 overflow-hidden"
       >
         <LogViewer
           key={params.uri || fileId}
-          totalLines={file.lineCount}
+          totalLines={file.displayCount ?? file.lineCount}
+          visibleLineCount={file.lineCount}
+          layoutRevision={file.layoutRevision ?? 0}
           fileId={fileId}
           scrollKey={params.uri || fileId}
           layers={file.layers || []}
@@ -206,6 +212,8 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
           scrollToIndex={isActive ? data.scrollToIndex : null}
           highlightedIndex={isActive ? data.highlightedIndex : null}
           onLineClick={data.onLineClick}
+          onToggleHiddenRun={data.onToggleHiddenRun}
+          onDisplayLayoutObserved={(layout) => data.onDisplayLayoutObserved?.(fileId, layout)}
           onAddLayer={data.onAddLayer}
           onToggleBookmark={data.onToggleBookmark}
           onUpdateBookmarkComment={data.onUpdateBookmarkComment}
@@ -558,6 +566,8 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       restoreState: props.restoreState,
       onOpen: props.onOpen,
       onLineClick: props.onLineClick,
+      onToggleHiddenRun: props.onToggleHiddenRun,
+      onDisplayLayoutObserved: props.onDisplayLayoutObserved,
       onAddLayer: props.onAddLayer,
       onToggleBookmark: props.onToggleBookmark,
       onUpdateBookmarkComment: props.onUpdateBookmarkComment,
@@ -586,6 +596,8 @@ export const EditorArea: React.FC<EditorAreaProps> = (props) => {
       props.restoreState,
       props.onOpen,
       props.onLineClick,
+      props.onToggleHiddenRun,
+      props.onDisplayLayoutObserved,
       props.onAddLayer,
       props.onToggleBookmark,
       props.onUpdateBookmarkComment,

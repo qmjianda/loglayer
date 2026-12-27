@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { LogViewer } from './LogViewer';
 
+vi.mock('../bridge_client', () => ({
+  readDisplayRows: vi.fn(async () => null),
+}));
+
 afterEach(cleanup);
 
 describe('LogViewer 空视图', () => {

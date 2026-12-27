@@ -2,12 +2,14 @@ import { isDebugEnabled, logger } from '../utils/logger';
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import type { FileWatchStatus } from '../hooks/useFileWatch';
 import { LogLine, LogLayer, LayerType } from '../types';
-import { readProcessedLines } from '../bridge_client';
+import { readDisplayRows } from '../bridge_client';
+import type { DisplayLayout, DisplayRow } from '../generated/rpc';
 import { ErrorBoundary } from './ErrorBoundary';
 import { LOG_VIEWER, computeGutterWidth } from '../constants';
 import { getLogViewerColors } from '../theme';
 import { AppSettings } from '../hooks/useSettings';
 import { LogRow } from './logViewer/LogRow';
+import { FoldPlaceholderRow } from './logViewer/FoldPlaceholderRow';
 import { LogViewerOverlays } from './logViewer/LogViewerOverlays';
 import type { CommentPopoverState, ContextMenuState } from './logViewer/LogViewerOverlays';
 import { computeRevealScrollTop } from '../utils/revealScroll';
@@ -23,7 +25,12 @@ import { VirtualScrollbar } from './VirtualScrollbar';
 import { FILE_LOADING_MESSAGE, SEARCHING_MESSAGE } from '../constants/statusMessages';
 
 interface LogViewerProps {
+  /** 当前显示行总数（可见行 + 展开上下文 + 前导占位；虚拟滚动坐标） */
   totalLines: number;
+  /** 当前可见命中行数（状态/虚拟序号列宽/折叠判定；缺省退化为 totalLines） */
+  visibleLineCount?: number;
+  /** 宿主显示布局修订号（显示索引缓存失效与过期窗口校验） */
+  layoutRevision?: number;
   fileId: string | null;
   /** 稳定标识（如文件路径），用于跨重挂载持久化滚动位置 */
   scrollKey?: string;
@@ -34,7 +41,11 @@ interface LogViewerProps {
   isSearching?: boolean;
   isIndexing?: boolean;
   indexingProgress?: number;
-  onLineClick?: (index: number) => void;
+  onLineClick?: (index: number, physicalIndex?: number) => void;
+  /** 展开/折叠隐藏段（由上层调用宿主并更新显示布局） */
+  onToggleHiddenRun?: (runStart: number, expanded: boolean) => void | Promise<void>;
+  /** 窗口响应携带更新的布局时通知上层（如其他面板改变布局） */
+  onDisplayLayoutObserved?: (layout: DisplayLayout) => void;
   onAddLayer?: (type: LayerType, config?: any) => void;
   onVisibleRangeChange?: (startIndex: number, endIndex: number) => void;
   onToggleBookmark?: (lineIndex: number) => void;
@@ -69,6 +80,22 @@ Object.freeze(EMPTY_LAYERS);
 const EMPTY_BOOKMARKS: Record<number, string> = {};
 Object.freeze(EMPTY_BOOKMARKS);
 
+// DisplayRow -> LogLine 适配对象缓存：保证同一 DisplayRow 引用稳定，避免破坏 LogRow memo 浅比较。
+const displayLineCache = new WeakMap<DisplayRow & { kind: 'line' }, LogLine>();
+function toLogLine(row: Extract<DisplayRow, { kind: 'line' }>): LogLine {
+  let line = displayLineCache.get(row);
+  if (!line) {
+    line = {
+      index: row.index,
+      content: row.content,
+      segments: row.segments,
+      rowStyle: row.rowStyle ?? undefined,
+    };
+    displayLineCache.set(row, line);
+  }
+  return line;
+}
+
 /**
  * LogViewer - DOM 虚拟化重构版
  *
@@ -77,6 +104,8 @@ Object.freeze(EMPTY_BOOKMARKS);
  */
 export const LogViewer: React.FC<LogViewerProps> = ({
   totalLines,
+  visibleLineCount,
+  layoutRevision = 0,
   fileId,
   scrollKey,
   searchQuery,
@@ -87,6 +116,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   isIndexing = false,
   indexingProgress = 0,
   onLineClick,
+  onToggleHiddenRun,
+  onDisplayLayoutObserved,
   onAddLayer,
   onVisibleRangeChange,
   onToggleBookmark,
@@ -173,23 +204,35 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     };
   }, [contextMenu]);
 
-  const [bridgedLines, setBridgedLines] = useState<Map<number, LogLine | string>>(new Map());
+  const [displayRows, setDisplayRows] = useState<Map<number, DisplayRow>>(new Map());
   const lastFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
   const pendingFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
   const lastGapFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
   // 数据版本：管线/文件数据每次变化递增，用于丢弃晚到的旧行拉取响应
   const dataVersionRef = useRef(0);
   const mountedRef = useRef(true);
+  const layoutRevisionRef = useRef(layoutRevision);
+  layoutRevisionRef.current = layoutRevision;
+  const layoutObservedRef = useRef(onDisplayLayoutObserved);
+  layoutObservedRef.current = onDisplayLayoutObserved;
 
   const { LINE_HEIGHT } = LOG_VIEWER;
 
+  const visibleCount = visibleLineCount ?? totalLines;
   // 原始行数（缺省退化为可见行数）：物理行号位数 / 虚拟列折叠判定 / ruler 基准
-  const rawCount = rawLineCount ?? totalLines;
+  const rawCount = rawLineCount ?? Math.max(visibleCount, totalLines);
+  const hasHidden = rawCount > visibleCount;
   // 虚拟列仅在有过滤（可见行 < 原始行）且设置开启时展开
-  const virtualVisible = (showVirtualLineNumbers ?? true) && rawCount > totalLines;
+  const virtualVisible = (showVirtualLineNumbers ?? true) && hasHidden;
   // gutter 宽度按当前字号计算，字号变化（设置）时随重渲染自动更新
   const fontSize = settings?.fontSize ?? 12;
-  const gutterWidth = computeGutterWidth(rawCount, totalLines, virtualVisible, fontSize);
+  const gutterWidth = computeGutterWidth(
+    rawCount,
+    visibleCount,
+    virtualVisible,
+    fontSize,
+    hasHidden,
+  );
 
   const lineHeight = settings?.lineHeight ?? LINE_HEIGHT;
   // 行高固定的虚拟滚动与多行内容不兼容；在可变行高实现前强制关闭，避免行重叠。
@@ -212,8 +255,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   // 调试模式性能指示器的缓存计数反映当前已桥接行缓存大小（关闭时零开销不更新）
   useEffect(() => {
     if (!debugMode) return;
-    updateCacheStats(bridgedLines.size);
-  }, [bridgedLines.size, debugMode, updateCacheStats]);
+    updateCacheStats(displayRows.size);
+  }, [displayRows.size, debugMode, updateCacheStats]);
 
   const fontFamily =
     '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
@@ -266,7 +309,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const el = containerRef.current;
     const rebuilt = watchStatus.generation !== (old?.generation ?? 0);
     if (rebuilt) {
-      setBridgedLines(new Map());
+      setDisplayRows(new Map());
       if (el && el.clientHeight) {
         el.scrollTop = 0;
         setScrollTop(0);
@@ -311,14 +354,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     prevFileIdRef.current = fileId;
     if (isFirst) {
       const restoreTop = readScrollPosition(scrollKey) ?? 0;
-      setBridgedLines(new Map());
+      setDisplayRows(new Map());
       lastFetchRef.current = { start: -1, end: -1 };
       setWindowStart(0);
       setScrollTop(restoreTop);
       if (containerRef.current) containerRef.current.scrollTop = restoreTop;
     } else {
       const keepTop = readScrollPosition(scrollKey) ?? containerRef.current?.scrollTop ?? 0;
-      setBridgedLines(new Map());
+      setDisplayRows(new Map());
       lastFetchRef.current = { start: -1, end: -1 };
       setWindowStart(0);
       if (keepTop > 0) {
@@ -349,7 +392,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   }, []);
 
   // 数据变化（管线重跑/重索引）递增版本并重置拉取标记，强制按新版本重拉；
-  // 不在此清空 bridgedLines，否则切 tab（syncAll→pipelineFinished→updateTrigger）
+  // 不在此清空 displayRows，否则切 tab（syncAll→pipelineFinished→updateTrigger）
   // 会造成占位闪烁。旧版本在途响应由 dataVersionRef 校验后丢弃。
   useEffect(() => {
     dataVersionRef.current += 1;
@@ -357,6 +400,18 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     pendingFetchRef.current = { start: -1, end: -1 };
     lastGapFetchRef.current = { start: -1, end: -1 };
   }, [updateTrigger, viewKey]);
+
+  // 显示布局变化（展开/折叠隐藏段等）会使显示行索引重排：清空按索引缓存的行并重新拉取。
+  const lastLayoutRevisionRef = useRef(layoutRevision);
+  useEffect(() => {
+    if (lastLayoutRevisionRef.current === layoutRevision) return;
+    lastLayoutRevisionRef.current = layoutRevision;
+    dataVersionRef.current += 1;
+    lastFetchRef.current = { start: -1, end: -1 };
+    pendingFetchRef.current = { start: -1, end: -1 };
+    lastGapFetchRef.current = { start: -1, end: -1 };
+    setDisplayRows(new Map());
+  }, [layoutRevision]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -412,12 +467,13 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
     (async () => {
       try {
-        const lines = await readProcessedLines(
+        const result = await readDisplayRows(
           fileId,
           start,
           end - start,
           viewSession,
           viewRevision,
+          layoutRevisionRef.current,
         );
         if (
           !mountedRef.current ||
@@ -425,6 +481,19 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           dataVersionRef.current !== requestVersion
         )
           return;
+        if (!result) {
+          lastFetchRef.current = { start: -1, end: -1 };
+          pendingFetchRef.current = { start: -1, end: -1 };
+          return;
+        }
+        if (result.layout.layoutRevision !== layoutRevisionRef.current) {
+          // 宿主布局已更新：通知上层同步布局，本次响应按旧布局丢弃
+          lastFetchRef.current = { start: -1, end: -1 };
+          pendingFetchRef.current = { start: -1, end: -1 };
+          layoutObservedRef.current?.(result.layout);
+          return;
+        }
+        const lines = result.rows;
         const ok = isCompleteLineWindow(lines, expected);
         if (ok) {
           lastFetchRef.current = { start, end };
@@ -446,16 +515,18 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             logger.debug('Fetch', `nullSkipped=${lines.length - added} range=[${start},${end})`);
           }
         }
-        setBridgedLines((prev) =>
-          applyLineWindow(
-            prev,
-            lines,
-            start,
-            Math.floor((start + end) / 2),
-            LOG_VIEWER.MAX_CACHED_LINES,
-            LOG_VIEWER.CACHE_CLEAR_DISTANCE,
-          ),
-        );
+        if (ok || lines.some((line) => line != null)) {
+          setDisplayRows((prev) =>
+            applyLineWindow(
+              prev,
+              lines,
+              start,
+              Math.floor((start + end) / 2),
+              LOG_VIEWER.MAX_CACHED_LINES,
+              LOG_VIEWER.CACHE_CLEAR_DISTANCE,
+            ),
+          );
+        }
       } catch (e) {
         if (dataVersionRef.current !== requestVersion) return;
         if (_isDebug) {
@@ -467,7 +538,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         }
         lastFetchRef.current = { start: -1, end: -1 };
         pendingFetchRef.current = { start: -1, end: -1 };
-        logger.error('LogViewer', 'Failed to fetch lines:', e);
+        logger.error('LogViewer', 'Failed to fetch display rows:', e);
       }
     })();
   }, [
@@ -475,6 +546,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     windowSize,
     fileId,
     totalLines,
+    layoutRevision,
     updateTrigger,
     viewKey,
     viewSession,
@@ -484,7 +556,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   // D2：渲染窗口覆盖对账——校验 [windowStart, windowEnd) 是否全部命中缓存，缺口子区间合并补拉
   useEffect(() => {
     if (!fileId || totalLines === 0) return;
-    const gaps = computeMissingRanges(bridgedLines, windowStart, windowEnd);
+    const gaps = computeMissingRanges(displayRows, windowStart, windowEnd);
     if (gaps.length === 0) {
       lastGapFetchRef.current = { start: -1, end: -1 };
       return;
@@ -492,7 +564,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     if (_isDebug) {
       logger.debug(
         'Reconcile',
-        `window=[${windowStart},${windowEnd}) gaps=${JSON.stringify(gaps)} bridgedSize=${bridgedLines.size}`,
+        `window=[${windowStart},${windowEnd}) gaps=${JSON.stringify(gaps)} bridgedSize=${displayRows.size}`,
       );
     }
     // 去重：与上次补拉区间相同则跳过
@@ -515,12 +587,13 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const requestVersion = dataVersionRef.current;
     (async () => {
       try {
-        const lines = await readProcessedLines(
+        const result = await readDisplayRows(
           fileId,
           gapStart,
           gapEnd - gapStart,
           viewSession,
           viewRevision,
+          layoutRevisionRef.current,
         );
         if (
           !mountedRef.current ||
@@ -528,6 +601,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           dataVersionRef.current !== requestVersion
         )
           return;
+        if (!result) {
+          lastGapFetchRef.current = { start: -1, end: -1 };
+          return;
+        }
+        if (result.layout.layoutRevision !== layoutRevisionRef.current) {
+          lastGapFetchRef.current = { start: -1, end: -1 };
+          layoutObservedRef.current?.(result.layout);
+          return;
+        }
+        const lines = result.rows;
         if (_isDebug) {
           const ms = Math.round(performance.now() - t0);
           logger.debug(
@@ -535,16 +618,18 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             `range=[${gapStart},${gapEnd}) rows=${lines.length} expected=${gapEnd - gapStart} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=reconcile ok=${lines.length === gapEnd - gapStart && !lines.some((l) => l == null)}`,
           );
         }
-        setBridgedLines((prev) =>
-          applyLineWindow(
-            prev,
-            lines,
-            gapStart,
-            Math.floor((gapStart + gapEnd) / 2),
-            LOG_VIEWER.MAX_CACHED_LINES,
-            LOG_VIEWER.CACHE_CLEAR_DISTANCE,
-          ),
-        );
+        if (lines.some((line) => line != null)) {
+          setDisplayRows((prev) =>
+            applyLineWindow(
+              prev,
+              lines,
+              gapStart,
+              Math.floor((gapStart + gapEnd) / 2),
+              LOG_VIEWER.MAX_CACHED_LINES,
+              LOG_VIEWER.CACHE_CLEAR_DISTANCE,
+            ),
+          );
+        }
       } catch (e) {
         if (dataVersionRef.current !== requestVersion) return;
         // 允许下次对账重试
@@ -553,11 +638,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       }
     })();
   }, [
-    bridgedLines,
+    displayRows,
     windowStart,
     windowEnd,
     fileId,
     totalLines,
+    layoutRevision,
     viewKey,
     viewSession,
     viewRevision,
@@ -641,24 +727,25 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       // Ctrl+Enter 跳转选中行（高亮行）
       if (e.key === 'Enter' && modifier && highlightedIndex != null) {
         e.preventDefault();
-        onLineClick?.(highlightedIndex);
+        const row = displayRows.get(highlightedIndex);
+        onLineClick?.(highlightedIndex, row?.kind === 'line' ? row.index : undefined);
         return;
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [highlightedIndex, onLineClick]);
+  }, [displayRows, highlightedIndex, onLineClick]);
 
   // === context menu ===
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
+    if ((e.target as HTMLElement).closest('.log-fold-placeholder')) return;
     const lineEl = (e.target as HTMLElement).closest('[data-log-index]') as HTMLElement | null;
     const index = lineEl ? Number(lineEl.dataset.logIndex) : null;
     const sel = window.getSelection();
     const selectedText = sel ? sel.toString().trim() : '';
-    const line = index !== null ? bridgedLines.get(index) : undefined;
-    const lineContent =
-      typeof line === 'string' ? line : ((line as LogLine | undefined)?.content ?? '');
+    const row = index !== null ? displayRows.get(index) : undefined;
+    const lineContent = row?.kind === 'line' ? row.content : '';
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
@@ -670,13 +757,19 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
   // === gutter 点击切换书签 / 内容点击选中行 ===
   const handleRowClick = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('[data-fold-action]')) return;
     const rowEl = (e.target as HTMLElement).closest('[data-log-index]') as HTMLElement | null;
     const gutterEl = (e.target as HTMLElement).closest('.log-row-gutter');
     if (!rowEl) return;
     const index = Number(rowEl.dataset.logIndex);
-    const line = bridgedLines.get(index);
-    const phys = line && typeof line !== 'string' ? (line as LogLine).index : index;
+    const row = displayRows.get(index);
+    const physical = row?.kind === 'line' ? row.index : undefined;
     if (gutterEl) {
+      // 折叠列的空白区域不触发书签切换（折叠按钮自身已 stopPropagation）
+      if ((e.target as HTMLElement).closest('.gutter-fold')) return;
+      // 骨架行尚未解析物理行号时不触碰书签，避免写入错误行
+      if (physical === undefined) return;
+      const phys = physical;
       // 书签已有，点左侧打开评论；否则切换书签（均锚定物理行号）
       const comment = bookmarks[phys];
       if (comment !== undefined) {
@@ -692,7 +785,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       }
       return;
     }
-    onLineClick?.(index);
+    onLineClick?.(index, physical);
   };
 
   // 右键菜单键盘导航：↑/↓ 循环移动焦点，Home/End 跳到首/末项
@@ -720,8 +813,25 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const handleDoubleClick = (e: React.MouseEvent) => {
     // 浏览器原生双击选词，这里不需要额外逻辑
     const rowEl = (e.target as HTMLElement).closest('[data-log-index]') as HTMLElement | null;
-    if (rowEl) onLineClick?.(Number(rowEl.dataset.logIndex));
+    if (rowEl) {
+      const index = Number(rowEl.dataset.logIndex);
+      const row = displayRows.get(index);
+      onLineClick?.(index, row?.kind === 'line' ? row.index : undefined);
+    }
   };
+
+  const handleToggleFold = useCallback(
+    (runStart: number, expanded: boolean) => {
+      void onToggleHiddenRun?.(runStart, expanded);
+    },
+    [onToggleHiddenRun],
+  );
+  const handleExpandHiddenRun = useCallback(
+    (runStart: number) => {
+      void onToggleHiddenRun?.(runStart, true);
+    },
+    [onToggleHiddenRun],
+  );
 
   // === 渲染 ===
   const isContentReady = fileId && totalLines > 0 && viewportHeight > 0;
@@ -773,7 +883,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             >
               自动跟随{follow ? '：开' : '：关'}
             </button>
-            {totalLines > 0 && pendingLines > 0 && (
+            {visibleCount > 0 && pendingLines > 0 && (
               <button
                 type="button"
                 onClick={jumpToTail}
@@ -838,29 +948,59 @@ export const LogViewer: React.FC<LogViewerProps> = ({
                     willChange: 'transform',
                   }}
                 >
-                  {Array.from({ length: itemCount }, (_, i) => (
-                    <LogRow
-                      key={windowStart + i}
-                      index={windowStart + i}
-                      line={bridgedLines.get(windowStart + i)}
-                      layerPlan={layerPlan}
-                      bookmarks={bookmarks}
-                      colors={colors}
-                      lineHeight={lineHeight}
-                      gutterWidth={gutterWidth}
-                      showLineNumbers={showLineNumbers}
-                      showWhitespace={showWhitespace}
-                      fontSize={fontSize}
-                      isHighlighted={highlightedIndex === windowStart + i}
-                      wordWrap={wordWrap}
-                      fontFamily={fontFamily}
-                      searchQuery={searchQuery}
-                      searchConfig={searchConfig}
-                      rawLineCount={rawCount}
-                      totalLines={totalLines}
-                      showVirtualLineNumbers={showVirtualLineNumbers}
-                    />
-                  ))}
+                  {Array.from({ length: itemCount }, (_, i) => {
+                    const displayIndex = windowStart + i;
+                    const row = displayRows.get(displayIndex);
+                    if (row?.kind === 'fold_placeholder') {
+                      return (
+                        <FoldPlaceholderRow
+                          key={displayIndex}
+                          runStart={row.runStart}
+                          runLen={row.runLen}
+                          displayIndex={displayIndex}
+                          lineHeight={lineHeight}
+                          gutterWidth={gutterWidth}
+                          showLineNumbers={showLineNumbers}
+                          showVirtualLineNumbers={showVirtualLineNumbers}
+                          fontSize={fontSize}
+                          fontFamily={fontFamily}
+                          rawLineCount={rawCount}
+                          visibleLineCount={visibleCount}
+                          colors={colors}
+                          onExpand={handleExpandHiddenRun}
+                        />
+                      );
+                    }
+                    const line = row?.kind === 'line' ? toLogLine(row) : undefined;
+                    const foldControl = row?.kind === 'line' ? (row.fold ?? null) : null;
+                    return (
+                      <LogRow
+                        key={displayIndex}
+                        index={displayIndex}
+                        line={line}
+                        visualIndex={row?.kind === 'line' ? (row.visualIndex ?? null) : undefined}
+                        hiddenContext={row?.kind === 'line' && row.hidden}
+                        foldControl={foldControl}
+                        onToggleFold={handleToggleFold}
+                        layerPlan={layerPlan}
+                        bookmarks={bookmarks}
+                        colors={colors}
+                        lineHeight={lineHeight}
+                        gutterWidth={gutterWidth}
+                        showLineNumbers={showLineNumbers}
+                        showWhitespace={showWhitespace}
+                        fontSize={fontSize}
+                        isHighlighted={highlightedIndex === displayIndex}
+                        wordWrap={wordWrap}
+                        fontFamily={fontFamily}
+                        searchQuery={searchQuery}
+                        searchConfig={searchConfig}
+                        rawLineCount={rawCount}
+                        totalLines={visibleCount}
+                        showVirtualLineNumbers={showVirtualLineNumbers}
+                      />
+                    );
+                  })}
                 </div>
               </ErrorBoundary>
             </div>
@@ -883,7 +1023,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             onAddLayer={onAddLayer}
             onToggleBookmark={onToggleBookmark}
             onUpdateBookmarkComment={onUpdateBookmarkComment}
-            bridgedLines={bridgedLines}
+            displayRows={displayRows}
             commentPopover={commentPopover}
             onCloseComment={() => setCommentPopover(null)}
             expandedJsonLine={expandedJsonLine}
@@ -892,7 +1032,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
 
           <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
             {totalLines > 0 &&
-              `日志视图，共 ${totalLines.toLocaleString()} 行。当前显示第 ${windowStart + 1} 到 ${windowEnd} 行`}
+              `日志视图，共 ${visibleCount.toLocaleString()} 行。当前显示第 ${windowStart + 1} 到 ${windowEnd} 行`}
           </div>
         </div>
       </div>

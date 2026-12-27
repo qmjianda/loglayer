@@ -34,10 +34,23 @@ function fileSnapshot(fileId: string, overrides: Partial<FileSnapshot> = {}): Fi
     search: null,
     revision: 0,
     bookmarks: [],
+    displayLayout: {
+      displayLen: 10,
+      hiddenRunCount: 0,
+      expandedRunCount: 0,
+      layoutRevision: 0,
+    },
     watch: null,
     ...overrides,
   };
 }
+
+const defaultDisplayLayout = {
+  displayLen: 10,
+  hiddenRunCount: 0,
+  expandedRunCount: 0,
+  layoutRevision: 0,
+};
 
 function snapshot(revision: number, sequence: number, files: FileSnapshot[]): WorkspaceSnapshot {
   return {

@@ -35,6 +35,13 @@ colors:
   log-gutter: "#8A8A8A"
   log-search: "#FACC15"
   log-bookmark: "#FBBF24"
+  log-fold-context-bg: "#181B20"
+  log-fold-context-text: "#9AA3AE"
+  log-fold-placeholder-bg: "#16181D"
+  log-fold-placeholder-text: "#A1A1A1"
+  log-fold-control: "#9AA3AE"
+  log-fold-badge-bg: "#242A33"
+  log-fold-badge-text: "#D4D4D4"
   light:
     background: "#F8FAFC"
     surface: "#FFFFFF"
@@ -58,6 +65,13 @@ colors:
     violet: "#7E22CE"
     cyan: "#155E75"
     teal: "#115E59"
+    log-fold-context-bg: "#F1F5F9"
+    log-fold-context-text: "#475569"
+    log-fold-placeholder-bg: "#EEF2F7"
+    log-fold-placeholder-text: "#334155"
+    log-fold-control: "#526074"
+    log-fold-badge-bg: "#E2E8F0"
+    log-fold-badge-text: "#0F172A"
 
 typography:
   ui-micro:
@@ -217,6 +231,23 @@ components:
   log-bookmark-indicator:
     backgroundColor: "{colors.background}"
     textColor: "{colors.log-bookmark}"
+  log-fold-context:
+    backgroundColor: "{colors.log-fold-context-bg}"
+    textColor: "{colors.log-fold-context-text}"
+    typography: "{typography.log-body}"
+  log-fold-placeholder:
+    backgroundColor: "{colors.log-fold-placeholder-bg}"
+    textColor: "{colors.log-fold-placeholder-text}"
+    typography: "{typography.log-caption}"
+  log-fold-control:
+    backgroundColor: "{colors.log-fold-context-bg}"
+    textColor: "{colors.log-fold-control}"
+    rounded: "{rounded.sm}"
+  log-fold-badge:
+    backgroundColor: "{colors.log-fold-badge-bg}"
+    textColor: "{colors.log-fold-badge-text}"
+    typography: "{typography.log-caption}"
+    rounded: "{rounded.sm}"
   command-item-selected:
     backgroundColor: "{colors.primary-strong}"
     textColor: "{colors.on-primary}"
@@ -453,6 +484,7 @@ LogLayer 是一个**高密度、键盘优先的本地日志分析工作台**。�
 - **Command Palette:** 命令项按类别分组，选中项使用 `command-item-selected`（`primary-strong #2563EB` + 白字），Hover 项使用 `bg-theme-accent-strong` 并切换 `hover:text-white`，支持 `↑/↓` 导航、`Enter` 执行、`Esc` 关闭；禁用命令保持可见但不可执行。
 - **Accent & Category Text:** 深色背景上的蓝色文本/图标使用 `text-theme-accent-text`（`primary-text`），红色文本使用 `text-theme-danger`；分类图标与引导卡片使用 `text-theme-violet` / `text-theme-cyan` / `text-theme-teal`，并在浅色主题自动切到加深色值。
 - **Log Viewer:** 日志正文使用 `log-body` 等宽字体与 `log-text #D4D4D4`，行号使用 `log-gutter #8A8A8A` 并右对齐；当前行使用 `log-line-highlight` 透明青色叠层；搜索结果使用 `log-search` 琥珀黄，书签使用 `log-bookmark` 暖金与 8% 背景叠层。虚拟滚动保持每行固定高度。
+- **Log Viewer Folding（折叠隐藏段）:** 被过滤的连续行默认折叠到上一行可见日志。可见行 gutter 折叠列提供 20px 命中区的 `▸`/`▾` 图标按钮（`log-fold-control`，透明底、4px 圆角、hover 显示中性叠层、focus-visible 信号蓝轮廓），行末附加紧凑 `⋯` 徽标按钮（`log-fold-badge`，17px 高、4px 圆角、1px `outline-variant` 边界）；折叠控件只显示图标/符号，隐藏行数与物理范围只放在 `title`/`aria-label`，不显示 emoji。文件开头或全部隐藏的隐藏段使用一条紧凑占位行（`log-fold-placeholder` 表面、`⋯` 指示、gutter 显示起始物理行号），不套用真实日志行节点。展开的隐藏行使用 `log-fold-context` 淡化表面与文字（`log-fold-context-bg` / `log-fold-context-text`），保留物理行号、虚拟行号留空，支持选择、复制、右键、书签与本地搜索高亮；上下文文字与控件在深浅主题及主题预设中均达到 WCAG AA 对比度（≥4.5:1）。日志区域的高密度 20px 行高是图标按钮命中区的最小例外，仍须保证 20×20px 可点击区域与键盘可达性。
 - **Status Bar / Metadata:** 状态栏 24px 高、`statusbar` 表面与 12px 文字；日志级别统计与状态点使用 `status-success/warning/error/info`，状态点使用 `rounded.full` 与 8px 尺寸。
 - **Light Theme Recipes:** 浅色主题通过 `canvas-light`、`panel-light`、`panel-muted-light`、`panel-elevated-light`、`input-field-light`、`button-primary-light`、`status-*-light` 等配方与 `colors.light.*` Token 保持一致；切换 `data-theme="light"` 时 CSS 变量实时覆盖，不需要重新构建。
 
@@ -464,6 +496,7 @@ LogLayer 是一个**高密度、键盘优先的本地日志分析工作台**。�
 - **Do** 保持正文清晰：中文界面最小字号 11px，微标签用 11px，按钮/输入/状态条用 12px，标题用 14px/600。
 - **Do** 用表面色阶、1px 描边与克制的 4/6/8px 圆角建立层级；深色主题优先结构而非重阴影。
 - **Do** 保持日志内容为视觉主角：工具条与侧栏使用低饱和中性色，信号蓝只用于可交互/选中/焦点。
+- **Do** 折叠/展开隐藏日志行时沿用 `log-fold-*` 语义 Token：折叠控制挂在上一条可见日志行，文件开头保留紧凑 `⋯` 占位，展开上下文行淡化并保留物理行号；可见行虚拟序号不随展开变化。
 - **Do** 所有模态使用 Radix Dialog 语义与焦点管理，关闭后归还焦点；图标按钮必须有 `aria-label`。
 - **Do** 尊重 `prefers-reduced-motion`，过渡保持在 150–250ms。
 

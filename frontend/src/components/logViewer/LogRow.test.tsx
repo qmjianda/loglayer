@@ -5,11 +5,13 @@
  * - showWhitespace 将 tab 展开为两个显示字符时，搜索/图层高亮区间必须映射到显示文本，
  *   不得沿用原始内容的 UTF-16 偏移导致高亮错位或截断。
  */
-import { describe, it, expect } from 'vitest';
-import { render } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { cleanup, fireEvent, render } from '@testing-library/react';
 import { LogRow } from './LogRow';
 import { LOG_VIEWER_COLORS } from '../../theme';
 import type { LogLine, SearchConfig } from '../../types';
+
+afterEach(cleanup);
 
 const baseProps = {
   index: 0,
@@ -136,5 +138,100 @@ describe('LogRow 重叠高亮段合并', () => {
     expect(spans).toHaveLength(1);
     expect(spans[0].textContent).toBe('ERROR');
     expect(spans[0].style.color).toBe('rgb(59, 130, 246)');
+  });
+});
+
+describe('LogRow 折叠控制与上下文行', () => {
+  const foldLine: LogLine = { index: 12, content: 'ERROR keep line' };
+  const foldControl = { runStart: 13, runLen: 8, expanded: false };
+
+  it('折叠锚点渲染 gutter 折叠按钮与行末 ⋯ 徽标，且不含可见计数文案', () => {
+    const onToggleFold = vi.fn();
+    const { container } = render(
+      <LogRow
+        {...baseProps}
+        index={1}
+        rawLineCount={100}
+        totalLines={20}
+        line={foldLine}
+        visualIndex={1}
+        foldControl={foldControl}
+        onToggleFold={onToggleFold}
+      />,
+    );
+    const buttons = container.querySelectorAll('button[data-fold-action]');
+    expect(buttons).toHaveLength(2);
+    const gutterButton = container.querySelector('.log-row-gutter button[data-fold-action]')!;
+    expect(gutterButton.getAttribute('aria-expanded')).toBe('false');
+    expect(gutterButton.getAttribute('aria-label')).toContain('8');
+    expect(gutterButton.className).toContain('log-fold-button');
+    const badge = container.querySelector('button.log-fold-badge')!;
+    expect(badge.textContent).toBe('⋯');
+    expect(badge.getAttribute('aria-label')).toContain('8');
+    expect(badge.getAttribute('title')).toContain('14'); // 13 0-based -> 物理行 14
+    const rowText = container.querySelector('.log-row')?.textContent ?? '';
+    expect(rowText).not.toMatch(/行被过滤/);
+    expect(rowText).not.toContain('点击展开');
+    expect(rowText).not.toContain('物理行');
+
+    fireEvent.click(gutterButton);
+    expect(onToggleFold).toHaveBeenLastCalledWith(13, true);
+    fireEvent.click(badge);
+    expect(onToggleFold).toHaveBeenCalledTimes(2);
+    expect(onToggleFold).toHaveBeenLastCalledWith(13, true);
+  });
+
+  it('展开态显示 ▾ 且不渲染行末 ⋯ 徽标，再次点击折叠', () => {
+    const onToggleFold = vi.fn();
+    const { container } = render(
+      <LogRow
+        {...baseProps}
+        index={1}
+        rawLineCount={100}
+        totalLines={20}
+        line={foldLine}
+        visualIndex={1}
+        foldControl={{ runStart: 13, runLen: 8, expanded: true }}
+        onToggleFold={onToggleFold}
+      />,
+    );
+    expect(container.querySelector('button.log-fold-badge')).toBeNull();
+    const button = container.querySelector('.log-row-gutter button[data-fold-action]')!;
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(button.getAttribute('aria-label')).toContain('折叠');
+    fireEvent.click(button);
+    expect(onToggleFold).toHaveBeenCalledWith(13, false);
+  });
+
+  it('虚拟行号使用稳定 visualIndex，上下文行留空并应用淡化 Token', () => {
+    const { container, rerender } = render(
+      <LogRow
+        {...baseProps}
+        index={5}
+        rawLineCount={100}
+        totalLines={20}
+        line={{ index: 40, content: 'visible line' }}
+        visualIndex={3}
+      />,
+    );
+    expect(container.querySelector('.gutter-virtual')?.textContent).toBe('4');
+
+    rerender(
+      <LogRow
+        {...baseProps}
+        index={5}
+        rawLineCount={100}
+        totalLines={20}
+        line={{ index: 40, content: 'hidden context' }}
+        visualIndex={null}
+        hiddenContext
+      />,
+    );
+    expect(container.querySelector('.gutter-virtual')?.textContent).toBe('');
+    const row = container.querySelector('.log-row') as HTMLElement;
+    expect(row.getAttribute('data-log-context')).toBe('true');
+    expect(row.style.backgroundColor).toBeTruthy();
+    const content = container.querySelector('.log-row-content') as HTMLElement;
+    expect(content.style.color).toBeTruthy();
   });
 });

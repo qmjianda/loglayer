@@ -27,8 +27,18 @@ export interface FileData {
   id: string;
   name: string;
   size: number;
+  /** 当前可见命中行数（过滤/搜索过滤后；状态栏主计数） */
   lineCount: number;
+  /** 原始物理总行数（物理行号/Ctrl+G 范围） */
   rawCount: number;
+  /** 当前显示行总数（可见行 + 展开上下文 + 前导占位；虚拟滚动几何用） */
+  displayCount?: number;
+  /** 隐藏段数量（状态栏「隐藏 N 段」） */
+  hiddenRunCount?: number;
+  /** 已展开隐藏段数量（调试/展示用，不纳入状态栏主计数） */
+  expandedRunCount?: number;
+  /** 宿主显示布局修订号（展示行缓存失效与过期请求校验） */
+  layoutRevision?: number;
   layers: LogLayer[];
   isBridged: true;
   path?: string;
@@ -151,6 +161,10 @@ export function mergeFileLoaded(
         size: info.size,
         lineCount: info.lineCount,
         rawCount: info.lineCount,
+        displayCount: info.displayLayout?.displayLen ?? info.lineCount,
+        hiddenRunCount: info.displayLayout?.hiddenRunCount ?? 0,
+        expandedRunCount: info.displayLayout?.expandedRunCount ?? 0,
+        layoutRevision: info.displayLayout?.layoutRevision ?? 0,
         layers: [],
         isBridged: true,
         path: info.path || info.name,
@@ -176,6 +190,10 @@ export function mergeFileLoaded(
     ...oldFile,
     lineCount: info.lineCount,
     rawCount: info.lineCount,
+    displayCount: info.displayLayout?.displayLen ?? info.lineCount,
+    hiddenRunCount: info.displayLayout?.hiddenRunCount ?? oldFile.hiddenRunCount ?? 0,
+    expandedRunCount: info.displayLayout?.expandedRunCount ?? 0,
+    layoutRevision: info.displayLayout?.layoutRevision ?? oldFile.layoutRevision ?? 0,
     size: info.size,
     path: info.path || oldFile.path,
     encoding: info.encoding ?? oldFile.encoding,

@@ -331,6 +331,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "highlight".into(),
+            include_hidden: false,
         };
         let plan = compute_plan(&source, &[layer], Some(&search), None).unwrap();
         assert_eq!(plan.visible_len, 1);

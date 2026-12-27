@@ -226,6 +226,31 @@ describe('EditorFindWidget 宽度拖拽', () => {
     }
   });
 
+  it('搜索折叠行开关默认关闭并可切换', () => {
+    const onConfigChange = vi.fn();
+    const { rerender } = render(
+      <EditorFindWidget {...baseProps} onConfigChange={onConfigChange} />,
+    );
+    const toggle = screen.getByRole('button', { name: '搜索折叠行' });
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(toggle);
+    const updater = onConfigChange.mock.calls[0][0] as (prev: typeof baseProps.config) => {
+      includeHidden?: boolean;
+    };
+    expect(updater(baseProps.config)).toEqual({ ...baseProps.config, includeHidden: true });
+
+    rerender(
+      <EditorFindWidget
+        {...baseProps}
+        config={{ ...baseProps.config, includeHidden: true }}
+        onConfigChange={onConfigChange}
+      />,
+    );
+    expect(screen.getByRole('button', { name: '搜索折叠行' }).getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+  });
+
   it('Alt+C / Alt+W / Alt+R 切换大小写、全字与正则选项并阻止默认输入', () => {
     const onConfigChange = vi.fn();
     render(<EditorFindWidget {...baseProps} onConfigChange={onConfigChange} />);

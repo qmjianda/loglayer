@@ -9,8 +9,10 @@ use loglayer_protocol::{
     StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
 };
 use loglayer_core::anchor::{anchor_for_range, resolve_anchor, AnchorRecord, AnchorResolution};
+use loglayer_core::bitmap::LineBitmap;
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
+use loglayer_core::display::DisplayState;
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
 use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
 use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
@@ -81,6 +83,10 @@ pub struct Session {
     pub render_layers: Vec<RenderLayer>,
     pub search_config: Option<SearchConfig>,
     pub result: Arc<PlanResult>,
+    /// 有效搜索匹配集：include_hidden=false 且仅高亮模式时收敛到可见行 + 已展开隐藏段。
+    pub effective_matches: Arc<LineBitmap>,
+    /// 折叠显示模型与临时展开状态（不持久化；计划/源变化时重置）。
+    pub display: DisplayState,
     /// 日志级别统计缓存：键为（源 generation, size），版本变化或清缓存后失效。
     pub level_stats_cache: Option<((u64, u64), BTreeMap<String, u64>)>,
     /// 同会话级别统计单飞去重锁：并发请求只允许一个扫描执行，其余等待并复用缓存。
@@ -168,6 +174,7 @@ impl Session {
             case_sensitive: cfg.case_sensitive,
             whole_word: cfg.whole_word,
             mode: SearchMode::parse(&cfg.mode).unwrap_or_default(),
+            include_hidden: cfg.include_hidden,
         })
     }
 
@@ -191,7 +198,7 @@ impl Session {
     }
 
     /// 书签锚点重定位后的实际物理行号；精确/悬空锚点保持原存储行号。
-    fn resolved_bookmark_line(&self, stored_line: u64) -> u64 {
+    pub(crate) fn resolved_bookmark_line(&self, stored_line: u64) -> u64 {
         let Some(existing) = self.bookmark_anchors.get(&stored_line) else {
             return stored_line;
         };
@@ -336,6 +343,7 @@ impl Session {
             raw_line_count: self.source.line_count(),
             line_count: self.visible_len(),
             match_count: self.match_len() as u64,
+            display_layout: self.display_layout(),
             size: self.source.size,
         }
     }
@@ -370,6 +378,7 @@ impl Session {
             search: self.search_dto(),
             revision: self.revision,
             bookmarks: self.bookmarks_dto(),
+            display_layout: self.display_layout(),
             watch: Some(self.watch_status(file_id)),
             converted_from: self
                 .converted_from
@@ -383,7 +392,7 @@ impl Session {
     }
 
     pub fn match_len(&self) -> usize {
-        self.result.matches.len()
+        self.effective_matches.len()
     }
 
     pub fn physical_to_visual(&self, physical: u64) -> u64 {
@@ -427,14 +436,14 @@ impl Session {
         if rank < 0 {
             return -1;
         }
-        let Some(physical) = self.result.matches.select(rank as u64) else {
+        let Some(physical) = self.effective_matches.select(rank as u64) else {
             return -1;
         };
         self.physical_to_visual(physical) as i64
     }
 
     pub fn nearest_search_rank(&self, current_index: i64, direction: &str) -> i64 {
-        let matches = &self.result.matches;
+        let matches = &self.effective_matches;
         if matches.is_empty() {
             return -1;
         }
@@ -575,7 +584,7 @@ impl Session {
     }
 
     pub fn search_results_page(&self, start_rank: i64, count: i64) -> Vec<Value> {
-        let matches = &self.result.matches;
+        let matches = &self.effective_matches;
         if start_rank < 0 || count <= 0 {
             return Vec::new();
         }
@@ -1624,6 +1633,9 @@ impl Session {
                 Err(_) => (0, 0, 0, 0, 0),
             };
         let line_count = source.line_count();
+        let initial_result = Arc::new(PlanResult::all_visible(line_count));
+        let effective_matches = initial_result.matches.clone();
+        let display = DisplayState::new(&initial_result);
         let mut session = Session {
             instance_id: uuid_like(generation),
             source: Arc::new(source),
@@ -1635,7 +1647,9 @@ impl Session {
             layers_json: "[]".into(),
             render_layers: Vec::new(),
             search_config: None,
-            result: Arc::new(PlanResult::all_visible(line_count)),
+            effective_matches: effective_matches.clone(),
+            result: initial_result,
+            display,
             level_stats_cache: None,
             level_stats_lock: Arc::new(tokio::sync::Mutex::new(())),
             time_summaries: empty_time_summary_cache(),

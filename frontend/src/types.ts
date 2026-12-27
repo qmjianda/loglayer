@@ -1,3 +1,5 @@
+import type { DisplayLayout } from './generated/rpc';
+
 export enum LayerType {
   FILTER = 'FILTER',
   JSON_FIELD = 'JSON_FIELD',
@@ -95,6 +97,8 @@ export interface SearchConfig {
   caseSensitive: boolean;
   wholeWord?: boolean;
   mode?: SearchMode;
+  /** 是否搜索处于折叠状态的隐藏段（默认关闭） */
+  includeHidden?: boolean;
 }
 
 export interface LogLine {
@@ -134,7 +138,14 @@ export interface FileBridgeAPI {
     disconnect: (cb: (status: import('./hooks/useFileWatch').FileWatchStatus) => void) => void;
   };
   pipelineFinished: {
-    connect: (cb: (fileId: string, newTotal: number, matchCount: number) => void) => void;
+    connect: (
+      cb: (
+        fileId: string,
+        newTotal: number,
+        matchCount: number,
+        displayLayout?: DisplayLayout,
+      ) => void,
+    ) => void;
   };
   statsFinished: { connect: (cb: (fileId: string, statsJson: string) => void) => void };
   operationStarted: { connect: (cb: (fileId: string, opName: string) => void) => void };

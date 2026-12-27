@@ -114,6 +114,8 @@ pub struct SearchConfig {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub mode: String,
+    /// 是否搜索当前处于折叠状态的隐藏段（默认关闭）。
+    pub include_hidden: bool,
 }
 
 pub fn parse_search_config(value: Option<&Value>) -> Result<Option<SearchConfig>, CoreError> {
@@ -147,6 +149,7 @@ pub fn parse_search_config(value: Option<&Value>) -> Result<Option<SearchConfig>
         case_sensitive: get_bool("caseSensitive")?,
         whole_word: get_bool("wholeWord")?,
         mode,
+        include_hidden: get_bool("includeHidden")?,
     }))
 }
 
@@ -2080,5 +2083,25 @@ mod tests {
         assert_eq!(counts["DEBUG"], 1);
         assert_eq!(counts["TRACE"], 0);
         assert_eq!(counts.values().sum::<u64>(), 5);
+    }
+
+    #[test]
+    fn parse_search_config_defaults_include_hidden_off_and_accepts_true() {
+        let default = parse_search_config(Some(&serde_json::json!({"query": "ERROR"})))
+            .unwrap()
+            .unwrap();
+        assert!(!default.include_hidden);
+        let enabled = parse_search_config(Some(&serde_json::json!({
+            "query": "ERROR",
+            "includeHidden": true
+        })))
+        .unwrap()
+        .unwrap();
+        assert!(enabled.include_hidden);
+        assert!(parse_search_config(Some(&serde_json::json!({
+            "query": "ERROR",
+            "includeHidden": "yes"
+        })))
+        .is_err());
     }
 }

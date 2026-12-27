@@ -30,7 +30,7 @@ use loglayer_core::time_index::{
     build_chunk_time_summaries_with_progress, empty_time_summary_cache, TimeSummaryMap,
 };
 use loglayer_protocol::{
-    CacheConfigDto, DiagnosticsReport, DirectoryEntry, EncodingOption,
+    CacheConfigDto, DiagnosticsReport, DirectoryEntry, DisplayLayout, DisplayRows, EncodingOption,
     ExportContentDto, ExportFormat as ProtoExportFormat, FolderLogFile, LayerStatsDto, LineByIndex,
     LineRow, NavigationDirection, ReadyItem, RpcCommand, RpcError, RpcErrorCode, RpcResult,
     SearchConfigDto, SearchMode, SearchPageRow, SessionDiagnostic, VisibleLines, WatchState,
@@ -262,6 +262,9 @@ pub(crate) fn command_is_read_only(command: &RpcCommand) -> bool {
             | RpcCommand::ApplyView { .. }
             | RpcCommand::SetDecorations { .. }
             | RpcCommand::Search { .. }
+            | RpcCommand::SetHiddenRunExpanded { .. }
+            | RpcCommand::CollapseAllHiddenRuns { .. }
+            | RpcCommand::RevealPhysicalLine { .. }
             | RpcCommand::ToggleBookmark { .. }
             | RpcCommand::ClearBookmarks { .. }
             | RpcCommand::UpdateBookmarkComment { .. }
@@ -545,7 +548,7 @@ async fn run_actor(
                 let previous_watch_state = session.watch_state;
                 session.source = Arc::new(new_source);
                 session.json_info = json_info;
-                session.result = Arc::new(plan);
+                session.replace_result(Arc::new(plan));
                 session.time_summaries = empty_time_summary_cache();
                 // 新源版本生效前失效任何在途旧源监视任务，避免迟到提交覆盖新源。
                 session.watch_job_seq += 1;
@@ -567,6 +570,7 @@ async fn run_actor(
                 let match_count = session.match_len() as u64;
                 let watch_status = (previous_watch_state == WatchState::Updating)
                     .then(|| session.watch_status(&file_id));
+                let display_layout = session.display_layout();
                 drop(session);
                 drop(sessions_guard);
                 let revision = state.bump_workspace_revision();
@@ -579,7 +583,14 @@ async fn run_actor(
                         status,
                     });
                 }
-                emit_counts_events(&state, &file_id, visible_len, match_count, revision);
+                emit_counts_events(
+                    &state,
+                    &file_id,
+                    visible_len,
+                    match_count,
+                    display_layout,
+                    revision,
+                );
                 spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
             }
@@ -635,10 +646,11 @@ async fn run_actor(
                 session.layers_json = layers_json;
                 session.render_layers = parse_render_layers_from_json(&session.layers_json);
                 session.search_config = search;
-                session.result = plan.clone();
+                session.replace_result(plan.clone());
                 session.active_cancel = None;
                 let visible_len = session.visible_len();
                 let match_count = session.match_len() as u64;
+                let display_layout = session.display_layout();
                 drop(session);
                 if let Some(key) = cache_key {
                     state.plan_cache.lock().unwrap().insert(key, plan);
@@ -667,6 +679,7 @@ async fn run_actor(
                     visible_len,
                     match_count,
                     revision,
+                    display_layout,
                 });
                 spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
@@ -712,13 +725,21 @@ async fn run_actor(
                 let status = session.watch_status(&file_id);
                 let visible_len = session.visible_len();
                 let match_count = session.match_len() as u64;
+                let display_layout = session.display_layout();
                 drop(session);
                 drop(sessions_guard);
                 let revision = state.bump_workspace_revision();
                 state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
                     status: status.clone(),
                 });
-                emit_counts_events(&state, &file_id, visible_len, match_count, revision);
+                emit_counts_events(
+                    &state,
+                    &file_id,
+                    visible_len,
+                    match_count,
+                    display_layout,
+                    revision,
+                );
                 spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::FileWatch { status })));
             }
@@ -739,7 +760,14 @@ fn emit_operation_error(
     });
 }
 
-fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_count: u64, revision: u64) {
+fn emit_counts_events(
+    state: &AppState,
+    file_id: &str,
+    visible_len: u64,
+    match_count: u64,
+    display_layout: DisplayLayout,
+    revision: u64,
+) {
     state.emit_rpc_event(loglayer_protocol::RpcEventKind::OperationStatusChanged {
         file_id: file_id.to_string(),
         status: "ready".into(),
@@ -750,6 +778,7 @@ fn emit_counts_events(state: &AppState, file_id: &str, visible_len: u64, match_c
         visible_len,
         match_count,
         revision,
+        display_layout,
     });
 }
 
@@ -1172,6 +1201,7 @@ async fn dispatch_mutation(
                 case_sensitive: cfg.case_sensitive,
                 whole_word: cfg.whole_word,
                 mode: normalize_mode(cfg.mode),
+                include_hidden: cfg.include_hidden,
             });
             let search_dto = search.as_ref().map(|cfg| SearchConfigDto {
                 query: cfg.query.clone(),
@@ -1179,6 +1209,7 @@ async fn dispatch_mutation(
                 case_sensitive: cfg.case_sensitive,
                 whole_word: cfg.whole_word,
                 mode: cfg.mode,
+                include_hidden: cfg.include_hidden,
             });
             let search_key = search_dto
                 .as_ref()
@@ -1226,10 +1257,12 @@ async fn dispatch_mutation(
                     case_sensitive,
                     whole_word,
                     mode: normalize_mode(mode),
+                    // 旧 Search 命令无开关字段，保持历史语义（包含隐藏匹配）
+                    include_hidden: true,
                 })
             };
             let search_key = format!(
-                "q={query}|re={regex}|cs={case_sensitive}|ww={whole_word}|m={}",
+                "q={query}|re={regex}|cs={case_sensitive}|ww={whole_word}|m={}|ih=true",
                 normalize_mode(mode)
             );
             spawn_plan_job(
@@ -1261,15 +1294,26 @@ async fn dispatch_mutation(
                     return;
                 }
             };
-            let (visible_len, match_count) = {
+            let (visible_len, match_count, display_layout) = {
                 let mut session = session_arc.lock().unwrap();
                 session.layers = parsed_layers;
                 session.layers_json = layers_json;
                 session.render_layers = parse_render_layers_from_json(&session.layers_json);
-                (session.visible_len(), session.match_len() as u64)
+                (
+                    session.visible_len(),
+                    session.match_len() as u64,
+                    session.display_layout(),
+                )
             };
             let revision = state.bump_workspace_revision();
-            emit_counts_events(state, &file_id, visible_len, match_count, revision);
+            emit_counts_events(
+                state,
+                &file_id,
+                visible_len,
+                match_count,
+                display_layout,
+                revision,
+            );
             spawn_stats_job(state, file_id.clone(), session_arc.clone());
             let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
         }
@@ -1685,6 +1729,89 @@ async fn dispatch_mutation(
                     .with_context("operationId", &operation_id)));
                 }
             }
+        }
+        RpcCommand::SetHiddenRunExpanded {
+            file_id,
+            run_start,
+            expanded,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (changed, layout) = {
+                let mut session = session_arc.lock().unwrap();
+                match session.set_hidden_run_expanded(run_start, expanded) {
+                    Ok(changed) => (changed, session.display_layout()),
+                    Err(error) => {
+                        let _ = reply.send(Err(map_core_error(error, &request_id)
+                            .with_context("fileId", &file_id)
+                            .with_context("runStart", run_start.to_string())));
+                        return;
+                    }
+                }
+            };
+            let revision = if changed {
+                state.bump_workspace_revision()
+            } else {
+                state.workspace_revision()
+            };
+            let _ = reply.send(Ok((revision, RpcResult::DisplayLayout { layout })));
+        }
+        RpcCommand::CollapseAllHiddenRuns { file_id } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (changed, layout) = {
+                let mut session = session_arc.lock().unwrap();
+                let changed = session.collapse_all_hidden_runs();
+                (changed, session.display_layout())
+            };
+            let revision = if changed {
+                state.bump_workspace_revision()
+            } else {
+                state.workspace_revision()
+            };
+            let _ = reply.send(Ok((revision, RpcResult::DisplayLayout { layout })));
+        }
+        RpcCommand::RevealPhysicalLine {
+            file_id,
+            physical_index,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                let _ = reply.send(Err(RpcError::not_found("file is not open")
+                    .with_request_id(&request_id)
+                    .with_context("fileId", &file_id)));
+                return;
+            };
+            let (display_index, changed, layout) = {
+                let mut session = session_arc.lock().unwrap();
+                match session.reveal_physical_line(physical_index) {
+                    Some(outcome) => (
+                        outcome.display_index as i64,
+                        outcome.changed,
+                        session.display_layout(),
+                    ),
+                    None => (-1, false, session.display_layout()),
+                }
+            };
+            let revision = if changed {
+                state.bump_workspace_revision()
+            } else {
+                state.workspace_revision()
+            };
+            let _ = reply.send(Ok((
+                revision,
+                RpcResult::RevealLine {
+                    display_index,
+                    layout,
+                },
+            )));
         }
         RpcCommand::CheckFileWatch { file_id } => {
             spawn_watch_job(state, host_tx, request_id, file_id, cancel, reply);
@@ -2192,6 +2319,13 @@ fn unavailable_watch_status(
         raw_line_count: snapshot.source.line_count(),
         line_count: 0,
         match_count: 0,
+        display_layout: DisplayLayout {
+            display_len: 0,
+            hidden_run_count: 0,
+            expanded_run_count: 0,
+            layout_revision: 0,
+            search_match_count: 0,
+        },
         size: snapshot.last_size,
     }
 }
@@ -2325,6 +2459,55 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                 },
             })
         }
+        RpcCommand::ReadDisplayRows {
+            file_id,
+            start_row,
+            count,
+            session_id,
+            revision,
+            layout_revision,
+        } => {
+            let Some(session_arc) = state.get_session(&file_id) else {
+                return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
+            };
+            let session = session_arc.lock().unwrap();
+            if let Some(sid) = session_id.as_deref() {
+                if !sid.is_empty() && sid != session.instance_id {
+                    return Err(RpcError::stale("stale file view")
+                        .with_context("fileId", &file_id)
+                        .with_context("sessionId", sid));
+                }
+            }
+            if let Some(rev) = revision {
+                if rev != session.revision {
+                    return Err(RpcError::stale("stale file view")
+                        .with_context("fileId", &file_id)
+                        .with_context("expectedRevision", rev.to_string())
+                        .with_context("currentRevision", session.revision.to_string()));
+                }
+            }
+            let layout = session.display_layout();
+            if let Some(expected_layout) = layout_revision {
+                if expected_layout != layout.layout_revision {
+                    return Err(RpcError::stale("stale display layout")
+                        .with_context("fileId", &file_id)
+                        .with_context("expectedLayoutRevision", expected_layout.to_string())
+                        .with_context("currentLayoutRevision", layout.layout_revision.to_string()));
+                }
+            }
+            let render_started = Instant::now();
+            let bounded_count = (count.max(0) as usize).min(MAX_VISIBLE_LINE_WINDOW);
+            let rows = session.read_display_rows(start_row, bounded_count);
+            state.record_stage_timing("render", Some(&file_id), render_started.elapsed());
+            Ok(RpcResult::DisplayRows {
+                lines: DisplayRows {
+                    rows,
+                    session_id: session.instance_id.clone(),
+                    revision: session.revision,
+                    layout,
+                },
+            })
+        }
         RpcCommand::GetLinesByIndices { file_id, indices } => {
             let Some(session_arc) = state.get_session(&file_id) else {
                 return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
@@ -2344,6 +2527,13 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             };
             Ok(RpcResult::SearchMatchIndex { visual_index: index })
         }
+        RpcCommand::GetSearchMatchPhysical { file_id, rank } => {
+            let physical_index = match state.get_session(&file_id) {
+                Some(arc) => arc.lock().unwrap().search_match_rank_to_physical(rank),
+                None => -1,
+            };
+            Ok(RpcResult::SearchMatchPhysical { physical_index })
+        }
         RpcCommand::GetNearestSearchRank {
             file_id,
             current_index,
@@ -2358,6 +2548,20 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             };
             Ok(RpcResult::SearchRank { rank })
         }
+        RpcCommand::GetNearestSearchRankAtPhysical {
+            file_id,
+            physical_index,
+            direction,
+        } => {
+            let rank = match state.get_session(&file_id) {
+                Some(arc) => arc
+                    .lock()
+                    .unwrap()
+                    .nearest_search_rank_at_physical(physical_index, direction_str(direction)),
+                None => -1,
+            };
+            Ok(RpcResult::SearchRank { rank })
+        }
         RpcCommand::GetSearchMatchesRange {
             file_id,
             start_rank,
@@ -2366,7 +2570,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let ranks = match state.get_session(&file_id) {
                 Some(arc) => {
                     let session = arc.lock().unwrap();
-                    let matches = &session.result.matches;
+                    let matches = session.effective_matches();
                     // 先校验起点是否存在，再从位图按 rank 直接 select，避免 `.iter().skip(huge)`
                     // 在持锁期间线性扫过全部匹配造成超长退化；越界起点 O(1) 返回空。
                     if start_rank >= matches.count() {
@@ -2450,6 +2654,20 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                 None => -1,
             };
             Ok(RpcResult::NearestBookmarkIndex { visual_index })
+        }
+        RpcCommand::GetNearestBookmarkPhysical {
+            file_id,
+            physical_index,
+            direction,
+        } => {
+            let physical_index = match state.get_session(&file_id) {
+                Some(arc) => arc
+                    .lock()
+                    .unwrap()
+                    .nearest_bookmark_physical(physical_index, direction_str(direction)),
+                None => -1,
+            };
+            Ok(RpcResult::NearestBookmarkPhysical { physical_index })
         }
         RpcCommand::GetLogLevelStats { file_id } => {
             let Some(session_arc) = state.get_session(&file_id) else {
@@ -2632,6 +2850,7 @@ fn build_diagnostics(state: &AppState) -> DiagnosticsReport {
             sequence: session.sequence,
             visible_len: session.visible_len(),
             match_count: session.match_len() as u64,
+            display_layout: session.display_layout(),
             encoding: session.source.encoding.clone(),
             size: session.source.size,
             watch_state: if session.compressed {
@@ -3637,6 +3856,7 @@ mod tests {
                         case_sensitive: false,
                         whole_word: false,
                         mode: SearchMode::Highlight,
+                        include_hidden: false,
                     }),
                 ),
                 None,
@@ -4710,6 +4930,7 @@ mod tests {
                 case_sensitive: false,
                 whole_word: false,
                 mode: SearchMode::Highlight,
+                include_hidden: false,
             }),
         };
         host.execute("search-1", None, search_cmd.clone(), None)
@@ -6977,6 +7198,7 @@ mod tests {
                     case_sensitive: false,
                     whole_word: false,
                     mode: SearchMode::Highlight,
+                    include_hidden: false,
                 }),
             ),
             None,
@@ -7871,6 +8093,7 @@ mod tests {
         );
     }
 
+
     #[tokio::test]
     async fn export_logs_rejects_overwriting_opened_source_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -8163,5 +8386,699 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, RpcErrorCode::Unavailable, "{error:?}");
         assert_eq!(error.message, "file_view_unavailable");
+    }
+
+    async fn display_rows_via_host(
+        host: &Arc<WorkspaceHost>,
+        start_row: u64,
+        count: u64,
+        layout_revision: Option<u64>,
+    ) -> Result<loglayer_protocol::DisplayRows, RpcError> {
+        let (_, result) = host
+            .execute(
+                "read-display",
+                None,
+                RpcCommand::ReadDisplayRows {
+                    file_id: "f".into(),
+                    start_row,
+                    count,
+                    session_id: None,
+                    revision: None,
+                    layout_revision,
+                },
+                None,
+            )
+            .await?;
+        match result {
+            RpcResult::DisplayRows { lines } => Ok(lines),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    async fn collapse_all_via_host(
+        host: &Arc<WorkspaceHost>,
+    ) -> Result<loglayer_protocol::DisplayLayout, RpcError> {
+        let (_, result) = host
+            .execute(
+                "collapse-all",
+                None,
+                RpcCommand::CollapseAllHiddenRuns { file_id: "f".into() },
+                None,
+            )
+            .await?;
+        match result {
+            RpcResult::DisplayLayout { layout } => Ok(layout),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    async fn set_expanded_via_host(
+        host: &Arc<WorkspaceHost>,
+        run_start: u64,
+        expanded: bool,
+    ) -> Result<loglayer_protocol::DisplayLayout, RpcError> {
+        let (_, result) = host
+            .execute(
+                "set-expanded",
+                None,
+                RpcCommand::SetHiddenRunExpanded {
+                    file_id: "f".into(),
+                    run_start,
+                    expanded,
+                },
+                None,
+            )
+            .await?;
+        match result {
+            RpcResult::DisplayLayout { layout } => Ok(layout),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    async fn reveal_line_via_host(
+        host: &Arc<WorkspaceHost>,
+        physical_index: u64,
+    ) -> Result<(i64, loglayer_protocol::DisplayLayout), RpcError> {
+        let (_, result) = host
+            .execute(
+                "reveal-line",
+                None,
+                RpcCommand::RevealPhysicalLine {
+                    file_id: "f".into(),
+                    physical_index,
+                },
+                None,
+            )
+            .await?;
+        match result {
+            RpcResult::RevealLine {
+                display_index,
+                layout,
+            } => Ok((display_index, layout)),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fold_interaction_commands_are_allowed_in_read_only_mode() {
+        assert!(!command_blocked_in_read_only(
+            &RpcCommand::SetHiddenRunExpanded {
+                file_id: "f".into(),
+                run_start: 0,
+                expanded: true,
+            }
+        ));
+        assert!(!command_blocked_in_read_only(
+            &RpcCommand::RevealPhysicalLine {
+                file_id: "f".into(),
+                physical_index: 0,
+            }
+        ));
+        assert!(!command_blocked_in_read_only(
+            &RpcCommand::CollapseAllHiddenRuns {
+                file_id: "f".into(),
+            }
+        ));
+        // 需进入单写者 actor 以串行修改会话临时状态
+        assert!(!command_is_read_only(&RpcCommand::SetHiddenRunExpanded {
+            file_id: "f".into(),
+            run_start: 0,
+            expanded: true,
+        }));
+        assert!(!command_is_read_only(&RpcCommand::RevealPhysicalLine {
+            file_id: "f".into(),
+            physical_index: 0,
+        }));
+        assert!(!command_is_read_only(&RpcCommand::CollapseAllHiddenRuns {
+            file_id: "f".into(),
+        }));
+        // 纯读显示窗口走无锁读路径
+        assert!(command_is_read_only(&RpcCommand::ReadDisplayRows {
+            file_id: "f".into(),
+            start_row: 0,
+            count: 10,
+            session_id: None,
+            revision: None,
+            layout_revision: None,
+        }));
+    }
+
+    #[tokio::test]
+    async fn display_rows_collapse_expand_and_plan_reset() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("ERROR keep 0\nINFO hidden 1\nINFO hidden 2\nERROR keep 3\nINFO hidden 4\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        host.execute(
+            "filter",
+            None,
+            view_layers(vec![layer_filter("ERROR")], None),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let snapshot = host.snapshot().await.unwrap();
+        let file_snap = &snapshot.open_files[0];
+        assert_eq!(file_snap.visible_len, 2);
+        assert_eq!(file_snap.display_layout.hidden_run_count, 2);
+        assert_eq!(file_snap.display_layout.expanded_run_count, 0);
+        assert_eq!(file_snap.display_layout.display_len, 2);
+
+        let lines = display_rows_via_host(&host, 0, 10, None).await.unwrap();
+        assert_eq!(lines.rows.len(), 2);
+        let first = lines.rows[0].as_ref().unwrap();
+        match first {
+            loglayer_protocol::DisplayRow::Line {
+                index,
+                visual_index,
+                hidden,
+                fold,
+                content,
+                ..
+            } => {
+                assert_eq!(*index, 0);
+                assert_eq!(*visual_index, Some(0));
+                assert!(!*hidden);
+                assert_eq!(content, "ERROR keep 0");
+                let fold = fold.as_ref().unwrap();
+                assert_eq!((fold.run_start, fold.run_len, fold.expanded), (1, 2, false));
+            }
+            other => panic!("unexpected row: {other:?}"),
+        }
+        let second = lines.rows[1].as_ref().unwrap();
+        assert!(matches!(
+            second,
+            loglayer_protocol::DisplayRow::Line {
+                index: 3,
+                visual_index: Some(1),
+                fold: Some(loglayer_protocol::FoldInfo { run_start: 4, run_len: 1, expanded: false }),
+                ..
+            }
+        ));
+
+        let before_revision = lines.layout.layout_revision;
+        let layout = set_expanded_via_host(&host, 1, true).await.unwrap();
+        assert_eq!(layout.display_len, 4);
+        assert_eq!(layout.expanded_run_count, 1);
+        assert_eq!(layout.hidden_run_count, 2);
+        assert!(layout.layout_revision > before_revision);
+        // 幂等设置不改变布局修订号
+        let same = set_expanded_via_host(&host, 1, true).await.unwrap();
+        assert_eq!(same.layout_revision, layout.layout_revision);
+        // 快照可见行数与搜索计数不因展开改变
+        let expanded_snapshot = host.snapshot().await.unwrap();
+        assert_eq!(expanded_snapshot.open_files[0].visible_len, 2);
+        assert_eq!(expanded_snapshot.open_files[0].match_count, 0);
+        assert_eq!(
+            expanded_snapshot.open_files[0].display_layout.display_len,
+            4
+        );
+        // 诊断快照同步携带折叠布局元数据
+        let diag = diagnostics_via_host(&host).await;
+        let diag_session = diag
+            .sessions
+            .iter()
+            .find(|session| session.file_id == "f")
+            .expect("diagnostics session");
+        assert_eq!(diag_session.display_layout.expanded_run_count, 1);
+        assert_eq!(diag_session.display_layout.display_len, 4);
+
+        let expanded_rows = display_rows_via_host(&host, 0, 10, None).await.unwrap();
+        assert_eq!(expanded_rows.rows.len(), 4);
+        assert!(matches!(
+            expanded_rows.rows[0].as_ref().unwrap(),
+            loglayer_protocol::DisplayRow::Line {
+                index: 0,
+                fold: Some(loglayer_protocol::FoldInfo { run_start: 1, run_len: 2, expanded: true }),
+                ..
+            }
+        ));
+        for (offset, expected_content) in ["INFO hidden 1", "INFO hidden 2"].iter().enumerate() {
+            match expanded_rows.rows[1 + offset].as_ref().unwrap() {
+                loglayer_protocol::DisplayRow::Line {
+                    index,
+                    visual_index,
+                    hidden,
+                    fold,
+                    content,
+                    ..
+                } => {
+                    assert_eq!(*index, 1 + offset as u64);
+                    assert_eq!(*visual_index, None);
+                    assert!(*hidden);
+                    assert!(fold.is_none());
+                    assert_eq!(content, expected_content);
+                }
+                other => panic!("unexpected row: {other:?}"),
+            }
+        }
+
+        // 过期布局修订号的读取返回 stale
+        let stale = display_rows_via_host(
+            &host,
+            0,
+            10,
+            Some(expanded_rows.layout.layout_revision.saturating_sub(1)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, RpcErrorCode::Stale);
+
+        // 非法隐藏段起点返回 InvalidInput 且不破坏当前布局
+        let invalid = set_expanded_via_host(&host, 2, true).await.unwrap_err();
+        assert_eq!(invalid.code, RpcErrorCode::InvalidInput);
+        assert_eq!(
+            host.snapshot().await.unwrap().open_files[0]
+                .display_layout
+                .expanded_run_count,
+            1
+        );
+
+        // 折叠恢复
+        let collapsed = set_expanded_via_host(&host, 1, false).await.unwrap();
+        assert_eq!(collapsed.display_len, 2);
+        assert_eq!(collapsed.expanded_run_count, 0);
+
+        // 相同视图重复同步（缓存命中同一计划）保留展开状态
+        set_expanded_via_host(&host, 1, true).await.unwrap();
+        host.execute(
+            "filter-same",
+            None,
+            view_layers(vec![layer_filter("ERROR")], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let preserved = host.snapshot().await.unwrap();
+        assert_eq!(preserved.open_files[0].display_layout.expanded_run_count, 1);
+        assert_eq!(preserved.open_files[0].display_layout.display_len, 4);
+
+        // 重新应用不同的视图计划重置展开状态
+        host.execute(
+            "filter-changed",
+            None,
+            view_layers(vec![layer_filter("ERROR keep")], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let reset = host.snapshot().await.unwrap();
+        assert_eq!(reset.open_files[0].display_layout.expanded_run_count, 0);
+        assert_eq!(reset.open_files[0].display_layout.display_len, 2);
+    }
+
+    #[tokio::test]
+    async fn display_rows_leading_placeholder_all_hidden_and_reveal() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("a\nb\nc\nd\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        host.execute("filter", None, view_layers(vec![layer_filter("d")], None), None)
+            .await
+            .unwrap();
+
+        let lines = display_rows_via_host(&host, 0, 10, None).await.unwrap();
+        assert_eq!(lines.layout.display_len, 2);
+        assert_eq!(lines.layout.hidden_run_count, 1);
+        assert_eq!(
+            lines.rows[0],
+            Some(loglayer_protocol::DisplayRow::FoldPlaceholder {
+                run_start: 0,
+                run_len: 3,
+            })
+        );
+        // 占位行不携带文本
+        let placeholder_json = serde_json::to_value(lines.rows[0].as_ref().unwrap()).unwrap();
+        assert!(placeholder_json.get("content").is_none());
+        assert_eq!(placeholder_json["kind"], "fold_placeholder");
+
+        let (display_index, layout) = reveal_line_via_host(&host, 1).await.unwrap();
+        assert_eq!(display_index, 1);
+        assert_eq!(layout.display_len, 4);
+        assert_eq!(layout.expanded_run_count, 1);
+        let rows = display_rows_via_host(&host, 0, 10, None).await.unwrap();
+        assert!(matches!(
+            rows.rows[0].as_ref().unwrap(),
+            loglayer_protocol::DisplayRow::Line {
+                index: 0,
+                visual_index: None,
+                hidden: true,
+                fold: Some(loglayer_protocol::FoldInfo { run_start: 0, run_len: 3, expanded: true }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows.rows[1].as_ref().unwrap(),
+            loglayer_protocol::DisplayRow::Line { index: 1, hidden: true, fold: None, .. }
+        ));
+
+        // 全部隐藏时显示单条占位；展开后为全部真实行
+        let all_hidden = temp_log("x\ny\n");
+        let state2 = Arc::new(AppState::new());
+        let host2 = WorkspaceHost::spawn(state2);
+        open_via_host(&host2, "f", all_hidden.path().to_str().unwrap()).await;
+        host2
+            .execute("filter", None, view_layers(vec![layer_filter("nomatch")], None), None)
+            .await
+            .unwrap();
+        let collapsed = display_rows_via_host(&host2, 0, 10, None).await.unwrap();
+        assert_eq!(collapsed.layout.display_len, 1);
+        assert_eq!(
+            collapsed.rows[0],
+            Some(loglayer_protocol::DisplayRow::FoldPlaceholder { run_start: 0, run_len: 2 })
+        );
+        let layout = set_expanded_via_host(&host2, 0, true).await.unwrap();
+        assert_eq!(layout.display_len, 2);
+        let rows = display_rows_via_host(&host2, 0, 10, None).await.unwrap();
+        assert_eq!(rows.rows.len(), 2);
+        assert!(matches!(
+            rows.rows[0].as_ref().unwrap(),
+            loglayer_protocol::DisplayRow::Line { index: 0, hidden: true, fold: Some(_), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn folded_search_matches_follow_expansion_and_collapse_all() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log(
+            "ERROR keep 0\nINFO hidden one\nERROR keep two\nINFO hidden two\n",
+        );
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let search = SearchConfigDto {
+            query: "INFO".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: SearchMode::Highlight,
+            include_hidden: false,
+        };
+        host.execute(
+            "filter-search-collapsed",
+            None,
+            view_layers(vec![layer_filter("ERROR")], Some(search.clone())),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 默认关闭：折叠段中的匹配不计入计数/rank/结果
+        let snapshot = host.snapshot().await.unwrap();
+        let file_snap = &snapshot.open_files[0];
+        assert_eq!(file_snap.visible_len, 2);
+        assert_eq!(file_snap.match_count, 0);
+        assert_eq!(file_snap.display_layout.search_match_count, 0);
+        assert_eq!(file_snap.display_layout.hidden_run_count, 2);
+        let (_, empty_page) = host
+            .execute(
+                "page-collapsed",
+                None,
+                RpcCommand::GetSearchResultsPage {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(empty_page, RpcResult::SearchPage { rows } if rows.is_empty()));
+
+        // 展开第一段后，该段内匹配进入有效匹配与结果列表
+        let expanded = set_expanded_via_host(&host, 1, true).await.unwrap();
+        assert_eq!(expanded.search_match_count, 1);
+        let (_, page) = host
+            .execute(
+                "page-expanded",
+                None,
+                RpcCommand::GetSearchResultsPage {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match page {
+            RpcResult::SearchPage { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].content, "INFO hidden one");
+                assert!(rows[0].hidden);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        let (_, match0) = host
+            .execute(
+                "match-expanded",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(match0, RpcResult::SearchMatchPhysical { physical_index: 1 }));
+
+        // 再展开第二段，匹配数增加到 2，按物理行序返回 rank
+        let expanded_both = set_expanded_via_host(&host, 3, true).await.unwrap();
+        assert_eq!(expanded_both.search_match_count, 2);
+        let (_, match1) = host
+            .execute(
+                "match-second",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(match1, RpcResult::SearchMatchPhysical { physical_index: 3 }));
+        assert_eq!(host.snapshot().await.unwrap().open_files[0].match_count, 2);
+
+        // 全部折叠清空展开段并同步匹配数；幂等不递增修订号
+        let collapsed = collapse_all_via_host(&host).await.unwrap();
+        assert_eq!(collapsed.expanded_run_count, 0);
+        assert_eq!(collapsed.search_match_count, 0);
+        assert!(collapsed.layout_revision > expanded_both.layout_revision);
+        assert_eq!(host.snapshot().await.unwrap().open_files[0].match_count, 0);
+        let again = collapse_all_via_host(&host).await.unwrap();
+        assert_eq!(again.layout_revision, collapsed.layout_revision);
+
+        // reveal 隐藏匹配会自动展开所在段并更新有效匹配数
+        let (display_index, revealed) = reveal_line_via_host(&host, 3).await.unwrap();
+        assert_eq!(display_index, 2);
+        assert_eq!(revealed.expanded_run_count, 1);
+        assert_eq!(revealed.search_match_count, 1);
+
+        // include_hidden=true 恢复搜索全部物理行（折叠状态不影响计数）
+        let mut include_hidden = search.clone();
+        include_hidden.include_hidden = true;
+        host.execute(
+            "filter-search-include-hidden",
+            None,
+            view_layers(vec![layer_filter("ERROR")], Some(include_hidden)),
+            None,
+        )
+        .await
+        .unwrap();
+        let raw_snapshot = host.snapshot().await.unwrap();
+        assert_eq!(raw_snapshot.open_files[0].match_count, 2);
+        assert_eq!(raw_snapshot.open_files[0].display_layout.expanded_run_count, 0);
+        assert_eq!(
+            raw_snapshot.open_files[0].display_layout.search_match_count,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn display_search_and_bookmark_physical_helpers() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let content = "keep alpha\nERROR hidden\nkeep beta\nERROR hidden too\nkeep gamma\n";
+        let file = temp_log(content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let search = SearchConfigDto {
+            query: "ERROR".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: SearchMode::Highlight,
+            include_hidden: true,
+        };
+        host.execute(
+            "filter-search",
+            None,
+            view_layers(vec![layer_filter("keep")], Some(search)),
+            None,
+        )
+        .await
+        .unwrap();
+        let snapshot = host.snapshot().await.unwrap();
+        assert_eq!(snapshot.open_files[0].visible_len, 3);
+        assert_eq!(snapshot.open_files[0].match_count, 2);
+
+        let (_, match0) = host
+            .execute(
+                "match-0",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(match0, RpcResult::SearchMatchPhysical { physical_index: 1 }));
+        let (_, match1) = host
+            .execute(
+                "match-1",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(match1, RpcResult::SearchMatchPhysical { physical_index: 3 }));
+        let (_, match_oob) = host
+            .execute(
+                "match-2",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 2,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(match_oob, RpcResult::SearchMatchPhysical { physical_index: -1 }));
+
+        let nearest = |physical: i64, direction: loglayer_protocol::NavigationDirection| {
+            let host = host.clone();
+            async move {
+                let (_, result) = host
+                    .execute(
+                        "nearest",
+                        None,
+                        RpcCommand::GetNearestSearchRankAtPhysical {
+                            file_id: "f".into(),
+                            physical_index: physical,
+                            direction,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                match result {
+                    RpcResult::SearchRank { rank } => rank,
+                    other => panic!("unexpected result: {other:?}"),
+                }
+            }
+        };
+        use loglayer_protocol::NavigationDirection::{Next, Prev};
+        assert_eq!(nearest(0, Next).await, 0);
+        assert_eq!(nearest(1, Next).await, 1);
+        assert_eq!(nearest(3, Next).await, 0);
+        assert_eq!(nearest(2, Next).await, 1);
+        assert_eq!(nearest(2, Prev).await, 0);
+        assert_eq!(nearest(-1, Prev).await, 1);
+
+        // 展开隐藏搜索匹配不改变匹配计数/rank
+        let (display_index, layout) = reveal_line_via_host(&host, 1).await.unwrap();
+        assert_eq!(display_index, 1);
+        assert_eq!(layout.expanded_run_count, 1);
+        let after = host.snapshot().await.unwrap();
+        assert_eq!(after.open_files[0].match_count, 2);
+        assert_eq!(after.open_files[0].visible_len, 3);
+        let (_, still_rank0) = host
+            .execute(
+                "match-0-after",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(still_rank0, RpcResult::SearchMatchPhysical { physical_index: 1 }));
+
+        // 搜索结果页仍标记被过滤层隐藏的匹配，展开不改变其隐藏语义
+        let (_, page) = host
+            .execute(
+                "page",
+                None,
+                RpcCommand::GetSearchResultsPage {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match page {
+            RpcResult::SearchPage { rows } => {
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().all(|row| row.hidden));
+                assert_eq!(rows[0].content, "ERROR hidden");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // 书签物理行解析
+        for line in [1i64, 3] {
+            let (_, result) = host
+                .execute(
+                    "toggle-bookmark",
+                    None,
+                    RpcCommand::ToggleBookmark {
+                        file_id: "f".into(),
+                        line_index: line,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result, RpcResult::Bookmarks { .. }));
+        }
+        let bookmark_nearest = |physical: i64, direction: loglayer_protocol::NavigationDirection| {
+            let host = host.clone();
+            async move {
+                let (_, result) = host
+                    .execute(
+                        "bookmark-nearest",
+                        None,
+                        RpcCommand::GetNearestBookmarkPhysical {
+                            file_id: "f".into(),
+                            physical_index: physical,
+                            direction,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                match result {
+                    RpcResult::NearestBookmarkPhysical { physical_index } => physical_index,
+                    other => panic!("unexpected result: {other:?}"),
+                }
+            }
+        };
+        assert_eq!(bookmark_nearest(-1, Next).await, 1);
+        assert_eq!(bookmark_nearest(1, Next).await, 3);
+        assert_eq!(bookmark_nearest(3, Next).await, 1);
+        assert_eq!(bookmark_nearest(3, Prev).await, 1);
+        assert_eq!(bookmark_nearest(1, Prev).await, 3);
     }
 }

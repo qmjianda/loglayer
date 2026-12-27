@@ -29,6 +29,8 @@ interface StatusBarProps {
   isSearching?: boolean;
   operationStatus?: { op: string; progress: number; error?: string } | null;
   searchMatchCount?: number;
+  /** 当前可见集合中的隐藏段数量（展开/折叠不变）；>0 时显示「隐藏 N 段」 */
+  hiddenRunCount?: number;
   currentLine?: number;
   selectionStats?: SelectionStats | null;
   hasActiveFile?: boolean;
@@ -55,6 +57,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   isSearching,
   operationStatus,
   searchMatchCount,
+  hiddenRunCount = 0,
   currentLine,
   selectionStats,
   hasActiveFile = false,
@@ -236,7 +239,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         )}
 
         {hasActiveFile && (
-          <div className="opacity-90 font-mono">
+          <div className="opacity-90 font-mono" data-testid="status-line-counts">
             {lines === totalLines ? (
               <span>{(() => `${(Number(totalLines) || 0).toLocaleString()} 行`)()}</span>
             ) : (
@@ -246,6 +249,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 <span className="opacity-70">{(Number(totalLines) || 0).toLocaleString()}</span>
               </>
             )}
+          </div>
+        )}
+
+        {hasActiveFile && hiddenRunCount > 0 && (
+          <div className="opacity-90 font-mono whitespace-nowrap" data-testid="status-hidden-runs">
+            隐藏 {hiddenRunCount.toLocaleString()} 段
           </div>
         )}
 
