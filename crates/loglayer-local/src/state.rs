@@ -98,6 +98,8 @@ pub struct Session {
     pub watch_change: String,
     pub last_size: u64,
     pub last_mtime_ns: i128,
+    /// 文件状态变更时间（Unix ctime）；同大小同 mtime 原地改写检测依赖该字段。
+    pub last_ctime_ns: i128,
     pub file_dev: u64,
     pub file_ino: u64,
     /// 会话内请求栅栏：新查询递增并取消旧任务，提交时校验。
@@ -1573,29 +1575,17 @@ impl Session {
         let mut bookmark_anchors =
             state.load_bookmark_anchors_for_root(Some(&bookmark_root), &source_path);
         bookmark_anchors.retain(|line, _| bookmarks.contains_key(line));
-        let mtime_ns = fs::metadata(&source_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i128)
-            .unwrap_or(0);
-        #[cfg(unix)]
-        let (file_dev, file_ino) = {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(&source_path)
-                .map(|m| (m.dev(), m.ino()))
-                .unwrap_or((0, 0))
-        };
-        #[cfg(windows)]
-        let (file_dev, file_ino) = {
-            use std::os::windows::fs::MetadataExt;
-            fs::metadata(&source_path)
-                .map(|m| (m.creation_time(), 0))
-                .unwrap_or((0, 0))
-        };
-        #[cfg(not(any(unix, windows)))]
-        let (file_dev, file_ino) = (0u64, 0u64);
-        let last_size = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
+        let (last_size, mtime_ns, ctime_ns, file_dev, file_ino) =
+            match crate::watch::read_meta(&source_path) {
+                Ok(meta) => (
+                    meta.size,
+                    meta.mtime_ns,
+                    meta.ctime_ns,
+                    meta.dev,
+                    meta.ino,
+                ),
+                Err(_) => (0, 0, 0, 0, 0),
+            };
         let line_count = source.line_count();
         let mut session = Session {
             instance_id: uuid_like(generation),
@@ -1627,6 +1617,7 @@ impl Session {
             watch_change: "unchanged".into(),
             last_size,
             last_mtime_ns: mtime_ns,
+            last_ctime_ns: ctime_ns,
             file_dev,
             file_ino,
             job_seq: 0,

@@ -22,6 +22,7 @@ pub struct WatchSnapshot {
     pub job_seq: u64,
     pub last_size: u64,
     pub last_mtime_ns: i128,
+    pub last_ctime_ns: i128,
     pub file_dev: u64,
     pub file_ino: u64,
     pub source_path: PathBuf,
@@ -35,6 +36,7 @@ pub struct WatchSnapshot {
 pub struct WatchMeta {
     pub size: u64,
     pub mtime_ns: i128,
+    pub ctime_ns: i128,
     pub dev: u64,
     pub ino: u64,
 }
@@ -55,6 +57,7 @@ pub fn take_snapshot(session: &Session) -> WatchSnapshot {
         job_seq: session.job_seq,
         last_size: session.last_size,
         last_mtime_ns: session.last_mtime_ns,
+        last_ctime_ns: session.last_ctime_ns,
         file_dev: session.file_dev,
         file_ino: session.file_ino,
         source_path: session.source_path.clone(),
@@ -74,10 +77,16 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<WatchMeta> {
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0);
     #[cfg(unix)]
-    let (dev, ino) = {
+    let (dev, ino, ctime_ns) = {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
+        )
     };
+    #[cfg(not(unix))]
+    let ctime_ns = 0i128;
     #[cfg(windows)]
     let (dev, ino) = {
         use std::os::windows::fs::MetadataExt;
@@ -89,6 +98,7 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<WatchMeta> {
     Ok(WatchMeta {
         size: meta.len(),
         mtime_ns,
+        ctime_ns,
         dev,
         ino,
     })
@@ -108,6 +118,7 @@ pub fn try_commit_refresh(
         && session.instance_id == snapshot.instance_id
         && session.last_size == snapshot.last_size
         && session.last_mtime_ns == snapshot.last_mtime_ns
+        && session.last_ctime_ns == snapshot.last_ctime_ns
         && session.file_dev == snapshot.file_dev
         && session.file_ino == snapshot.file_ino;
     if !fence_ok {
@@ -153,6 +164,7 @@ pub fn try_commit_refresh(
     session.generation = session.source.generation;
     session.last_size = meta.size;
     session.last_mtime_ns = meta.mtime_ns;
+    session.last_ctime_ns = meta.ctime_ns;
     session.file_dev = meta.dev;
     session.file_ino = meta.ino;
     session.revision += 1;
@@ -479,6 +491,7 @@ mod tests {
         let meta = WatchMeta {
             size: 12,
             mtime_ns: 1,
+            ctime_ns: 1,
             dev: snapshot.file_dev.wrapping_add(1),
             ino: snapshot.file_ino.wrapping_add(1),
         };
