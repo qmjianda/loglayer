@@ -1248,7 +1248,13 @@ async fn dispatch_mutation(
                     if let Some(key) = session.bookmark_key_for_line(idx) {
                         session.bookmarks.remove(&key);
                         session.bookmark_anchors.remove(&key);
-                    } else {
+                        state.save_bookmarks(&session.source_path, &session.bookmarks);
+                        state.save_bookmark_anchors(
+                            &session.source_path,
+                            &session.bookmark_anchors,
+                        );
+                        changed = true;
+                    } else if session.prepare_bookmark_insert(idx) {
                         let anchor = session.anchor_for_line(idx);
                         session.bookmarks.insert(idx, String::new());
                         if let Some(anchor) = anchor {
@@ -1256,10 +1262,13 @@ async fn dispatch_mutation(
                         } else {
                             session.bookmark_anchors.remove(&idx);
                         }
+                        state.save_bookmarks(&session.source_path, &session.bookmarks);
+                        state.save_bookmark_anchors(
+                            &session.source_path,
+                            &session.bookmark_anchors,
+                        );
+                        changed = true;
                     }
-                    state.save_bookmarks(&session.source_path, &session.bookmarks);
-                    state.save_bookmark_anchors(&session.source_path, &session.bookmark_anchors);
-                    changed = true;
                 }
                 let revision = if changed {
                     state.bump_workspace_revision()
@@ -4539,6 +4548,80 @@ mod tests {
         let anchor = after[0].anchor.as_ref().unwrap();
         assert!(!anchor.dangling, "空行仍存在时不应悬空: {anchor:?}");
         assert_eq!(anchor.quote, "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relocated_bookmark_old_key_actions_do_not_target_relocated_entry() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nneedle line\nomega\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        host.execute(
+            "bm-toggle",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        std::fs::write(&path, "header\nalpha\nneedle line\nomega\n").unwrap();
+        host.execute(
+            "bm-watch",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let relocated = bookmarks_via_host(&host).await;
+        assert_eq!(relocated.len(), 1);
+        assert_eq!(relocated[0].line_index, 2);
+
+        // 旧存储键行号 1 现在对应 alpha 行，没有书签：更新注释不得误改重定位到第 2 行的书签。
+        host.execute(
+            "bm-old-comment",
+            None,
+            RpcCommand::UpdateBookmarkComment {
+                file_id: "f".into(),
+                line_index: 1,
+                comment: "wrong".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_comment = bookmarks_via_host(&host).await;
+        assert_eq!(after_comment.len(), 1);
+        assert_eq!(after_comment[0].line_index, 2);
+        assert_eq!(
+            after_comment[0].comment, "",
+            "旧键行号更新注释不得作用到已重定位书签: {after_comment:?}"
+        );
+
+        // 在第 1 行（alpha）新增书签不得删除第 2 行已重定位书签，两者应共存。
+        host.execute(
+            "bm-old-toggle",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_toggle = bookmarks_via_host(&host).await;
+        assert_eq!(after_toggle.len(), 2, "应在第 1 行新增书签并保留第 2 行书签: {after_toggle:?}");
+        assert_eq!(after_toggle[0].line_index, 1);
+        assert_eq!(after_toggle[0].comment, "");
+        assert_eq!(after_toggle[1].line_index, 2);
+        assert_eq!(after_toggle[1].comment, "");
     }
 
     #[cfg(unix)]
