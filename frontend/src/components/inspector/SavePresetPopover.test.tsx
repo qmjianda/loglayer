@@ -35,4 +35,35 @@ describe('SavePresetPopover', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
     expect(onConfirm).not.toHaveBeenCalled();
   });
+
+  it('焦点位于按钮时 Escape 关闭且不冒泡到全局，关闭后归还焦点', () => {
+    const onClose = vi.fn();
+    const Host = ({ open }: { open: boolean }) => (
+      <>
+        <button type="button">保存为预设</button>
+        {open && <SavePresetPopover onConfirm={vi.fn()} onClose={onClose} />}
+      </>
+    );
+    const globalEscape = vi.fn();
+    window.addEventListener('keydown', globalEscape);
+    try {
+      const { rerender } = render(<Host open={false} />);
+      const trigger = screen.getByText('保存为预设');
+      trigger.focus();
+      rerender(<Host open />);
+
+      expect(screen.getByRole('dialog', { name: '保存预设' })).toBeTruthy();
+      const confirmButton = screen.getByText('确认');
+      expect(confirmButton.getAttribute('type')).toBe('button');
+      confirmButton.focus();
+      fireEvent.keyDown(confirmButton, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(globalEscape).not.toHaveBeenCalled();
+
+      rerender(<Host open={false} />);
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      window.removeEventListener('keydown', globalEscape);
+    }
+  });
 });

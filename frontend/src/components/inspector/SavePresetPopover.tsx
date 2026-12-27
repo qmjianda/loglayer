@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { usePopoverDismiss } from '../../hooks/usePopoverDismiss';
 
 interface SavePresetPopoverProps {
   onConfirm: (name: string) => void;
@@ -9,6 +10,7 @@ interface SavePresetPopoverProps {
 export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm, onClose }) => {
   const [name, setName] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const { onKeyDown: handlePopoverKeyDown } = usePopoverDismiss(onClose);
 
   useEffect(() => {
     const timer = setTimeout(() => inputRef.current?.focus(), 0);
@@ -23,8 +25,11 @@ export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm,
 
   return (
     <div
+      role="dialog"
+      aria-label="保存预设"
       className="absolute right-0 top-full mt-1 w-56 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[100]"
       onMouseDown={(e) => e.stopPropagation()}
+      onKeyDown={handlePopoverKeyDown}
     >
       <input
         ref={inputRef}
@@ -32,11 +37,6 @@ export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm,
         onChange={(e) => setName(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') confirm();
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            onClose();
-          }
         }}
         placeholder="输入预设名称..."
         aria-label="预设名称"
@@ -44,6 +44,7 @@ export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm,
       />
       <div className="flex gap-1.5">
         <button
+          type="button"
           onClick={confirm}
           disabled={!name.trim()}
           className="flex-1 py-1 rounded text-[11px] font-bold bg-theme-accent-strong hover:brightness-90 text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
@@ -51,6 +52,7 @@ export const SavePresetPopover: React.FC<SavePresetPopoverProps> = ({ onConfirm,
           确认
         </button>
         <button
+          type="button"
           onClick={onClose}
           className="flex-1 py-1 rounded text-[11px] bg-theme-header border border-theme-default text-theme-muted hover:text-theme-primary transition-colors"
         >

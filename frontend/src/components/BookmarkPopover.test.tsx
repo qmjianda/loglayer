@@ -72,4 +72,42 @@ describe('BookmarkPopover 交互', () => {
       window.removeEventListener('keydown', globalEscape);
     }
   });
+
+  it('焦点位于弹层按钮时 Escape 仍关闭且不触发全局处理器', () => {
+    const globalEscape = vi.fn();
+    window.addEventListener('keydown', globalEscape);
+    try {
+      const onClose = vi.fn();
+      render(<BookmarkPopover {...baseProps} onClose={onClose} />);
+      expect(screen.getByRole('dialog', { name: '书签注释' }).getAttribute('aria-modal')).toBe(
+        'true',
+      );
+      const saveButton = screen.getByText('保存修改');
+      saveButton.focus();
+      fireEvent.keyDown(saveButton, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(globalEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', globalEscape);
+    }
+  });
+
+  it('关闭后把焦点归还到打开前的触发元素', () => {
+    const Host = ({ open }: { open: boolean }) => (
+      <>
+        <button type="button">打开书签注释</button>
+        {open && <BookmarkPopover {...baseProps} />}
+      </>
+    );
+    const { rerender } = render(<Host open={false} />);
+    const trigger = screen.getByText('打开书签注释');
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    rerender(<Host open />);
+    expect(document.activeElement).toBe(screen.getByLabelText('书签注释内容'));
+
+    rerender(<Host open={false} />);
+    expect(document.activeElement).toBe(trigger);
+  });
 });

@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
+import { usePopoverDismiss } from '../hooks/usePopoverDismiss';
 
 interface BookmarkPopoverProps {
   x: number;
@@ -24,6 +25,7 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
   const [comment, setComment] = useState(initialComment);
   const [position, setPosition] = useState({ left: x, top: y });
   const popoverRef = useRef<HTMLDivElement>(null);
+  const { onKeyDown: handlePopoverKeyDown } = usePopoverDismiss(onClose);
 
   // 避免浮层在视口右/下边缘被裁切
   useLayoutEffect(() => {
@@ -57,10 +59,12 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
         zIndex: 1001,
       }}
       role="dialog"
+      aria-modal="true"
       aria-label="书签注释"
       data-testid="bookmark-popover"
       className="bookmark-popover bg-theme-surface border border-theme-default shadow-2xl rounded-lg p-3 min-w-[280px] flex flex-col text-theme-primary"
       onMouseDown={(e) => e.stopPropagation()}
+      onKeyDown={handlePopoverKeyDown}
     >
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
@@ -97,11 +101,6 @@ export const BookmarkPopover: React.FC<BookmarkPopoverProps> = ({
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             onSave(comment);
-          }
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            onClose();
           }
         }}
       />
