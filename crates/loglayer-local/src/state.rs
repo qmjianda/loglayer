@@ -180,9 +180,12 @@ impl Session {
         }
     }
 
-    /// 将调用方给出的当前（可能已重定位）行号映射回书签存储键：先匹配直接键，再查找锚点重定位到该行的键。
+    /// 将调用方给出的当前（可能已重定位）行号映射回书签存储键：
+    /// 直接键仅在其解析后仍指向该行时可用，否则查找锚点重定位到该行的键。
     pub fn bookmark_key_for_line(&self, line_index: u64) -> Option<u64> {
-        if self.bookmarks.contains_key(&line_index) {
+        if self.bookmarks.contains_key(&line_index)
+            && self.resolved_bookmark_line(line_index) == line_index
+        {
             return Some(line_index);
         }
         let line_count = self.source.line_count();
@@ -195,6 +198,38 @@ impl Session {
         keys.sort_unstable();
         keys.into_iter()
             .find(|&key| self.resolved_bookmark_line(key) == line_index)
+    }
+
+    /// 新书签插入前释放目标行键：若该键属于已重定位到其他行的书签，
+    /// 将其迁移到解析后的物理行并刷新锚点，避免覆盖/误删旧书签。
+    pub fn prepare_bookmark_insert(&mut self, line_index: u64) -> bool {
+        if !self.bookmarks.contains_key(&line_index) {
+            return true;
+        }
+        let Some(existing) = self.bookmark_anchors.get(&line_index).cloned() else {
+            return false;
+        };
+        let record = anchor_record_from_protocol(&existing);
+        let AnchorResolution::Relocated { byte_start, .. } =
+            resolve_anchor(self.source.data(), &record)
+        else {
+            return false;
+        };
+        let Some(new_line) = self.source.line_of_byte_offset(byte_start) else {
+            return false;
+        };
+        if new_line == line_index || self.bookmarks.contains_key(&new_line) {
+            return false;
+        }
+        let comment = self.bookmarks.remove(&line_index).unwrap_or_default();
+        self.bookmarks.insert(new_line, comment);
+        self.bookmark_anchors.remove(&line_index);
+        if let Some(anchor) = self.anchor_for_line(new_line) {
+            self.bookmark_anchors.insert(new_line, anchor);
+        } else {
+            self.bookmark_anchors.remove(&new_line);
+        }
+        true
     }
 
     pub fn bookmarks_dto(&self) -> Vec<BookmarkEntry> {
