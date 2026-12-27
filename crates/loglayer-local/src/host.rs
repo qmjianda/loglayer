@@ -513,6 +513,7 @@ async fn run_actor(
                 reply,
             } => {
                 if cancel.is_cancelled() {
+                    settle_aborted_encoding_job(&state, &file_id, &session_arc, job_seq);
                     let _ = reply.send(Err(RpcError::cancelled("cancelled")
                         .with_context("fileId", &file_id)));
                     continue;
@@ -528,15 +529,29 @@ async fn run_actor(
                     continue;
                 }
                 let mut session = session_arc.lock().unwrap();
-                if session.job_seq != job_seq || session.generation != generation {
+                if session.job_seq != job_seq {
                     let _ = reply.send(Err(RpcError::stale("encoding job superseded")
                         .with_context("fileId", &file_id)));
                     continue;
                 }
+                if session.generation != generation {
+                    drop(session);
+                    drop(sessions_guard);
+                    settle_aborted_encoding_job(&state, &file_id, &session_arc, job_seq);
+                    let _ = reply.send(Err(RpcError::stale("source version changed")
+                        .with_context("fileId", &file_id)));
+                    continue;
+                }
+                let previous_watch_state = session.watch_state;
                 session.source = Arc::new(new_source);
                 session.json_info = json_info;
                 session.result = Arc::new(plan);
                 session.time_summaries = empty_time_summary_cache();
+                // 新源版本生效前失效任何在途旧源监视任务，避免迟到提交覆盖新源。
+                session.watch_job_seq += 1;
+                if let Some(previous) = session.watch_cancel.take() {
+                    previous.cancel();
+                }
                 session.watch_state = if session.compressed {
                     WatchState::Unavailable
                 } else {
@@ -550,6 +565,8 @@ async fn run_actor(
                 let local_path = Some(session.source_path.to_string_lossy().to_string());
                 let visible_len = session.visible_len();
                 let match_count = session.match_len() as u64;
+                let watch_status = (previous_watch_state == WatchState::Updating)
+                    .then(|| session.watch_status(&file_id));
                 drop(session);
                 drop(sessions_guard);
                 let revision = state.bump_workspace_revision();
@@ -557,6 +574,11 @@ async fn run_actor(
                     file: snapshot,
                     local_path,
                 });
+                if let Some(status) = watch_status {
+                    state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated {
+                        status,
+                    });
+                }
                 emit_counts_events(&state, &file_id, visible_len, match_count, revision);
                 spawn_stats_job(&state, file_id.clone(), session_arc.clone());
                 let _ = reply.send(Ok((revision, RpcResult::Ack { ok: true })));
@@ -577,6 +599,7 @@ async fn run_actor(
                 reply,
             } => {
                 if cancel.is_cancelled() {
+                    release_active_cancel_if_current(&session_arc, job_seq);
                     let _ = reply.send(Err(RpcError::cancelled("cancelled")
                         .with_context("fileId", &file_id)));
                     continue;
@@ -598,6 +621,8 @@ async fn run_actor(
                     continue;
                 }
                 if session.generation != generation || session.source.generation != generation {
+                    // 该任务仍是当前请求任务（栅栏仅因源版本变化失败），释放遗留的取消令牌。
+                    session.active_cancel = None;
                     let _ = reply.send(Err(RpcError::stale("source version changed")
                         .with_context("fileId", &file_id)));
                     continue;
@@ -669,9 +694,15 @@ async fn run_actor(
                 let committed =
                     watch::try_commit_refresh(&mut session, &snapshot, refresh, meta, watch_job_seq);
                 if !committed {
-                    let status = session.watch_status(&file_id);
                     drop(session);
                     drop(sessions_guard);
+                    // 栅栏拒绝（视图任务/源版本推进）时若该监视任务仍属当前任务，
+                    // 必须恢复 ready 并清理监视取消令牌，避免状态永久停留在 updating。
+                    restore_watch_ready_after_failure(&state, &file_id, &snapshot, watch_job_seq);
+                    let status = state
+                        .get_session(&file_id)
+                        .map(|arc| arc.lock().unwrap().watch_status(&file_id))
+                        .unwrap_or_else(|| unavailable_watch_status(&file_id, &snapshot));
                     let _ = reply.send(Ok((
                         state.workspace_revision(),
                         RpcResult::FileWatch { status },
@@ -1044,11 +1075,7 @@ async fn dispatch_mutation(
                 let cancel_for_job = token.clone();
                 let layers_for_job = layers.clone();
                 let search_for_job = search.clone();
-                let file_id_for_job = file_id.clone();
                 let computed = tokio::task::spawn_blocking(move || {
-                    if let Some(prev) = state_for_job.get_session(&file_id_for_job) {
-                        let _ = prev;
-                    }
                     let inspection = text_validation::validate_log_file(
                         &source.path,
                         requested.as_deref(),
@@ -1097,10 +1124,22 @@ async fn dispatch_mutation(
                             .await;
                     }
                     Ok(Err(error)) => {
+                        settle_aborted_encoding_job(
+                            &state_for_job,
+                            &file_id,
+                            &session_arc,
+                            job_seq,
+                        );
                         let _ = reply.send(Err(map_core_error(error, &job_request_id)
                             .with_context("fileId", &file_id)));
                     }
                     Err(error) => {
+                        settle_aborted_encoding_job(
+                            &state_for_job,
+                            &file_id,
+                            &session_arc,
+                            job_seq,
+                        );
                         let _ = reply.send(Err(RpcError::internal(format!(
                             "encoding job failed: {error}"
                         ))
@@ -1822,11 +1861,13 @@ fn spawn_plan_job(
                     .await;
             }
             Ok(Err(error)) => {
+                release_active_cancel_if_current(&session_arc, job_seq);
                 let _ = reply
                     .send(Err(map_core_error(error, &job_request_id)
                         .with_context("fileId", &file_id)));
             }
             Err(error) => {
+                release_active_cancel_if_current(&session_arc, job_seq);
                 let _ = reply.send(Err(RpcError::internal(format!(
                     "plan job failed: {error}"
                 ))
@@ -1855,6 +1896,7 @@ fn restore_watch_ready_after_failure(
             None
         } else {
             session.watch_state = WatchState::Ready;
+            session.watch_cancel = None;
             session.revision += 1;
             session.sequence += 1;
             Some(session.watch_status(file_id))
@@ -1862,6 +1904,44 @@ fn restore_watch_ready_after_failure(
     };
     if let Some(status) = status {
         state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated { status });
+    }
+}
+
+/// 失败/取消/过期栅栏拒绝的编码任务若仍属当前会话请求，清理 active_cancel，
+/// 并恢复被其抢占且无监视任务持有的 updating 孤儿状态。
+fn settle_aborted_encoding_job(
+    state: &AppState,
+    file_id: &str,
+    session_arc: &Arc<Mutex<Session>>,
+    job_seq: u64,
+) {
+    let status = {
+        let mut session = session_arc.lock().unwrap();
+        if session.job_seq != job_seq {
+            return;
+        }
+        session.active_cancel = None;
+        if session.watch_state == WatchState::Updating && session.watch_cancel.is_none() {
+            session.watch_state = WatchState::Ready;
+            session.revision += 1;
+            session.sequence += 1;
+            Some(session.watch_status(file_id))
+        } else {
+            None
+        }
+    };
+    if let Some(status) = status {
+        state.emit_rpc_event(loglayer_protocol::RpcEventKind::FileWatchUpdated { status });
+    }
+}
+
+/// 计划/搜索/过滤任务失败、取消或栅栏过期时释放仍属于当前请求的 active_cancel，
+/// 避免误清后续新任务的取消令牌。
+fn release_active_cancel_if_current(session_arc: &Arc<Mutex<Session>>, job_seq: u64) {
+    if let Ok(mut session) = session_arc.lock() {
+        if session.job_seq == job_seq {
+            session.active_cancel = None;
+        }
     }
 }
 
@@ -1908,11 +1988,21 @@ fn spawn_watch_job(
                             && session.last_mtime_ns == snapshot.last_mtime_ns
                             && session.last_ctime_ns == snapshot.last_ctime_ns;
                         let mut changed = false;
-                        if same_source && session.watch_state != WatchState::Unavailable {
-                            session.watch_state = WatchState::Unavailable;
-                            session.revision += 1;
-                            session.sequence += 1;
-                            changed = true;
+                        if same_source
+                            && (session.watch_state != WatchState::Unavailable
+                                || session.watch_cancel.is_some())
+                        {
+                            if session.watch_state != WatchState::Unavailable {
+                                session.watch_state = WatchState::Unavailable;
+                                session.revision += 1;
+                                session.sequence += 1;
+                                changed = true;
+                            }
+                            // 不可访问状态必须使在途监视刷新失效，避免迟到结果覆盖为 ready。
+                            session.watch_job_seq += 1;
+                            if let Some(previous) = session.watch_cancel.take() {
+                                previous.cancel();
+                            }
                         }
                         let status = if same_source {
                             session.watch_status_with_state(&file_id, WatchState::Unavailable)
@@ -1967,6 +2057,11 @@ fn spawn_watch_job(
                         && session.watch_state != WatchState::Ready
                     {
                         session.watch_state = WatchState::Ready;
+                        // 快速路径已有权威结果，失效仍在途的旧监视刷新避免重复提交。
+                        session.watch_job_seq += 1;
+                        if let Some(previous) = session.watch_cancel.take() {
+                            previous.cancel();
+                        }
                         session.last_ctime_ns = meta.ctime_ns;
                         session.revision += 1;
                         session.sequence += 1;
@@ -5026,6 +5121,16 @@ mod tests {
         let content = "2026-01-01 10:00:00 INFO line payload payload\n".repeat(180_000);
         let file = temp_log(&content);
         open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        {
+            // 模拟编码切换开始时存在在途监视刷新（watch_state=updating 且持有监视令牌）。
+            let session_arc = state.get_session("f").unwrap();
+            let mut session = session_arc.lock().unwrap();
+            session.watch_job_seq += 1;
+            session.watch_state = WatchState::Updating;
+            session.watch_cancel = Some(CancelToken::new());
+            session.revision += 1;
+            session.sequence += 1;
+        }
 
         let token = CancelToken::new();
         let cancel_token = token.clone();
@@ -5081,6 +5186,350 @@ mod tests {
         assert_eq!(
             opened.encoding, "utf-8",
             "取消的编码切换不得提交新编码/新源版本"
+        );
+        let session_arc = state.get_session("f").unwrap();
+        let session = session_arc.lock().unwrap();
+        assert!(
+            session.active_cancel.is_none(),
+            "取消的编码切换必须清理 active_cancel 令牌"
+        );
+        assert_eq!(
+            session.watch_state,
+            WatchState::Ready,
+            "取消的编码切换必须恢复被抢占监视任务的 updating 状态"
+        );
+        assert!(
+            session.watch_cancel.is_none(),
+            "取消的编码切换不得遗留监视取消令牌"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_encoding_switch_settles_watch_state_and_job_token() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nbeta\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        {
+            let session_arc = state.get_session("f").unwrap();
+            let mut session = session_arc.lock().unwrap();
+            session.watch_job_seq += 1;
+            session.watch_state = WatchState::Updating;
+            session.watch_cancel = Some(CancelToken::new());
+            session.revision += 1;
+            session.sequence += 1;
+        }
+        let mut events = state.rpc_events.subscribe();
+        let error = host
+            .execute(
+                "enc-invalid",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "f".into(),
+                    encoding: "definitely-not-an-encoding".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+
+        let session_arc = state.get_session("f").unwrap();
+        let session = session_arc.lock().unwrap();
+        assert!(
+            session.active_cancel.is_none(),
+            "失败的编码切换必须清理 active_cancel 令牌"
+        );
+        assert_eq!(
+            session.watch_state,
+            WatchState::Ready,
+            "失败的编码切换必须恢复被取消监视任务的 updating 状态"
+        );
+        assert!(
+            session.watch_cancel.is_none(),
+            "失败的编码切换不得遗留监视取消令牌"
+        );
+        drop(session);
+        let (_, info) = host
+            .execute(
+                "enc-info",
+                None,
+                RpcCommand::GetFileInfo { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match info {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(file.watch.expect("watch status").state, WatchState::Ready)
+            }
+            other => panic!("unexpected info: {other:?}"),
+        }
+        let mut saw_ready = false;
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                if status.state == WatchState::Ready && status.file_id == "f" {
+                    saw_ready = true;
+                }
+            }
+        }
+        assert!(saw_ready, "恢复 ready 必须广播 FileWatchUpdated 事件");
+    }
+
+    #[tokio::test]
+    async fn successful_encoding_switch_publishes_watch_ready_after_preempting_refresh() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nbeta\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        {
+            let session_arc = state.get_session("f").unwrap();
+            let mut session = session_arc.lock().unwrap();
+            session.watch_job_seq += 1;
+            session.watch_state = WatchState::Updating;
+            session.watch_cancel = Some(CancelToken::new());
+            session.revision += 1;
+            session.sequence += 1;
+        }
+        let mut events = state.rpc_events.subscribe();
+        let (_, result) = host
+            .execute(
+                "enc-utf8",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "f".into(),
+                    encoding: "utf-8".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RpcResult::Ack { ok: true }));
+        let session_arc = state.get_session("f").unwrap();
+        let session = session_arc.lock().unwrap();
+        assert_eq!(session.watch_state, WatchState::Ready);
+        assert!(session.active_cancel.is_none());
+        assert!(session.watch_cancel.is_none());
+        drop(session);
+        let mut saw_ready = false;
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                if status.state == WatchState::Ready && status.file_id == "f" {
+                    saw_ready = true;
+                }
+            }
+        }
+        assert!(
+            saw_ready,
+            "编码切换提交恢复监视状态时必须广播 FileWatchUpdated ready 事件"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_commit_rejected_by_view_fence_restores_ready_and_clears_cancel() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap()
+            .write_all(b"beta\n")
+            .unwrap();
+        let meta = watch::read_meta(file.path()).unwrap();
+        let session_arc = state.get_session("f").unwrap();
+        let snapshot = {
+            let mut session = session_arc.lock().unwrap();
+            session.watch_job_seq = 7;
+            session.watch_state = WatchState::Updating;
+            session.watch_cancel = Some(CancelToken::new());
+            session.revision += 1;
+            session.sequence += 1;
+            watch::take_snapshot(&session)
+        };
+        let refresh =
+            watch::compute_refresh(&snapshot, meta, 777, &CancelToken::new()).unwrap();
+
+        // 监视刷新在途期间视图任务提交，推进 job_seq，使 CommitWatch 的栅栏失败。
+        let (_, applied) = host
+            .execute(
+                "plan-bump",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: "f".into(),
+                    layers: vec![],
+                    search: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied, RpcResult::Ack { ok: true }));
+
+        let mut events = state.rpc_events.subscribe();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        host.tx
+            .send(HostMsg::CommitWatch {
+                file_id: "f".into(),
+                session_arc: session_arc.clone(),
+                snapshot,
+                refresh,
+                meta,
+                watch_job_seq: 7,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        let (_, result) = reply_rx.await.unwrap().unwrap();
+        let status = match result {
+            RpcResult::FileWatch { status } => status,
+            other => panic!("unexpected watch reply: {other:?}"),
+        };
+        assert_eq!(
+            status.state,
+            WatchState::Ready,
+            "栅栏拒绝的监视刷新不得让状态永久停留在 updating"
+        );
+        let session = session_arc.lock().unwrap();
+        assert_eq!(session.watch_state, WatchState::Ready);
+        assert!(
+            session.watch_cancel.is_none(),
+            "栅栏拒绝后必须清理监视取消令牌"
+        );
+        assert!(session.active_cancel.is_none());
+        assert_eq!(
+            session.source.line_count(),
+            1,
+            "栅栏拒绝的刷新结果不得写入旧源"
+        );
+        drop(session);
+        let mut saw_ready = false;
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::FileWatchUpdated { status } = event.event {
+                if status.state == WatchState::Ready && status.file_id == "f" {
+                    saw_ready = true;
+                }
+            }
+        }
+        assert!(saw_ready, "监视任务失败恢复必须广播 ready 事件");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_watch_commit_cannot_override_unavailable_state() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"beta\n")
+            .unwrap();
+        let meta = watch::read_meta(&path).unwrap();
+        let session_arc = state.get_session("f").unwrap();
+        let snapshot = {
+            let mut session = session_arc.lock().unwrap();
+            session.watch_job_seq = 7;
+            session.watch_state = WatchState::Updating;
+            session.watch_cancel = Some(CancelToken::new());
+            session.revision += 1;
+            session.sequence += 1;
+            watch::take_snapshot(&session)
+        };
+        let refresh =
+            watch::compute_refresh(&snapshot, meta, 888, &CancelToken::new()).unwrap();
+
+        // 刷新在途期间文件被删除：不可访问状态必须使旧任务失效。
+        std::fs::remove_file(&path).unwrap();
+        let (_, unavailable) = host
+            .execute(
+                "watch-gone",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match unavailable {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Unavailable)
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        {
+            let session = session_arc.lock().unwrap();
+            assert!(
+                session.watch_cancel.is_none(),
+                "转为 unavailable 时必须清理在途监视任务令牌"
+            );
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        host.tx
+            .send(HostMsg::CommitWatch {
+                file_id: "f".into(),
+                session_arc: session_arc.clone(),
+                snapshot,
+                refresh,
+                meta,
+                watch_job_seq: 7,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        let (_, result) = reply_rx.await.unwrap().unwrap();
+        let status = match result {
+            RpcResult::FileWatch { status } => status,
+            other => panic!("unexpected watch reply: {other:?}"),
+        };
+        assert_eq!(
+            status.state,
+            WatchState::Unavailable,
+            "文件不可访问后迟到的刷新结果不得把状态改回 ready"
+        );
+        let session = session_arc.lock().unwrap();
+        assert_eq!(session.watch_state, WatchState::Unavailable);
+        assert_eq!(
+            session.source.line_count(),
+            1,
+            "失效的监视结果不得覆盖已有源内容"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_search_clears_active_cancel_token() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("alpha\nbeta\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let error = host
+            .execute(
+                "search-invalid",
+                None,
+                RpcCommand::Search {
+                    file_id: "f".into(),
+                    query: "[".into(),
+                    regex: true,
+                    case_sensitive: false,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+        let session_arc = state.get_session("f").unwrap();
+        let session = session_arc.lock().unwrap();
+        assert!(
+            session.active_cancel.is_none(),
+            "失败的搜索/过滤任务不得残留 active_cancel 令牌"
         );
     }
 
