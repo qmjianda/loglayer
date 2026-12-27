@@ -949,6 +949,52 @@ mod tests {
     }
 
     #[test]
+    fn file_bom_is_skipped_only_at_file_start_and_line_bom_is_content() {
+        let src = SourceFile::from_memory(
+            "bom.log",
+            b"\xef\xbb\xbfalpha\n\xef\xbb\xbfERROR beta\n\xef\xbb\xbf\xef\xbb\xbfdouble\n"
+                .to_vec(),
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(src.line_count(), 3);
+        assert_eq!(src.read_physical(0).as_deref(), Some("alpha"));
+        assert_eq!(
+            src.read_physical(1).as_deref(),
+            Some("\u{feff}ERROR beta"),
+            "中间行行首 U+FEFF 是内容，不得按文件级 BOM 剥离"
+        );
+        assert_eq!(
+            src.read_physical(2).as_deref(),
+            Some("\u{feff}\u{feff}double")
+        );
+        assert_eq!(
+            src.decode_line(b"\xef\xbb\xbfERROR"),
+            "\u{feff}ERROR",
+            "按行解码契约与 read_physical 一致"
+        );
+
+        let mut le = b"\xff\xfe".to_vec();
+        for unit in "ok\n\u{feff}ERROR\r\n".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let le_src =
+            SourceFile::from_memory("bom16le.log", le, Some("utf-16-le"), 2).unwrap();
+        assert_eq!(le_src.line_count(), 2);
+        assert_eq!(le_src.read_physical(0).as_deref(), Some("ok"));
+        assert_eq!(le_src.read_physical(1).as_deref(), Some("\u{feff}ERROR"));
+
+        let mut be = b"\xfe\xff".to_vec();
+        for unit in "ok\n\u{feff}ERROR\r\n".encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let be_src =
+            SourceFile::from_memory("bom16be.log", be, Some("utf-16-be"), 3).unwrap();
+        assert_eq!(be_src.read_physical(1).as_deref(), Some("\u{feff}ERROR"));
+    }
+
+    #[test]
     fn crlf_line_content_contract_applies_to_decode_and_physical_reads() {
         let f = temp_file(b"alpha\r\nbeta\r\n\r\n");
         let src = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();

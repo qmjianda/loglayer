@@ -101,21 +101,19 @@ pub fn trim_line_cr<'a>(bytes: &'a [u8], encoding: &str) -> &'a [u8] {
     }
 }
 
+/// 解码片段字节（不剥离 BOM）：与旧 Python `bytes.decode(codec)` 语义一致。
+/// 文件级 BOM 由 `LineIndex`/`SourceFile` 在建索引时只在文件起点跳过，逐行解码与
+/// 搜索匹配不得再次剥离，否则行首合法 U+FEFF 字符会被静默吞掉。
 pub fn decode_bytes(data: &[u8], encoding: &str) -> String {
     decode_cow(data, encoding).into_owned()
 }
 
 pub fn decode_cow<'a>(data: &'a [u8], encoding: &str) -> std::borrow::Cow<'a, str> {
     let id = normalize_encoding(encoding).unwrap_or("utf-8");
-    let mut slice = data;
-    let sp = spec(id);
-    if !sp.bom.is_empty() && slice.starts_with(sp.bom) {
-        slice = &slice[sp.bom.len()..];
-    }
     if id == "utf-8" {
-        String::from_utf8_lossy(slice)
+        String::from_utf8_lossy(data)
     } else {
-        encoding_rs_for(id).decode_without_bom_handling(slice).0
+        encoding_rs_for(id).decode_without_bom_handling(data).0
     }
 }
 
@@ -553,6 +551,30 @@ mod tests {
             detect_encoding(&GBK.encode("错误 警告 日志 测试 中文 内容\n").0).encoding,
             "gbk"
         );
+    }
+
+    #[test]
+    fn decode_preserves_embedded_bom_characters() {
+        // 文件级 BOM 由 LineIndex/SourceFile 在起点跳过；解码器面对的是行内容片段，
+        // 行首 U+FEFF（合并日志分段的 BOM、双重 BOM 或合法零宽字符）必须保留。
+        assert_eq!(
+            decode_bytes(b"\xef\xbb\xbfERROR line", "utf-8"),
+            "\u{feff}ERROR line"
+        );
+        assert_eq!(
+            decode_cow(b"\xef\xbb\xbfERROR line", "utf-8"),
+            "\u{feff}ERROR line"
+        );
+        let le: Vec<u8> = "\u{feff}ERROR"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_bytes(&le, "utf-16-le"), "\u{feff}ERROR");
+        let be: Vec<u8> = "\u{feff}ERROR"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert_eq!(decode_bytes(&be, "utf-16-be"), "\u{feff}ERROR");
     }
 
     #[test]

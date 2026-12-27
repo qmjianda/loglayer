@@ -186,6 +186,19 @@ mod tests {
     }
 
     #[test]
+    fn stats_preserve_line_leading_bom_for_matching() {
+        let src = source_of(b"first\n\xef\xbb\xbfERROR alpha\nINFO beta\n", "utf-8");
+        let layers = parse_layers(&json!([
+            {"id":"h1","type":"HIGHLIGHT","name":"bom","enabled":true,"config":{"query":"^\u{feff}ERROR","regex":true}},
+            {"id":"f1","type":"FILTER","name":"bom","enabled":true,"config":{"query":"^\u{feff}ERROR","regex":true}}
+        ]))
+        .unwrap();
+        let stats = compute_layer_stats(&src, &layers, None);
+        assert_eq!(stats.get("h1").unwrap().count, 1);
+        assert_eq!(stats.get("f1").unwrap().count, 1);
+    }
+
+    #[test]
     fn stats_counts_include_parent_filters_and_search_distribution() {
         let src = source_of(
             b"ERROR Database Timeout\nERROR Database\nINFO Database\nERROR Timeout\nERROR Other\n",

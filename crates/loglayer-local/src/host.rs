@@ -6429,6 +6429,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_search_preserves_line_leading_bom_in_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bom.log"),
+            b"first\n\xef\xbb\xbfERROR beta\nlast\n",
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        for (request_id, query, regex) in [
+            ("ws-bom-content", "ERROR", false),
+            ("ws-bom-anchored", "^\u{feff}ERROR", true),
+        ] {
+            let (_, result) = host
+                .execute(
+                    request_id,
+                    None,
+                    RpcCommand::SearchWorkspace {
+                        root: dir.path().to_string_lossy().to_string(),
+                        query: query.into(),
+                        regex,
+                        case_sensitive: true,
+                        whole_word: false,
+                        max_results: 100,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            match result {
+                RpcResult::WorkspaceSearch { result } => {
+                    assert_eq!(result.total, 1, "query={query}: {:?}", result.files);
+                    assert_eq!(result.files[0].matches[0].line, 2);
+                    assert_eq!(
+                        result.files[0].matches[0].content, "\u{feff}ERROR beta",
+                        "工作区搜索结果内容必须保留行首 U+FEFF"
+                    );
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_search_invalid_regex_reports_readable_error() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.log"), "ERROR alpha\n").unwrap();
