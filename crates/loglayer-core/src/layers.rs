@@ -816,6 +816,92 @@ struct CompiledTransform {
     replacement: String,
     /// 整词匹配在替换时按统一 Unicode 词边界判断，而非在正则中包裹 `\b`。
     whole_word: bool,
+    /// 整词 + 正则模式：整体边界包装正则与位移后的替换模板（丢弃边界前缀时保留原文）。
+    whole_wrapper: Option<(Regex, String)>,
+}
+
+/// 将规范化替换模板中的数字捕获组引用整体后移 1（包装正则的组 1 为原始匹配）。
+fn shift_replacement_groups(template: &str) -> String {
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'$') {
+            chars.next();
+            out.push_str("$$");
+            continue;
+        }
+        if chars.peek() == Some(&'{') {
+            chars.next();
+            let mut name = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == '}' {
+                    closed = true;
+                    break;
+                }
+                name.push(next);
+            }
+            if closed {
+                if name.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(index) = name.parse::<usize>() {
+                        out.push_str(&format!("${{{}}}", index + 1));
+                        continue;
+                    }
+                }
+                out.push_str("${");
+                out.push_str(&name);
+                out.push('}');
+                continue;
+            }
+            out.push_str("${");
+            out.push_str(&name);
+            continue;
+        }
+        out.push('$');
+    }
+    out
+}
+
+fn replace_whole_wrapper(content: &str, wrapper: &Regex, template: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut copy_from = 0usize;
+    let mut search_from = 0usize;
+    while search_from <= content.len() {
+        let Some(caps) = wrapper.captures_at(content, search_from) else {
+            break;
+        };
+        let Some(base) = caps.get(1) else {
+            break;
+        };
+        out.push_str(&content[copy_from..base.start()]);
+        caps.expand(template, &mut out);
+        copy_from = base.end();
+        let next = if base.end() > search_from {
+            base.end()
+        } else {
+            let mut next = base.end();
+            if next < content.len() {
+                next += content[next..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+            } else {
+                next += 1;
+            }
+            next
+        };
+        if next <= search_from || next > content.len() {
+            break;
+        }
+        search_from = next;
+    }
+    out.push_str(&content[copy_from..]);
+    out
 }
 
 impl CompiledTransform {
@@ -823,12 +909,14 @@ impl CompiledTransform {
         if !layer.enabled {
             return None;
         }
+        let mut wrapper_source: Option<(String, bool)> = None;
         let (pattern_regex, template, whole_word) = if layer.kind == "TRANSFORM" || layer.kind == "REPLACE" {
             let find = str_field(&layer.config, "find");
             if find.is_empty() {
                 return None;
             }
-            let pattern = if bool_field(&layer.config, "regex", false) {
+            let regex_mode = bool_field(&layer.config, "regex", false);
+            let pattern = if regex_mode {
                 find
             } else {
                 regex::escape(&find)
@@ -839,6 +927,9 @@ impl CompiledTransform {
                 .case_insensitive(case_insensitive)
                 .build()
                 .ok()?;
+            if regex_mode && whole_word {
+                wrapper_source = Some((pattern.clone(), case_insensitive));
+            }
             (regex, str_field(&layer.config, "replace"), whole_word)
         } else if layer.kind == "demo.basics:anonymize" {
             let regex = Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").ok()?;
@@ -847,14 +938,22 @@ impl CompiledTransform {
             return None;
         };
         let replacement = normalize_replacement(&template, &pattern_regex)?;
+        let whole_wrapper = wrapper_source.and_then(|(pattern, case_insensitive)| {
+            crate::search::compile_whole_word_wrapper(&pattern, case_insensitive)
+                .map(|wrapper| (wrapper, shift_replacement_groups(&replacement)))
+        });
         Some(Self {
             regex: Some(pattern_regex),
             replacement,
             whole_word,
+            whole_wrapper,
         })
     }
 
     fn apply(&self, content: &str) -> String {
+        if let Some((wrapper, template)) = &self.whole_wrapper {
+            return replace_whole_wrapper(content, wrapper, template);
+        }
         match &self.regex {
             Some(regex) if self.whole_word => regex
                 .replace_all(content, |caps: &regex::Captures<'_>| {
@@ -1486,6 +1585,17 @@ mod tests {
                 )],
             ),
             "uid=42 ok"
+        );
+        assert_eq!(
+            transform_content(
+                "foobar",
+                &[layer(
+                    "TRANSFORM",
+                    serde_json::json!({"find": "foo|foobar", "replace": "X", "regex": true, "wholeWord": true}),
+                )],
+            ),
+            "X",
+            "整词正则应命中更长替代分支并可替换捕获组"
         );
     }
 

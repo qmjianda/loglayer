@@ -15,6 +15,8 @@ pub struct LineMatcher {
     pub whole_word: bool,
     pub invert: bool,
     text: Regex,
+    /// 整词 + 正则模式：将边界条件编入整体正则，确保替代分支可在边界检查失败时回退。
+    whole_regex: Option<Regex>,
     bytes: Option<BytesRegex>,
 }
 
@@ -36,6 +38,11 @@ impl LineMatcher {
             .case_insensitive(!case_sensitive)
             .build()
             .map_err(|e| CoreError::InvalidPattern(e.to_string()))?;
+        let whole_regex = if whole_word && regex {
+            compile_whole_word_wrapper(query, !case_sensitive)
+        } else {
+            None
+        };
         let bytes_compiled = if pattern.is_ascii() {
             regex::bytes::RegexBuilder::new(&pattern)
                 .case_insensitive(!case_sensitive)
@@ -51,12 +58,15 @@ impl LineMatcher {
             whole_word,
             invert,
             text,
+            whole_regex,
             bytes: bytes_compiled,
         })
     }
 
     pub fn matches_text(&self, text: &str) -> bool {
-        let matched = if self.whole_word {
+        let matched = if let Some(wrapper) = &self.whole_regex {
+            wrapper.is_match(text)
+        } else if self.whole_word {
             self.text.find_iter(text).any(|m| {
                 let before = text[..m.start()].chars().next_back();
                 let after = text[m.end()..].chars().next();
@@ -81,6 +91,10 @@ impl LineMatcher {
         ascii_compatible: bool,
         encoding: &str,
     ) -> bool {
+        if self.whole_regex.is_some() {
+            let text = crate::encoding::decode_cow(bytes, encoding);
+            return self.matches_text(&text);
+        }
         let Some(re) = &self.bytes else {
             let text = crate::encoding::decode_cow(bytes, encoding);
             return self.matches_text(&text);
@@ -150,6 +164,21 @@ fn utf8_word_after(bytes: &[u8], pos: usize) -> bool {
         Some(text) => text.chars().next().map(is_word_char).unwrap_or(false),
         None => true,
     }
+}
+
+const WHOLE_WORD_CLASS: &str = r"\p{Alphabetic}\p{N}_";
+
+/// 构造“前后均为非词字符或行首尾”的整体正则；捕获组 1 为原匹配跨度。
+pub fn whole_word_regex_pattern(base: &str) -> String {
+    format!(r"(?:\A|[^{WHOLE_WORD_CLASS}])({base})(?:\z|[^{WHOLE_WORD_CLASS}])")
+}
+
+/// 编译整词整体正则：替代分支（如 `foo|foobar`）可在边界不满足时由正则引擎回退到更长分支。
+pub fn compile_whole_word_wrapper(base: &str, case_insensitive: bool) -> Option<Regex> {
+    RegexBuilder::new(&whole_word_regex_pattern(base))
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()
 }
 
 pub fn is_word_char(c: char) -> bool {
@@ -322,6 +351,17 @@ mod tests {
         let inv = LineMatcher::compile("error", false, false, false, true).unwrap();
         assert!(inv.matches_text("ok"));
         assert!(!inv.matches_text("ERROR"));
+    }
+
+    #[test]
+    fn whole_word_regex_alternation_matches_longer_branch_with_boundaries() {
+        let matcher = LineMatcher::compile("foo|foobar", true, true, true, false).unwrap();
+        assert!(matcher.matches_text("foobar"));
+        assert!(matcher.matches_text("foo"));
+        assert!(!matcher.matches_text("foobarbaz"));
+        let cjk = LineMatcher::compile("错误|错误码", true, true, true, false).unwrap();
+        assert!(cjk.matches_text("错误码"));
+        assert!(!cjk.matches_text("错误码表"));
     }
 
     #[test]
