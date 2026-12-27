@@ -1396,9 +1396,19 @@ pub(crate) fn view_line_text(
 impl Session {
     pub fn open(
         state: &AppState,
+        file_id: &str,
+        file_path: &str,
+        requested_encoding: Option<&str>,
+    ) -> Result<Session, loglayer_core::CoreError> {
+        Self::open_with_progress(state, file_id, file_path, requested_encoding, None)
+    }
+
+    pub fn open_with_progress(
+        state: &AppState,
         _file_id: &str,
         file_path: &str,
         requested_encoding: Option<&str>,
+        progress: Option<&dyn Fn(u32)>,
     ) -> Result<Session, loglayer_core::CoreError> {
         let raw_path = PathBuf::from(file_path);
         let resolved = if raw_path.exists() {
@@ -1439,7 +1449,15 @@ impl Session {
                 }
             }
         };
-        let inspection = match text_validation::validate_log_file(&read_path, requested_encoding) {
+        let inspection = match if let Some(callback) = progress {
+            text_validation::validate_log_file_with_progress(
+                &read_path,
+                requested_encoding,
+                Some(callback),
+            )
+        } else {
+            text_validation::validate_log_file(&read_path, requested_encoding)
+        } {
             Ok(value) => value,
             Err(text_validation::ValidationError::Io(error)) => {
                 cleanup_read_path(&read_path);
@@ -1474,6 +1492,9 @@ impl Session {
         };
         if let Some(encoding_source) = inspection.encoding_source.as_deref() {
             source.encoding_source = encoding_source.to_string();
+        }
+        if let Some(callback) = progress {
+            callback(100);
         }
         let converted_from = text_validation::converted_metadata_for(&source_path);
         let json_info = detect_json_lines(source.json_sample_lines(200));
