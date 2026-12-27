@@ -196,6 +196,39 @@ describe('SearchPanel 查询语义', () => {
     }
   });
 
+  it('后端 Rust 合法正则（内联标志/命名组）不显示无效提示', () => {
+    const { rerender } = render(
+      <SearchPanel
+        onSearch={vi.fn()}
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        setConfig={noopSetConfig}
+        externalQuery="(?i)ERROR"
+      />,
+    );
+    expect(screen.queryByText('无效的正则表达式')).toBeNull();
+    rerender(
+      <SearchPanel
+        onSearch={vi.fn()}
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        setConfig={noopSetConfig}
+        externalQuery="(?P<word>ERROR)"
+      />,
+    );
+    expect(screen.queryByText('无效的正则表达式')).toBeNull();
+  });
+
+  it('普通非法正则仍显示无效提示', () => {
+    render(
+      <SearchPanel
+        onSearch={vi.fn()}
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        setConfig={noopSetConfig}
+        externalQuery="["
+      />,
+    );
+    expect(screen.getByText('无效的正则表达式')).toBeTruthy();
+  });
+
   it('未定义的 Alt 组合不切换选项且不阻止默认行为', () => {
     const setConfig = vi.fn();
     render(<SearchPanel onSearch={vi.fn()} config={config} setConfig={setConfig} />);

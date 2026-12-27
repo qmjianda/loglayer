@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchHistory, SearchHistoryItem } from '../hooks/useSearchHistory';
 import { handleActivationKey } from '../utils/keyboard';
+import { isBackendRegexInvalid } from '../utils/layerValidation';
 
 interface SearchPanelProps {
   onSearch: (query: string) => void;
@@ -61,15 +62,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
     onSearchRef.current(inputValue);
   }, [inputValue]);
 
-  // 正则合法性校验
+  // 正则合法性校验：与后端 Rust 执行引擎对齐，避免 (?i)/(?P<name>) 等合法构造误报无效。
   useEffect(() => {
     if (config.regex && inputValue) {
-      try {
-        new RegExp(inputValue);
-        setIsRegexValid(true);
-      } catch (e) {
-        setIsRegexValid(false);
-      }
+      setIsRegexValid(!isBackendRegexInvalid(inputValue));
     } else {
       setIsRegexValid(true);
     }
