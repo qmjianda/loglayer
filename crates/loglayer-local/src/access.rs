@@ -249,11 +249,18 @@ pub fn url_with_token(url: &str, token: Option<&str>) -> String {
         return url.to_string();
     };
     let encoded = encode_query_component(token);
-    if url.contains('?') {
-        format!("{url}&token={encoded}")
-    } else {
-        format!("{url}?token={encoded}")
+    // token 属于查询参数，必须插在 fragment（#...）之前，否则浏览器不会随请求发送。
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let mut out = format!("{base}{separator}token={encoded}");
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
     }
+    out
 }
 
 #[cfg(test)]
@@ -374,6 +381,19 @@ mod tests {
         assert_eq!(
             url_with_token("http://127.0.0.1:12345/?x=1", Some("x&y")),
             "http://127.0.0.1:12345/?x=1&token=x%26y"
+        );
+    }
+
+    #[test]
+    fn url_token_is_inserted_before_fragment() {
+        assert_eq!(
+            url_with_token("http://localhost:3000/?foo=1#frag", Some("abc")),
+            "http://localhost:3000/?foo=1&token=abc#frag",
+            "已有查询参数与 fragment 时 token 必须位于 # 之前"
+        );
+        assert_eq!(
+            url_with_token("http://localhost:3000/#frag", Some("abc")),
+            "http://localhost:3000/?token=abc#frag"
         );
     }
 }
