@@ -1902,7 +1902,8 @@ fn spawn_watch_job(
                         let same_source = session.instance_id == snapshot.instance_id
                             && session.generation == snapshot.generation
                             && session.last_size == snapshot.last_size
-                            && session.last_mtime_ns == snapshot.last_mtime_ns;
+                            && session.last_mtime_ns == snapshot.last_mtime_ns
+                            && session.last_ctime_ns == snapshot.last_ctime_ns;
                         let mut changed = false;
                         if same_source && session.watch_state != WatchState::Unavailable {
                             session.watch_state = WatchState::Unavailable;
@@ -1935,11 +1936,19 @@ fn spawn_watch_job(
                 return;
             }
         };
-        if meta.size == snapshot.last_size
+        let core_meta_same = meta.size == snapshot.last_size
             && meta.mtime_ns == snapshot.last_mtime_ns
             && meta.dev == snapshot.file_dev
-            && meta.ino == snapshot.file_ino
-        {
+            && meta.ino == snapshot.file_ino;
+        let ctime_same = meta.ctime_ns == snapshot.last_ctime_ns;
+        // 文件从 unavailable 恢复时（例如原样移回），rename 会更新 ctime；
+        // 仍按身份/size/mtime 走快速恢复并同步新 ctime 基线；正常监视下 ctime 变化必须刷新内容。
+        let recovering_unavailable = !ctime_same
+            && state_for_job
+                .get_session(&file_id)
+                .map(|arc| arc.lock().unwrap().watch_state == WatchState::Unavailable)
+                .unwrap_or(false);
+        if core_meta_same && (ctime_same || recovering_unavailable) {
             let (status, changed) = state_for_job
                 .get_session(&file_id)
                 .map(|arc| {
@@ -1949,11 +1958,13 @@ fn spawn_watch_job(
                         && session.generation == snapshot.generation
                         && session.last_size == snapshot.last_size
                         && session.last_mtime_ns == snapshot.last_mtime_ns
+                        && session.last_ctime_ns == snapshot.last_ctime_ns
                         && session.file_dev == snapshot.file_dev
                         && session.file_ino == snapshot.file_ino
                         && session.watch_state != WatchState::Ready
                     {
                         session.watch_state = WatchState::Ready;
+                        session.last_ctime_ns = meta.ctime_ns;
                         session.revision += 1;
                         session.sequence += 1;
                         changed = true;
@@ -1983,6 +1994,7 @@ fn spawn_watch_job(
                 || session.generation != snapshot.generation
                 || session.last_size != snapshot.last_size
                 || session.last_mtime_ns != snapshot.last_mtime_ns
+                || session.last_ctime_ns != snapshot.last_ctime_ns
             {
                 let status = session.watch_status(&file_id);
                 drop(session);
@@ -3752,6 +3764,73 @@ mod tests {
                 assert_eq!(watch.change, "replace");
             }
             other => panic!("unexpected info result: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_detects_same_size_inplace_rewrite_with_restored_mtime() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // 同 inode 原地改写为同大小内容，并恢复原 mtime：只有 ctime 必然变化。
+        std::fs::write(&path, "bravo\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), 6);
+        assert_eq!(meta.modified().unwrap(), old_mtime);
+
+        let (_, watched) = host
+            .execute(
+                "watch-same-meta-rewrite",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watched {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Ready);
+                assert_eq!(status.change, "rewrite");
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let (_, rows) = host
+            .execute(
+                "read-after-rewrite",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 1,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match rows {
+            RpcResult::VisibleLines { lines } => {
+                assert_eq!(
+                    lines.rows[0].as_ref().unwrap().content,
+                    "bravo",
+                    "同大小同 mtime 原地改写必须按 ctime 变化重建内容"
+                );
+            }
+            other => panic!("unexpected rows result: {other:?}"),
         }
     }
 
