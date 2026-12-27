@@ -124,7 +124,10 @@ pub fn parse_unix_text(text: &str) -> Option<NaiveDateTime> {
         return None;
     }
     let raw: i64 = digits.parse().ok()?;
-    let (secs, nanos) = if digits.len() >= 12 {
+    // 旧 Python `parse_datetime("%s"/"unix")` 以数值 `> 1e12` 判断毫秒，而非按位数；
+    // 12 位但小于 1e12 的整数仍是秒，13 位毫秒保持精确毫秒+微秒拆分。
+    const UNIX_MILLIS_THRESHOLD: i64 = 1_000_000_000_000;
+    let (secs, nanos) = if raw > UNIX_MILLIS_THRESHOLD {
         (raw / 1000, ((raw % 1000) * 1_000_000) as u32)
     } else {
         (raw, 0)
@@ -746,6 +749,33 @@ mod tests {
         );
         assert_eq!(parse_with_format("1705314645123", "unix"), Some(base + Duration::milliseconds(123)));
         assert_eq!(parse_with_format("not-unix", "unix"), None);
+    }
+
+    #[test]
+    fn parse_with_format_unix_treats_twelve_digit_values_below_1e12_as_seconds() {
+        // 旧 Python parse_datetime("%s"/"unix") 以 `float(value) > 1e12` 判断毫秒；
+        // 12 位整数 170531464512 小于 1e12，应作为秒解析（7373-12-04T19:15:12）。
+        let expected = NaiveDate::from_ymd_opt(7373, 12, 4)
+            .unwrap()
+            .and_hms_opt(19, 15, 12)
+            .unwrap();
+        assert_eq!(parse_with_format("170531464512", "unix"), Some(expected));
+        assert_eq!(parse_with_format("170531464512", "%s"), Some(expected));
+        assert_eq!(parse_unix_text("170531464512"), Some(expected));
+        assert_eq!(
+            parse_with_format("170531464512.5", "unix"),
+            Some(expected + Duration::milliseconds(500)),
+            "12 位小数值走 float 路径作为秒，整数路径必须一致"
+        );
+        let base = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 45)
+            .unwrap();
+        assert_eq!(
+            parse_with_format("1705314645123", "unix"),
+            Some(base + Duration::milliseconds(123)),
+            "13 位毫秒保持精确"
+        );
     }
 
     #[test]
