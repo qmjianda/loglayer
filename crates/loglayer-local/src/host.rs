@@ -2605,9 +2605,11 @@ fn export_logs(
         .unwrap()
         .export_snapshot()
         .map_err(map_export_error)?;
-    // 写目标若指向当前打开的源文件（含相对段/符号链接/硬链接别名），
-    // File::create 会截断源文件并使只读 mmap 读取触发 SIGBUS，必须在校验阶段拒绝。
-    if crate::access::paths_refer_to_same_file(&resolved_path, &snapshot.source_path)
+    // 写目标若指向任一已打开会话的源文件（含当前会话快照、其他会话及 gzip 解压派生源，
+    // 含相对段/符号链接/硬链接别名），File::create 会截断源文件并使只读 mmap 读取触发 SIGBUS，
+    // 必须在校验阶段拒绝。快照路径额外校验，覆盖会话在导出期间被关闭的竞态。
+    if state.any_open_source_matches(&resolved_path)
+        || crate::access::paths_refer_to_same_file(&resolved_path, &snapshot.source_path)
         || crate::access::paths_refer_to_same_file(&resolved_path, &snapshot.source.path)
     {
         return Err(RpcError::invalid_input(
@@ -6659,6 +6661,103 @@ mod tests {
             assert_eq!(error.code, RpcErrorCode::InvalidInput);
             assert_eq!(std::fs::read_to_string(&source_path).unwrap(), original);
         }
+    }
+
+    #[tokio::test]
+    async fn export_logs_rejects_overwriting_any_opened_source_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_a = dir.path().join("a.log");
+        let source_b = dir.path().join("b.log");
+        std::fs::write(&source_a, "alpha\nbeta\n").unwrap();
+        std::fs::write(&source_b, "gamma\ndelta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "a", source_a.to_str().unwrap()).await;
+        open_via_host(&host, "b", source_b.to_str().unwrap()).await;
+
+        // 导出目标指向“其他已打开会话”的源文件：截断会使该会话只读 mmap 触发 SIGBUS，
+        // 因此必须与当前会话源文件同等拒绝。
+        let error = host
+            .execute(
+                "export-other-session",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "a".into(),
+                    output_path: source_b.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: true,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            RpcErrorCode::InvalidInput,
+            "导出不得覆盖其他已打开日志源文件: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source_b).unwrap(),
+            "gamma\ndelta\n",
+            "拒绝导出后其他会话源日志内容必须保持不变"
+        );
+
+        // 别名路径（./）与指向其他打开源的符号链接同样必须拒绝。
+        let alias_path = dir.path().join(".").join("b.log");
+        let error = host
+            .execute(
+                "export-other-alias",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "a".into(),
+                    output_path: alias_path.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Json,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("b-link.log");
+            std::os::unix::fs::symlink(&source_b, &link_path).unwrap();
+            let error = host
+                .execute(
+                    "export-other-symlink",
+                    None,
+                    RpcCommand::ExportLogs {
+                        file_id: "a".into(),
+                        output_path: link_path.to_string_lossy().to_string(),
+                        format: ProtoExportFormat::Csv,
+                        include_line_numbers: true,
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, RpcErrorCode::InvalidInput);
+        }
+
+        // 其他会话未被破坏，仍可正常读取窗口。
+        let (_, read) = host
+            .execute(
+                "read-b-after-export",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "b".into(),
+                    start_line: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(read, RpcResult::VisibleLines { .. }));
     }
 
     #[tokio::test]
