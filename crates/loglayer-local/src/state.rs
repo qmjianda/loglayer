@@ -21,13 +21,36 @@ use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub const DEFAULT_CACHE_MB: u64 = 2048;
+
+/// 将工作区/文件路径归一为绝对词法路径（展开 `.`/`..` 但不解析符号链接），
+/// 与旧 Python `os.path.abspath` 一致，确保等价路径共享同一内存文档缓存与磁盘键。
+fn normalize_absolute_path(path: PathBuf) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
 /// 工作区文档 schema 版本；升级时在 normalize 中迁移旧结构。
 pub const WORKSPACE_DOC_VERSION: u32 = 2;
 
@@ -783,6 +806,7 @@ impl AppState {
     }
 
     pub fn set_workspace_dir(&self, dir: PathBuf) {
+        let dir = normalize_absolute_path(dir);
         let mut guard = self.workspace_dir.lock().unwrap();
         if guard.is_none() {
             *guard = Some(dir);
@@ -792,14 +816,14 @@ impl AppState {
     /// 只读解析工作区根：按 folder_path 定位但不切换/不设置当前 workspace_dir。
     fn workspace_root_for_read(&self, folder_path: Option<&str>) -> Option<PathBuf> {
         if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
-            return Some(crate::expand_tilde(fp));
+            return Some(normalize_absolute_path(crate::expand_tilde(fp)));
         }
         self.current_workspace_dir()
     }
 
     pub fn workspace_root_for(&self, folder_path: Option<&str>) -> Option<PathBuf> {
         if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
-            let root = crate::expand_tilde(fp);
+            let root = normalize_absolute_path(crate::expand_tilde(fp));
             let mut guard = self.workspace_dir.lock().unwrap();
             if guard.as_ref() != Some(&root) {
                 *guard = Some(root.clone());
@@ -1466,9 +1490,11 @@ impl Session {
         let source_path = resolved.clone();
         let compressed = is_gzip_path(&source_path);
         // 工作区目标：已有工作区或源文件父目录；先准备资源，失败不修改状态。
-        let target_workspace = state
-            .current_workspace_dir()
-            .unwrap_or_else(|| source_path.parent().unwrap_or(Path::new(".")).to_path_buf());
+        let target_workspace = normalize_absolute_path(
+            state
+                .current_workspace_dir()
+                .unwrap_or_else(|| source_path.parent().unwrap_or(Path::new(".")).to_path_buf()),
+        );
         let target_loglayer_existed = target_workspace.join(".loglayer").exists();
         let read_path = if compressed {
             materialize_gzip(&source_path, Some(&target_workspace))?
@@ -1784,6 +1810,33 @@ mod persistence_tests {
         assert_ne!(empty.source_id(), first_id);
         assert_eq!(empty.source_version().size, 0);
         assert_eq!(empty.source.line_count(), 0);
+    }
+
+    #[test]
+    fn workspace_root_normalizes_dot_segments_for_single_cache_and_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        let nested = PathBuf::from(&root).join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let alias = nested.join("..");
+        let alias_text = alias.to_string_lossy().to_string();
+        let state = AppState::new();
+        assert!(state.put_workspace_state(Some(&root), "a", "1"));
+        assert!(state.put_workspace_state(Some(&alias_text), "b", "2"));
+        assert_eq!(
+            state.get_workspace_state("b", Some(&root)),
+            "2",
+            "等价路径必须共享同一工作区文档缓存"
+        );
+        assert_eq!(state.get_workspace_state("a", Some(&alias_text)), "1");
+        assert_eq!(
+            state.workspace_root_for(Some(&alias_text)),
+            Some(PathBuf::from(&root))
+        );
+        assert!(state.put_workspace_state(Some(&root), "c", "3"));
+        let restarted = AppState::new();
+        assert_eq!(restarted.get_workspace_state("b", Some(&root)), "2");
+        assert_eq!(restarted.get_workspace_state("c", Some(&root)), "3");
     }
 
     #[test]
