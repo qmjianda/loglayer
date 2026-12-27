@@ -54,6 +54,11 @@ function regexInvalid(pattern: string, jsEngine = true): boolean {
   }
 }
 
+/** 供后端 Rust 正则执行的输入框复用与后端图层一致的宽松校验（JS 不支持的合法构造不误报）。 */
+export function isBackendRegexInvalid(pattern: string): boolean {
+  return regexInvalid(pattern, false);
+}
+
 function textMatchIssues(config: ConfigRecord, emptyMessage: string): string[] {
   const raw = config.query !== undefined ? config.query : config.pattern;
   const text = textOf(raw);

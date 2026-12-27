@@ -87,6 +87,31 @@ describe('EditorFindWidget 结构对齐（1.3）', () => {
     expect(container.querySelector('.border-theme-danger')).toBeTruthy();
   });
 
+  it('后端 Rust 合法正则（内联标志/命名组）不误报正则无效', () => {
+    const { rerender } = render(
+      <EditorFindWidget
+        {...baseProps}
+        query="(?i)error"
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        matchCount={3}
+        currentMatch={1}
+      />,
+    );
+    expect(screen.queryByText('正则无效')).toBeNull();
+    expect(screen.getByText('1 / 3')).toBeTruthy();
+    rerender(
+      <EditorFindWidget
+        {...baseProps}
+        query="(?P<word>ERROR)"
+        config={{ regex: true, caseSensitive: false, wholeWord: false }}
+        matchCount={2}
+        currentMatch={2}
+      />,
+    );
+    expect(screen.queryByText('正则无效')).toBeNull();
+    expect(screen.getByText('2 / 2')).toBeTruthy();
+  });
+
   it('正则语法合法但无匹配时仍显示"无结果"', () => {
     render(
       <EditorFindWidget
