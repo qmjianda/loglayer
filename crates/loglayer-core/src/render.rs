@@ -172,7 +172,7 @@ fn config_u32(config: &Map<String, Value>, key: &str, default: u32) -> u32 {
     }
 }
 
-fn text_matcher(config: &Map<String, Value>) -> Option<Regex> {
+fn text_matcher(config: &Map<String, Value>) -> Option<(Regex, Option<Regex>)> {
     let source = config_str(config, "query")
         .or_else(|| config_str(config, "pattern"))
         .unwrap_or("");
@@ -181,21 +181,67 @@ fn text_matcher(config: &Map<String, Value>) -> Option<Regex> {
     }
     let regex_mode = config_bool(config, "regex");
     let case_sensitive = config_bool(config, "caseSensitive");
+    let whole_word = config_bool(config, "wholeWord");
     let base = if regex_mode {
         source.to_string()
     } else {
         regex::escape(source)
     };
-    RegexBuilder::new(&base)
+    let re = RegexBuilder::new(&base)
         .case_insensitive(!case_sensitive)
         .build()
-        .ok()
+        .ok()?;
+    let whole_wrapper = if regex_mode && whole_word {
+        crate::search::compile_whole_word_wrapper(&base, !case_sensitive)
+    } else {
+        None
+    };
+    Some((re, whole_wrapper))
+}
+
+fn whole_wrapper_spans(content: &str, wrapper: &Regex) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut search_from = 0usize;
+    while search_from <= content.len() {
+        let Some(caps) = wrapper.captures_at(content, search_from) else {
+            break;
+        };
+        let Some(base) = caps.get(1) else {
+            break;
+        };
+        if base.end() > base.start() {
+            spans.push((base.start(), base.end()));
+        }
+        let next = if base.end() > search_from {
+            base.end()
+        } else {
+            let mut next = base.end();
+            if next < content.len() {
+                next += content[next..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+            } else {
+                next += 1;
+            }
+            next
+        };
+        if next <= search_from || next > content.len() {
+            break;
+        }
+        search_from = next;
+    }
+    spans
 }
 
 fn text_matches(content: &str, config: &Map<String, Value>) -> bool {
-    let Some(re) = text_matcher(config) else {
+    let Some((re, whole_wrapper)) = text_matcher(config) else {
         return false;
     };
+    if let Some(wrapper) = whole_wrapper {
+        return wrapper.is_match(content);
+    }
     let whole_word = config_bool(config, "wholeWord");
     let matched = re
         .find_iter(content)
@@ -204,7 +250,7 @@ fn text_matches(content: &str, config: &Map<String, Value>) -> bool {
 }
 
 fn render_highlight(content: &str, config: &Map<String, Value>) -> (Vec<StyleSegment>, Option<RowStyleTokens>) {
-    let Some(re) = text_matcher(config) else {
+    let Some((re, whole_wrapper)) = text_matcher(config) else {
         return (Vec::new(), None);
     };
     let color = config_str(config, "color").unwrap_or("#3b82f6");
@@ -213,14 +259,21 @@ fn render_highlight(content: &str, config: &Map<String, Value>) -> (Vec<StyleSeg
     let whole_word = config_bool(config, "wholeWord");
     let token = highlight_style_token(color, opacity, is_search);
     let mut segments = Vec::new();
-    for matched in re.find_iter(content) {
-        if whole_word && !word_boundary_ok(content, matched.start(), matched.end()) {
-            continue;
-        }
-        if matched.end() > matched.start() {
+    let spans: Vec<(usize, usize)> = if let Some(wrapper) = &whole_wrapper {
+        whole_wrapper_spans(content, wrapper)
+    } else {
+        re.find_iter(content)
+            .filter(|matched| {
+                !whole_word || word_boundary_ok(content, matched.start(), matched.end())
+            })
+            .map(|matched| (matched.start(), matched.end()))
+            .collect()
+    };
+    for (start, end) in spans {
+        if end > start {
             segments.push(StyleSegment {
-                start: matched.start(),
-                end: matched.end(),
+                start,
+                end,
                 style_token: token.clone(),
             });
         }
@@ -625,6 +678,17 @@ mod tests {
                 .map(|s| (s.start, s.end))
                 .collect::<Vec<_>>(),
             vec![(0, 3), (12, 15)]
+        );
+        let alt = highlight_layer(json!({"query": "foo|foobar", "regex": true, "wholeWord": true, "color": "#f00"}));
+        let rendered = render_line_content(0, "foobar", &[alt], false);
+        assert_eq!(
+            rendered
+                .segments
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>(),
+            vec![(0, 6)],
+            "整词正则应尝试更长的可行替代分支"
         );
     }
 
