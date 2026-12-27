@@ -549,6 +549,8 @@ pub fn extract_standard_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
 pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
     let b = line.as_bytes();
     let mut i = 0usize;
+    let mut standard_candidate: Option<NaiveDateTime> = None;
+    let mut us_candidate: Option<NaiveDateTime> = None;
     let mut time_only: Option<NaiveDateTime> = None;
     let mut unix_candidate: Option<NaiveDateTime> = None;
     while i < b.len() {
@@ -570,15 +572,21 @@ pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
             }
         }
         // 未锚定匹配：合法日期/时间可从较长数字串尾部开始，避免被前缀数字吞掉后降级为时间-only。
+        // 内置格式优先级：ISO(含 T/时区) > Standard(空格, naive) > US > time-only > unix；
+        // 不能按行内出现顺序提前返回低优先级格式。
         if run_len >= 4 && b.get(run_end) == Some(&b'-') {
-            if let Some(dt) = fast_parse_date_time_at(line, run_end - 4, None, true) {
+            let date_start = run_end - 4;
+            if let Some(dt) = fast_parse_date_time_at(line, date_start, Some(b'T'), true) {
                 return Some(dt);
+            }
+            if standard_candidate.is_none() {
+                if let Some(dt) = fast_parse_date_time_at(line, date_start, Some(b' '), true) {
+                    standard_candidate = Some(dt);
+                }
             }
         }
-        if run_len >= 2 && b.get(run_end) == Some(&b'/') {
-            if let Some(dt) = fast_parse_us_at(line, run_end - 2) {
-                return Some(dt);
-            }
+        if us_candidate.is_none() && run_len >= 2 && b.get(run_end) == Some(&b'/') {
+            us_candidate = fast_parse_us_at(line, run_end - 2);
         }
         if time_only.is_none() && run_len >= 2 && b.get(run_end) == Some(&b':') {
             if let Some(dt) = fast_parse_time_only_at(line, run_end - 2) {
@@ -586,7 +594,7 @@ pub fn extract_auto_timestamp_fast(line: &str) -> Option<NaiveDateTime> {
             }
         }
     }
-    time_only.or(unix_candidate)
+    standard_candidate.or(us_candidate).or(time_only).or(unix_candidate)
 }
 
 pub fn extract_auto_timestamp(line: &str) -> Option<NaiveDateTime> {
@@ -814,6 +822,45 @@ mod tests {
             let fast = parse_time_for_filter(&line, "auto");
             let reference = parse_datetime_text(ts);
             assert_eq!(fast, reference, "ts={ts}");
+        }
+    }
+
+    #[test]
+    fn auto_timestamp_fast_parser_keeps_builtin_format_priority() {
+        let cases = [
+            (
+                "01/15/2024 10:00:00 then 2024-01-15 12:00:00",
+                NaiveDate::from_ymd_opt(2024, 1, 15)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap(),
+            ),
+            (
+                "2024-01-15 10:00:00 then 2024-01-15T12:00:00Z",
+                NaiveDate::from_ymd_opt(2024, 1, 15)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap(),
+            ),
+            (
+                "2024-01-15 10:00:00,500 then 2024-01-15T12:00:00.250Z",
+                NaiveDate::from_ymd_opt(2024, 1, 15)
+                    .unwrap()
+                    .and_hms_milli_opt(12, 0, 0, 250)
+                    .unwrap(),
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                extract_auto_timestamp_fast(line),
+                Some(expected),
+                "fast parser priority mismatch for {line}"
+            );
+            assert_eq!(
+                extract_auto_timestamp_fast(line),
+                extract_auto_timestamp(line),
+                "fast parser must match reference parser for {line}"
+            );
         }
     }
 
