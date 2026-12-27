@@ -838,18 +838,6 @@ impl AppState {
         self.current_workspace_dir()
     }
 
-    fn doc_path(root: &Path) -> PathBuf {
-        root.join(".loglayer").join("workspace.json")
-    }
-
-    fn backup_path(root: &Path) -> PathBuf {
-        root.join(".loglayer").join("workspace.bak.json")
-    }
-
-    fn corrupt_path(root: &Path) -> PathBuf {
-        root.join(".loglayer").join("workspace.corrupt.json")
-    }
-
     fn empty_doc() -> WorkspaceDoc {
         WorkspaceDoc {
             version: WORKSPACE_DOC_VERSION,
@@ -933,14 +921,15 @@ impl AppState {
         Self::normalize_doc_value(&value).ok_or_else(|| "invalid workspace document".to_string())
     }
 
-    fn write_atomic(path: &Path, text: &str) -> bool {
+    fn write_atomic(root: &Path, file_name: &str, text: &str) -> bool {
         use std::io::Write;
-        let Some(parent) = path.parent() else {
+        // 受管 `.loglayer` 目录逐级拒绝符号链接/普通文件并收紧为私有可写目录；
+        // 失败（只读/被占用/符号链接逃逸）直接返回 false，由上层回滚内存文档。
+        let Ok(dir) = loglayer_core::managed_dir::ensure_managed_dir(root, &[".loglayer"])
+        else {
             return false;
         };
-        if fs::create_dir_all(parent).is_err() {
-            return false;
-        }
+        let path = dir.join(file_name);
         let tmp = path.with_extension("tmp");
         let Ok(mut file) = fs::File::create(&tmp) else {
             return false;
@@ -954,7 +943,7 @@ impl AppState {
             return false;
         }
         drop(file);
-        if fs::rename(&tmp, path).is_err() {
+        if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
             return false;
         }
@@ -965,16 +954,22 @@ impl AppState {
         let Ok(text) = serde_json::to_string_pretty(doc) else {
             return false;
         };
-        Self::write_atomic(&Self::doc_path(root), &text)
+        Self::write_atomic(root, "workspace.json", &text)
     }
 
     fn quarantine_raw(root: &Path, raw: &str) {
-        let _ = Self::write_atomic(&Self::corrupt_path(root), raw);
+        let _ = Self::write_atomic(root, "workspace.corrupt.json", raw);
     }
 
     fn load_doc(root: &Path) -> WorkspaceDoc {
-        let path = Self::doc_path(root);
-        let backup_path = Self::backup_path(root);
+        // 读取前校验 `.loglayer` 是真实目录而非符号链接，避免经预置链接读取外部文档。
+        let Ok(dir) =
+            loglayer_core::managed_dir::validate_managed_dir(root, &[".loglayer"], false, false)
+        else {
+            return Self::empty_doc();
+        };
+        let path = dir.join("workspace.json");
+        let backup_path = dir.join("workspace.bak.json");
         let raw = fs::read_to_string(&path).ok();
         if let Some(text) = raw.as_deref() {
             match Self::parse_doc_text(text) {
@@ -1013,11 +1008,15 @@ impl AppState {
     }
 
     fn persist_doc(root: &Path, doc: &WorkspaceDoc) -> bool {
-        let path = Self::doc_path(root);
         // 仅将有效且无需修复的上一版文档轮换为备份，避免坏数据覆盖备份。
-        if let Ok(existing) = fs::read_to_string(&path) {
-            if let Ok((_, false)) = Self::parse_doc_text(&existing) {
-                let _ = Self::write_atomic(&Self::backup_path(root), &existing);
+        if let Ok(dir) =
+            loglayer_core::managed_dir::validate_managed_dir(root, &[".loglayer"], false, false)
+        {
+            let path = dir.join("workspace.json");
+            if let Ok(existing) = fs::read_to_string(&path) {
+                if let Ok((_, false)) = Self::parse_doc_text(&existing) {
+                    let _ = Self::write_atomic(root, "workspace.bak.json", &existing);
+                }
             }
         }
         Self::write_doc_file(root, doc)
@@ -1833,6 +1832,32 @@ mod persistence_tests {
         assert_ne!(empty.source_id(), first_id);
         assert_eq!(empty.source_version().size, 0);
         assert_eq!(empty.source.line_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_persistence_rejects_symlinked_loglayer_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".loglayer")).unwrap();
+        let state = AppState::new();
+        let root = dir.path().to_string_lossy().to_string();
+        assert!(!state.put_workspace_state(Some(&root), "k", "v"));
+        assert_eq!(
+            fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "符号链接 .loglayer 目标不得被写入 workspace 文档"
+        );
+        fs::write(
+            outside.path().join("workspace.json"),
+            r#"{"version":2,"kv":{"k":"leak"},"files":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            state.get_workspace_state("k", Some(&root)),
+            "",
+            "不得经符号链接 .loglayer 读取工作区外部文档"
+        );
     }
 
     #[test]

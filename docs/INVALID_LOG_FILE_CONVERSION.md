@@ -18,7 +18,7 @@
 4. **前端提示与确认**：`openFileDetailed` 识别结构化失败并弹出可访问的 `InvalidLogFileDialog`，展示源文件、编码、非法字节/NUL/连续跨度、策略与纯文本安全预览（`formatPreviewText` 转义控制/双向控制符，预览按文本渲染不执行脚本）。取消/关闭不调用转换、不生成文件、不切工作区；用户确认后才提交转换；可切换编码重新只读检查，合法则直接打开原文件。转换中显示进度并可取消，失败显示原因并允许重试。
 5. **有损转换策略 `replace-invalid-nul-v1`**：每个无法解码的字节替换为 `U+FFFD`（�），解码 NUL 替换为 `U+2400`（␀），其余字符与换行（含 CRLF/UTF-16）保持不变；输出严格 UTF-8、无 BOM、无 NUL。
 6. **快照绑定与原文件保护**：确认时绑定文件设备/inode/大小/mtime/截止字节与 SHA-256；转换只读取确认截止字节前缀，后续追加不进入派生文件；确认后改写（摘要不匹配）、截断、替换/轮转（inode/设备变化）拒绝转换（`source_changed`）且不留下派生文件。原文件永不修改。
-7. **受管发布与清理**：派生文件优先写入源文件同目录 `.loglayer/converted/`（目录 `0700`、文件 `0600`），不可写或符号链接逃逸源目录时回退到 `tempdir()/loglayer-<uid>/converted`；临时文件写入后复检（严格 UTF-8、无 BOM/NUL、哈希一致）并 `fsync`，先原子重命名派生文件，再原子写入同名 `.log.json` 记录；失败/取消清理临时与已发布产物；启动时清理遗留 `.tmp-*` 与无记录孤立派生文件。
+7. **受管发布与清理**：派生文件优先写入源文件同目录 `.loglayer/converted/`（目录 `0700`、文件 `0600`），不可写或符号链接逃逸源目录时回退到 `<tempdir>/loglayer-<scope>/converted`（按用户隔离、经共享安全防线校验非符号链接并收紧为私有目录）；临时文件写入后复检（严格 UTF-8、无 BOM/NUL、哈希一致）并 `fsync`，先原子重命名派生文件，再原子写入同名 `.log.json` 记录；失败/取消清理临时与已发布产物；启动时清理遗留 `.tmp-*` 与无记录孤立派生文件。
 8. **派生文件打开与追溯**：转换成功后前端按普通打开流程打开派生文件并显示“已转换 · 来源 <源文件名>”；来源元数据由 `converted_metadata_for` 从派生文件旁 `.json` 记录恢复（`FileSnapshot.convertedFrom`），重新打开/刷新后仍可追溯；派生文件为合法 UTF-8、不监视源文件后续变化，展示/搜索/过滤/统计/书签与普通文件一致。
 9. **CLI**：非交互 CLI 传入非法文件时打印 `[CLI] Invalid log file: <path> (<code>)` 并以非零状态退出，不启动转换、不创建 `.loglayer` 或会话。
 10. **记录 schema**：转换记录 `.json` 固定 `schemaVersion=1`，含 `sourcePath`、`sourceSnapshot`、`encoding`、`policyId`、`inputBytes`、`outputBytes`、`outputSha256`、`replacements{invalidBytes,nulCount,total}`、`createdAt`、`outputPath`、`recordPath`、`outputFile`；`converted_metadata_for` 校验版本与 `outputPath`，篡改/不匹配记录被忽略。

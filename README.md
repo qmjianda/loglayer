@@ -175,7 +175,7 @@ CLI 参数：`--port`、`--host`、`--no-browser`、`--token`、`--read-only`、
 
 - 工作区文档：`<workspace>/.loglayer/workspace.json`（损坏时备份为 `workspace.corrupt.json` 并回退）。
 - 结果缓存仅在内存中，按字节预算 LRU 淘汰；设置中的缓存大小/清理与并发线程数通过 RPC `set_cache_config`/`clear_cache`/`set_worker_config` 生效。
-- `.gz` 解压产物位于 `.loglayer/decompressed/`；损坏压缩包报错且无残留。
+- `.gz` 解压产物位于 `.loglayer/decompressed/`（工作区不可写或 `.loglayer` 为符号链接时回退到按用户隔离的安全临时目录）；损坏压缩包报错且无残留。
 
 ### 测试与文档
 
