@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
+import { isBackendRegexInvalid } from '../utils/layerValidation';
 import { useSearchStore } from '../store/searchStore';
 import { useGlobalDrag } from '../hooks/useGlobalDrag';
 import { SEARCHING_MESSAGE } from '../constants/statusMessages';
@@ -142,16 +143,11 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
     }
   };
 
-  // 正则语法校验：常见输入错误在输入侧即时反馈，避免与"0 个匹配"混淆。
-  // 注：后端 Rust 正则语法与 JS 存在少量差异，本校验只覆盖 JS 可判定的语法错误。
+  // 正则语法校验：复用后端 Rust 正则引擎的宽松校验（(?i)/(?P<name>) 等合法构造不误报）；
+  // 普通非法表达式仍在输入侧即时提示，避免与"0 个匹配"混淆。
   const isRegexInvalid = useMemo(() => {
     if (!config.regex || query.trim().length === 0) return false;
-    try {
-      new RegExp(query);
-      return false;
-    } catch {
-      return true;
-    }
+    return isBackendRegexInvalid(query);
   }, [config.regex, query]);
 
   const hasError = !isSearching && !isRegexInvalid && query.trim().length > 0 && matchCount === 0;
