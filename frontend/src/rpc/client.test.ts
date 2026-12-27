@@ -322,6 +322,25 @@ describe('RpcClient 类型化传输', () => {
     await expect(call).resolves.toMatchObject({ kind: 'pong' });
   });
 
+  it('建连等待期间 abort 立即取消请求且建连后不发送请求帧', async () => {
+    const { client, sockets } = makeClient();
+    const controller = new AbortController();
+    const call = client.call({ kind: 'ping' }, { signal: controller.signal });
+    const outcome = call.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(sockets).toHaveLength(1);
+    controller.abort();
+    sockets[0].open();
+    const settled = await Promise.race([
+      outcome,
+      new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 30)),
+    ]);
+    expect(settled).toMatchObject({ kind: 'cancelled' });
+    expect(sockets[0].sent).toHaveLength(0);
+  });
+
   it('建连超时后拒绝请求并继续自动重连而非卡在 connecting', async () => {
     vi.useFakeTimers();
     const { client, sockets } = makeClient();
