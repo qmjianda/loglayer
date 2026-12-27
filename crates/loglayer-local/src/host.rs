@@ -1460,6 +1460,13 @@ async fn dispatch_mutation(
                 .cloned()
                 .collect();
             for session in sessions {
+                // 先等待该会话在途级别统计扫描释放单飞锁，再清空缓存，
+                // 避免扫描完成后回写缓存使清理后的下一次请求错误命中旧结果。
+                let flight = match session.lock() {
+                    Ok(guard) => guard.level_stats_lock.clone(),
+                    Err(_) => continue,
+                };
+                let _flight_guard = flight.lock().await;
                 if let Ok(mut guard) = session.lock() {
                     guard.time_summaries = empty_time_summary_cache();
                     guard.level_stats_cache = None;
@@ -5601,6 +5608,52 @@ mod tests {
             }
             other => panic!("unexpected search ranks result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn clear_cache_waits_for_inflight_level_stats_and_invalidates_after() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log("ERROR one\nINFO two\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let _ = level_stats_via_host(&host, "f").await;
+        let seeded = state.cache_sources_snapshot();
+        let entry = seeded.get("level_stats").expect("level_stats stats");
+        assert_eq!((entry.memory_hit, entry.computed), (0, 1));
+
+        // 模拟在途级别统计扫描持有会话单飞锁：ClearCache 必须等待其结束后再清空缓存，
+        // 否则在途扫描完成后回写缓存会让清理后的下一次请求错误命中旧结果。
+        let session_arc = state.get_session("f").expect("session f");
+        let flight = session_arc.lock().unwrap().level_stats_lock.clone();
+        let held = flight.lock().await;
+        let mut clear = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                host.execute("stats-clear", None, RpcCommand::ClearCache, None)
+                    .await
+            })
+        };
+        let finished_early =
+            tokio::time::timeout(std::time::Duration::from_millis(120), &mut clear)
+                .await
+                .is_ok();
+        assert!(
+            !finished_early,
+            "ClearCache 必须等待在途级别统计扫描结束再清空缓存"
+        );
+        drop(held);
+        clear.await.unwrap().unwrap();
+
+        let after_clear = level_stats_via_host(&host, "f").await;
+        assert_eq!(after_clear.get("ERROR"), Some(&1));
+        assert_eq!(after_clear.get("INFO"), Some(&1));
+        let after = state.cache_sources_snapshot();
+        let entry = after.get("level_stats").expect("level_stats stats");
+        assert_eq!(
+            (entry.memory_hit, entry.computed),
+            (0, 2),
+            "ClearCache 完成后下一次统计必须重新扫描: {entry:?}"
+        );
     }
 
     #[tokio::test]
