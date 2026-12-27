@@ -570,6 +570,31 @@ pub fn render_line_content(
     }
 }
 
+const VIEW_LINE_MAX_BYTES: usize = 10_000;
+const VIEW_LINE_TRUNCATED_MARKER: &str = "... [truncated]";
+
+/// 与宿主行读取契约一致：CR 清除/行内 LF 转空格，按 UTF-8 边界截断到 10000 字节并追加标记，再应用 Transform。
+fn prepare_visible_line_text(raw: &str, transform_layers: &[LayerSpec]) -> String {
+    let cleaned = raw.replace('\r', "").replace('\n', " ");
+    let (mut content, truncated) = if cleaned.len() > VIEW_LINE_MAX_BYTES {
+        let mut end = VIEW_LINE_MAX_BYTES;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        (cleaned[..end].to_string(), true)
+    } else {
+        (cleaned, false)
+    };
+    if truncated {
+        content.push_str(VIEW_LINE_TRUNCATED_MARKER);
+    }
+    if transform_layers.is_empty() {
+        content
+    } else {
+        transform_content(&content, transform_layers)
+    }
+}
+
 /// 仅对请求的可见行窗口求值渲染段（不可见行不解码、不解析）。
 pub fn render_visible_rows(
     source: &SourceFile,
@@ -600,12 +625,10 @@ pub fn render_visible_rows(
             },
             None => visual,
         };
-        let Some(mut text) = source.read_physical(physical) else {
+        let Some(raw) = source.read_physical(physical) else {
             continue;
         };
-        if !transform_layers.is_empty() {
-            text = transform_content(&text, transform_layers);
-        }
+        let text = prepare_visible_line_text(&raw, transform_layers);
         rows.push(render_line_content(physical, &text, layers, json_lines));
     }
     Ok(rows)
@@ -885,6 +908,65 @@ mod tests {
         assert!(!render_line_content(0, "，ERROR！", &[level], false)
             .segments
             .is_empty());
+    }
+
+    #[test]
+    fn visible_window_render_matches_unified_crlf_and_truncation_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_path = dir.path().join("long.log");
+        std::fs::write(&long_path, format!("{} ERROR\r\n", "x".repeat(11_000))).unwrap();
+        let source = SourceFile::open(&long_path, &long_path, false, None, 1).unwrap();
+        let transform_layers = parse_layers(&json!([])).unwrap();
+        let plan = compute_plan(&source, &transform_layers, None, None).unwrap();
+        let render_layers = layers_of(json!([{
+            "id": "hl",
+            "type": "HIGHLIGHT",
+            "name": "hl",
+            "enabled": true,
+            "config": {"query": "ERROR", "color": "#ff0000"}
+        }]));
+        let rows = render_visible_rows(
+            &source,
+            &plan,
+            0,
+            1,
+            &transform_layers,
+            &render_layers,
+            false,
+        )
+        .unwrap();
+        assert!(
+            rows[0].segments.is_empty(),
+            "10k 字节截断后 ERROR 不可见，段偏移不得超出截断文本: {:?}",
+            rows[0].segments
+        );
+
+        let crlf_path = dir.path().join("crlf.log");
+        std::fs::write(&crlf_path, "alpha\r\n").unwrap();
+        let crlf_source = SourceFile::open(&crlf_path, &crlf_path, false, None, 2).unwrap();
+        let crlf_plan = compute_plan(&crlf_source, &transform_layers, None, None).unwrap();
+        let crlf_layers = layers_of(json!([{
+            "id": "cr",
+            "type": "HIGHLIGHT",
+            "name": "cr",
+            "enabled": true,
+            "config": {"query": "\\r", "regex": true, "color": "#00ff00"}
+        }]));
+        let rows = render_visible_rows(
+            &crlf_source,
+            &crlf_plan,
+            0,
+            1,
+            &transform_layers,
+            &crlf_layers,
+            false,
+        )
+        .unwrap();
+        assert!(
+            rows[0].segments.is_empty(),
+            "渲染前必须移除 CR，不得按 \\r 匹配: {:?}",
+            rows[0].segments
+        );
     }
 
     #[test]
