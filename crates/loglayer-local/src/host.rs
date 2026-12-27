@@ -2674,10 +2674,6 @@ async fn search_workspace_impl(
         let mut truncated = false;
         let mut generation = 0u64;
         for path in paths {
-            if total >= max_results {
-                truncated = true;
-                break;
-            }
             generation += 1;
             // .gz 必须先解压到受管缓存再按解压内容搜索；结果仍报告原始 .gz 路径。
             let (open_path, compressed) = if is_gzip_path(&path) {
@@ -2696,16 +2692,18 @@ async fn search_workspace_impl(
             let mut matches = Vec::new();
             let ascii_compatible = source.index.line_break.len() == 1;
             for (idx, bytes) in source.raw_lines() {
-                if total >= max_results {
-                    truncated = true;
-                    break;
-                }
                 let matched = if ascii_compatible {
                     matcher.matches_bytes_with_encoding(bytes, true, &source.encoding)
                 } else {
                     matcher.matches_text(&source.decode_line(bytes))
                 };
                 if matched {
+                    // 仅当已收满上限后确实还有下一条匹配时才标记截断；
+                    // 恰好等于上限且无更多匹配不得误报。
+                    if total >= max_results {
+                        truncated = true;
+                        break;
+                    }
                     let content = source.decode_line(bytes);
                     matches.push(WorkspaceSearchMatch {
                         line: idx + 1,
@@ -2723,6 +2721,9 @@ async fn search_workspace_impl(
                         .unwrap_or_default(),
                     matches,
                 });
+            }
+            if truncated {
+                break;
             }
         }
         Ok(WorkspaceSearchResultDto {
@@ -5677,6 +5678,66 @@ mod tests {
                     .expect("结果应包含 plain.log");
                 assert_eq!(plain.matches[0].line, 1);
                 assert!(result.files.iter().all(|f| f.name != "bad.log.gz"));
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_search_exact_limit_is_not_marked_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.log"), "hit 1\nhit 2\nmiss\n").unwrap();
+        std::fs::write(dir.path().join("b.log"), "nothing here\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, exact) = host
+            .execute(
+                "ws-limit-exact",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "hit".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results: 2,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match exact {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(result.total, 2);
+                assert!(
+                    !result.truncated,
+                    "恰好等于上限且无更多匹配时不得误报 truncated: {:?}",
+                    result.files
+                );
+            }
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+
+        let (_, limited) = host
+            .execute(
+                "ws-limit-over",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "hit".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match limited {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(result.total, 1);
+                assert!(result.truncated, "存在超过上限的匹配时必须标记 truncated");
             }
             other => panic!("unexpected workspace search result: {other:?}"),
         }
