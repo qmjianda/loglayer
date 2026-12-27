@@ -3,7 +3,7 @@
 use crate::source::CoreError;
 use flate2::read::MultiGzDecoder;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -42,6 +42,21 @@ fn source_ids(source_path: &Path) -> (String, String) {
     (source_id, snapshot)
 }
 
+fn copy_gzip_decoded<R: Read, W: Write>(decoder: &mut R, out: &mut W) -> Result<(), CoreError> {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            // 仅解码/解压读取失败属于损坏 gzip；输出写入失败保留 Io 以触发临时目录回退。
+            Err(error) => return Err(CoreError::InvalidData(format!("invalid gzip: {error}"))),
+        };
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
     let parent = target.parent().ok_or_else(|| CoreError::InvalidData("invalid gzip target".into()))?;
     fs::create_dir_all(parent)?;
@@ -53,9 +68,7 @@ fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
     let mut decoder = MultiGzDecoder::new(raw);
     {
         let mut out = tmp.as_file();
-        io::copy(&mut decoder, &mut out)
-            .map_err(|e| CoreError::InvalidData(format!("invalid gzip: {e}")))?;
-        out.flush()?;
+        copy_gzip_decoded(&mut decoder, &mut out)?;
     }
     tmp.persist(target).map_err(|e| CoreError::Io(e.error))?;
     Ok(())
@@ -123,6 +136,7 @@ pub fn materialize_gzip(source_path: &Path, workspace_dir: Option<&Path>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use flate2::write::GzEncoder;
     use flate2::Compression;
 
@@ -141,6 +155,43 @@ mod tests {
         let bad = tmp.path().join("bad.log.gz");
         fs::write(&bad, b"not-gzip").unwrap();
         assert!(materialize_gzip(&bad, Some(tmp.path())).is_err());
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gzip_write_errors_are_io_for_temp_fallback_while_corrupt_data_is_invalid() {
+        let mut compressed = Vec::new();
+        {
+            let mut encoder = GzEncoder::new(&mut compressed, Compression::default());
+            encoder.write_all(b"line1\n").unwrap();
+            encoder.finish().unwrap();
+        }
+        let mut decoder = MultiGzDecoder::new(compressed.as_slice());
+        let mut writer = FailingWriter;
+        let err = copy_gzip_decoded(&mut decoder, &mut writer).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Io(_)),
+            "输出写入失败必须映射为 Io 以触发临时目录回退，而不是 invalid gzip: {err:?}"
+        );
+
+        let mut bad = MultiGzDecoder::new(b"not gzip".as_slice());
+        let mut sink = Vec::new();
+        let err = copy_gzip_decoded(&mut bad, &mut sink).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidData(_)),
+            "损坏 gzip 读取失败必须保持 InvalidData: {err:?}"
+        );
     }
 
     #[test]
