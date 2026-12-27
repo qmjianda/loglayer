@@ -198,6 +198,24 @@ fn open_full(snapshot: &WatchSnapshot, generation: u64) -> Result<SourceFile, Co
     )
 }
 
+/// 全量重开新版本并在原判定为追加时校验旧前缀未被改写；前缀不一致归类为 rewrite。
+fn open_full_verified(
+    snapshot: &WatchSnapshot,
+    generation: u64,
+    change: &mut &'static str,
+) -> Result<SourceFile, CoreError> {
+    let source = open_full(snapshot, generation)?;
+    if *change == "append"
+        && !source.prefix_matches_fingerprint(
+            snapshot.source.size,
+            snapshot.source.content_fingerprint(),
+        )
+    {
+        *change = "rewrite";
+    }
+    Ok(source)
+}
+
 /// 计算新版本源、计划与文件元数据；不修改任何共享状态。
 pub fn compute_refresh(
     snapshot: &WatchSnapshot,
@@ -206,7 +224,7 @@ pub fn compute_refresh(
     cancel: &CancelToken,
 ) -> Result<WatchRefresh, CoreError> {
     let identity_changed = meta.dev != snapshot.file_dev || meta.ino != snapshot.file_ino;
-    let mut change = if identity_changed {
+    let mut change: &'static str = if identity_changed {
         "replace"
     } else if meta.size < snapshot.last_size {
         "truncate"
@@ -234,10 +252,12 @@ pub fn compute_refresh(
                 change = "rewrite";
                 open_full(snapshot, new_generation)?
             }
-            Err(_) => open_full(snapshot, new_generation)?,
+            Err(_) => open_full_verified(snapshot, new_generation, &mut change)?,
         }
     } else {
-        open_full(snapshot, new_generation)?
+        // 小文件走全量重开仍必须执行与增量路径一致的前缀指纹校验，
+        // 否则同 inode 截断重写为更大内容会被误判为 append（新增行数错误）。
+        open_full_verified(snapshot, new_generation, &mut change)?
     };
     cancel.check()?;
 
@@ -530,6 +550,50 @@ mod tests {
                 .unwrap();
         assert_eq!(refresh.plan.visible_len, full_plan.visible_len);
         assert_eq!(refresh.plan.matches.to_vec(), full_plan.matches.to_vec());
+    }
+
+    // 小文件（<64KiB 增量阈值）同样必须走前缀指纹校验，不得把同 inode 重写误判为追加。
+    #[cfg(unix)]
+    #[test]
+    fn small_file_larger_inplace_rewrite_is_rewrite_not_append() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"alpha\n").unwrap();
+        file.flush().unwrap();
+        assert!(file.path().metadata().unwrap().len() < 65536);
+        let mut session = open_session_with_plan(&file, json!([]), None);
+        session.watch_job_seq = 3;
+        session.appended_total = 5;
+        let snapshot = take_snapshot(&session);
+        let old_size = snapshot.last_size;
+
+        // 同 inode 截断后改写为更大的不同内容：前缀已变化，必须按 rewrite 全量重建。
+        std::fs::write(
+            file.path(),
+            b"gamma\ndelta\nepsilon\nzeta\neta\ntheta\n",
+        )
+        .unwrap();
+        let meta = read_meta(file.path()).unwrap();
+        assert!(meta.size > old_size && meta.size < 65536);
+        let refresh = compute_refresh(&snapshot, meta, 321, &CancelToken::new()).unwrap();
+        assert_eq!(
+            refresh.change, "rewrite",
+            "小文件同 inode 更大内容重写必须报告 rewrite 而不是 append"
+        );
+        assert_eq!(refresh.source.line_count(), 6);
+        assert!(try_commit_refresh(&mut session, &snapshot, refresh, meta, 3));
+        assert_eq!(session.appended_total, 0);
+        assert_eq!(session.watch_change, "rewrite");
+
+        // 同一小文件随后仅尾部追加：前缀未变，必须继续保持 append 语义。
+        let snapshot2 = take_snapshot(&session);
+        append(&file, b"iota\n");
+        let meta2 = read_meta(file.path()).unwrap();
+        let refresh2 = compute_refresh(&snapshot2, meta2, 322, &CancelToken::new()).unwrap();
+        assert_eq!(refresh2.change, "append");
+        assert_eq!(refresh2.source.line_count(), 7);
+        assert!(try_commit_refresh(&mut session, &snapshot2, refresh2, meta2, 3));
+        assert_eq!(session.appended_total, 1);
+        assert_eq!(session.watch_change, "append");
     }
 
     #[test]

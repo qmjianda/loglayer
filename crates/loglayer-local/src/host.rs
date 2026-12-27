@@ -3895,6 +3895,41 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn check_file_watch_small_larger_rewrite_is_rewrite_not_append() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.log");
+        std::fs::write(&path, "alpha\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        assert!(std::fs::metadata(&path).unwrap().len() < 65536);
+
+        // 同 inode 重写为更大的不同内容：必须报告 rewrite 且不累计新增行数。
+        std::fs::write(&path, "gamma\ndelta\nepsilon\n").unwrap();
+        let (_, watched) = host
+            .execute(
+                "watch-small-rewrite",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watched {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Ready);
+                assert_eq!(
+                    status.change, "rewrite",
+                    "小文件同 inode 重写为更大内容不得误报 append"
+                );
+                assert_eq!(status.appended_total, 0);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_detects_same_size_inplace_rewrite_with_restored_mtime() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state);

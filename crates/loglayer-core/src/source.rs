@@ -353,6 +353,12 @@ enum Backing {
     Empty,
 }
 
+/// 校验前缀字节的内容指纹是否与既有记录一致；增量追加与全量重开共用同一前缀防线，
+/// 避免小于增量阈值的文件绕过改写校验。
+fn content_prefix_matches(data: &[u8], prefix_len: usize, expected: &str) -> bool {
+    prefix_len <= data.len() && content_fingerprint(&data[..prefix_len]) == expected
+}
+
 /// 源内容采样指纹：≤512KiB 全量哈希；大文件取首尾 16KiB + 均匀 32 个 16KiB 窗口。
 /// 用于在跨版本增量追加前确认旧前缀未被原地改写（同 inode copytruncate 等）。
 pub(crate) fn content_fingerprint(data: &[u8]) -> String {
@@ -625,6 +631,14 @@ impl SourceFile {
         &self.content_fingerprint
     }
 
+    /// 当前源前 `prefix_len` 字节的内容指纹是否与期望记录一致（与增量追加共用前缀防线）。
+    pub fn prefix_matches_fingerprint(&self, prefix_len: u64, expected: &str) -> bool {
+        match usize::try_from(prefix_len) {
+            Ok(len) => content_prefix_matches(self.data(), len, expected),
+            Err(_) => false,
+        }
+    }
+
     pub fn line_count(&self) -> u64 {
         self.index.line_count
     }
@@ -761,7 +775,9 @@ impl SourceFile {
         let data: &[u8] = &mmap[..];
         // 仅当旧前缀内容未改写（采样指纹一致）时才允许增量扩展；同 inode 的 copytruncate/原地重写（即使更大）必须重建。
         let old_len = usize::try_from(old.size).unwrap_or(usize::MAX);
-        if old_len > data.len() || content_fingerprint(&data[..old_len]) != old.content_fingerprint {
+        if old_len > data.len()
+            || !content_prefix_matches(data, old_len, &old.content_fingerprint)
+        {
             return Err(CoreError::AppendConflict(
                 "file prefix changed since previous version".into(),
             ));
@@ -1175,6 +1191,28 @@ mod provider_tests {
             newer.latest_timestamp().map(|t| t.to_string()).as_deref(),
             Some("2026-01-01 12:30:00")
         );
+    }
+
+    #[test]
+    fn prefix_fingerprint_matches_shared_guard_and_rejects_short_or_changed() {
+        let old = SourceFile::from_memory("a.log", b"alpha\n".to_vec(), None, 1).unwrap();
+        let appended =
+            SourceFile::from_memory("a.log", b"alpha\nbeta\n".to_vec(), None, 2).unwrap();
+        assert!(
+            appended.prefix_matches_fingerprint(old.size, old.content_fingerprint()),
+            "未改写前缀的追加必须通过共享前缀指纹校验"
+        );
+        let rewritten =
+            SourceFile::from_memory("a.log", b"gamma\nbeta\n".to_vec(), None, 3).unwrap();
+        assert!(
+            !rewritten.prefix_matches_fingerprint(old.size, old.content_fingerprint()),
+            "同长度不同前缀必须被共享前缀指纹校验拒绝"
+        );
+        assert!(
+            !appended.prefix_matches_fingerprint(1024, old.content_fingerprint()),
+            "前缀长度超过当前内容长度必须返回 false"
+        );
+        assert!(appended.prefix_matches_fingerprint(0, &content_fingerprint(&[])));
     }
 
     #[test]
