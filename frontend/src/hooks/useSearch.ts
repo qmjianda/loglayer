@@ -265,7 +265,7 @@ export function useSearch({
     [activePanelId, setQuery],
   );
 
-  // Jump to specific rank (returns physical line index, -1 on failure)
+  // Jump to specific rank (returns 0-based visual index, -1 on failure)
   const jumpToRank = useCallback(
     async (rank: number): Promise<number> => {
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
