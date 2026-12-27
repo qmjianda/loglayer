@@ -488,6 +488,38 @@ export class RpcClient {
     }
   }
 
+  private async awaitConnection(signal: AbortSignal | undefined, method: string): Promise<void> {
+    if (signal?.aborted) {
+      throw new RpcClientError('cancelled', 'request cancelled', { method });
+    }
+    const connection = this.connect();
+    if (!signal) {
+      await connection;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        reject(new RpcClientError('cancelled', 'request cancelled', { method }));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      connection.then(
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            reject(new RpcClientError('cancelled', 'request cancelled', { method }));
+          } else {
+            resolve();
+          }
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
   async call(command: RpcCommand, options: RpcCallOptions = {}): Promise<RpcResult> {
     const method = command.kind;
     if (options.signal?.aborted) {
@@ -498,8 +530,11 @@ export class RpcClient {
         throw new RpcClientError('connection_lost', 'RPC client is not connected', { method });
       }
       try {
-        await this.connect();
+        await this.awaitConnection(options.signal, method);
       } catch (error) {
+        if (error instanceof RpcClientError && error.kind === 'cancelled') {
+          throw error;
+        }
         if (error instanceof RpcClientError) {
           throw new RpcClientError('connection_lost', error.message, {
             method,
@@ -508,6 +543,10 @@ export class RpcClient {
           });
         }
         throw new RpcClientError('connection_lost', 'failed to connect', { method, cause: error });
+      }
+      // 建连完成与发送之间若已 abort，不得再发出过期请求帧。
+      if (options.signal?.aborted) {
+        throw new RpcClientError('cancelled', 'request cancelled', { method });
       }
     }
     const requestId = this.nextRequestId();
