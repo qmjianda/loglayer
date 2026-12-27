@@ -138,6 +138,16 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// 解析访问令牌：显式 CLI 令牌（即使空白/空串）优先于 `LOGLAYER_TOKEN`，
+/// 与旧 Python `token if token is not None else env.get(...)` 语义一致；
+/// 结果去除前后空白，空串视为未配置（回环无鉴权，非回环自动生成）。
+fn resolve_token(cli_token: Option<String>, env_token: Option<String>) -> Option<String> {
+    cli_token
+        .or(env_token)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 impl AccessPolicy {
     pub fn resolve(
         host: &str,
@@ -145,12 +155,7 @@ impl AccessPolicy {
         read_only: bool,
         allowed_roots: Vec<String>,
     ) -> Self {
-        let trimmed = token.unwrap_or_default();
-        let mut resolved_token = if trimmed.trim().is_empty() {
-            env::var("LOGLAYER_TOKEN").ok().filter(|s| !s.trim().is_empty())
-        } else {
-            Some(trimmed)
-        };
+        let mut resolved_token = resolve_token(token, env::var("LOGLAYER_TOKEN").ok());
         let resolved_read_only = read_only || truthy_env("LOGLAYER_READ_ONLY");
         let mut raw_roots = allowed_roots;
         if let Ok(env_roots) = env::var("LOGLAYER_ALLOWED_ROOTS") {
@@ -292,6 +297,45 @@ mod tests {
         let explicit = AccessPolicy::resolve("0.0.0.0", Some("secret".into()), false, vec![]);
         assert!(!explicit.generated_token);
         assert!(explicit.token_matches(Some("secret")));
+    }
+
+    #[test]
+    fn token_resolution_trims_whitespace_for_cli_and_env() {
+        let explicit = AccessPolicy::resolve(
+            "127.0.0.1",
+            Some("  secret-token  ".into()),
+            false,
+            vec![],
+        );
+        assert_eq!(
+            explicit.token.as_deref(),
+            Some("secret-token"),
+            "令牌前后空白必须裁剪（旧 Python AccessPolicy.resolve strip 语义）"
+        );
+        assert!(explicit.token_matches(Some("secret-token")));
+        assert!(!explicit.token_matches(Some("  secret-token  ")));
+    }
+
+    #[test]
+    fn token_resolution_prefers_explicit_cli_even_when_blank() {
+        assert_eq!(
+            resolve_token(Some("  cli-token ".into()), Some("env-token".into())),
+            Some("cli-token".into()),
+            "显式 CLI 令牌优先并裁剪空白"
+        );
+        assert_eq!(
+            resolve_token(None, Some("  env-token  ".into())),
+            Some("env-token".into()),
+            "未提供 CLI 令牌时读取环境变量并裁剪空白"
+        );
+        assert_eq!(
+            resolve_token(Some("   ".into()), Some("env-token".into())),
+            None,
+            "显式空白 CLI 令牌覆盖环境变量，不得回退 env"
+        );
+        assert_eq!(resolve_token(Some(String::new()), Some("env-token".into())), None);
+        assert_eq!(resolve_token(None, Some("   ".into())), None);
+        assert_eq!(resolve_token(None, None), None);
     }
 
     #[test]
