@@ -1724,46 +1724,45 @@ pub fn validate_log_file_with_progress(
 
 
 fn resolve_managed_dir(source_path: &Path) -> Option<PathBuf> {
-    let source_dir = source_path.parent()?;
-    let primary = source_dir.join(".loglayer").join("converted");
-    if let Ok(canonical_source) = fs::canonicalize(source_dir) {
-        let expected = canonical_source.join(".loglayer").join("converted");
-        if fs::create_dir_all(&primary).is_ok() {
-            if let Ok(canonical_primary) = fs::canonicalize(&primary) {
-                if canonical_primary == expected {
-                    let _ = set_dir_permissions(&primary);
-                    cleanup_conversion_dir(&primary, Duration::from_secs(3600));
-                    return Some(primary);
-                }
-            }
-        }
-    } else if fs::create_dir_all(&primary).is_ok() {
-        let _ = set_dir_permissions(&primary);
-        cleanup_conversion_dir(&primary, Duration::from_secs(3600));
-        return Some(primary);
-    }
-    None
+    let source_dir = source_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_source = fs::canonicalize(source_dir).ok()?;
+    // 逐级校验/创建 `.loglayer/converted`：符号链接逃逸/被普通文件占用时返回 None 走回退目录，
+    // 且不会跟随符号链接在源目录之外产生目录或文件。
+    let primary =
+        crate::managed_dir::ensure_managed_dir(&canonical_source, &[".loglayer", "converted"])
+            .ok()?;
+    cleanup_conversion_dir(&primary, Duration::from_secs(3600));
+    Some(primary)
 }
 
-fn fallback_conversion_dir() -> PathBuf {
-    let uid = std::env::var("UID")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".into());
-    std::env::temp_dir()
-        .join(format!("loglayer-{uid}"))
-        .join("converted")
+fn fallback_user_scope() -> String {
+    crate::managed_dir::user_scope_component()
+}
+
+fn fallback_conversion_dir_in(temp_root: &Path) -> std::io::Result<PathBuf> {
+    // 回退临时目录必须按用户隔离、逐级拒绝符号链接并收紧为私有目录，
+    // 防止 /tmp 预置符号链接/宽权限目录劫持输出或泄漏转换日志。
+    crate::managed_dir::managed_temp_subdir(temp_root, "converted")
+}
+
+fn resolve_conversion_output_dir_in(
+    source_path: &Path,
+    temp_root: &Path,
+) -> Result<PathBuf, ConversionError> {
+    if let Some(primary) = resolve_managed_dir(source_path) {
+        return Ok(primary);
+    }
+    let fallback = fallback_conversion_dir_in(temp_root)?;
+    cleanup_conversion_dir(&fallback, Duration::from_secs(3600));
+    Ok(fallback)
 }
 
 /// 优先工作区 `.loglayer/converted`，不可写或逃逸源目录时回退受管临时目录。
 pub fn resolve_conversion_output_dir(source_path: &Path) -> Result<PathBuf, ConversionError> {
-    if let Some(primary) = resolve_managed_dir(source_path) {
-        return Ok(primary);
-    }
-    let fallback = fallback_conversion_dir();
-    fs::create_dir_all(&fallback)?;
-    let _ = set_dir_permissions(&fallback);
-    cleanup_conversion_dir(&fallback, Duration::from_secs(3600));
-    Ok(fallback)
+    resolve_conversion_output_dir_in(source_path, &std::env::temp_dir())
 }
 
 fn set_dir_permissions(path: &Path) -> io::Result<()> {
@@ -2162,7 +2161,14 @@ fn cleanup_conversion_dir(dir: &Path, max_age: Duration) {
 }
 
 pub fn cleanup_startup_conversions() {
-    let fallback = fallback_conversion_dir();
+    let scope = format!("loglayer-{}", fallback_user_scope());
+    let temp_root = std::env::temp_dir();
+    // 仅清理通过安全校验（非符号链接且私有）的回退目录；未创建/不安全时不做任何删除。
+    let Ok(fallback) =
+        crate::managed_dir::validate_managed_dir(&temp_root, &[&scope, "converted"], true, false)
+    else {
+        return;
+    };
     cleanup_conversion_dir(&fallback, Duration::ZERO);
 }
 
@@ -2686,6 +2692,31 @@ mod tests {
             std::fs::canonicalize(&primary).unwrap()
         );
         assert!(!stale_primary.exists(), "工作区 .loglayer/converted 的陈旧临时文件应被清理");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_conversion_dir_rejects_symlinked_temp_scope() {
+        let temp_base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("app.log");
+        std::fs::write(&source_path, b"x").unwrap();
+        // 让工作区 .loglayer 不可用，强制走回退目录。
+        std::fs::write(source_dir.path().join(".loglayer"), b"blocked").unwrap();
+        let scope = format!("loglayer-{}", fallback_user_scope());
+        std::os::unix::fs::symlink(outside.path(), temp_base.path().join(scope)).unwrap();
+
+        let result = resolve_conversion_output_dir_in(&source_path, temp_base.path());
+        assert!(
+            result.is_err(),
+            "符号链接回退目录必须拒绝，不得写入外部目录: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "不得在符号链接目标内创建 converted 目录或临时文件"
+        );
     }
 
     #[test]

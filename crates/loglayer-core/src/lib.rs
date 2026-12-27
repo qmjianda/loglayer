@@ -7,6 +7,7 @@ pub mod compressed;
 pub mod encoding;
 pub mod export;
 pub mod json_data;
+pub mod managed_dir;
 pub mod layers;
 pub mod parallel;
 pub mod plan;

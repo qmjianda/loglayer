@@ -86,7 +86,8 @@ fn copy_gzip_decoded<R: Read, W: Write>(decoder: &mut R, out: &mut W) -> Result<
 
 fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
     let parent = target.parent().ok_or_else(|| CoreError::InvalidData("invalid gzip target".into()))?;
-    fs::create_dir_all(parent)?;
+    // parent 目录由 materialize_gzip 经 managed_dir 共享防线校验/创建，此处不再盲目 create_dir_all
+    // （避免在竞态下重新跟随符号链接创建目录）。
     let tmp = tempfile::Builder::new()
         .prefix(".tmp-")
         .suffix(".log")
@@ -114,7 +115,6 @@ fn cleanup_stale(cache_dir: &Path, source_id: &str, keep: &Path) {
 }
 
 fn prepare_in_dir(source: &Path, cache_dir: &Path, source_id: &str, snapshot: &str) -> Result<PathBuf, CoreError> {
-    fs::create_dir_all(cache_dir)?;
     let target = cache_dir.join(format!("{source_id}-{snapshot}.log"));
     if !target.is_file() {
         if let Err(err) = decompress_to(source, &target) {
@@ -128,36 +128,47 @@ fn prepare_in_dir(source: &Path, cache_dir: &Path, source_id: &str, snapshot: &s
 
 /// 解压到 `.loglayer/decompressed/<id>-<snapshot>.log`，失败时尽量清理空目录。
 pub fn materialize_gzip(source_path: &Path, workspace_dir: Option<&Path>) -> Result<PathBuf, CoreError> {
+    materialize_gzip_with_temp(source_path, workspace_dir, &std::env::temp_dir())
+}
+
+fn materialize_gzip_with_temp(
+    source_path: &Path,
+    workspace_dir: Option<&Path>,
+    temp_root: &Path,
+) -> Result<PathBuf, CoreError> {
     let (source_id, snapshot) = source_ids(source_path);
-    let primary_dir = workspace_dir
-        .map(|w| w.join(".loglayer").join("decompressed"))
-        .unwrap_or_else(|| std::env::temp_dir().join("loglayer-decompressed"));
-    let loglayer_dir = primary_dir
-        .parent()
-        .filter(|parent| parent.file_name().and_then(|name| name.to_str()) == Some(".loglayer"))
-        .map(Path::to_path_buf);
-    let loglayer_existed = loglayer_dir.as_ref().map(|dir| dir.exists()).unwrap_or(false);
-    let dir_existed = primary_dir.exists();
-    match prepare_in_dir(source_path, &primary_dir, &source_id, &snapshot) {
-        Ok(path) => Ok(path),
-        Err(err) => {
-            if !dir_existed {
-                let _ = fs::remove_dir(&primary_dir);
-                if !loglayer_existed {
-                    if let Some(dir) = &loglayer_dir {
-                        let _ = fs::remove_dir(dir);
+    if let Some(workspace) = workspace_dir {
+        let loglayer_dir = workspace.join(".loglayer");
+        let primary_guess = loglayer_dir.join("decompressed");
+        let loglayer_existed = fs::symlink_metadata(&loglayer_dir).is_ok();
+        let dir_existed = fs::symlink_metadata(&primary_guess).is_ok();
+        match crate::managed_dir::ensure_managed_dir(workspace, &[".loglayer", "decompressed"]) {
+            Ok(primary_dir) => {
+                match prepare_in_dir(source_path, &primary_dir, &source_id, &snapshot) {
+                    Ok(path) => return Ok(path),
+                    Err(err) => {
+                        if !dir_existed {
+                            let _ = fs::remove_dir(&primary_dir);
+                            if !loglayer_existed {
+                                let _ = fs::remove_dir(&loglayer_dir);
+                            }
+                        }
+                        // 仅 I/O 不可写时回退系统临时目录；损坏 gzip 直接报错。
+                        if !matches!(err, CoreError::Io(_)) {
+                            return Err(err);
+                        }
                     }
                 }
             }
-            // 仅 I/O 不可写时回退系统临时目录；损坏 gzip 直接报错。
-            if matches!(err, CoreError::Io(_)) {
-                let fallback = std::env::temp_dir().join("loglayer-decompressed");
-                prepare_in_dir(source_path, &fallback, &source_id, &snapshot)
-            } else {
-                Err(err)
+            Err(_) => {
+                // 工作区 `.loglayer` / `decompressed` 为符号链接或普通文件时不得跟随写入，
+                // 视为工作区缓存不可用并回退按用户隔离的安全临时目录。
             }
         }
     }
+    let fallback = crate::managed_dir::managed_temp_subdir(temp_root, "decompressed")
+        .map_err(CoreError::Io)?;
+    prepare_in_dir(source_path, &fallback, &source_id, &snapshot)
 }
 
 #[cfg(test)]
@@ -253,6 +264,69 @@ mod tests {
             "source content change with restored mtime must not reuse stale decompressed cache"
         );
         assert_ne!(first_target, second_target);
+    }
+
+    fn gzip_bytes(content: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(content).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_decompressed_dir_rejects_symlinked_temp_scope() {
+        let temp_base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let gz_path = workspace.path().join("app.log.gz");
+        fs::write(&gz_path, gzip_bytes(b"line1\n")).unwrap();
+        // 工作区 .loglayer 被普通文件占用，强制走回退目录。
+        fs::write(workspace.path().join(".loglayer"), b"blocked").unwrap();
+        let scope = format!(
+            "loglayer-{}",
+            crate::managed_dir::user_scope_component()
+        );
+        std::os::unix::fs::symlink(outside.path(), temp_base.path().join(scope)).unwrap();
+
+        let result = materialize_gzip_with_temp(&gz_path, Some(workspace.path()), temp_base.path());
+        assert!(
+            result.is_err(),
+            "符号链接回退目录必须拒绝，不得写入外部目录: {result:?}"
+        );
+        assert_eq!(
+            fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "不得在符号链接目标内写入解压缓存"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_loglayer_symlink_does_not_escape_but_uses_safe_fallback() {
+        let temp_base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let gz_path = workspace.path().join("app.log.gz");
+        fs::write(&gz_path, gzip_bytes(b"line1\nline2\n")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join(".loglayer")).unwrap();
+
+        let result = materialize_gzip_with_temp(&gz_path, Some(workspace.path()), temp_base.path())
+            .expect("workspace .loglayer 为符号链接时应回退安全临时目录");
+        assert!(
+            result.starts_with(temp_base.path()),
+            "回退缓存应位于安全临时目录内: {}",
+            result.display()
+        );
+        assert_eq!(fs::read(&result).unwrap(), b"line1\nline2\n");
+        assert_eq!(
+            fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "不得向工作区 .loglayer 符号链接目标写入缓存"
+        );
+        assert!(fs::symlink_metadata(workspace.path().join(".loglayer"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]

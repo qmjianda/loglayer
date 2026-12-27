@@ -4190,6 +4190,104 @@ mod tests {
         assert!(host.snapshot().await.unwrap().open_files.is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_loglayer_symlink_gzip_falls_back_and_persist_is_rejected() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join(".loglayer"))
+            .unwrap();
+        let gz_path = workspace.path().join("app.log.gz");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, b"alpha\nbeta\n").unwrap();
+        std::fs::write(&gz_path, encoder.finish().unwrap()).unwrap();
+
+        let (_, opened) = host
+            .execute(
+                "open-gz-symlink",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "f".into(),
+                    path: gz_path.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(opened, RpcResult::FileInfo { .. }));
+
+        let (_, lines) = host
+            .execute(
+                "read-gz-symlink",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 2,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::VisibleLines { lines } = lines else {
+            panic!("unexpected lines result");
+        };
+        let contents: Vec<&str> = lines
+            .rows
+            .iter()
+            .filter_map(|row| row.as_ref().map(|line| line.content.as_str()))
+            .collect();
+        assert_eq!(contents, vec!["alpha", "beta"]);
+
+        let persisted = host
+            .execute(
+                "put-symlink-workspace",
+                None,
+                RpcCommand::PutWorkspaceState {
+                    folder_path: Some(workspace.path().to_string_lossy().to_string()),
+                    key: "layout".into(),
+                    value: "x".into(),
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                persisted,
+                Err(_) | Ok((_, RpcResult::Ack { ok: false }))
+            ),
+            "符号链接 .loglayer 下工作区持久化必须失败: {persisted:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "符号链接 .loglayer 目标不得被写入 gzip 缓存或工作区文档"
+        );
+        let derived = state
+            .get_session("f")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .source
+            .path
+            .clone();
+        host.execute(
+            "close-gz-symlink",
+            None,
+            RpcCommand::CloseFile { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(derived);
+    }
+
     async fn diagnostics_via_host(host: &Arc<WorkspaceHost>) -> DiagnosticsReport {
         let (_, result) = host
             .execute("diag", None, RpcCommand::GetDiagnostics, None)
