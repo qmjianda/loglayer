@@ -755,7 +755,11 @@ export async function exportVisibleContent(
       format: result.export.format,
     };
   } catch (error) {
-    return { error: `导出失败: ${error instanceof Error ? error.message : String(error)}` };
+    const raw = error instanceof Error ? error.message : String(error);
+    const detail = raw.includes('file_view_unavailable')
+      ? '源文件已发生变化，请等待刷新或重新打开后重试'
+      : raw;
+    return { error: `导出失败: ${detail}` };
   }
 }
 

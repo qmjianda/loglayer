@@ -1,7 +1,7 @@
 # export-visible-view Specification
 
 ## Purpose
-让当前过滤后的分析结果可以离开应用，并补齐常见的带行号复制能力。
+让当前过滤后的分析结果在保证源视图一致性的前提下离开应用（TXT/JSON/CSV 流式导出与带行号复制），并在源文件变化时明确拒绝输出混合或陈旧内容。
 
 ## Requirements
 
@@ -54,7 +54,25 @@
 
 ### Requirement: 导出一致快照与内容变换
 
-系统 SHALL 在 `session.read_lock` 内收集导出内容，并在收集前后校验 watch baseline。若文件在导出过程中发生变化，返回 `file_view_unavailable`，不得输出新旧内容混合的结果。导出内容 MUST 应用与视图相同的 LOGIC/Transform。
+系统 SHALL 在导出快照创建时记录源文件身份/元数据与内容采样指纹基线，并在写出前、写出后校验该基线。若源文件在导出前已被替换/改写，或在导出过程中发生变化，系统 MUST 中止导出并返回 `unavailable` 错误（message 为 `file_view_unavailable`），不得输出新旧内容混合结果，也不得保留未完成的导出文件。导出内容 MUST 应用与视图相同的 LOGIC/Transform。
+
+#### Scenario: 导出前源文件已变化
+
+- **WHEN** 文件打开后，外部进程替换或原地改写源文件，随后用户执行导出
+- **THEN** 导出返回 `unavailable` 且 message 为 `file_view_unavailable`
+- **AND** 浏览器导出不返回内容，文件导出不创建输出文件
+
+#### Scenario: 导出过程中源文件发生变化
+
+- **WHEN** 流式导出期间外部进程替换或改写源文件
+- **THEN** 导出在写出后校验基线失败并返回 `file_view_unavailable`
+- **AND** 不得向用户交付已完成文件或混合内容
+
+#### Scenario: 源文件未变化
+
+- **WHEN** 源文件内容与元数据在导出期间保持不变
+- **THEN** 三种格式导出成功且内容与视图一致
+- **AND** 文件导出返回目标路径
 
 #### Scenario: watch 期间导出一致
 

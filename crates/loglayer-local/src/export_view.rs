@@ -3,11 +3,71 @@
 use crate::state::{
     format_view_line, view_line_text, Session, RENDER_LINE_MAX_BYTES,
 };
+use crate::watch::{read_meta, WatchMeta};
 use loglayer_core::bitmap::LineBitmap;
+use loglayer_core::export::{
+    write_export as core_write_export, ExportOptions, ExportSummary,
+};
 use loglayer_core::layers::LayerSpec;
-use loglayer_core::source::SourceFile;
-use std::path::PathBuf;
+use loglayer_core::source::{file_content_fingerprint, SourceFile};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// 规范错误标识：源文件在导出前后发生变化时不得输出混合内容。
+pub const FILE_VIEW_UNAVAILABLE: &str = "file_view_unavailable";
+
+#[derive(Debug)]
+pub enum ExportError {
+    /// 磁盘视图与当前会话快照不一致，或导出过程中源发生变化。
+    SourceUnavailable,
+    Io(std::io::Error),
+}
+
+fn same_watch_meta(a: &WatchMeta, b: &WatchMeta) -> bool {
+    a.size == b.size
+        && a.mtime_ns == b.mtime_ns
+        && a.ctime_ns == b.ctime_ns
+        && a.dev == b.dev
+        && a.ino == b.ino
+}
+
+/// 导出源基线：打开源快照时的内容采样指纹 + 导出开始时磁盘元数据。
+/// 导出前后均校验，外部替换/原地改写/截断会被拒绝，避免输出陈旧或新旧混合内容。
+#[derive(Clone, Debug)]
+pub struct ExportSourceBaseline {
+    path: PathBuf,
+    meta: WatchMeta,
+    fingerprint: String,
+}
+
+impl ExportSourceBaseline {
+    fn capture(path: &Path, expected_fingerprint: &str) -> Result<Self, ()> {
+        let before = read_meta(path).map_err(|_| ())?;
+        let fingerprint = file_content_fingerprint(path).map_err(|_| ())?;
+        let after = read_meta(path).map_err(|_| ())?;
+        if !same_watch_meta(&before, &after) || fingerprint != expected_fingerprint {
+            return Err(());
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            meta: after,
+            fingerprint,
+        })
+    }
+
+    pub fn validate(&self) -> bool {
+        let Ok(meta) = read_meta(&self.path) else {
+            return false;
+        };
+        if !same_watch_meta(&meta, &self.meta) {
+            return false;
+        }
+        file_content_fingerprint(&self.path)
+            .map(|fingerprint| fingerprint == self.fingerprint)
+            .unwrap_or(false)
+    }
+}
 
 pub struct ExportSnapshot {
     pub source: Arc<SourceFile>,
@@ -15,17 +75,25 @@ pub struct ExportSnapshot {
     pub layers: Vec<LayerSpec>,
     pub visible_len: u64,
     pub source_path: PathBuf,
+    source_baseline: ExportSourceBaseline,
 }
 
 impl Session {
-    pub fn export_snapshot(&self) -> ExportSnapshot {
-        ExportSnapshot {
-            source: self.source.clone(),
+    pub fn export_snapshot(&self) -> Result<ExportSnapshot, ExportError> {
+        let source = self.source.clone();
+        let source_baseline = ExportSourceBaseline::capture(
+            &source.path,
+            source.content_fingerprint(),
+        )
+        .map_err(|_| ExportError::SourceUnavailable)?;
+        Ok(ExportSnapshot {
             visible: self.result.visible.clone(),
             layers: self.layers.clone(),
             visible_len: self.result.visible_len,
             source_path: self.source_path.clone(),
-        }
+            source,
+            source_baseline,
+        })
     }
 }
 
@@ -35,6 +103,35 @@ impl ExportSnapshot {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default()
+    }
+
+    /// 调用方在创建输出文件前可先用它快速拒绝已过期的源视图。
+    pub fn validate_source(&self) -> bool {
+        self.source_baseline.validate()
+    }
+
+    /// 在前后校验源快照一致性的前提下流式写出导出内容。
+    pub fn write_export<W: Write>(
+        &self,
+        writer: &mut W,
+        max_lines: Option<u64>,
+        options: &ExportOptions<'_>,
+    ) -> Result<ExportSummary, ExportError> {
+        if !self.source_baseline.validate() {
+            return Err(ExportError::SourceUnavailable);
+        }
+        let result = core_write_export(
+            writer,
+            self.visible_len,
+            max_lines,
+            options,
+            |start, count| Ok(self.rows_window(start, count)),
+        )
+        .map_err(ExportError::Io);
+        if !self.source_baseline.validate() {
+            return Err(ExportError::SourceUnavailable);
+        }
+        result
     }
 
     pub fn rows_window(&self, visual_start: u64, count: usize) -> Vec<(u64, String)> {
@@ -99,29 +196,20 @@ mod tests {
         content: &str,
         layers: serde_json::Value,
         search: Option<SearchConfig>,
-    ) -> Session {
+    ) -> (Session, tempfile::NamedTempFile) {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(content.as_bytes()).unwrap();
         f.flush().unwrap();
         let state = AppState::new();
         let mut session =
             Session::open(&state, "f", f.path().to_str().unwrap(), None).unwrap();
-        // 保持临时文件存活：复制一份源到持久临时路径
-        let persisted = tempfile::NamedTempFile::new().unwrap();
-        std::fs::copy(f.path(), persisted.path()).unwrap();
-        let source = Arc::new(
-            SourceFile::open(persisted.path(), persisted.path(), false, None, 2).unwrap(),
-        );
         let layers = parse_layers(&layers).unwrap();
-        let plan = compute_plan(&source, &layers, search.as_ref(), None).unwrap();
-        session.source = source;
+        let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
         session.layers = layers;
         session.search_config = search;
         session.result = Arc::new(plan);
-        // 防止 persisted 提前删除：将路径改为 "/proc/self/fd"? 测试中仅使用内存快照读取已 mmap 的文件，
-        // mmap 在文件删除后仍有效。
-        drop(persisted);
-        session
+        // 返回临时文件守卫，导出基线校验要求源文件在测试期间保持存在。
+        (session, f)
     }
 
     #[test]
@@ -139,8 +227,8 @@ mod tests {
             {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"ERROR","regex":false}},
             {"id":"t","type":"REPLACE","name":"r","enabled":true,"config":{"find":"payload","replace":"data"}}
         ]);
-        let session = open_with_plan(&content, layers, None);
-        let snapshot = session.export_snapshot();
+        let (session, _file) = open_with_plan(&content, layers, None);
+        let snapshot = session.export_snapshot().unwrap();
         assert_eq!(snapshot.visible_len, session.visible_len());
         for start in [0u64, 1, 500, 800] {
             let rows = snapshot.rows_window(start, 128);
@@ -181,8 +269,8 @@ mod tests {
 
     #[test]
     fn empty_snapshot_export_and_metadata() {
-        let session = open_with_plan("a\nb\n", json!([]), None);
-        let snapshot = session.export_snapshot();
+        let (session, _file) = open_with_plan("a\nb\n", json!([]), None);
+        let snapshot = session.export_snapshot().unwrap();
         assert_eq!(snapshot.rows_window(10, 5), Vec::new());
         let mut out = Vec::new();
         write_export(
@@ -222,7 +310,7 @@ mod tests {
             whole_word: false,
             mode: "highlight".into(),
         });
-        let session = open_with_plan(&content, layers, search);
+        let (session, _file) = open_with_plan(&content, layers, search);
 
         let rows = session.read_visible_lines(0, 3);
         let contents: Vec<String> = rows
@@ -261,12 +349,76 @@ mod tests {
         assert_eq!(page[0]["content"], "*** short");
         assert!(!page[0]["content"].as_str().unwrap().contains('\r'));
 
-        let snapshot = session.export_snapshot();
+        let snapshot = session.export_snapshot().unwrap();
         let exported: Vec<String> = snapshot
             .rows_window(0, 3)
             .into_iter()
             .map(|(_, c)| c)
             .collect();
         assert_eq!(exported, contents, "导出与渲染读取语义一致");
+    }
+
+    #[test]
+    fn export_source_baseline_detects_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let fingerprint = file_content_fingerprint(&path).unwrap();
+        let baseline = ExportSourceBaseline::capture(&path, &fingerprint).unwrap();
+        assert!(baseline.validate());
+        // 同大小原地改写后基线必须失效（不依赖已映射源即可跨平台验证）。
+        std::fs::write(&path, "ALPHA\nBETA\n").unwrap();
+        assert!(!baseline.validate(), "文件内容/元数据变化后导出基线必须失效");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_aborts_when_source_changes_during_streaming() {
+        let mut content = String::new();
+        for i in 0..2500 {
+            content.push_str(&format!("2026-01-01 10:00:00 INFO line {i:04} payload\n"));
+        }
+        let (session, file) = open_with_plan(&content, json!([]), None);
+        let snapshot = session.export_snapshot().unwrap();
+        let target = file.path().to_path_buf();
+        let replacement = tempfile::NamedTempFile::new_in(target.parent().unwrap()).unwrap();
+        std::fs::write(replacement.path(), "CHANGED\ncontent\n").unwrap();
+
+        struct MutatingWriter {
+            inner: Vec<u8>,
+            target: PathBuf,
+            replacement: PathBuf,
+            mutated: bool,
+        }
+        impl std::io::Write for MutatingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.mutated {
+                    std::fs::rename(&self.replacement, &self.target)?;
+                    self.mutated = true;
+                }
+                self.inner.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = MutatingWriter {
+            inner: Vec::new(),
+            target,
+            replacement: replacement.path().to_path_buf(),
+            mutated: false,
+        };
+        let options = ExportOptions {
+            format: loglayer_core::export::ExportFormat::Txt,
+            include_line_numbers: true,
+            source_file: "app",
+        };
+        let error = snapshot.write_export(&mut writer, Some(100), &options).unwrap_err();
+        assert!(
+            matches!(error, ExportError::SourceUnavailable),
+            "导出过程中源变化必须返回 SourceUnavailable: {error:?}"
+        );
+        assert!(writer.mutated);
     }
 }

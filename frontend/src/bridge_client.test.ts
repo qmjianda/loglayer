@@ -380,6 +380,29 @@ describe('类型化 RPC 桥接适配', () => {
     await expect(readProcessedLines('f1', 0, 10)).resolves.toEqual([]);
   });
 
+  it('导出源变化错误转换为可读中文提示', async () => {
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type === 'request' && frame.command.kind === 'export_visible_content') {
+        socket.respondError(id, 'unavailable', 'file_view_unavailable');
+      }
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+
+    await expect(exportVisibleContent('f1', 'txt')).resolves.toEqual({
+      error: '导出失败: 源文件已发生变化，请等待刷新或重新打开后重试',
+    });
+  });
+
   it('syncAll 在前端早于宿主提交时静默跳过 not_found 而不报错', async () => {
     FakeRpcSocket.handler = (socket, frame) => {
       const id = requestIdOf(frame);

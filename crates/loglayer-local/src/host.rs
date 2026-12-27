@@ -7,6 +7,7 @@
 
 use crate::cache::CacheStats;
 use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
+use crate::export_view::{ExportError, FILE_VIEW_UNAVAILABLE};
 use crate::state::{
     layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, PendingOpen,
     Session,
@@ -15,7 +16,7 @@ use crate::watch;
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::is_gzip_path;
 use loglayer_core::export::{
-    write_export, ExportFormat as CoreExportFormat, ExportOptions, MAX_EXPORT_LINES,
+    ExportFormat as CoreExportFormat, ExportOptions, MAX_EXPORT_LINES,
 };
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
 use loglayer_core::layers::{
@@ -2527,6 +2528,13 @@ fn build_diagnostics(state: &AppState) -> DiagnosticsReport {
     }
 }
 
+fn map_export_error(error: ExportError) -> RpcError {
+    match error {
+        ExportError::SourceUnavailable => RpcError::unavailable(FILE_VIEW_UNAVAILABLE),
+        ExportError::Io(error) => RpcError::internal(format!("export failed: {error}")),
+    }
+}
+
 fn export_visible(
     state: &AppState,
     file_id: &str,
@@ -2541,7 +2549,7 @@ fn export_visible(
         if session.visible_len() == 0 {
             return Err(RpcError::invalid_input("no visible lines to export"));
         }
-        session.export_snapshot()
+        session.export_snapshot().map_err(map_export_error)?
     };
     let core_format = match format {
         ProtoExportFormat::Txt => CoreExportFormat::Txt,
@@ -2556,13 +2564,7 @@ fn export_visible(
         include_line_numbers,
         source_file: &source_file,
     };
-    let result = match write_export(
-        &mut buffer,
-        snapshot.visible_len,
-        Some(MAX_EXPORT_LINES),
-        &options,
-        |start, count| Ok(snapshot.rows_window(start, count)),
-    ) {
+    let result = match snapshot.write_export(&mut buffer, Some(MAX_EXPORT_LINES), &options) {
         Ok(summary) => {
             let content = String::from_utf8_lossy(&buffer).into_owned();
             let stem = if source_file.is_empty() {
@@ -2580,7 +2582,7 @@ fn export_visible(
                 },
             })
         }
-        Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
+        Err(error) => Err(map_export_error(error)),
     };
     state.record_stage_timing("export", Some(file_id), export_started.elapsed());
     result
@@ -2593,11 +2595,16 @@ fn export_logs(
     format: ProtoExportFormat,
     include_line_numbers: bool,
 ) -> Result<RpcResult, RpcError> {
+    use std::io::Write;
     let resolved_path = resolve_allowed_path(state, output_path)?;
     let Some(session_arc) = state.get_session(file_id) else {
         return Err(RpcError::not_found("file is not open").with_context("fileId", file_id));
     };
-    let snapshot = session_arc.lock().unwrap().export_snapshot();
+    let snapshot = session_arc
+        .lock()
+        .unwrap()
+        .export_snapshot()
+        .map_err(map_export_error)?;
     // 写目标若指向当前打开的源文件（含相对段/符号链接/硬链接别名），
     // File::create 会截断源文件并使只读 mmap 读取触发 SIGBUS，必须在校验阶段拒绝。
     if crate::access::paths_refer_to_same_file(&resolved_path, &snapshot.source_path)
@@ -2606,6 +2613,9 @@ fn export_logs(
         return Err(RpcError::invalid_input(
             "cannot export over the opened source file",
         ));
+    }
+    if !snapshot.validate_source() {
+        return Err(RpcError::unavailable(FILE_VIEW_UNAVAILABLE));
     }
     let export_started = Instant::now();
     let file = fs::File::create(&resolved_path)
@@ -2622,25 +2632,20 @@ fn export_logs(
         include_line_numbers,
         source_file: &source_file,
     };
-    let result = match write_export(
-        &mut writer,
-        snapshot.visible_len,
-        Some(MAX_EXPORT_LINES),
-        &options,
-        |start, count| Ok(snapshot.rows_window(start, count)),
-    ) {
-        Ok(_) => {
-            use std::io::Write;
-            match writer.flush() {
-                Ok(()) => Ok(RpcResult::ExportLogs {
-                    success: true,
-                    path: Some(resolved_path.to_string_lossy().to_string()),
-                }),
-                Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
-            }
-        }
-        Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
+    let result = match snapshot.write_export(&mut writer, Some(MAX_EXPORT_LINES), &options) {
+        Ok(_) => match writer.flush() {
+            Ok(()) => Ok(RpcResult::ExportLogs {
+                success: true,
+                path: Some(resolved_path.to_string_lossy().to_string()),
+            }),
+            Err(error) => Err(RpcError::internal(format!("export failed: {error}"))),
+        },
+        Err(error) => Err(map_export_error(error)),
     };
+    if result.is_err() {
+        drop(writer);
+        let _ = fs::remove_file(&resolved_path);
+    }
     state.record_stage_timing("export", Some(file_id), export_started.elapsed());
     result
 }
@@ -6687,5 +6692,92 @@ mod tests {
             100_000,
             "export_logs 必须与规范一致只导出前 100000 行"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_rejects_stale_source_after_external_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("app.log");
+        let original = "alpha\nbeta\n";
+        std::fs::write(&source_path, original).unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", source_path.to_str().unwrap()).await;
+
+        // 外部轮转替换：路径指向新文件，会话 mmap/索引仍是旧版本。
+        let replacement = dir.path().join("app.log.new");
+        std::fs::write(&replacement, "changed\ncontent\nextra\n").unwrap();
+        std::fs::rename(&replacement, &source_path).unwrap();
+
+        let error = host
+            .execute(
+                "export-stale",
+                None,
+                RpcCommand::ExportVisibleContent {
+                    file_id: "f".into(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: true,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            RpcErrorCode::Unavailable,
+            "导出前源文件已变化必须返回 unavailable: {error:?}"
+        );
+        assert_eq!(error.message, "file_view_unavailable");
+
+        let out_path = dir.path().join("out.txt");
+        let error = host
+            .execute(
+                "export-logs-stale",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "f".into(),
+                    output_path: out_path.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::Unavailable);
+        assert!(
+            !out_path.exists(),
+            "源文件已变化时 export_logs 不得创建/写入输出文件"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_rejects_same_size_in_place_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("app.log");
+        std::fs::write(&source_path, "alpha\nbeta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", source_path.to_str().unwrap()).await;
+
+        // 同 inode 同大小原地改写：旧索引仍按旧偏移切分新映射内容，不得输出混合/陈旧视图。
+        std::fs::write(&source_path, "ALPHA\nBETA\n").unwrap();
+        let error = host
+            .execute(
+                "export-rewrite",
+                None,
+                RpcCommand::ExportVisibleContent {
+                    file_id: "f".into(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: true,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::Unavailable, "{error:?}");
+        assert_eq!(error.message, "file_view_unavailable");
     }
 }
