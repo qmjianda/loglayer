@@ -22,6 +22,11 @@ fn common_patterns() -> &'static [Regex] {
     })
 }
 
+/// 合法 UTC 偏移范围与前端校验一致：小时 00-23、分钟 00-59（±HH:MM / ±HHMM）。
+fn valid_timezone_offset_parts(hours: i64, minutes: i64) -> bool {
+    (0..=23).contains(&hours) && (0..=59).contains(&minutes)
+}
+
 fn parse_offset(s: &str) -> Option<(i64, &str)> {
     let trimmed = s.trim();
     let bytes = trimmed.as_bytes();
@@ -48,6 +53,9 @@ fn parse_offset(s: &str) -> Option<(i64, &str)> {
         {
             let hh = i64::from((bytes[n - 5] - b'0') * 10 + (bytes[n - 4] - b'0'));
             let mm = i64::from((bytes[n - 2] - b'0') * 10 + (bytes[n - 1] - b'0'));
+            if !valid_timezone_offset_parts(hh, mm) {
+                return None;
+            }
             return Some((sign * (hh * 3600 + mm * 60), &trimmed[..n - 6]));
         }
     }
@@ -60,6 +68,9 @@ fn parse_offset(s: &str) -> Option<(i64, &str)> {
         if sign != 0 && bytes[n - 4..].iter().all(u8::is_ascii_digit) {
             let hh = i64::from((bytes[n - 4] - b'0') * 10 + (bytes[n - 3] - b'0'));
             let mm = i64::from((bytes[n - 2] - b'0') * 10 + (bytes[n - 1] - b'0'));
+            if !valid_timezone_offset_parts(hh, mm) {
+                return None;
+            }
             return Some((sign * (hh * 3600 + mm * 60), &trimmed[..n - 5]));
         }
     }
@@ -443,19 +454,22 @@ fn fast_parse_date_time_at(
     if pos < b.len() && (b[pos] == b'Z' || b[pos] == b'z') {
         return Some(dt);
     }
-    if pos + 5 <= b.len() && (b[pos] == b'+' || b[pos] == b'-') {
-        let sign = if b[pos] == b'-' { -1 } else { 1 };
-        if pos + 6 <= b.len() && b[pos + 3] == b':' {
-            if let (Some(oh), Some(om)) =
-                (digit_at(b, pos + 1, 2), digit_at(b, pos + 4, 2))
-            {
-                dt = dt - Duration::seconds(sign as i64 * (oh as i64 * 3600 + om as i64 * 60));
-                return Some(dt);
-            }
-        } else if let (Some(oh), Some(om)) =
+    if pos < b.len() && (b[pos] == b'+' || b[pos] == b'-') {
+        let sign = if b[pos] == b'-' { -1i64 } else { 1i64 };
+        let colon_form = pos + 6 <= b.len() && b[pos + 3] == b':';
+        let parts = if colon_form {
+            (digit_at(b, pos + 1, 2), digit_at(b, pos + 4, 2))
+        } else if pos + 5 <= b.len() {
             (digit_at(b, pos + 1, 2), digit_at(b, pos + 3, 2))
-        {
-            dt = dt - Duration::seconds(sign as i64 * (oh as i64 * 3600 + om as i64 * 60));
+        } else {
+            (None, None)
+        };
+        if let (Some(oh), Some(om)) = parts {
+            if !valid_timezone_offset_parts(oh as i64, om as i64) {
+                // 形状完整的偏移但数值越界：按非法时间处理，禁止静默换算日期。
+                return None;
+            }
+            dt = dt - Duration::seconds(sign * (oh as i64 * 3600 + om as i64 * 60));
             return Some(dt);
         }
     }
@@ -823,6 +837,64 @@ mod tests {
             let reference = parse_datetime_text(ts);
             assert_eq!(fast, reference, "ts={ts}");
         }
+    }
+
+    #[test]
+    fn invalid_timezone_offsets_are_rejected_consistently() {
+        use crate::time_index::parse_time_for_filter;
+        let utc = NaiveDate::from_ymd_opt(2024, 1, 15)
+            .unwrap()
+            .and_hms_opt(2, 30, 45)
+            .unwrap();
+        for invalid in [
+            "2024-01-15T10:30:45+24:00",
+            "2024-01-15T10:30:45-24:00",
+            "2024-01-15T10:30:45+23:60",
+            "2024-01-15T10:30:45+99:99",
+            "2024-01-15T10:30:45+2400",
+            "2024-01-15T10:30:45+0860",
+            "2024-01-15T10:30:45+9999",
+        ] {
+            assert_eq!(
+                parse_datetime_text(invalid),
+                None,
+                "时间边界解析必须拒绝非法时区偏移: {invalid}"
+            );
+            assert_eq!(
+                extract_iso_timestamp_fast(invalid),
+                None,
+                "ISO 快速解析必须拒绝非法时区偏移: {invalid}"
+            );
+            assert_eq!(
+                parse_time_for_filter(invalid, "iso"),
+                None,
+                "iso 过滤模式必须拒绝非法时区偏移: {invalid}"
+            );
+            let line = format!("{invalid} INFO request");
+            assert_eq!(
+                extract_auto_timestamp_fast(&line),
+                extract_auto_timestamp(&line),
+                "auto 快速解析对非法时区偏移必须与参考解析一致: {invalid}"
+            );
+        }
+        // 合法上界偏移仍按 UTC 归一解析。
+        assert_eq!(
+            parse_datetime_text("2024-01-15T10:30:45+08:00"),
+            Some(utc)
+        );
+        assert_eq!(
+            parse_datetime_text("2024-01-15T10:30:45+23:59"),
+            Some(
+                NaiveDate::from_ymd_opt(2024, 1, 14)
+                    .unwrap()
+                    .and_hms_opt(10, 31, 45)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            extract_iso_timestamp_fast("2024-01-15T10:30:45+0800"),
+            Some(utc)
+        );
     }
 
     #[test]

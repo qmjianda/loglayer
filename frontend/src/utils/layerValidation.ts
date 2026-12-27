@@ -2,6 +2,8 @@ import { LayerType, type LayerConfig } from '../types';
 
 const JSON_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
 const NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+// 后端时间边界仅把 10 位秒 / 13 位毫秒 Unix 时间戳解析为时间；其他数字不得静默通过校验。
+const UNIX_BOUND_PATTERN = /^(?:\d{10}|\d{13})$/;
 const RELATIVE_UNITS = new Set(['minutes', 'hours', 'days']);
 const RELATIVE_ANCHORS = new Set(['now', 'latest']);
 const STRPTIME_DIRECTIVES = new Set('aAbBcdfHIjmMpSUwWxXyYzZGVu'.split(''));
@@ -133,7 +135,7 @@ function isValidIsoBound(text: string): boolean {
 function isValidTimeBound(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
-  if (NUMBER_PATTERN.test(trimmed)) return true;
+  if (UNIX_BOUND_PATTERN.test(trimmed)) return true;
   if (isValidIsoBound(trimmed)) return true;
   if (/^\d{1,2}\/\d{1,2}\/\d{4}(?: \d{2}:\d{2}:\d{2})?$/.test(trimmed)) {
     const [datePart, timePart] = trimmed.split(' ');

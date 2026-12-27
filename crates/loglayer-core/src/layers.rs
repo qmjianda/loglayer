@@ -1852,6 +1852,53 @@ mod tests {
     }
 
     #[test]
+    fn time_range_filter_invalid_offset_bound_is_not_silently_shifted() {
+        use crate::plan::compute_plan;
+        fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
+            match &plan.visible {
+                Some(bitmap) => bitmap.to_vec(),
+                None => (0..plan.universe).collect(),
+            }
+        }
+        let src = source_of(
+            "2024-01-15T10:00:00Z INFO a\n2024-01-15T12:00:00Z INFO b\n",
+            None,
+        );
+        for start_time in [
+            "2024-01-15T12:00:00-24:00",
+            "2024-01-15T12:00:00+99:99",
+            "2024-01-15T12:00:00+0860",
+        ] {
+            let layers = vec![layer(
+                "TIME_RANGE_FILTER",
+                serde_json::json!({
+                    "start_time": start_time,
+                    "end_time": "",
+                    "time_format": "auto"
+                }),
+            )];
+            assert_eq!(
+                visible(&compute_plan(&src, &layers, None, None).unwrap()),
+                vec![0, 1],
+                "非法时区偏移边界不得被解析为偏移后时间并裁掉行: {start_time}"
+            );
+        }
+        let valid = vec![layer(
+            "TIME_RANGE_FILTER",
+            serde_json::json!({
+                "start_time": "2024-01-15T18:30:00+08:00",
+                "end_time": "",
+                "time_format": "auto"
+            }),
+        )];
+        assert_eq!(
+            visible(&compute_plan(&src, &valid, None, None).unwrap()),
+            vec![1],
+            "合法 +08:00 边界应按 UTC 归一参与过滤（18:30+08:00 = 10:30Z，排除 10:00Z 行）"
+        );
+    }
+
+    #[test]
     fn relative_time_invalid_config_noop_and_exclude_older_false_keeps_all() {
         use crate::plan::compute_plan;
         fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
