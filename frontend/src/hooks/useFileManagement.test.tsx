@@ -405,6 +405,65 @@ describe('打开文件路径精确去重', () => {
   });
 });
 
+describe('addNewFiles 多文件打开', () => {
+  it('多文件选择/上传时全部发起 openFile 并进入 loading，仅激活第一个', async () => {
+    const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+    await act(async () => {
+      result.current.addNewFiles(
+        [
+          { name: 'a.log', path: '/tmp/a.log' },
+          { name: 'b.log', path: '/tmp/b.log' },
+          { name: 'c.log', path: '/tmp/c.log' },
+        ],
+        true,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.files.map((file) => file.name)).toEqual(['a.log', 'b.log', 'c.log']);
+    const ids = result.current.files.map((file) => file.id);
+    expect(openFile).toHaveBeenCalledTimes(3);
+    expect(openFile).toHaveBeenNthCalledWith(1, ids[0], '/tmp/a.log');
+    expect(openFile).toHaveBeenNthCalledWith(2, ids[1], '/tmp/b.log');
+    expect(openFile).toHaveBeenNthCalledWith(3, ids[2], '/tmp/c.log');
+    expect(ids.every((id) => result.current.loadingFileIds.has(id))).toBe(true);
+    expect(result.current.activeFileId).toBe(ids[0]);
+  });
+
+  it('非首个文件普通打开失败只清理该文件 loading，不影响其他打开中文件', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let calls = 0;
+      vi.mocked(openFile).mockImplementation(async () => {
+        calls += 1;
+        return calls !== 2;
+      });
+      const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
+      await act(async () => {
+        result.current.addNewFiles(
+          [
+            { name: 'ok.log', path: '/tmp/ok.log' },
+            { name: 'bad.log', path: '/tmp/bad.log' },
+            { name: 'late.log', path: '/tmp/late.log' },
+          ],
+          true,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(openFile).toHaveBeenCalledTimes(3);
+      const ids = result.current.files.map((file) => file.id);
+      expect(result.current.loadingFileIds.has(ids[0])).toBe(true);
+      expect(result.current.loadingFileIds.has(ids[1])).toBe(false);
+      expect(result.current.loadingFileIds.has(ids[2])).toBe(true);
+      expect(result.current.activeFileId).toBe(ids[0]);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
+
 describe('打开文件失败时 loading 状态清理', () => {
   it('handleOpenFileByPath 请求抛出异常时清理 loading 状态', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
