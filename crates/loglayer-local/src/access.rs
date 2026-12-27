@@ -138,6 +138,42 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// 判断两个路径是否指向同一个已存在文件：解析符号链接/相对段后比较，
+/// 并在 Unix 上用 (dev, ino) 覆盖硬链接别名，避免写出路径误覆盖当前打开的源文件。
+pub(crate) fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    if let (Ok(left_canon), Ok(right_canon)) =
+        (std::fs::canonicalize(left), std::fs::canonicalize(right))
+    {
+        #[cfg(windows)]
+        {
+            if left_canon
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&right_canon.to_string_lossy())
+            {
+                return true;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if left_canon == right_canon {
+                return true;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(left_meta), Ok(right_meta)) =
+            (std::fs::metadata(left), std::fs::metadata(right))
+        {
+            if left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 解析访问令牌：显式 CLI 令牌（即使空白/空串）优先于 `LOGLAYER_TOKEN`，
 /// 与旧 Python `token if token is not None else env.get(...)` 语义一致；
 /// 结果去除前后空白，空串视为未配置（回环无鉴权，非回环自动生成）。
@@ -400,6 +436,34 @@ mod tests {
             expand_tilde_with_home("~other/app.log", "/home/tester"),
             PathBuf::from("~other/app.log")
         );
+    }
+
+    #[test]
+    fn paths_refer_to_same_file_detects_aliases_and_hardlinks() {
+        let tmp = temp_dir();
+        let original = tmp.path().join("source.log");
+        let other = tmp.path().join("other.log");
+        std::fs::write(&original, "log\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        assert!(paths_refer_to_same_file(&original, &original));
+        assert!(paths_refer_to_same_file(
+            &original,
+            &tmp.path().join(".").join("source.log")
+        ));
+        assert!(!paths_refer_to_same_file(&original, &other));
+        assert!(!paths_refer_to_same_file(
+            &original,
+            &tmp.path().join("missing.log")
+        ));
+        #[cfg(unix)]
+        {
+            let symlink = tmp.path().join("symlink.log");
+            std::os::unix::fs::symlink(&original, &symlink).unwrap();
+            assert!(paths_refer_to_same_file(&original, &symlink));
+            let hardlink = tmp.path().join("hardlink.log");
+            std::fs::hard_link(&original, &hardlink).unwrap();
+            assert!(paths_refer_to_same_file(&original, &hardlink));
+        }
     }
 
     #[test]
