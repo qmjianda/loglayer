@@ -4498,6 +4498,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn empty_line_bookmark_relocates_after_head_insert() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\n\nomega\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        host.execute(
+            "bm-empty-toggle",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let before = bookmarks_via_host(&host).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].line_index, 1);
+        assert_eq!(before[0].anchor.as_ref().unwrap().quote, "");
+
+        std::fs::write(&path, "header\nalpha\n\nomega\n").unwrap();
+        host.execute(
+            "bm-empty-watch",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after = bookmarks_via_host(&host).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].line_index, 2,
+            "空行书签在文件头插入后应重定位到新的空行行号"
+        );
+        let anchor = after[0].anchor.as_ref().unwrap();
+        assert!(!anchor.dangling, "空行仍存在时不应悬空: {anchor:?}");
+        assert_eq!(anchor.quote, "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_utf8_bookmark_anchor_relocates_after_head_insert_and_restart() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state);
