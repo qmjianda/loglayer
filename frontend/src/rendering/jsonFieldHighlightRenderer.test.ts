@@ -78,6 +78,8 @@ describe('JSON 字段高亮渲染器', () => {
     expect(tintOf('{"ok":true}', { field: 'ok', operator: 'gt', value: '0' })).toBeUndefined();
     expect(tintOf(slow, { field: 'duration_ms', operator: 'gt', value: 'abc' })).toBeUndefined();
     expect(tintOf(slow, { field: 'duration_ms', operator: 'gt', value: '' })).toBeUndefined();
+    expect(tintOf(slow, { field: 'duration_ms', operator: 'lt', value: '1e999' })).toBeUndefined();
+    expect(tintOf(slow, { field: 'duration_ms', operator: 'gt', value: '1e309' })).toBeUndefined();
   });
 
   it('equals 支持字符串忽略大小写、布尔、null 与数值', () => {

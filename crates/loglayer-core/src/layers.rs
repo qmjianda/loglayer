@@ -171,6 +171,15 @@ fn int_field(config: &Map<String, Value>, key: &str, default: i64) -> i64 {
     }
 }
 
+/// 解析有限十进制浮点数：`NaN`/`±Infinity` 及溢出为无穷大的科学计数法（如 `1e999`）
+/// 一律视为无效数值，供 JSON 字段数值比较、相对时间与渲染器共用，避免各入口解析漂移。
+pub(crate) fn parse_finite_f64(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
 fn levels_from(config: &Map<String, Value>) -> Vec<String> {
     config
         .get("levels")
@@ -348,7 +357,7 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
                     return Ok(Some(VisibilityCondition::JsonField(cond, false)));
                 }
             } else if operator == "gt" || operator == "lt" {
-                cond.number = value.trim().parse::<f64>().ok();
+                cond.number = parse_finite_f64(&value);
                 if cond.number.is_none() {
                     return Ok(Some(VisibilityCondition::JsonField(cond, false)));
                 }
@@ -447,10 +456,10 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
                 Some(Value::Number(number)) => number.to_string(),
                 _ => return Ok(None),
             };
-            let Ok(value) = value_text.parse::<f64>() else {
+            let Some(value) = parse_finite_f64(&value_text) else {
                 return Ok(None);
             };
-            if !value.is_finite() || value <= 0.0 {
+            if value <= 0.0 {
                 return Ok(None);
             }
             let minutes = match unit.as_str() {
@@ -521,7 +530,7 @@ fn json_field_matches(cond: &JsonFieldCondition, active: bool, content: &str) ->
                 Value::Null => target.eq_ignore_ascii_case("null"),
                 Value::Number(n) => n
                     .as_f64()
-                    .zip(target.trim().parse::<f64>().ok())
+                    .zip(parse_finite_f64(target))
                     .map(|(a, b)| a == b)
                     .unwrap_or(false),
                 _ => false,
@@ -1462,6 +1471,54 @@ mod tests {
             rendered.row_style.is_some(),
             "高亮数值 equals 已 trim 空白，过滤必须保持一致"
         );
+    }
+
+    #[test]
+    fn json_field_numeric_thresholds_reject_non_finite_values() {
+        use crate::plan::compute_plan;
+        fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
+            match &plan.visible {
+                Some(bitmap) => bitmap.to_vec(),
+                None => (0..plan.universe).collect(),
+            }
+        }
+        let src = source_of(
+            "{\"v\":1}\n{\"v\":2}\nplain\n{\"v\":\"x\"}\n",
+            None,
+        );
+        for (operator, value) in [
+            ("gt", "1e999"),
+            ("lt", "1e999"),
+            ("gt", "inf"),
+            ("lt", "-inf"),
+            ("gt", "NaN"),
+        ] {
+            let layers = vec![layer(
+                "JSON_FIELD",
+                serde_json::json!({"field":"v","operator":operator,"value":value}),
+            )];
+            assert_eq!(
+                visible(&compute_plan(&src, &layers, None, None).unwrap()),
+                vec![0, 1, 2, 3],
+                "非有限数值阈值 {operator} {value} 必须按无效配置整体 no-op，不得隐藏或误匹配任意行"
+            );
+        }
+
+        let render_layers = crate::render::parse_render_layers(&serde_json::json!([{
+            "id": "jf",
+            "type": "JSON_FIELD_HIGHLIGHT",
+            "name": "jf",
+            "enabled": true,
+            "config": {"field":"v","operator":"lt","value":"1e999"}
+        }]))
+        .unwrap();
+        for line in ["{\"v\":1}", "{\"v\":2}"] {
+            let rendered = crate::render::render_line_content(0, line, &render_layers, false);
+            assert!(
+                rendered.row_style.is_none(),
+                "高亮路径不得把非有限阈值当作有效比较值: {line}"
+            );
+        }
     }
 
     #[test]

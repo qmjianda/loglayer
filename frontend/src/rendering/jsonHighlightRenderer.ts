@@ -1,11 +1,11 @@
 import { tintBackground } from './color';
 import type { RenderResult } from './types';
+import { parseFiniteNumberText } from '../utils/numberText';
 
 export const JSON_FIELD_HIGHLIGHT_TYPE = 'JSON_FIELD_HIGHLIGHT';
 
 const VALID_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
 const DEFAULT_COLOR = '#ef4444';
-const NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 interface HighlightCondition {
   field: string;
@@ -48,10 +48,9 @@ function parseCondition(rawConfig: unknown): HighlightCondition | null {
         return null;
       }
     } else if (operator === 'gt' || operator === 'lt') {
-      const numericText = value.trim();
-      if (!NUMBER_PATTERN.test(numericText)) return null;
-      numberValue = Number(numericText);
-      if (!Number.isFinite(numberValue)) return null;
+      const parsed = parseFiniteNumberText(value);
+      if (parsed === null) return null;
+      numberValue = parsed;
     }
   }
 
@@ -119,10 +118,8 @@ function equalsValue(actual: unknown, value: string, ignoreCase: boolean): boole
   if (typeof actual === 'boolean') return (actual ? 'true' : 'false') === value.toLowerCase();
   if (actual === null) return value.toLowerCase() === 'null';
   if (typeof actual === 'number') {
-    const numericText = value.trim();
-    if (!NUMBER_PATTERN.test(numericText)) return false;
-    const numeric = Number(numericText);
-    return Number.isFinite(numeric) && actual === numeric;
+    const numeric = parseFiniteNumberText(value);
+    return numeric !== null && actual === numeric;
   }
   return false;
 }
