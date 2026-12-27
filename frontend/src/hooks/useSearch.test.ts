@@ -152,6 +152,57 @@ describe('useSearch 数据层配置防抖（配置生效策略）', () => {
     expect(index).toBe(7);
     expect(result.current.currentMatchRank).toBe(0);
   });
+  it('同一查询修改搜索配置重置当前匹配并按新配置同步', () => {
+    vi.useFakeTimers();
+    try {
+      const { result } = renderHook((p) => useSearch(p), {
+        initialProps: { ...baseProps(), searchMatchCount: 100 },
+      });
+      act(() => {
+        useSearchStore.getState().setQuery('p1', 'ERROR');
+        vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS + LAYER_SYNC_DEBOUNCE_MS);
+        useSearchStore.getState().setCurrentMatch('p1', 90, 900);
+      });
+      expect(result.current.currentMatchRank).toBe(90);
+      expect(result.current.currentMatchNumber).toBe(91);
+
+      mockSyncAll.mockClear();
+      act(() => {
+        result.current.setSearchConfig((prev) => ({ ...prev, caseSensitive: true }));
+      });
+      expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
+      expect(useSearchStore.getState().tabs.p1.currentMatchIndex).toBe(-1);
+      expect(result.current.currentMatchNumber).toBe(0);
+
+      act(() => {
+        vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS + LAYER_SYNC_DEBOUNCE_MS);
+      });
+      expect(mockSyncAll).toHaveBeenCalledWith(
+        'f1',
+        [],
+        expect.objectContaining({ query: 'ERROR', caseSensitive: true }),
+        expect.any(AbortSignal),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('匹配总数收缩使当前 rank 越界时重置当前匹配', () => {
+    const { result, rerender } = renderHook((p) => useSearch(p), {
+      initialProps: { ...baseProps(), searchMatchCount: 100 },
+    });
+    act(() => {
+      useSearchStore.getState().setQuery('p1', 'ERROR');
+      useSearchStore.getState().setCurrentMatch('p1', 90, 900);
+    });
+    expect(result.current.currentMatchRank).toBe(90);
+
+    rerender({ ...baseProps(), searchMatchCount: 10 });
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
+    expect(useSearchStore.getState().tabs.p1.currentMatchIndex).toBe(-1);
+  });
+
   it('搜索提交不改写搜索历史存储（历史格式由 useSearchHistory 独占）', () => {
     const stored = [
       {
