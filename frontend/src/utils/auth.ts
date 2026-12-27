@@ -58,6 +58,10 @@ export function getAuthToken(): string | null {
 export function authWebSocketUrl(baseUrl: string): string {
   const token = getAuthToken();
   if (!token) return baseUrl;
-  const separator = baseUrl.includes('?') ? '&' : '?';
-  return `${baseUrl}${separator}token=${encodeURIComponent(token)}`;
+  // token 是查询参数，必须位于 #fragment 之前，否则不会随 WebSocket 请求发送。
+  const hashIndex = baseUrl.indexOf('#');
+  const base = hashIndex >= 0 ? baseUrl.slice(0, hashIndex) : baseUrl;
+  const fragment = hashIndex >= 0 ? baseUrl.slice(hashIndex) : '';
+  const separator = base.includes('?') ? '&' : '?';
+  return `${base}${separator}token=${encodeURIComponent(token)}${fragment}`;
 }
