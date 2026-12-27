@@ -385,6 +385,18 @@ describe('打开文件路径精确去重', () => {
     expect(findExistingFileByPath(absolute, 'logs/app.log', 'app.log')?.id).toBe('abs');
   });
 
+  it('Unix 大小写敏感：仅大小写不同的路径不得误判为已打开文件', () => {
+    const prev = [makeFile({ id: 'upper', name: 'App.log', path: '/tmp/App.log' })];
+    expect(findExistingFileByPath(prev, '/tmp/app.log', 'app.log')).toBeUndefined();
+    expect(findExistingFileByPath(prev, '/tmp/App.log', 'App.log')?.id).toBe('upper');
+  });
+
+  it('Unix 反斜杠是合法文件名字符：不得与路径分隔符混淆', () => {
+    const prev = [makeFile({ id: 'bs', name: 'a\\b.log', path: '/tmp/a\\b.log' })];
+    expect(findExistingFileByPath(prev, '/tmp/a/b.log', 'b.log')).toBeUndefined();
+    expect(findExistingFileByPath(prev, '/tmp/a\\b.log', 'a\\b.log')?.id).toBe('bs');
+  });
+
   it('handleOpenFileByPath 对同名不同目录打开新文件而非激活旧文件', () => {
     const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
     act(() => {

@@ -3,6 +3,7 @@ import * as ContextMenuPrimitive from '@radix-ui/react-context-menu';
 import { Copy, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { listDirectory } from '../bridge_client';
 import { copyTextWithFeedback } from '../utils/clipboard';
+import { pathsEqual } from '../utils/pathIdentity';
 
 interface FileTreeItem {
   name: string;
@@ -82,15 +83,8 @@ const TreeNode: React.FC<TreeNodeProps> = ({
   onFileRemove,
   onFileRemoveFromHistory,
 }) => {
-  // Helper to normalize paths for Windows comparison (casing and slashes)
-  const normalizePath = (p: string | null | undefined) => {
-    if (!p) return '';
-    return p.replace(/\\/g, '/').toLowerCase();
-  };
-
-  const targetItemPath = normalizePath(item.path);
-  const isActive = activeFilePath ? normalizePath(activeFilePath) === targetItemPath : false;
-  const openedFile = openedFiles.find((f) => !!f.path && normalizePath(f.path) === targetItemPath);
+  const isActive = activeFilePath ? pathsEqual(activeFilePath, item.path) : false;
+  const openedFile = openedFiles.find((f) => !!f.path && pathsEqual(f.path, item.path));
 
   const isExpandable = item.isDir;
 

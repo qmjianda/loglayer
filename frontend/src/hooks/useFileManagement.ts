@@ -18,6 +18,7 @@ import {
 } from '../bridge_client';
 import type { OpenFileDetailedResult, TextInspection } from '../utils/invalidLogFile';
 import { basename, removeFromSet, addToSet } from '../utils';
+import { baseNameForPath, isAbsoluteFsPath, pathKey } from '../utils/pathIdentity';
 import { timingLog } from '../utils/timing';
 import type { ConvertedFromMetadata, FileLoadedInfo } from './useBridge';
 
@@ -190,18 +191,10 @@ export function mergeFileLoaded(
   return next;
 }
 
-function normalizeOpenPath(p: string | null | undefined): string {
-  if (!p) return '';
-  return p.replace(/\\/g, '/').toLowerCase();
-}
-
-function isAbsoluteOpenPath(p: string): boolean {
-  return p.startsWith('/') || /^[a-z]:\//.test(p);
-}
-
 /**
  * 按路径查找已打开的同一文件：
- * - 绝对路径只做规范化后的精确匹配，避免同名不同目录/后缀重叠误激活旧文件；
+ * - 绝对路径只做平台感知规范化后的精确匹配，避免同名不同目录/后缀重叠误激活旧文件；
+ * - Unix 大小写敏感且反斜杠是合法文件名字符，不得套用 Windows 归一；
  * - 仅对历史遗留的非绝对路径条目（如 CLI 裸文件名）保留 basename 兼容回退；
  * - 传入裸文件名/相对路径时保留相对匹配语义。
  */
@@ -210,19 +203,19 @@ export function findExistingFileByPath(
   path: string,
   name?: string,
 ): FileData | undefined {
-  const target = normalizeOpenPath(path);
+  const target = pathKey(path);
   if (!target) return undefined;
-  const targetBase = normalizeOpenPath(basename(path || name || ''));
-  const targetIsAbsolute = isAbsoluteOpenPath(target);
+  const targetBase = pathKey(baseNameForPath(path || name || ''));
+  const targetIsAbsolute = isAbsoluteFsPath(path);
 
   return files.find((file) => {
-    const fp = normalizeOpenPath(file.path);
-    const fn = normalizeOpenPath(file.name);
+    const fp = pathKey(file.path);
+    const fn = pathKey(file.name);
 
     if (targetIsAbsolute) {
       if (fp && fp === target) return true;
       // 遗留 CLI 条目 path 可能只是裸文件名（非绝对路径）
-      if (fp && !isAbsoluteOpenPath(fp) && fp === targetBase) return true;
+      if (fp && !isAbsoluteFsPath(file.path) && fp === targetBase) return true;
       if (!fp && fn && fn === targetBase) return true;
       return false;
     }

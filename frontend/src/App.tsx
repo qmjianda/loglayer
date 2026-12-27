@@ -10,6 +10,7 @@
 
 import { logger } from './utils/logger';
 import { applyStatsFinished } from './utils/layerStats';
+import { pathsEqual } from './utils/pathIdentity';
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Columns2, Search } from 'lucide-react';
 import { DockviewApi } from 'dockview-react';
@@ -420,8 +421,7 @@ const AppContent: React.FC = () => {
       if (info.path) addRecentFile(info.path, info.name);
       const pendingJump = pendingJumpRef.current;
       if (pendingJump) {
-        const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
-        if (info.path && normalize(info.path) === normalize(pendingJump.path)) {
+        if (info.path && pathsEqual(info.path, pendingJump.path)) {
           pendingJumpRef.current = null;
           setTimeout(async () => {
             const visual = await physicalToVisualIndex(fileId, pendingJump.line - 1);
@@ -733,8 +733,7 @@ const AppContent: React.FC = () => {
 
   const handleWorkspaceResult = useCallback(
     (path: string, line: number, query: string, config: SearchConfig) => {
-      const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
-      const existing = files.find((file) => file.path && normalize(file.path) === normalize(path));
+      const existing = files.find((file) => file.path && pathsEqual(file.path, path));
       // 将产生结果的查询写入目标面板的 per-tab 状态：
       // 面板尚未创建时 id 仍稳定（路径 hash），创建后自然复用。
       if (query) {
