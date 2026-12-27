@@ -473,7 +473,17 @@ fn compile_condition(layer: &LayerSpec, source: &SourceFile) -> Result<Option<Vi
             } else {
                 Some(crate::time::now_utc_naive())
             };
-            let cutoff = base.map(|base| base - Duration::milliseconds(milliseconds as i64));
+            let Some(duration) = Duration::try_milliseconds(milliseconds as i64) else {
+                return Ok(None);
+            };
+            let cutoff = match base {
+                Some(base) => match base.checked_sub_signed(duration) {
+                    Some(cutoff) => Some(cutoff),
+                    // 换算后在 chrono 可表示日期范围之外：按越界配置 no-op，禁止 panic。
+                    None => return Ok(None),
+                },
+                None => None,
+            };
             Ok(Some(VisibilityCondition::RelativeTime(RelativeTimeCondition {
                 cutoff,
                 exclude_older,
@@ -1755,6 +1765,8 @@ mod tests {
             serde_json::json!({"unit":"hours","value":"nan"}),
             serde_json::json!({"unit":"hours","value":"inf"}),
             serde_json::json!({"unit":"hours","value":"2","anchor":"weeks"}),
+            serde_json::json!({"unit":"days","value":"100000000","anchor":"now"}),
+            serde_json::json!({"unit":"days","value":"100000000","anchor":"latest"}),
         ] {
             let layers = vec![layer("RELATIVE_TIME_FILTER", config.clone())];
             let plan = compute_plan(&src, &layers, None, None).unwrap();
