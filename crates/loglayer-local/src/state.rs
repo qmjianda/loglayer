@@ -60,6 +60,8 @@ pub struct Session {
     pub result: Arc<PlanResult>,
     /// 日志级别统计缓存：键为（源 generation, size），版本变化或清缓存后失效。
     pub level_stats_cache: Option<((u64, u64), BTreeMap<String, u64>)>,
+    /// 同会话级别统计单飞去重锁：并发请求只允许一个扫描执行，其余等待并复用缓存。
+    pub level_stats_lock: Arc<tokio::sync::Mutex<()>>,
     pub time_summaries: TimeSummaryCache,
     pub bookmarks: BTreeMap<u64, String>,
     /// 书签内容锚点（按书签行号索引，保存源版本/字节范围/引文哈希/上下文）。
@@ -1545,6 +1547,7 @@ impl Session {
             search_config: None,
             result: Arc::new(PlanResult::all_visible(line_count)),
             level_stats_cache: None,
+            level_stats_lock: Arc::new(tokio::sync::Mutex::new(())),
             time_summaries: empty_time_summary_cache(),
             bookmarks,
             bookmark_anchors,
