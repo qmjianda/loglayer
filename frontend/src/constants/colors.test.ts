@@ -76,6 +76,47 @@ describe('推荐色板与最近使用色（颜色选择器能力）', () => {
     expect(getRecentColors()).toEqual([]);
   });
 
+  it('脏数据规范化：大小写统一、去重并按 8 色上限截断', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        '#EF4444',
+        '#ef4444',
+        'not-a-color',
+        '#123456',
+        '#ABCDEF',
+        '#123456',
+        '#000001',
+        '#000002',
+        '#000003',
+        '#000004',
+        '#000005',
+        '#000006',
+        '#000007',
+        '#000008',
+        '#000009',
+        123,
+        null,
+      ]),
+    );
+    expect(getRecentColors()).toEqual([
+      '#ef4444',
+      '#123456',
+      '#abcdef',
+      '#000001',
+      '#000002',
+      '#000003',
+      '#000004',
+      '#000005',
+    ]);
+    // 归一后新增同色只置顶一次，不产生大小写重复
+    addRecentColor('#ef4444');
+    const colors = getRecentColors();
+    expect(colors[0]).toBe('#ef4444');
+    expect(colors.filter((c) => c === '#ef4444')).toHaveLength(1);
+    expect(colors.length).toBeLessThanOrEqual(RECENT_COLORS_LIMIT);
+  });
+
   it('清空最近使用色', () => {
     addRecentColor('#ef4444');
     clearRecentColors();

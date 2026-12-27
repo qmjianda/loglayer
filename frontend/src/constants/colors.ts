@@ -39,7 +39,17 @@ function normalizeColor(color: string): string | null {
 
 function normalizeRecentColors(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
-  return raw.filter((c): c is string => typeof c === 'string' && normalizeColor(c) !== null);
+  const colors: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const normalized = normalizeColor(entry);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    colors.push(normalized);
+    if (colors.length >= RECENT_COLORS_LIMIT) break;
+  }
+  return colors;
 }
 
 export function getRecentColors(): string[] {
