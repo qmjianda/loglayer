@@ -355,7 +355,7 @@ enum Backing {
 
 /// 源内容采样指纹：≤512KiB 全量哈希；大文件取首尾 16KiB + 均匀 32 个 16KiB 窗口。
 /// 用于在跨版本增量追加前确认旧前缀未被原地改写（同 inode copytruncate 等）。
-fn content_fingerprint(data: &[u8]) -> String {
+pub(crate) fn content_fingerprint(data: &[u8]) -> String {
     use crate::sha256::Sha256;
     let mut hasher = Sha256::new();
     let len = data.len();
@@ -375,6 +375,41 @@ fn content_fingerprint(data: &[u8]) -> String {
         }
     }
     hasher.finalize_hex()
+}
+
+/// 与 `content_fingerprint` 采样策略一致的文件级指纹（不映射/不整读大文件）：
+/// ≤512KiB 全量哈希；更大文件按头尾 + 32 个均匀窗口采样。供派生缓存（如 gzip 解压缓存）
+/// 判断源内容是否发生变化，避免只依赖 mtime/size 导致同大小同 mtime 改写命中陈旧缓存。
+pub(crate) fn file_content_fingerprint(path: &Path) -> std::io::Result<String> {
+    use crate::sha256::Sha256;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len() as usize;
+    if len <= 512 * 1024 {
+        let mut data = Vec::with_capacity(len);
+        file.read_to_end(&mut data)?;
+        return Ok(content_fingerprint(&data));
+    }
+    let window = 16 * 1024;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; window];
+    let mut read_window = |file: &mut File, offset: usize| -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(offset as u64))?;
+        file.read_exact(&mut buf)?;
+        hasher.update(&buf);
+        Ok(())
+    };
+    read_window(&mut file, 0)?;
+    read_window(&mut file, len - window)?;
+    let slots = 32usize;
+    for slot in 1..slots {
+        let center = len * slot / slots;
+        let start = center
+            .saturating_sub(window / 2)
+            .min(len.saturating_sub(window));
+        read_window(&mut file, start)?;
+    }
+    Ok(hasher.finalize_hex())
 }
 
 /// 不可变源版本：mmap/内存字节 + 编码 + 稀疏块行目录。
@@ -1133,6 +1168,42 @@ mod provider_tests {
         assert_eq!(
             newer.latest_timestamp().map(|t| t.to_string()).as_deref(),
             Some("2026-01-01 12:30:00")
+        );
+    }
+
+    #[test]
+    fn file_content_fingerprint_matches_shared_sampling_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.log");
+        std::fs::write(&small, b"small content\n").unwrap();
+        let small_bytes = std::fs::read(&small).unwrap();
+        assert_eq!(
+            file_content_fingerprint(&small).unwrap(),
+            content_fingerprint(&small_bytes)
+        );
+        assert_eq!(content_fingerprint(&[]).len(), 64);
+        assert_eq!(file_content_fingerprint(&small).unwrap().len(), 64);
+
+        let large = dir.path().join("large.log");
+        let mut bytes = vec![b'a'; 700 * 1024];
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            *slot = (index % 251) as u8;
+        }
+        std::fs::write(&large, &bytes).unwrap();
+        assert_eq!(
+            file_content_fingerprint(&large).unwrap(),
+            content_fingerprint(&bytes),
+            "文件指纹必须与内容指纹使用同一采样窗口"
+        );
+        bytes[350 * 1024] ^= 0xFF;
+        std::fs::write(&large, &bytes).unwrap();
+        assert_ne!(
+            file_content_fingerprint(&large).unwrap(),
+            content_fingerprint(&{
+                let mut original = bytes.clone();
+                original[350 * 1024] ^= 0xFF;
+                original
+            })
         );
     }
 

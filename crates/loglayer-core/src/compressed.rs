@@ -1,6 +1,6 @@
 //! gzip 日志解压到受管工作区缓存（源文件不修改；失败清理临时文件）。
 
-use crate::source::CoreError;
+use crate::source::{file_content_fingerprint, CoreError};
 use flate2::read::MultiGzDecoder;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -34,12 +34,39 @@ fn source_ids(source_path: &Path) -> (String, String) {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        snapshot = format!("{}-{}", mtime, meta.len());
+        // 源快照键必须覆盖内容与文件身份，不能只看 mtime+len：
+        // 同大小同 mtime 改写/保留时间戳的同步仍须生成新缓存（与 watch 快照同一族防线）。
+        let identity = file_identity_key(&meta);
+        let content = file_content_fingerprint(source_path).unwrap_or_default();
+        let key = format!("{mtime}-{}-{identity}-{content}", meta.len());
         // 仅取可读短哈希作为文件名片段
-        let hash = fnv1a_hex(snapshot.as_bytes());
+        let hash = fnv1a_hex(key.as_bytes());
         snapshot = hash[..12].to_string();
     }
     (source_id, snapshot)
+}
+
+fn file_identity_key(meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return format!(
+            "{}-{}-{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return format!("{}", meta.creation_time());
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        "0".to_string()
+    }
 }
 
 fn copy_gzip_decoded<R: Read, W: Write>(decoder: &mut R, out: &mut W) -> Result<(), CoreError> {
@@ -192,6 +219,40 @@ mod tests {
             matches!(err, CoreError::InvalidData(_)),
             "损坏 gzip 读取失败必须保持 InvalidData: {err:?}"
         );
+    }
+
+    #[test]
+    fn same_size_same_mtime_content_change_rebuilds_gzip_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gz_path = tmp.path().join("app.log.gz");
+        let encode = |content: &[u8]| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+            encoder.write_all(content).unwrap();
+            encoder.finish().unwrap()
+        };
+        let first = encode(b"first line\n");
+        fs::write(&gz_path, &first).unwrap();
+        let original_mtime = fs::metadata(&gz_path).unwrap().modified().unwrap();
+        let first_target = materialize_gzip(&gz_path, Some(tmp.path())).unwrap();
+        assert_eq!(fs::read(&first_target).unwrap(), b"first line\n");
+
+        // 同长度内容 + 恢复原 mtime（同步/解包/低精度文件系统常见）必须使缓存失效。
+        let second = encode(b"other line\n");
+        assert_eq!(first.len(), second.len());
+        fs::write(&gz_path, &second).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&gz_path)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        let second_target = materialize_gzip(&gz_path, Some(tmp.path())).unwrap();
+        assert_eq!(
+            fs::read(&second_target).unwrap(),
+            b"other line\n",
+            "source content change with restored mtime must not reuse stale decompressed cache"
+        );
+        assert_ne!(first_target, second_target);
     }
 
     #[test]
