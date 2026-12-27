@@ -187,10 +187,10 @@ export const SidebarView: React.FC<SidebarViewProps> = ({
               currentRank={currentMatchNumber - 1}
               searchConfig={searchConfig}
               pipelineRevision={pipelineRevision}
-              onJumpToLine={async (rank) => {
-                const physical = await onJumpToRank(rank);
-                if (physical !== -1) {
-                  onJumpToLine(physical);
+              onJumpToRank={async (rank) => {
+                const visualIndex = await onJumpToRank(rank);
+                if (visualIndex !== -1) {
+                  onJumpToLine(visualIndex);
                 }
               }}
             />

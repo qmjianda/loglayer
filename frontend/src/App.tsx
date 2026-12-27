@@ -11,6 +11,8 @@
 import { logger } from './utils/logger';
 import { applyStatsFinished } from './utils/layerStats';
 import { pathsEqual } from './utils/pathIdentity';
+import { gotoLineTotalLines, resolveGotoLineVisualIndex } from './utils/lineCoordinates';
+import { useHighlightedPhysicalLine } from './hooks/useHighlightedPhysicalLine';
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Columns2, Search } from 'lucide-react';
 import { DockviewApi } from 'dockview-react';
@@ -358,6 +360,17 @@ const AppContent: React.FC = () => {
     setHighlightedIndex,
     setScrollToIndex,
   });
+
+  // 过滤视图下 highlightedIndex 是可视索引；当前行显示与跳转框预填必须使用物理行号。
+  const highlightedPhysicalLine = useHighlightedPhysicalLine(
+    activeFileId,
+    highlightedIndex,
+    `${activeFile?.lineCount ?? 0}|${activeFile?.rawCount ?? 0}|${bridgedUpdateTrigger}`,
+  );
+  const currentLineNumber =
+    highlightedPhysicalLine !== null ? highlightedPhysicalLine + 1 : undefined;
+  const lineJumpFileIdRef = useRef<string | null>(activeFileId);
+  lineJumpFileIdRef.current = activeFileId;
   // F2/Shift+F2 快捷键跳转到上/下一个书签
   const [isLayerProcessing, setIsLayerProcessing] = React.useState(false);
 
@@ -1062,7 +1075,7 @@ const AppContent: React.FC = () => {
         isSearching={isSearching}
         operationStatus={operationStatus}
         searchMatchCount={searchMatchCount}
-        currentLine={highlightedIndex !== null ? highlightedIndex + 1 : undefined}
+        currentLine={currentLineNumber}
         selectionStats={selectionStats}
         hasActiveFile={Boolean(activeFile)}
         pendingCliFiles={pendingCliFiles}
@@ -1100,11 +1113,17 @@ const AppContent: React.FC = () => {
         isGoToLineVisible={isGoToLineVisible}
         setIsGoToLineVisible={setIsGoToLineVisible}
         goToLineFocusRequest={goToLineFocusRequest}
-        totalLines={activeFile?.lineCount || 0}
-        currentLine={highlightedIndex !== null ? highlightedIndex + 1 : undefined}
+        totalLines={gotoLineTotalLines(activeFile)}
+        currentLine={currentLineNumber}
         onGoToLine={(lineNum) => {
-          handleJumpToLine(lineNum - 1, activeFile?.lineCount || 0);
           setIsGoToLineVisible(false);
+          if (!activeFileId) return;
+          const requestFileId = activeFileId;
+          const visibleCount = activeFile?.lineCount || 0;
+          void resolveGotoLineVisualIndex(requestFileId, lineNum).then((visual) => {
+            if (visual < 0 || lineJumpFileIdRef.current !== requestFileId) return;
+            handleJumpToLine(visual, visibleCount);
+          });
         }}
         invalidLog={
           invalidLogFile

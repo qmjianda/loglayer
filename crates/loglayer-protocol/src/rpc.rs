@@ -580,6 +580,7 @@ pub enum RpcCommand {
         count: i64,
     },
     PhysicalToVisualIndex { file_id: String, physical_index: u64 },
+    VisualToPhysicalIndex { file_id: String, visual_index: u64 },
     ToggleBookmark { file_id: String, line_index: i64 },
     GetBookmarks { file_id: String },
     ClearBookmarks { file_id: String },
@@ -716,6 +717,9 @@ pub enum RpcResult {
     },
     VisualIndex {
         visual_index: u64,
+    },
+    PhysicalIndex {
+        physical_index: i64,
     },
     Bookmarks {
         bookmarks: Vec<BookmarkEntry>,

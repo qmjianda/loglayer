@@ -19,6 +19,7 @@ import {
   setFileEncoding,
   syncAll,
   toggleBookmark,
+  visualToPhysicalIndex,
 } from './bridge_client';
 import { useWorkspaceProjection } from './store/workspaceProjection';
 import { FakeRpcSocket } from './test/fakeRpcSocket';
@@ -292,6 +293,9 @@ describe('类型化 RPC 桥接适配', () => {
         case 'get_search_match_index':
           result = { kind: 'search_match_index', visualIndex: 4 };
           break;
+        case 'visual_to_physical_index':
+          result = { kind: 'physical_index', physicalIndex: 2 };
+          break;
         case 'search_workspace':
           result = {
             kind: 'workspace_search',
@@ -349,6 +353,7 @@ describe('类型化 RPC 桥接适配', () => {
     ]);
     await expect(toggleBookmark('f1', 2)).resolves.toEqual({ 2: 'note' });
     await expect(getSearchMatchIndex('f1', 0)).resolves.toBe(4);
+    await expect(visualToPhysicalIndex('f1', 2)).resolves.toBe(2);
     await expect(searchWorkspace('/root', 'needle')).resolves.toMatchObject({
       total: 1,
       files: [{ name: 'a.log', matches: [{ line: 1, content: 'needle' }] }],
@@ -366,6 +371,7 @@ describe('类型化 RPC 桥接适配', () => {
       'read_visible_lines',
       'toggle_bookmark',
       'get_search_match_index',
+      'visual_to_physical_index',
       'search_workspace',
       'export_visible_content',
     ]);
@@ -377,6 +383,7 @@ describe('类型化 RPC 桥接适配', () => {
     };
     await expect(openFile('f1', '/tmp/missing.log')).resolves.toBe(false);
     await expect(getOpenFileIds()).resolves.toBeNull();
+    await expect(visualToPhysicalIndex('f1', 0)).resolves.toBe(-1);
     await expect(readProcessedLines('f1', 0, 10)).resolves.toEqual([]);
   });
 

@@ -39,7 +39,7 @@ describe('SearchResultsPanel 分页', () => {
         matchCount={500}
         currentRank={0}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
 
@@ -48,7 +48,7 @@ describe('SearchResultsPanel 分页', () => {
     expect(screen.getByText('50 / 500')).toBeTruthy();
   });
 
-  it('点击结果跳转到对应 visual index', async () => {
+  it('点击结果传出匹配 rank', async () => {
     const onJump = vi.fn();
     render(
       <SearchResultsPanel
@@ -57,7 +57,7 @@ describe('SearchResultsPanel 分页', () => {
         matchCount={500}
         currentRank={0}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={onJump}
+        onJumpToRank={onJump}
       />,
     );
 
@@ -78,7 +78,7 @@ describe('SearchResultsPanel 分页', () => {
         query="MATCH"
         matchCount={2}
         currentRank={-1}
-        onJumpToLine={onJump}
+        onJumpToRank={onJump}
       />,
     );
 
@@ -104,7 +104,7 @@ describe('SearchResultsPanel 分页', () => {
         query="match"
         matchCount={2}
         currentRank={-1}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
     await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
@@ -135,7 +135,7 @@ describe('SearchResultsPanel 条件变化重置', () => {
         matchCount={500}
         currentRank={-1}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
     await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
@@ -148,7 +148,7 @@ describe('SearchResultsPanel 条件变化重置', () => {
         matchCount={1}
         currentRank={-1}
         searchConfig={{ regex: true, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
 
@@ -179,7 +179,7 @@ describe('SearchResultsPanel 条件变化重置', () => {
         matchCount={500}
         currentRank={-1}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
     await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
@@ -191,7 +191,7 @@ describe('SearchResultsPanel 条件变化重置', () => {
         matchCount={5}
         currentRank={-1}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
 
@@ -210,7 +210,7 @@ describe('SearchResultsPanel 条件变化重置', () => {
         matchCount={100}
         currentRank={-1}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
     await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(1));
@@ -222,7 +222,7 @@ describe('SearchResultsPanel 条件变化重置', () => {
         matchCount={200}
         currentRank={-1}
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
-        onJumpToLine={vi.fn()}
+        onJumpToRank={vi.fn()}
       />,
     );
     await Promise.resolve();
@@ -248,7 +248,7 @@ describe('SearchResultsPanel 管线刷新', () => {
         matchCount={1}
         currentRank={-1}
         pipelineRevision={0}
-        onJumpToLine={onJump}
+        onJumpToRank={onJump}
       />,
     );
     await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
@@ -260,7 +260,7 @@ describe('SearchResultsPanel 管线刷新', () => {
         matchCount={1}
         currentRank={-1}
         pipelineRevision={1}
-        onJumpToLine={onJump}
+        onJumpToRank={onJump}
       />,
     );
 

@@ -290,6 +290,19 @@ describe('useSearch 异步导航跨文件隔离', () => {
     expect(returned).toBe(-1);
     expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
   });
+
+  it('jumpToRank 成功返回可视索引并记录当前匹配', async () => {
+    mockGetSearchMatchIndex.mockResolvedValueOnce(7);
+    const { result } = renderHook((p) => useSearch(p), { initialProps: baseProps() });
+    let returned = -1;
+    await act(async () => {
+      returned = await result.current.jumpToRank(3);
+    });
+    expect(returned).toBe(7);
+    expect(mockGetSearchMatchIndex).toHaveBeenCalledWith('f1', 3);
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(3);
+    expect(useSearchStore.getState().tabs.p1.currentMatchIndex).toBe(7);
+  });
 });
 
 describe('useSearch 连续导航乱序与查询变更隔离', () => {

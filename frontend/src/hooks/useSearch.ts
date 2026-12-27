@@ -50,7 +50,7 @@ export interface UseSearchReturn {
 
   // Operations
   findNextSearchMatch: (direction: 'next' | 'prev', fromIndex?: number | null) => Promise<number>;
-  /** 跳到指定 rank 的匹配（返回物理行号，-1 失败） */
+  /** 跳到指定 rank 的匹配（返回过滤视图下的 0-based 可视行索引，-1 失败） */
   jumpToRank: (rank: number) => Promise<number>;
   clearSearch: () => void;
 }
@@ -265,19 +265,19 @@ export function useSearch({
     [activePanelId, setQuery],
   );
 
-  // Jump to specific rank (returns physical line index, -1 on failure)
+  // Jump to specific rank (returns 0-based visual index, -1 on failure)
   const jumpToRank = useCallback(
     async (rank: number): Promise<number> => {
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
       const token = beginRequest(navScope);
-      const index = await getSearchMatchIndex(requestFileId, rank);
-      if (index === -1) return -1;
+      const visualIndex = await getSearchMatchIndex(requestFileId, rank);
+      if (visualIndex === -1) return -1;
       // 等待期间切换文件/面板、查询/配置变化或有更新导航请求：丢弃过期跳转
       if (!isRequestCurrent(token)) return -1;
-      setCurrentMatch(requestPanelId, rank, index);
-      return index;
+      setCurrentMatch(requestPanelId, rank, visualIndex);
+      return visualIndex;
     },
     [searchQuery, navScope, activeFileId, activePanelId, setCurrentMatch],
   );
