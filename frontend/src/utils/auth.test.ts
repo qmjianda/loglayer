@@ -36,6 +36,17 @@ describe('auth token 管理', () => {
     expect(window.sessionStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
   });
 
+  it('authWebSocketUrl 在存在 fragment 时把 token 放在 # 之前', () => {
+    window.history.replaceState(null, '', '/?token=abc123');
+    resetAuthTokenCache();
+    expect(authWebSocketUrl('ws://127.0.0.1:12345/rpc?x=1#frag')).toBe(
+      'ws://127.0.0.1:12345/rpc?x=1&token=abc123#frag',
+    );
+    expect(authWebSocketUrl('ws://127.0.0.1:12345/rpc#frag')).toBe(
+      'ws://127.0.0.1:12345/rpc?token=abc123#frag',
+    );
+  });
+
   it('authWebSocketUrl 在存在令牌时附加 token 查询参数', () => {
     expect(authWebSocketUrl('ws://127.0.0.1:12345/rpc')).toBe('ws://127.0.0.1:12345/rpc');
 
