@@ -1327,7 +1327,15 @@ fn to_stored_path(root: &Path, abs_path: &str) -> String {
     let path = Path::new(abs_path);
     if let Ok(rel) = path.strip_prefix(root) {
         if !rel.starts_with("..") {
-            return rel.to_string_lossy().replace('\\', "/");
+            let stored = rel.to_string_lossy();
+            #[cfg(windows)]
+            {
+                return stored.replace('\\', "/");
+            }
+            #[cfg(not(windows))]
+            {
+                return stored.into_owned();
+            }
         }
     }
     abs_path.to_string()
@@ -1822,6 +1830,33 @@ mod persistence_tests {
         assert_ne!(empty.source_id(), first_id);
         assert_eq!(empty.source_version().size, 0);
         assert_eq!(empty.source.line_count(), 0);
+    }
+
+    #[test]
+    fn stored_paths_preserve_platform_separator_semantics() {
+        let root = Path::new("/ws");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                to_stored_path(root, "/ws/logs/a\\b.log"),
+                "logs/a\\b.log",
+                "Unix 反斜杠属于文件名字符，不得转成路径分隔符"
+            );
+            assert_ne!(
+                AppState::bookmark_key(Some(root), Path::new("/ws/a\\b.log")),
+                AppState::bookmark_key(Some(root), Path::new("/ws/a/b.log")),
+                "Unix 不同文件的书签键不得冲突"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let root = Path::new("C:\\ws");
+            assert_eq!(
+                to_stored_path(root, "C:\\ws\\logs\\a.log"),
+                "logs/a.log",
+                "Windows 存储路径统一使用正斜杠"
+            );
+        }
     }
 
     #[test]

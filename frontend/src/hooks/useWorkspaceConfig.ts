@@ -19,6 +19,7 @@ import {
 import { FileData } from './useFileManagement';
 import { showToast } from '../components/common/Toast';
 import { LayerType, type LogLayer } from '../types';
+import { resolveWorkspaceRelativePath } from '../utils/pathIdentity';
 import {
   beginRequest,
   invalidateRequestScope,
@@ -209,12 +210,7 @@ export function useWorkspaceConfig({
 
           // 相对路径基于 workspace 根目录解析为绝对路径
           const workspaceRoot = configPath.replace(/[/\\]\.loglayer$/, '');
-          const resolvePath = (p: string): string => {
-            if (!p) return p;
-            if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) return p; // 已是绝对路径
-            // 相对路径 → 拼接 workspace 根
-            return `${workspaceRoot}/${p.replace(/\\/g, '/')}`;
-          };
+          const resolvePath = (p: string): string => resolveWorkspaceRelativePath(workspaceRoot, p);
 
           // 按解析后的绝对路径去重（旧配置可能同时存相对+绝对路径）
           const seen = new Set<string>();

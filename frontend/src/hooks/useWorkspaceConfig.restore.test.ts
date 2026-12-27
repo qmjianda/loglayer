@@ -448,6 +448,17 @@ describe('useWorkspaceConfig 工作区恢复生命周期（fix-workspace-restore
     );
   });
 
+  it('Unix 相对路径中的字面反斜杠不作为分隔符改写', async () => {
+    vi.mocked(getWorkspaceState).mockResolvedValue(null);
+    vi.mocked(loadWorkspaceConfig).mockResolvedValue(savedConfig('logs/a\\b.log'));
+    vi.mocked(openFile).mockResolvedValue(true);
+
+    const { result } = renderHook(() => useRestoreHarness());
+
+    await waitFor(() => expect(result.current.files).toHaveLength(1));
+    expect(result.current.files[0]?.path).toBe('/workspace/logs/a\\b.log');
+  });
+
   it('布局读取未返回时用户已打开文件，迟到布局结果不覆盖用户状态', async () => {
     const layout = defer<string | null>();
     vi.mocked(getWorkspaceState).mockReturnValue(layout.promise);

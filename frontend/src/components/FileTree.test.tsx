@@ -75,6 +75,22 @@ describe('FileTree 交互', () => {
     expect(onFileRemove).toHaveBeenCalledWith('f1');
   });
 
+  it('Unix 大小写不同的同名文件只标记精确匹配项激活/已打开', async () => {
+    vi.mocked(listDirectory).mockResolvedValue([
+      { name: 'App.log', path: '/tmp/ws/App.log', isDir: false, size: 1 },
+      { name: 'app.log', path: '/tmp/ws/app.log', isDir: false, size: 2 },
+    ] as any);
+    renderTree({
+      activeFilePath: '/tmp/ws/App.log',
+      openedFiles: [{ id: 'upper', path: '/tmp/ws/App.log', wasOpen: true }],
+    });
+    const upper = await screen.findByTestId('file-tree-item-/tmp/ws/App.log');
+    const lower = await screen.findByTestId('file-tree-item-/tmp/ws/app.log');
+    expect(upper.getAttribute('aria-selected')).toBe('true');
+    expect(lower.getAttribute('aria-selected')).toBe('false');
+    expect(screen.getAllByTitle('已打开')).toHaveLength(1);
+  });
+
   it('未打开文件时关闭操作禁用', async () => {
     renderTree({ openedFiles: [] });
     const name = await screen.findByText('app.log');
