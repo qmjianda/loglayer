@@ -2298,33 +2298,39 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let Some(session_arc) = state.get_session(&file_id) else {
                 return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
             };
-            // 缓存按源版本命中；重算在会话锁外（阻塞线程池）执行，避免整文件扫描阻塞可见行读取。
-            let (source, source_key) = {
-                let session = session_arc.lock().unwrap();
-                let source_key = (session.source.generation, session.source.size);
-                if let Some((cached_key, stats)) = &session.level_stats_cache {
-                    if *cached_key == source_key {
-                        state.record_cache_source("level_stats", true);
-                        return Ok(RpcResult::LogLevelStats {
-                            stats: stats.clone(),
-                        });
+            // 同一会话并发统计请求单飞去重：仅一个扫描执行，其余等待后命中缓存；
+            // 重算在会话锁外（阻塞线程池）执行，避免整文件扫描阻塞可见行读取。
+            let flight = session_arc.lock().unwrap().level_stats_lock.clone();
+            let _flight_guard = flight.lock().await;
+            loop {
+                let (source, source_key) = {
+                    let session = session_arc.lock().unwrap();
+                    let source_key = (session.source.generation, session.source.size);
+                    if let Some((cached_key, stats)) = &session.level_stats_cache {
+                        if *cached_key == source_key {
+                            state.record_cache_source("level_stats", true);
+                            return Ok(RpcResult::LogLevelStats {
+                                stats: stats.clone(),
+                            });
+                        }
                     }
-                }
-                (session.source.clone(), source_key)
-            };
-            let stats = tokio::task::spawn_blocking(move || {
-                loglayer_core::layers::count_log_levels(&source)
-            })
-            .await
-            .map_err(|error| RpcError::internal(format!("level stats job failed: {error}")))?;
-            state.record_cache_source("level_stats", false);
-            {
+                    (session.source.clone(), source_key)
+                };
+                let stats = tokio::task::spawn_blocking(move || {
+                    loglayer_core::layers::count_log_levels(&source)
+                })
+                .await
+                .map_err(|error| {
+                    RpcError::internal(format!("level stats job failed: {error}"))
+                })?;
+                state.record_cache_source("level_stats", false);
                 let mut session = session_arc.lock().unwrap();
                 if (session.source.generation, session.source.size) == source_key {
                     session.level_stats_cache = Some((source_key, stats.clone()));
+                    return Ok(RpcResult::LogLevelStats { stats });
                 }
+                // 扫描期间源版本变化：保持单飞锁，针对新版本重新计算。
             }
-            Ok(RpcResult::LogLevelStats { stats })
         }
         RpcCommand::GetWorkspaceState { key, folder_path } => {
             let resolved_folder = resolve_allowed_folder(state, folder_path.as_deref())?;
@@ -5595,6 +5601,54 @@ mod tests {
             }
             other => panic!("unexpected search ranks result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_level_stats_requests_scan_once() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let mut content = String::new();
+        for i in 0..120_000 {
+            content.push_str(&format!("ERROR line {i} payload\n"));
+        }
+        let file = temp_log(&content);
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let (first, second) = tokio::join!(
+            host.execute(
+                "stats-a",
+                None,
+                RpcCommand::GetLogLevelStats {
+                    file_id: "f".into()
+                },
+                None
+            ),
+            host.execute(
+                "stats-b",
+                None,
+                RpcCommand::GetLogLevelStats {
+                    file_id: "f".into()
+                },
+                None
+            )
+        );
+        for result in [first, second] {
+            match result.unwrap().1 {
+                RpcResult::LogLevelStats { stats } => {
+                    assert_eq!(stats.get("ERROR"), Some(&120_000));
+                }
+                other => panic!("unexpected level stats result: {other:?}"),
+            }
+        }
+        let snapshot = state.cache_sources_snapshot();
+        let level = snapshot.get("level_stats").expect("level_stats 诊断");
+        assert_eq!(
+            level.computed, 1,
+            "同一文件并发统计请求只应扫描一次: {level:?}"
+        );
+        assert_eq!(
+            level.memory_hit, 1,
+            "等待中的并发请求应复用扫描结果: {level:?}"
+        );
     }
 
     #[test]
