@@ -6382,6 +6382,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_search_crlf_matches_anchored_regex_and_strips_trailing_cr() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("crlf.log"),
+            "first\r\nERROR timeout\r\nlast\r\n",
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+
+        for (request_id, query, regex) in [
+            ("ws-crlf-anchored", "^ERROR timeout$", true),
+            ("ws-crlf-literal", "timeout", false),
+        ] {
+            let (_, result) = host
+                .execute(
+                    request_id,
+                    None,
+                    RpcCommand::SearchWorkspace {
+                        root: dir.path().to_string_lossy().to_string(),
+                        query: query.into(),
+                        regex,
+                        case_sensitive: true,
+                        whole_word: false,
+                        max_results: 100,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            match result {
+                RpcResult::WorkspaceSearch { result } => {
+                    assert_eq!(result.total, 1, "query={query}: {:?}", result.files);
+                    let file = &result.files[0];
+                    assert_eq!(file.matches.len(), 1);
+                    assert_eq!(file.matches[0].line, 2);
+                    assert_eq!(
+                        file.matches[0].content, "ERROR timeout",
+                        "工作区搜索匹配行内容不得包含行尾 \\r"
+                    );
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_search_invalid_regex_reports_readable_error() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.log"), "ERROR alpha\n").unwrap();

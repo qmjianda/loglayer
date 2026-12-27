@@ -64,6 +64,8 @@ impl LineMatcher {
     }
 
     pub fn matches_text(&self, text: &str) -> bool {
+        // 与显示/导出/行字节路径一致：CRLF 的行尾 CR 不是行内容。
+        let text = text.strip_suffix('\r').unwrap_or(text);
         let matched = if let Some(wrapper) = &self.whole_regex {
             wrapper.is_match(text)
         } else if self.whole_word {
@@ -91,6 +93,7 @@ impl LineMatcher {
         ascii_compatible: bool,
         encoding: &str,
     ) -> bool {
+        let bytes = crate::encoding::trim_line_cr(bytes, encoding);
         if self.whole_regex.is_some() {
             let text = crate::encoding::decode_cow(bytes, encoding);
             return self.matches_text(&text);
@@ -239,6 +242,7 @@ pub fn search_lines_bitmap_with_progress(
         && !matcher.regex
         && !matcher.invert
         && !matcher.query.as_bytes().contains(&b'\n')
+        && !matcher.query.as_bytes().contains(&b'\r')
         && ascii_byte_search_safe(&source.encoding)
         && (!matcher.whole_word || source.encoding == "utf-8");
     let ranges = source.chunk_ranges_from(from_line);
@@ -301,10 +305,11 @@ pub fn search_lines_bitmap_with_progress(
                 if idx < from_line {
                     continue;
                 }
+                let content_bytes = source.line_content_bytes(line_bytes);
                 let matched = if matcher.bytes.is_some() && ascii_compatible {
-                    matcher.matches_bytes_with_encoding(line_bytes, true, &source.encoding)
+                    matcher.matches_bytes_with_encoding(content_bytes, true, &source.encoding)
                 } else {
-                    let cow = source.decode_cow(line_bytes);
+                    let cow = source.decode_cow(content_bytes);
                     matcher.matches_text(&cow)
                 };
                 if matched {
@@ -472,6 +477,46 @@ mod tests {
         let m = LineMatcher::compile("错误", false, false, false, false).unwrap();
         assert!(m.matches_text("发生错误了"));
         assert!(m.matches_bytes("发生错误了".as_bytes(), true));
+    }
+
+    #[test]
+    fn crlf_line_endings_do_not_leak_cr_into_search_matching() {
+        use std::io::Write as _;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(b"ERROR alpha\r\nINFO beta\r\nERROR gamma\r\n").unwrap();
+        f.flush().unwrap();
+        let source = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
+
+        let anchored = LineMatcher::compile("ERROR alpha$", true, true, false, false).unwrap();
+        assert_eq!(
+            search_lines(&source, &anchored).unwrap(),
+            vec![0],
+            "CRLF 行尾 \\r 不得阻止正则 $ 锚定匹配"
+        );
+        let cr_regex = LineMatcher::compile("\\r", true, true, false, false).unwrap();
+        assert_eq!(
+            search_lines(&source, &cr_regex).unwrap(),
+            Vec::<u64>::new(),
+            "行内容语义不包含行尾 \\r"
+        );
+        let cr_literal = LineMatcher::compile("\r", false, true, false, false).unwrap();
+        assert_eq!(search_lines(&source, &cr_literal).unwrap(), Vec::<u64>::new());
+
+        let utf16: Vec<u8> = "ERROR alpha\r\nINFO beta\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut u = tempfile::NamedTempFile::new().unwrap();
+        u.write_all(&utf16).unwrap();
+        u.flush().unwrap();
+        let u_source =
+            SourceFile::open(u.path(), u.path(), false, Some("utf-16-le"), 2).unwrap();
+        let u_anchored = LineMatcher::compile("ERROR alpha$", true, true, false, false).unwrap();
+        assert_eq!(
+            search_lines(&u_source, &u_anchored).unwrap(),
+            vec![0],
+            "UTF-16LE CRLF 行尾 CR 码元同样必须移除"
+        );
     }
 
     #[test]
