@@ -427,37 +427,50 @@ export function useFileManagement(): UseFileManagementReturn {
 
       setFiles((prev) => [...prev, ...newFiles]);
 
+      const first = newFiles[0];
+      const previousActiveId = activeFileId;
+      for (const file of newFiles) {
+        openingFileIdsRef.current.add(file.id);
+      }
+      setLoadingFileIds((prev) => {
+        const next = new Set(prev);
+        for (const file of newFiles) next.add(file.id);
+        return next;
+      });
       if (autoActivateFirst) {
-        const first = newFiles[0];
-        const previousActiveId = activeFileId;
-        openingFileIdsRef.current.add(first.id);
         setActiveFileId(first.id);
-        setLoadingFileIds((prev) => new Set(prev).add(first.id));
-        timingLog('loading.start', first.id, 'add-new');
-        requestBackendOpen(first.id, first.path!, first.encoding)
+      }
+
+      // 多文件选择/上传：所有 wasOpen 文件都必须发起 open_file，只有第一个激活；
+      // 每个文件独立处理失败/非法结果，避免其余文件停留在无会话空面板。
+      for (const file of newFiles) {
+        timingLog('loading.start', file.id, 'add-new');
+        requestBackendOpen(file.id, file.path!, file.encoding)
           .then((result) => {
             if (result.ok) return;
-            clearFileLoading(first.id);
+            clearFileLoading(file.id);
             if (result.inspection) {
               // 非法日志不得留在工作区文件列表，也不得抢占当前激活文件
-              setFiles((prev) => prev.filter((f) => f.id !== first.id));
-              setActiveFileId(previousActiveId);
+              setFiles((prev) => prev.filter((f) => f.id !== file.id));
+              if (autoActivateFirst && file.id === first.id) {
+                setActiveFileId(previousActiveId);
+              }
               setInvalidLogFile({
-                fileId: first.id,
-                path: first.path || '',
-                name: first.name,
+                fileId: file.id,
+                path: file.path || '',
+                name: file.name,
                 inspection: result.inspection,
               });
               return;
             }
             logger.error(
               'useFileManagement',
-              `Failed to open file: ${first.path} (可能路径已变更，请重新选择文件)`,
+              `Failed to open file: ${file.path} (可能路径已变更，请重新选择文件)`,
             );
           })
           .catch((error) => {
-            logger.error('useFileManagement', `Error opening file: ${first.path}`, error);
-            clearFileLoading(first.id);
+            logger.error('useFileManagement', `Error opening file: ${file.path}`, error);
+            clearFileLoading(file.id);
           });
       }
     },
