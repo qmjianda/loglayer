@@ -966,10 +966,13 @@ impl AppState {
         let doc = docs
             .entry(root.clone())
             .or_insert_with(|| Self::load_doc(&root));
+        // 持久化失败时回滚内存文档，避免返回失败却让后续读取看到未落盘的脏状态。
+        let previous = doc.clone();
         let result = f(doc, &root);
         if Self::persist_doc(&root, doc) {
             Some(result)
         } else {
+            *doc = previous;
             None
         }
     }
@@ -1927,6 +1930,34 @@ mod persistence_tests {
             );
         }
         assert!(!doc_dir(&dir).join("workspace.json.tmp").exists());
+    }
+
+    #[test]
+    fn failed_workspace_persistence_rolls_back_in_memory_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_root(&dir);
+        // `.loglayer` 被普通文件占用，任何持久化写入都会失败。
+        fs::write(dir.path().join(".loglayer"), "occupied").unwrap();
+        let state = AppState::new();
+        assert!(!state.put_workspace_state(Some(&root), "layout", "L"));
+        assert_eq!(
+            state.get_workspace_state("layout", Some(&root)),
+            "",
+            "写入失败不得在内存文档留下未持久化状态"
+        );
+        let files = vec![json!({"path": "a.log", "name": "a.log"})];
+        assert!(!state.put_workspace_files(Some(&root), files));
+        assert!(
+            state.get_workspace_files(Some(&root)).is_empty(),
+            "文件历史写入失败必须回滚内存列表"
+        );
+        let config = json!({
+            "files": [{"path": "a.log", "name": "a.log"}],
+            "activeFilePath": "a.log"
+        });
+        assert!(!state.save_workspace_config(&root, &config.to_string()));
+        assert_eq!(state.load_workspace_config(&root), "");
+        assert_eq!(state.get_workspace_state("activeFilePath", Some(&root)), "");
     }
 
     #[test]
