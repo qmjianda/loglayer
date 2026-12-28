@@ -63,6 +63,11 @@ def _agents_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _python_package_version(text: str) -> str | None:
+    match = re.search(r'(?m)^__version__\s*=\s*"([^"]+)"', text)
+    return match.group(1) if match else None
+
+
 SOURCES: tuple[Source, ...] = (
     ("package.json", "package.json", _package_version),
     ("package-lock.json", "package-lock.json", _package_version),
@@ -70,6 +75,7 @@ SOURCES: tuple[Source, ...] = (
     ("Cargo.lock", "Cargo.lock", _cargo_lock_version),
     ("README.md", "README.md", _readme_version),
     ("AGENTS.md", "AGENTS.md", _agents_version),
+    ("python/loglayer/__init__.py", "python/loglayer/__init__.py", _python_package_version),
 )
 
 
@@ -160,6 +166,12 @@ def _replace_agents_version(text: str, version: str) -> str:
     return re.sub(r"（当前 [^）]+）", f"（当前 {version}）", text, count=1)
 
 
+def _replace_python_package_version(text: str, version: str) -> str:
+    return re.sub(
+        r'(?m)^(__version__\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", text, count=1
+    )
+
+
 UPDATERS: tuple[tuple[str, Callable[[str, str], str]], ...] = (
     ("package.json", _replace_package_version),
     ("package-lock.json", _replace_lockfile_version),
@@ -167,6 +179,7 @@ UPDATERS: tuple[tuple[str, Callable[[str, str], str]], ...] = (
     ("Cargo.lock", _replace_cargo_lock_version),
     ("README.md", _replace_readme_version),
     ("AGENTS.md", _replace_agents_version),
+    ("python/loglayer/__init__.py", _replace_python_package_version),
 )
 
 

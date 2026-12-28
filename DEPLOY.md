@@ -72,5 +72,11 @@ docker run --rm -p 12345:12345 -v "$PWD:/workspace" loglayer
 
 ## 发布
 
-- GitHub Actions 在 tag `v*` 触发 `.github/workflows/release.yml`：Linux/Windows 分别构建内嵌前端单二进制并运行冒烟，创建 GitHub Release 附带二进制，同时构建并推送 `ghcr.io/<owner>/loglayer` 镜像。
-- 版本同步：`python3 tools/release.py --check` / `--version X.Y.Z` 同步 `package.json`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、README badge 与 AGENTS 当前版本。
+- GitHub Actions 在 tag `v*` 触发 `.github/workflows/release.yml`：Linux（`x86_64-unknown-linux-musl` 静态构建）/Windows 分别构建内嵌前端单二进制并运行冒烟，创建 GitHub Release 附带二进制与 `SHA256SUMS`，同时构建并推送 `ghcr.io/<owner>/loglayer` 镜像。
+- PyPI 分发（`pip install --upgrade loglayer`）：每个平台 wheel 内置对应的原生单二进制与零依赖启动器：
+  - Linux x86_64：`loglayer-<version>-py3-none-manylinux_2_17_x86_64.whl`（musl 静态二进制）
+  - Windows x64：`loglayer-<version>-py3-none-win_amd64.whl`（内置 `loglayer.exe`）
+  - 使用 `python3 tools/build_pip_wheel.py --platform linux|windows --binary <path> --outdir dist_pypi` 构建；可执行文件支持哪些平台，发布矩阵就构建哪些平台 wheel；不提供 sdist。
+  - release workflow 通过 PyPI trusted publishing（GitHub environment `pypi`）发布平台 wheel；可用 `workflow_dispatch` + `publish_pypi=true` 回填发布当前版本。
+  - 启动器优先执行 `LOGLAYER_BIN` 指定路径（本地开发/离线），否则执行包内 `_bin/` 二进制并透传参数/退出码。
+- 版本同步：`python3 tools/release.py --check` / `--version X.Y.Z` 同步 `package.json`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`python/loglayer/__init__.py`、README badge 与 AGENTS 当前版本。

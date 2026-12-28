@@ -110,6 +110,43 @@ jobs:
           COVERAGE_BASE: origin/${{ github.base_ref }}
         run: npm run coverage:changed
 
+  python-package:
+    name: Python launcher (python${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "setuptools>=77" build wheel twine
+
+      - name: Launcher tests
+        run: python -m unittest discover -s python/tests -v
+
+      - name: Build wheel
+        run: |
+          version="$(python -c 'import re, pathlib; print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("python/loglayer/__init__.py").read_text(encoding="utf-8")).group(1))')"
+          printf '#!/bin/sh\necho "%s"\n' "$version" > /tmp/loglayer-ci-fake
+          chmod +x /tmp/loglayer-ci-fake
+          python tools/build_pip_wheel.py --platform linux --binary /tmp/loglayer-ci-fake --outdir dist_pypi
+          python -m twine check dist_pypi/*
+
+      - name: Install wheel smoke
+        run: |
+          python -m venv /tmp/loglayer-ci-smoke
+          /tmp/loglayer-ci-smoke/bin/python -m pip install --no-deps dist_pypi/loglayer-*-manylinux_2_17_x86_64.whl
+          version="$(python -c 'import re, pathlib; print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("python/loglayer/__init__.py").read_text(encoding="utf-8")).group(1))')"
+          test "$(/tmp/loglayer-ci-smoke/bin/loglayer --version)" = "$version"
+
   docker:
     name: Docker image (build + smoke)
     runs-on: ubuntu-latest

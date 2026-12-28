@@ -7,6 +7,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 echo "[verify] cargo test --workspace"
 cargo test --workspace
+echo "[verify] python launcher tests"
+python3 -m unittest discover -s python/tests -v
 echo "[verify] protocol:check"
 npm run protocol:check
 echo "[verify] tsc --noEmit"
