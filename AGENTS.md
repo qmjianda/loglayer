@@ -79,7 +79,7 @@ cargo check --workspace
 - 前端别名 `@/*` → `frontend/src/*`（tsconfig 与 vite 同时配置）。
 - **lint 门槛策略**：error 级必须为 0；存量 warning/ignore 规则按模块渐进收敛，新改动不得引入 error。
 - **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行 Rust 单测/单二进制冒烟（Ubuntu+Windows）、前端 tsc + eslint + prettier + vitest + build、Docker 构建冒烟、改动行覆盖率；`.github/workflows/e2e.yml` 跑 light E2E；heavy 大文件由 `heavy-e2e.yml` 定时/手动运行。本地全绿后再推送。
-- **版本同步**：`package.json`、`package-lock.json`、`Cargo.toml` 的 `[workspace.package].version`、`Cargo.lock` 三个 `loglayer-*` 包、README badge 与 AGENTS 当前版本（当前 0.5.0）必须一致；用 `python3 tools/release.py --check` 校验，`python3 tools/release.py --version X.Y.Z` 一次同步（先加 `--dry-run` 可预览）。
+- **版本同步**：`package.json`、`package-lock.json`、`Cargo.toml` 的 `[workspace.package].version`、`Cargo.lock` 三个 `loglayer-*` 包、README badge 与 AGENTS 当前版本（当前 0.5.1）必须一致；用 `python3 tools/release.py --check` 校验，`python3 tools/release.py --version X.Y.Z` 一次同步（先加 `--dry-run` 可预览）。
 - **发布节奏**：合并到 main 不触发发版；默认不升版本、不发版，日常改动先累积，仅当用户明确要求发版且满足下方「版本发布标准」时统一发版。
 - **CHANGELOG**：`npm run changelog`（git-cliff 全量）/ `npm run changelog:unreleased`（仅未发布改动）；日常只累积未发布条目，发布打 tag 后重新生成。
 - 打包/发布：`.github/workflows/release.yml` 在 tag `v*` 构建 Linux/Windows 内嵌前端单二进制并运行 `scripts/smoke.mjs`，创建 GitHub Release 并推送 `ghcr.io/<owner>/loglayer` Docker 镜像。
