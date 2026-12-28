@@ -6,6 +6,17 @@ package.json / Cargo.toml / AGENTS 版本信息通过 `python3 tools/release.py`
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-29
+
+### 🚀 Features
+
+- 增加平台 wheel 内置原生二进制的 pip 分发（Linux musl manylinux_2_17_x86_64 / Windows win_amd64，零依赖启动器）
+
+### 🐛 Bug Fixes
+
+- pip 启动器最低支持 Python 3.6，兼容 CentOS 7 等老系统
+- 限制 Docker 与 PyPI 发布触发条件：tag 默认只发布 GitHub Release 与 Docker，PyPI 仅在用户明确同意后手动发布
+
 ## [0.5.1] - 2026-12-28
 
 ### 🚀 Features
