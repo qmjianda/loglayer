@@ -73,6 +73,8 @@ loglayer --allowed-root /data       # repeatable; or LOGLAYER_ALLOWED_ROOTS
 loglayer --version
 ```
 
+Options accept both `--option value` and `--option=value`; unknown options, missing values, or invalid values (such as a non-numeric `--port`) print a `[CLI]` error with usage and exit with code 2. `--` ends option parsing so remaining arguments are treated as paths.
+
 ### Docker
 
 ```bash
@@ -169,7 +171,7 @@ cargo run -p loglayer-local -- --no-browser --port 12345
 npm run dev     # http://127.0.0.1:3000，RPC 直连本地宿主 127.0.0.1:12345
 ```
 
-CLI 参数：`--port`、`--host`、`--no-browser`、`--token`、`--read-only`、`--allowed-root`、`--version`、`--help`，以及一个或多个文件/目录路径。
+CLI 参数：`--port`、`--host`、`--no-browser`、`--token`、`--read-only`、`--allowed-root`、`--version`、`--help`，以及一个或多个文件/目录路径。选项同时支持 `--参数 值` 与 `--参数=值` 两种写法；未知选项、缺值或非法值（如非数字 `--port`）会输出 `[CLI]` 错误与用法并以退出码 2 终止；`--` 之后全部按路径处理。
 
 ### 数据与缓存
 

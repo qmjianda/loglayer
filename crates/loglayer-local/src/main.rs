@@ -231,56 +231,161 @@ fn format_url_host(host: &str) -> String {
     }
 }
 
+const CLI_USAGE: &str = "Usage: loglayer [--port PORT] [--host HOST] [--no-browser] [--token TOKEN] [--read-only] [--allowed-root DIR]... [--] [paths...]";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    port: u16,
+    host: String,
+    no_browser: bool,
+    token: Option<String>,
+    read_only: bool,
+    allowed_roots: Vec<String>,
+    paths: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run(CliArgs),
+    Version,
+    Help,
+}
+
+fn take_option_value(
+    flag: &str,
+    inline: Option<String>,
+    iter: &mut impl Iterator<Item = String>,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    match iter.next() {
+        // 下一个 token 仍是选项（如 `--token --read-only`）时按缺值拒绝，
+        // 避免把安全开关当作值吞掉导致只读/白名单配置静默失效。
+        Some(value) if !value.starts_with("--") && value != "--" => Ok(value),
+        _ => Err(format!("option {flag} requires a value")),
+    }
+}
+
+fn reject_inline_value(flag: &str, inline: &Option<String>) -> Result<(), String> {
+    if inline.is_some() {
+        return Err(format!("option {flag} does not take a value"));
+    }
+    Ok(())
+}
+
+/// 严格解析 CLI 参数（兼容 argparse 的 `--flag=value` / `--flag value` 与 `--` 分隔符）；
+/// 未知选项、缺值、非法端口返回可读错误，由调用方打印并退出码 2，避免安全配置被静默忽略。
+fn parse_cli_args<I>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut parsed = CliArgs {
+        port: 12345,
+        host: String::from("127.0.0.1"),
+        ..Default::default()
+    };
+    let mut iter = args.into_iter();
+    let mut positional_only = false;
+    while let Some(arg) = iter.next() {
+        if positional_only {
+            parsed.paths.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if let Some(body) = arg.strip_prefix("--") {
+            let (name, inline) = match body.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (body, None),
+            };
+            match name {
+                "port" => {
+                    let value = take_option_value("--port", inline, &mut iter)?;
+                    parsed.port = value
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid value for --port: {value}"))?;
+                }
+                "host" => {
+                    parsed.host = take_option_value("--host", inline, &mut iter)?;
+                }
+                "token" => {
+                    parsed.token = Some(take_option_value("--token", inline, &mut iter)?);
+                }
+                "allowed-root" => {
+                    parsed.allowed_roots.push(take_option_value(
+                        "--allowed-root",
+                        inline,
+                        &mut iter,
+                    )?);
+                }
+                "no-browser" => {
+                    reject_inline_value("--no-browser", &inline)?;
+                    parsed.no_browser = true;
+                }
+                "read-only" => {
+                    reject_inline_value("--read-only", &inline)?;
+                    parsed.read_only = true;
+                }
+                "version" => {
+                    reject_inline_value("--version", &inline)?;
+                    return Ok(CliAction::Version);
+                }
+                "help" => {
+                    reject_inline_value("--help", &inline)?;
+                    return Ok(CliAction::Help);
+                }
+                _ => return Err(format!("unknown option: --{name}")),
+            }
+            continue;
+        }
+        if arg == "-h" {
+            return Ok(CliAction::Help);
+        }
+        if arg == "-p" {
+            let value = take_option_value("-p", None, &mut iter)?;
+            parsed.port = value
+                .parse::<u16>()
+                .map_err(|_| format!("invalid value for --port: {value}"))?;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            return Err(format!("unknown option: {arg}"));
+        }
+        parsed.paths.push(arg);
+    }
+    Ok(CliAction::Run(parsed))
+}
+
 #[tokio::main]
 async fn main() {
-    let mut port: u16 = 12345;
-    let mut host = String::from("127.0.0.1");
-    let mut no_browser = false;
-    let mut token: Option<String> = None;
-    let mut read_only = false;
-    let mut allowed_roots: Vec<String> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--port" | "-p" => {
-                if let Some(value) = args.next() {
-                    if let Ok(parsed) = value.parse::<u16>() {
-                        port = parsed;
-                    }
-                }
-            }
-            "--host" => {
-                if let Some(value) = args.next() {
-                    host = value;
-                }
-            }
-            "--no-browser" => no_browser = true,
-            "--token" => {
-                if let Some(value) = args.next() {
-                    token = Some(value);
-                }
-            }
-            "--read-only" => read_only = true,
-            "--allowed-root" => {
-                if let Some(value) = args.next() {
-                    allowed_roots.push(value);
-                }
-            }
-            "--version" => {
-                println!("{}", env!("CARGO_PKG_VERSION"));
-                return;
-            }
-            "--help" | "-h" => {
-                println!(
-                    "Usage: loglayer [--port PORT] [--host HOST] [--no-browser] [--token TOKEN] [--read-only] [--allowed-root DIR]... [paths...]"
-                );
-                return;
-            }
-            _ if arg.starts_with("--") => {}
-            _ => paths.push(arg),
+    let cli = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(CliAction::Run(cli)) => cli,
+        Ok(CliAction::Version) => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return;
         }
-    }
+        Ok(CliAction::Help) => {
+            println!("{CLI_USAGE}");
+            return;
+        }
+        Err(message) => {
+            eprintln!("[CLI] {message}");
+            eprintln!("{CLI_USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let CliArgs {
+        port,
+        host,
+        no_browser,
+        token,
+        read_only,
+        allowed_roots,
+        paths,
+    } = cli;
     let _ = loglayer_core::parallel::configure_worker_limit(4);
     loglayer_core::text_validation::cleanup_startup_conversions();
     let policy = AccessPolicy::resolve(&host, token, read_only, allowed_roots);
@@ -416,6 +521,116 @@ mod tests {
         assert_eq!(format_url_host("0.0.0.0"), "127.0.0.1");
         assert_eq!(format_url_host("::"), "[::1]");
         assert_eq!(format_url_host("[::]"), "[::1]");
+    }
+
+    fn parse(args: &[&str]) -> Result<CliAction, String> {
+        parse_cli_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn cli_parses_equals_and_space_syntax_consistently() {
+        let parsed = parse(&[
+            "--port=0",
+            "--host=0.0.0.0",
+            "--no-browser",
+            "--token=secret-token",
+            "--read-only",
+            "--allowed-root=/data",
+            "--allowed-root",
+            "/logs",
+            "app.log",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            CliAction::Run(CliArgs {
+                port: 0,
+                host: "0.0.0.0".into(),
+                no_browser: true,
+                token: Some("secret-token".into()),
+                read_only: true,
+                allowed_roots: vec!["/data".into(), "/logs".into()],
+                paths: vec!["app.log".into()],
+            })
+        );
+
+        // 显式空令牌仍需保留 Some("") 以覆盖 LOGLAYER_TOKEN（裁剪为空后视为未配置）。
+        let empty_token = parse(&["--token="]).unwrap();
+        assert_eq!(
+            empty_token,
+            CliAction::Run(CliArgs {
+                port: 12345,
+                host: "127.0.0.1".into(),
+                token: Some(String::new()),
+                ..Default::default()
+            })
+        );
+
+        // 短选项兼容与重复选项后者生效（argparse 语义）。
+        let short = parse(&["-p", "0", "--port=12346", "--token=a", "--token=b"]).unwrap();
+        assert_eq!(
+            short,
+            CliAction::Run(CliArgs {
+                port: 12346,
+                host: "127.0.0.1".into(),
+                token: Some("b".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(parse(&["--help"]).unwrap(), CliAction::Help);
+        assert_eq!(parse(&["-h"]).unwrap(), CliAction::Help);
+        assert_eq!(parse(&["--version"]).unwrap(), CliAction::Version);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_missing_and_invalid_options() {
+        let error = |args: &[&str]| parse(args).unwrap_err();
+        assert_eq!(error(&["--unknown"]), "unknown option: --unknown");
+        assert_eq!(error(&["-x"]), "unknown option: -x");
+        assert_eq!(
+            error(&["--no-browser=true"]),
+            "option --no-browser does not take a value"
+        );
+        assert_eq!(
+            error(&["--read-only=1"]),
+            "option --read-only does not take a value"
+        );
+        assert_eq!(
+            error(&["--version=1"]),
+            "option --version does not take a value"
+        );
+        assert_eq!(error(&["--port"]), "option --port requires a value");
+        assert_eq!(error(&["--port", "abc"]), "invalid value for --port: abc");
+        assert_eq!(error(&["--port=65536"]), "invalid value for --port: 65536");
+        assert_eq!(error(&["-p", "-1"]), "invalid value for --port: -1");
+        assert_eq!(error(&["--host"]), "option --host requires a value");
+        assert_eq!(error(&["--token"]), "option --token requires a value");
+        assert_eq!(
+            error(&["--token", "--read-only"]),
+            "option --token requires a value"
+        );
+        assert_eq!(
+            error(&["--allowed-root"]),
+            "option --allowed-root requires a value"
+        );
+        assert_eq!(
+            error(&["--allowed-root", "--port", "0"]),
+            "option --allowed-root requires a value"
+        );
+    }
+
+    #[test]
+    fn cli_double_dash_treats_rest_as_paths() {
+        assert_eq!(
+            parse(&["--read-only", "--", "--weird.log", "-x.log", "--"]).unwrap(),
+            CliAction::Run(CliArgs {
+                port: 12345,
+                host: "127.0.0.1".into(),
+                read_only: true,
+                paths: vec!["--weird.log".into(), "-x.log".into(), "--".into()],
+                ..Default::default()
+            })
+        );
     }
 
     #[test]
