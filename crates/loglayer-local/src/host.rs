@@ -1780,6 +1780,10 @@ async fn dispatch_mutation(
             };
             let (changed, layout) = {
                 let mut session = session_arc.lock().unwrap();
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
                 match session.set_hidden_run_expanded(run_start, expanded) {
                     Ok(changed) => (changed, session.display_layout()),
                     Err(error) => {
@@ -1806,6 +1810,10 @@ async fn dispatch_mutation(
             };
             let (changed, layout) = {
                 let mut session = session_arc.lock().unwrap();
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
                 let changed = session.collapse_all_hidden_runs();
                 (changed, session.display_layout())
             };
@@ -1828,6 +1836,10 @@ async fn dispatch_mutation(
             };
             let (display_index, changed, layout) = {
                 let mut session = session_arc.lock().unwrap();
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
                 match session.reveal_physical_line(physical_index) {
                     Some(outcome) => (
                         outcome.display_index as i64,
@@ -2585,14 +2597,22 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
         }
         RpcCommand::GetSearchMatchIndex { file_id, rank } => {
             let index = match state.get_session(&file_id) {
-                Some(arc) => arc.lock().unwrap().search_match_rank_to_visual(rank),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.search_match_rank_to_visual(rank)
+                }
                 None => -1,
             };
             Ok(RpcResult::SearchMatchIndex { visual_index: index })
         }
         RpcCommand::GetSearchMatchPhysical { file_id, rank } => {
             let physical_index = match state.get_session(&file_id) {
-                Some(arc) => arc.lock().unwrap().search_match_rank_to_physical(rank),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.search_match_rank_to_physical(rank)
+                }
                 None => -1,
             };
             Ok(RpcResult::SearchMatchPhysical { physical_index })
@@ -2603,10 +2623,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             direction,
         } => {
             let rank = match state.get_session(&file_id) {
-                Some(arc) => arc
-                    .lock()
-                    .unwrap()
-                    .nearest_search_rank(current_index, direction_str(direction)),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.nearest_search_rank(current_index, direction_str(direction))
+                }
                 None => -1,
             };
             Ok(RpcResult::SearchRank { rank })
@@ -2617,10 +2638,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             direction,
         } => {
             let rank = match state.get_session(&file_id) {
-                Some(arc) => arc
-                    .lock()
-                    .unwrap()
-                    .nearest_search_rank_at_physical(physical_index, direction_str(direction)),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.nearest_search_rank_at_physical(physical_index, direction_str(direction))
+                }
                 None => -1,
             };
             Ok(RpcResult::SearchRank { rank })
@@ -2632,7 +2654,8 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
         } => {
             let ranks = match state.get_session(&file_id) {
                 Some(arc) => {
-                    let session = arc.lock().unwrap();
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
                     let matches = session.effective_matches();
                     // 先校验起点是否存在，再从位图按 rank 直接 select，避免 `.iter().skip(huge)`
                     // 在持锁期间线性扫过全部匹配造成超长退化；越界起点 O(1) 返回空。
@@ -2681,7 +2704,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             physical_index,
         } => {
             let visual_index = match state.get_session(&file_id) {
-                Some(arc) => arc.lock().unwrap().physical_to_visual(physical_index),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.physical_to_visual(physical_index)
+                }
                 None => physical_index,
             };
             Ok(RpcResult::VisualIndex { visual_index })
@@ -2692,7 +2719,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             visual_index,
         } => {
             let physical_index = match state.get_session(&file_id) {
-                Some(arc) => arc.lock().unwrap().visual_to_physical(visual_index),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.visual_to_physical(visual_index)
+                }
                 None => -1,
             };
             Ok(RpcResult::PhysicalIndex { physical_index })
@@ -8977,6 +9008,274 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coordinate_and_display_commands_reject_stale_source_before_watch_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        host.execute(
+            "coord-view",
+            None,
+            view_layers(
+                vec![],
+                Some(SearchConfigDto {
+                    query: "alpha".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                    include_hidden: false,
+                }),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 改写前索引/rank/显示坐标命令基于当前源版本正常返回。
+        let (_, physical_before) = host
+            .execute(
+                "coord-physical-before",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                physical_before,
+                RpcResult::SearchMatchPhysical { physical_index: 0 }
+            ),
+            "改写前 rank 0 应映射到第 0 行: {physical_before:?}"
+        );
+        let (_, range_before) = host
+            .execute(
+                "coord-range-before",
+                None,
+                RpcCommand::GetSearchMatchesRange {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(range_before, RpcResult::SearchRanks { ref ranks } if ranks == &vec![0]),
+            "改写前匹配范围为 [0]: {range_before:?}"
+        );
+        let (_, reveal_before) = host
+            .execute(
+                "coord-reveal-before",
+                None,
+                RpcCommand::RevealPhysicalLine {
+                    file_id: "f".into(),
+                    physical_index: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(reveal_before, RpcResult::RevealLine { display_index: 0, .. }),
+            "改写前定位物理行 0 应返回显示行 0: {reveal_before:?}"
+        );
+
+        // 同大小原地改写使搜索命中从物理行 0 移到物理行 2。
+        std::fs::write(&path, "BETA\ngamma\nalpha\n").unwrap();
+
+        // 所有派生坐标/rank 与折叠显示命令必须与热路径读取共享源基线栅栏，
+        // 刷新前返回可静默丢弃的 stale，而不是继续返回旧视图坐标或修改旧显示布局。
+        let stale_commands = vec![
+            (
+                "coord-match-index-stale",
+                RpcCommand::GetSearchMatchIndex {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+            ),
+            (
+                "coord-match-physical-stale",
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+            ),
+            (
+                "coord-nearest-rank-stale",
+                RpcCommand::GetNearestSearchRank {
+                    file_id: "f".into(),
+                    current_index: 0,
+                    direction: loglayer_protocol::NavigationDirection::Next,
+                },
+            ),
+            (
+                "coord-nearest-rank-physical-stale",
+                RpcCommand::GetNearestSearchRankAtPhysical {
+                    file_id: "f".into(),
+                    physical_index: 0,
+                    direction: loglayer_protocol::NavigationDirection::Next,
+                },
+            ),
+            (
+                "coord-range-stale",
+                RpcCommand::GetSearchMatchesRange {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+            ),
+            (
+                "coord-p2v-stale",
+                RpcCommand::PhysicalToVisualIndex {
+                    file_id: "f".into(),
+                    physical_index: 2,
+                },
+            ),
+            (
+                "coord-v2p-stale",
+                RpcCommand::VisualToPhysicalIndex {
+                    file_id: "f".into(),
+                    visual_index: 0,
+                },
+            ),
+            (
+                "coord-reveal-stale",
+                RpcCommand::RevealPhysicalLine {
+                    file_id: "f".into(),
+                    physical_index: 0,
+                },
+            ),
+            (
+                "coord-expand-stale",
+                RpcCommand::SetHiddenRunExpanded {
+                    file_id: "f".into(),
+                    run_start: 1,
+                    expanded: true,
+                },
+            ),
+            (
+                "coord-collapse-stale",
+                RpcCommand::CollapseAllHiddenRuns { file_id: "f".into() },
+            ),
+        ];
+        for (id, command) in stale_commands {
+            let error = host
+                .execute(id, None, command, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, RpcErrorCode::Stale, "{id}: {error:?}");
+            assert_eq!(
+                error.context.get("reason").map(String::as_str),
+                Some(FILE_VIEW_UNAVAILABLE),
+                "{id}: 应携带 file_view_unavailable 原因"
+            );
+        }
+
+        // 监视刷新提交新源版本后，搜索/坐标/显示命令恢复并反映新内容。
+        host.execute(
+            "coord-watch-refresh",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, physical_after) = host
+            .execute(
+                "coord-physical-after",
+                None,
+                RpcCommand::GetSearchMatchPhysical {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                physical_after,
+                RpcResult::SearchMatchPhysical { physical_index: 2 }
+            ),
+            "刷新后 rank 0 应映射到新命中的第 2 行: {physical_after:?}"
+        );
+        let (_, range_after) = host
+            .execute(
+                "coord-range-after",
+                None,
+                RpcCommand::GetSearchMatchesRange {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(range_after, RpcResult::SearchRanks { ref ranks } if ranks == &vec![2]),
+            "刷新后匹配范围应为 [2]: {range_after:?}"
+        );
+        let (_, index_after) = host
+            .execute(
+                "coord-index-after",
+                None,
+                RpcCommand::GetSearchMatchIndex {
+                    file_id: "f".into(),
+                    rank: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            index_after,
+            RpcResult::SearchMatchIndex { visual_index: 2 }
+        ));
+        let (_, v2p_after) = host
+            .execute(
+                "coord-v2p-after",
+                None,
+                RpcCommand::VisualToPhysicalIndex {
+                    file_id: "f".into(),
+                    visual_index: 2,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            v2p_after,
+            RpcResult::PhysicalIndex { physical_index: 2 }
+        ));
+        let (_, reveal_after) = host
+            .execute(
+                "coord-reveal-after",
+                None,
+                RpcCommand::RevealPhysicalLine {
+                    file_id: "f".into(),
+                    physical_index: 2,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            reveal_after,
+            RpcResult::RevealLine { display_index: 2, .. }
+        ));
+    }
+
     #[tokio::test]
     async fn hot_read_paths_keep_serving_safe_append_prefix_before_watch_refresh() {
         let dir = tempfile::tempdir().unwrap();
@@ -8985,14 +9284,50 @@ mod tests {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state);
         open_via_host(&host, "f", path.to_str().unwrap()).await;
+        host.execute(
+            "hot-append-view",
+            None,
+            view_layers(
+                vec![],
+                Some(SearchConfigDto {
+                    query: "alpha".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                    include_hidden: false,
+                }),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
 
         // 仅尾部追加：旧前缀未改写，旧快照仍是新文件的一致前缀，读路径可在刷新前继续服务旧版本。
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap()
-            .write_all(b"gamma\n")
+            .write_all(b"alpha\n")
             .unwrap();
+
+        let (_, range_before) = host
+            .execute(
+                "hot-append-range-before",
+                None,
+                RpcCommand::GetSearchMatchesRange {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(range_before, RpcResult::SearchRanks { ref ranks } if ranks == &vec![0]),
+            "安全追加刷新前 rank/索引命令继续基于旧快照服务（不含新增匹配行）: {range_before:?}"
+        );
 
         let (_, visible) = host
             .execute(
