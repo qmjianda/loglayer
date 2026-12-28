@@ -19,4 +19,4 @@
 - [x] 3.1 Python 单测、wheel 构建、twine check、venv 安装冒烟、`cargo test --workspace`、`verify.sh`、`build-release.sh`、`openspec-cn validate --strict` 通过。
 - [x] 3.2 推送分支、CI + light E2E 全绿后合并 PR。
 - [x] 3.3 归档 OpenSpec 变更。
-- [ ] 3.4 为 0.5.1 上传 SHA256SUMS、构建并发布 PyPI 平台 wheel，验证 `pip install loglayer==0.5.1` 可启动 0.5.1。
+- [x] 3.4 为 0.5.1 上传 SHA256SUMS、构建并发布 PyPI 平台 wheel，验证 `pip install loglayer==0.5.1` 可启动 0.5.1。
