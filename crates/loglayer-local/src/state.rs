@@ -1009,32 +1009,14 @@ impl AppState {
     }
 
     fn write_atomic(root: &Path, file_name: &str, text: &str) -> bool {
-        use std::io::Write;
         // 受管 `.loglayer` 目录逐级拒绝符号链接/普通文件并收紧为私有可写目录；
-        // 失败（只读/被占用/符号链接逃逸）直接返回 false，由上层回滚内存文档。
+        // 文件写入使用唯一临时文件 + create_new，拒绝预置符号链接条目越界写。
         let Ok(dir) = loglayer_core::managed_dir::ensure_managed_dir(root, &[".loglayer"])
         else {
             return false;
         };
-        let path = dir.join(file_name);
-        let tmp = path.with_extension("tmp");
-        let Ok(mut file) = fs::File::create(&tmp) else {
-            return false;
-        };
-        if file.write_all(text.as_bytes()).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return false;
-        }
-        if file.sync_all().is_err() {
-            let _ = fs::remove_file(&tmp);
-            return false;
-        }
-        drop(file);
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return false;
-        }
-        true
+        loglayer_core::managed_dir::write_managed_file_atomic(&dir, file_name, text.as_bytes())
+            .is_ok()
     }
 
     fn write_doc_file(root: &Path, doc: &WorkspaceDoc) -> bool {
@@ -1055,9 +1037,7 @@ impl AppState {
         else {
             return Self::empty_doc();
         };
-        let path = dir.join("workspace.json");
-        let backup_path = dir.join("workspace.bak.json");
-        let raw = fs::read_to_string(&path).ok();
+        let raw = loglayer_core::managed_dir::read_managed_text(&dir, "workspace.json");
         if let Some(text) = raw.as_deref() {
             match Self::parse_doc_text(text) {
                 Ok((doc, false)) => return doc,
@@ -1069,7 +1049,9 @@ impl AppState {
                 }
                 Err(_) => {
                     // 截断/非法 JSON：优先回退到上一次有效备份。
-                    if let Ok(backup_text) = fs::read_to_string(&backup_path) {
+                    if let Some(backup_text) =
+                        loglayer_core::managed_dir::read_managed_text(&dir, "workspace.bak.json")
+                    {
                         if let Ok((doc, _)) = Self::parse_doc_text(&backup_text) {
                             Self::quarantine_raw(root, text);
                             let _ = Self::write_doc_file(root, &doc);
@@ -1084,8 +1066,10 @@ impl AppState {
                 }
             }
         }
-        // 主文档缺失（或不可读）：尝试恢复备份。
-        if let Ok(backup_text) = fs::read_to_string(&backup_path) {
+        // 主文档缺失（或为符号链接/不可读）：尝试恢复备份。
+        if let Some(backup_text) =
+            loglayer_core::managed_dir::read_managed_text(&dir, "workspace.bak.json")
+        {
             if let Ok((doc, _)) = Self::parse_doc_text(&backup_text) {
                 let _ = Self::write_doc_file(root, &doc);
                 return doc;
@@ -1099,8 +1083,9 @@ impl AppState {
         if let Ok(dir) =
             loglayer_core::managed_dir::validate_managed_dir(root, &[".loglayer"], false, false)
         {
-            let path = dir.join("workspace.json");
-            if let Ok(existing) = fs::read_to_string(&path) {
+            if let Some(existing) =
+                loglayer_core::managed_dir::read_managed_text(&dir, "workspace.json")
+            {
                 if let Ok((_, false)) = Self::parse_doc_text(&existing) {
                     let _ = Self::write_atomic(root, "workspace.bak.json", &existing);
                 }
@@ -1938,6 +1923,89 @@ mod persistence_tests {
             state.get_workspace_state("k", Some(&root)),
             "",
             "不得经符号链接 .loglayer 读取工作区外部文档"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_persistence_rejects_preplanted_symlink_entries() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let log_dir = doc_dir(&dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+
+        // 预置旧临时文件名为符号链接：原子写不得跟随覆盖外部文件。
+        let victim_tmp = outside.path().join("victim-tmp.txt");
+        fs::write(&victim_tmp, "keep-tmp").unwrap();
+        symlink(&victim_tmp, log_dir.join("workspace.tmp")).unwrap();
+        let state = AppState::new();
+        assert!(state.put_workspace_state(Some(&root), "k", "v"));
+        assert_eq!(
+            fs::read_to_string(&victim_tmp).unwrap(),
+            "keep-tmp",
+            "原子写不得经预置符号链接临时文件覆盖外部文件"
+        );
+        assert_eq!(state.get_workspace_state("k", Some(&root)), "v");
+
+        // 主文档为符号链接：读取不得跟随外部文件，写入不得把外部内容轮换为备份。
+        let outside_doc = outside.path().join("outside-workspace.json");
+        let external_content =
+            r#"{"version":2,"kv":{"leak":"secret","k":"stale"},"files":[{"path":"x.log"}]}"#;
+        fs::write(&outside_doc, external_content).unwrap();
+        fs::remove_file(log_dir.join("workspace.json")).unwrap();
+        symlink(&outside_doc, log_dir.join("workspace.json")).unwrap();
+        let reader = AppState::new();
+        assert_eq!(
+            reader.get_workspace_state("leak", Some(&root)),
+            "",
+            "不得经符号链接 workspace.json 读取外部文档"
+        );
+        assert!(
+            reader.get_workspace_files(Some(&root)).is_empty(),
+            "不得读取符号链接外部文档中的文件历史"
+        );
+        assert!(reader.put_workspace_state(Some(&root), "k2", "v2"));
+        assert_eq!(
+            fs::read_to_string(&outside_doc).unwrap(),
+            external_content,
+            "写入不得改写符号链接指向的外部文档"
+        );
+        let backup = log_dir.join("workspace.bak.json");
+        if backup.exists() {
+            assert!(
+                !fs::read_to_string(&backup).unwrap().contains("leak"),
+                "外部文档不得被轮换写入备份"
+            );
+        }
+
+        // 备份为符号链接且主文档损坏：恢复不得跟随备份链接泄漏外部文档。
+        fs::write(log_dir.join("workspace.json"), "{truncated").unwrap();
+        let victim_backup = outside.path().join("victim-backup.json");
+        let backup_content =
+            r#"{"version":2,"kv":{"bakLeak":"secret"},"files":[]}"#;
+        fs::write(&victim_backup, backup_content).unwrap();
+        let _ = fs::remove_file(&backup);
+        symlink(&victim_backup, &backup).unwrap();
+        let corrupt_tmp = outside.path().join("victim-corrupt.txt");
+        fs::write(&corrupt_tmp, "keep-corrupt").unwrap();
+        symlink(&corrupt_tmp, log_dir.join("workspace.corrupt.tmp")).unwrap();
+        let recovery = AppState::new();
+        assert_eq!(
+            recovery.get_workspace_state("bakLeak", Some(&root)),
+            "",
+            "不得经符号链接备份恢复并读取外部文档"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_backup).unwrap(),
+            backup_content,
+            "损坏恢复不得改写符号链接备份目标"
+        );
+        assert_eq!(
+            fs::read_to_string(&corrupt_tmp).unwrap(),
+            "keep-corrupt",
+            "隔离损坏文档的原子写不得跟随预置符号链接临时文件"
         );
     }
 

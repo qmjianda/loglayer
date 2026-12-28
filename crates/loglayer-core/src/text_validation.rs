@@ -2175,6 +2175,11 @@ pub fn cleanup_startup_conversions() {
 /// 读取派生文件旁的转换记录并映射为前端展示的元数据（来源追溯）。
 pub fn converted_metadata_for(derived_path: &Path) -> Option<ConvertedFromMetadata> {
     let record_path = PathBuf::from(format!("{}.json", derived_path.to_string_lossy()));
+    // 记录文件必须是真实普通文件，拒绝预置符号链接读取派生文件外部 JSON。
+    let meta = fs::symlink_metadata(&record_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
     let text = fs::read_to_string(&record_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     if value.get("schemaVersion").and_then(|v| v.as_u64()) != Some(CONVERSION_SCHEMA_VERSION as u64) {
@@ -2321,6 +2326,31 @@ mod tests {
         assert!(!result.convertible);
         assert!(result.alternate_encodings.iter().any(|id| id == "gbk"));
         assert_eq!(result.recommended_encoding.as_deref(), Some("gbk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn converted_metadata_does_not_follow_symlink_record() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let derived = dir.path().join("converted-1-symlink.log");
+        std::fs::write(&derived, b"ok\n").unwrap();
+        let secret = outside.path().join("secret-record.json");
+        let record = serde_json::json!({
+            "schemaVersion": CONVERSION_SCHEMA_VERSION,
+            "sourcePath": "/secret/source.log",
+            "outputPath": derived.to_string_lossy(),
+            "createdAt": 123,
+            "encoding": "utf-8",
+            "recordPath": secret.to_string_lossy(),
+        });
+        std::fs::write(&secret, record.to_string()).unwrap();
+        symlink(&secret, format!("{}.json", derived.to_string_lossy())).unwrap();
+        assert!(
+            converted_metadata_for(&derived).is_none(),
+            "派生文件旁的转换记录若为符号链接不得跟随读取外部 JSON"
+        );
     }
 
     #[test]

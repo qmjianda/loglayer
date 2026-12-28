@@ -4709,6 +4709,67 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn open_gzip_replaces_preplanted_symlink_cache_entry() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let gz_path = workspace.path().join("app.log.gz");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, b"alpha\nbeta\n").unwrap();
+        std::fs::write(&gz_path, encoder.finish().unwrap()).unwrap();
+
+        let cache_entry =
+            loglayer_core::compressed::materialize_gzip(&gz_path, Some(workspace.path())).unwrap();
+        std::fs::remove_file(&cache_entry).unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"TOP SECRET\n").unwrap();
+        std::os::unix::fs::symlink(&secret, &cache_entry).unwrap();
+
+        let (_, opened) = host
+            .execute(
+                "open-gz-leaf-symlink",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "f".into(),
+                    path: gz_path.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(opened, RpcResult::FileInfo { .. }));
+        let (_, lines) = host
+            .execute(
+                "read-gz-leaf-symlink",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 2,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::VisibleLines { lines } = lines else {
+            panic!("unexpected lines result");
+        };
+        let contents: Vec<&str> = lines
+            .rows
+            .iter()
+            .filter_map(|row| row.as_ref().map(|line| line.content.as_str()))
+            .collect();
+        assert_eq!(contents, vec!["alpha", "beta"]);
+        assert_eq!(std::fs::read(&secret).unwrap(), b"TOP SECRET\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn workspace_loglayer_symlink_gzip_falls_back_and_persist_is_rejected() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state.clone());
