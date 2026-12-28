@@ -70,6 +70,34 @@ describe('LogRow 空白展开与高亮对齐', () => {
   });
 });
 
+describe('LogRow 搜索高亮宽松正则', () => {
+  it('搜索使用后端宽松正则时仍渲染高亮片段', () => {
+    const { container } = render(
+      <LogRow
+        {...baseProps}
+        line={'error at ERROR'}
+        searchQuery="(?i)ERROR"
+        searchConfig={{ ...searchConfig, regex: true, caseSensitive: true }}
+      />,
+    );
+    const marks = Array.from(container.querySelectorAll('mark')).map((el) => el.textContent);
+    expect(marks).toEqual(['error', 'ERROR']);
+  });
+
+  it('搜索使用命名捕获组时仍渲染高亮片段', () => {
+    const { container } = render(
+      <LogRow
+        {...baseProps}
+        line={'xx ERROR yy'}
+        searchQuery="(?P<word>ERROR)"
+        searchConfig={{ ...searchConfig, regex: true }}
+      />,
+    );
+    const marks = Array.from(container.querySelectorAll('mark')).map((el) => el.textContent);
+    expect(marks).toEqual(['ERROR']);
+  });
+});
+
 describe('LogRow 重叠高亮段合并', () => {
   it('搜索高亮与图层高亮重叠时字符只渲染一次且搜索优先', () => {
     const line: LogLine = {

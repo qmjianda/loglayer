@@ -1,6 +1,7 @@
 import { tintBackground } from './color';
 import type { RenderResult } from './types';
 import { parseFiniteNumberText } from '../utils/numberText';
+import { translateRustRegex } from '../utils/regexCompat';
 
 export const JSON_FIELD_HIGHLIGHT_TYPE = 'JSON_FIELD_HIGHLIGHT';
 
@@ -43,7 +44,9 @@ function parseCondition(rawConfig: unknown): HighlightCondition | null {
     if (value === '') return null;
     if (operator === 'regex') {
       try {
-        regex = new RegExp(value);
+        const translated = translateRustRegex(value, '');
+        if (!translated) return null;
+        regex = new RegExp(translated.source, translated.flags);
       } catch {
         return null;
       }

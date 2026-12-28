@@ -308,6 +308,63 @@ describe('renderLayers 组合', () => {
   });
 });
 
+describe('宽松正则（后端语法）本地高亮兼容', () => {
+  it('内联标志 (?i) 覆盖大小写敏感配置', () => {
+    const r = renderWithIsolation('HIGHLIGHT', 'error ERROR', {
+      query: '(?i)ERROR',
+      regex: true,
+      caseSensitive: true,
+      color: '#f00',
+    });
+    expect(r.segments.map((s) => [s.start, s.end])).toEqual([
+      [0, 5],
+      [6, 11],
+    ]);
+  });
+
+  it('(?-i) 关闭默认大小写不敏感', () => {
+    const r = renderWithIsolation('HIGHLIGHT', 'error ERROR', {
+      query: '(?-i)ERROR',
+      regex: true,
+      color: '#f00',
+    });
+    expect(r.segments.map((s) => [s.start, s.end])).toEqual([[6, 11]]);
+  });
+
+  it('命名捕获组 (?P<name>...) 转换后正常高亮', () => {
+    const r = renderWithIsolation('HIGHLIGHT', 'xx ERROR yy', {
+      query: '(?P<word>ERROR)',
+      regex: true,
+      color: '#0f0',
+    });
+    expect(r.segments.map((s) => [s.start, s.end])).toEqual([[3, 8]]);
+  });
+
+  it('ROWTINT 与 wholeWord 组合支持宽松正则', () => {
+    const tinted = renderWithIsolation('ROWTINT', 'xx ERROR yy', {
+      query: '(?i)ERROR',
+      regex: true,
+      color: '#0f0',
+    });
+    expect(tinted.rowStyle).toBeDefined();
+    const whole = renderWithIsolation('HIGHLIGHT', 'xERROR ERROR', {
+      query: '(?i)ERROR',
+      regex: true,
+      wholeWord: true,
+      color: '#0f0',
+    });
+    expect(whole.segments.map((s) => [s.start, s.end])).toEqual([[7, 12]]);
+  });
+
+  it('非法宽松正则仍降级为 no-op', () => {
+    const r = renderWithIsolation('HIGHLIGHT', 'ERROR', {
+      query: '(?i)[',
+      regex: true,
+    });
+    expect(r.segments).toEqual([]);
+  });
+});
+
 describe('插件静态边界（无动态代码加载）', () => {
   const widgetInput = (rendererId: string, text = 'plugin-text') => ({
     data: { text },

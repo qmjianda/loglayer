@@ -2,6 +2,7 @@
 // 规则配置 { pattern, action, color } → segments/rowStyle；配置即图层，90% 视觉需求零代码。
 // 纯函数、无副作用；单条规则异常仅降级该规则，不影响其余规则与调用方。
 import { HighlightSegment, Renderer, RenderResult, RuleConfig } from './types';
+import { translateRustRegex } from '../utils/regexCompat';
 
 /** 字面量转义为正则（非 regex 规则时使用） */
 function escapeLiteral(source: string): string {
@@ -13,7 +14,10 @@ function buildMatcher(rule: RuleConfig, withGlobal = true): RegExp {
   const baseFlags = rule.flags ?? 'i';
   const flags = withGlobal && !baseFlags.includes('g') ? baseFlags + 'g' : baseFlags;
   const source = rule.regex ? rule.pattern : escapeLiteral(rule.pattern);
-  return new RegExp(source, flags);
+  if (!rule.regex) return new RegExp(source, flags);
+  const translated = translateRustRegex(source, flags);
+  if (!translated) throw new SyntaxError('unsupported regex construct for local rendering');
+  return new RegExp(translated.source, translated.flags);
 }
 
 /**

@@ -272,7 +272,7 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     expect(getLayerConfigIssues(LayerType.HIGHLIGHT, null)).toContain('未填写匹配内容');
   });
 
-  it('按执行引擎校验正则：后端语法不误报，渲染层保持 JS 校验', () => {
+  it('按执行引擎校验正则：宽松语法统一兼容，普通非法表达式继续提示', () => {
     expect(
       getLayerConfigIssues(LayerType.FILTER, { query: '(?P<word>ERROR)', regex: true }),
     ).toEqual([]);
@@ -288,16 +288,27 @@ describe('getLayerConfigIssues 时间/范围/等级图层', () => {
     ).toEqual([]);
     expect(getLayerConfigIssues(LayerType.TIME_RANGE, { pattern: '(?i)^(\\d{4})' })).toEqual([]);
 
+    // 渲染层本地 JS 高亮已支持同一组宽松语法，校验不再误报。
     expect(
       getLayerConfigIssues(LayerType.HIGHLIGHT, { query: '(?P<word>ERROR)', regex: true }),
-    ).toEqual(['正则表达式无效']);
+    ).toEqual([]);
+    expect(getLayerConfigIssues(LayerType.HIGHLIGHT, { query: '(?i)ERROR', regex: true })).toEqual(
+      [],
+    );
     expect(
       getLayerConfigIssues(LayerType.JSON_FIELD_HIGHLIGHT, {
         field: 'level',
         operator: 'regex',
         value: '(?P<level>ERROR)',
       }),
-    ).toEqual(['正则表达式无效']);
+    ).toEqual([]);
+    // 宽松语法内部仍有非法表达式时必须提示，不能因包含 (?i) 前缀直接跳过校验。
+    expect(getLayerConfigIssues(LayerType.FILTER, { query: '(?i)[', regex: true })).toEqual([
+      '正则表达式无效',
+    ]);
+    expect(getLayerConfigIssues(LayerType.HIGHLIGHT, { query: '(?i)[', regex: true })).toEqual([
+      '正则表达式无效',
+    ]);
     expect(getLayerConfigIssues(LayerType.FILTER, { query: '[', regex: true })).toEqual([
       '正则表达式无效',
     ]);
