@@ -1,22 +1,21 @@
 """LogLayer 平台 wheel 启动器。
 
 仅负责定位随 wheel 安装的原生可执行文件并透传参数，不解析 LogLayer CLI 选项。
+保持 Python 3.6 可解析/导入语法（CentOS 7 EPEL python36 基线）。
 """
-
-from __future__ import annotations
 
 import os
 import platform
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Mapping, Optional, Sequence
 
 from . import LauncherError
 
 
-def supported_asset_name(system: str | None = None, machine: str | None = None) -> str:
+def supported_asset_name(system: Optional[str] = None, machine: Optional[str] = None) -> str:
     """返回当前平台内置二进制的文件名；不支持的平台给出可读错误。"""
     system_name = (system if system is not None else platform.system()) or ""
     machine_name = (machine if machine is not None else platform.machine()) or ""
@@ -59,9 +58,9 @@ def _validate_binary(path: Path, *, keep_label: str = "内置二进制") -> Path
 
 def resolve_binary(
     *,
-    env: Mapping[str, str] | None = None,
-    package_dir: Path | None = None,
-    binary_name: str | None = None,
+    env: Optional[Mapping[str, str]] = None,
+    package_dir: Optional[Path] = None,
+    binary_name: Optional[str] = None,
 ) -> Path:
     """定位可执行文件：LOGLAYER_BIN 优先，其次包内 `_bin/<asset>`。"""
     merged_env = os.environ if env is None else env
@@ -77,7 +76,7 @@ def resolve_binary(
 
 def execute_binary(binary: Path, args: Sequence[str]) -> int:
     """执行原生二进制；POSIX 使用 exec 保持信号/退出码语义。"""
-    argv = [str(binary), *args]
+    argv = [str(binary)] + list(args)
     if os.name == "nt":
         try:
             return subprocess.call(argv)
@@ -90,7 +89,7 @@ def execute_binary(binary: Path, args: Sequence[str]) -> int:
     return 127  # pragma: no cover - execv 成功不返回
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         binary = resolve_binary()

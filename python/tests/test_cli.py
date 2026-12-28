@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import os
@@ -145,7 +146,7 @@ class WheelBuildTests(unittest.TestCase):
                     next(n for n in names if n.endswith(".dist-info/METADATA"))
                 ).decode("utf-8")
                 self.assertIn("Name: loglayer", metadata)
-                self.assertIn("Requires-Python: >=3.10", metadata)
+                self.assertIn("Requires-Python: >=3.6", metadata)
 
     def test_windows_wheel_contains_exe(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -153,6 +154,17 @@ class WheelBuildTests(unittest.TestCase):
             self.assertRegex(wheel.name, r"^loglayer-.+-py3-none-win_amd64\.whl$")
             with zipfile.ZipFile(wheel) as zf:
                 self.assertIn("loglayer/_bin/loglayer.exe", set(zf.namelist()))
+
+    def test_launcher_sources_are_python36_compatible(self) -> None:
+        for name in ("__init__.py", "cli.py", "__main__.py"):
+            path = PYTHON_DIR / "loglayer" / name
+            source = path.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(path), feature_version=(3, 6))
+            self.assertNotIn(
+                "from __future__ import annotations",
+                source,
+                f"{name} 不得依赖 Python 3.7+ future annotations",
+            )
 
 
 if __name__ == "__main__":
