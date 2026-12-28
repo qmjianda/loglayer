@@ -202,6 +202,7 @@ const LogViewerPanel: React.FC<IDockviewPanelProps<LogViewerPanelParams>> = ({ p
           totalLines={file.displayCount ?? file.lineCount}
           visibleLineCount={file.lineCount}
           layoutRevision={file.layoutRevision ?? 0}
+          expandedRunCount={file.expandedRunCount ?? 0}
           fileId={fileId}
           scrollKey={params.uri || fileId}
           layers={file.layers || []}

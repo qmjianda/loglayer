@@ -606,4 +606,60 @@ describe('类型化 RPC 桥接适配', () => {
     await expect(getNearestBookmarkPhysical('f1', 7, 'prev')).resolves.toBe(-1);
     await expect(collapseAllHiddenRuns('f1')).resolves.toBeNull();
   });
+
+  it('读取显示行遇到过期布局/视图版本时自动回读最新布局', async () => {
+    let readCalls = 0;
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type !== 'request') return;
+      if (frame.command.kind === 'read_display_rows') {
+        readCalls += 1;
+        if (frame.command.layoutRevision !== null) {
+          socket.respondError(id, 'stale', 'stale display layout', {
+            currentLayoutRevision: '3',
+          });
+          return;
+        }
+        socket.respond(id, {
+          kind: 'display_rows',
+          lines: {
+            rows: [],
+            sessionId: 's2',
+            revision: 2,
+            layout: {
+              displayLen: 0,
+              hiddenRunCount: 0,
+              expandedRunCount: 0,
+              layoutRevision: 3,
+              searchMatchCount: 0,
+            },
+          },
+        });
+        return;
+      }
+      socket.respondError(id, 'unavailable', `unexpected ${frame.command.kind}`);
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+
+    const result = await readDisplayRows('f1', 0, 5, 's1', 1, 2);
+    expect(result?.layout.layoutRevision).toBe(3);
+    expect(readCalls).toBe(2);
+    const lastRead = socket.sent
+      .filter((f) => f.type === 'request' && f.command.kind === 'read_display_rows')
+      .at(-1);
+    expect(lastRead?.type === 'request' && lastRead.command).toMatchObject({
+      sessionId: null,
+      revision: null,
+      layoutRevision: null,
+    });
+  });
 });

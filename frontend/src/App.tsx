@@ -37,7 +37,7 @@ import {
   removeWorkspaceFile,
 } from './bridge_client';
 import { makeEncodingChangeHandler } from './utils/encoding';
-import { applyDisplayLayoutFields } from './utils/displayLayout';
+import { applyDisplayLayoutFields, applySearchMatchCount } from './utils/displayLayout';
 import type { DisplayLayout } from './generated/rpc';
 import { basename, panelIdForFile, removeFromSet } from './utils';
 import { timingLog } from './utils/timing';
@@ -324,16 +324,12 @@ const AppContent: React.FC = () => {
             : file,
         ),
       );
-      setProcessedCache((prev) => {
-        const existing = prev[fileId];
-        return {
-          ...prev,
-          [fileId]: {
-            ...(existing ?? { layerStats: {}, searchMatchCount: 0 }),
-            searchMatchCount: matchCount,
-          },
-        };
-      });
+      setProcessedCache((prev) =>
+        applySearchMatchCount(prev, fileId, matchCount, displayLayout?.layoutRevision, () => ({
+          layerStats: {},
+          searchMatchCount: 0,
+        })),
+      );
       if (activeFileId === fileId) {
         setIsSearching(false);
         setIsProcessing(false);
@@ -363,17 +359,12 @@ const AppContent: React.FC = () => {
   // 折叠布局变化时同步有效搜索匹配数（状态栏计数与结果列表据此刷新）
   const handleDisplayLayoutApplied = useCallback(
     (fileId: string, layout: DisplayLayout) => {
-      setProcessedCache((prev) => {
-        const existing = prev[fileId];
-        if (existing?.searchMatchCount === layout.searchMatchCount) return prev;
-        return {
-          ...prev,
-          [fileId]: {
-            ...(existing ?? { layerStats: {}, searchMatchCount: 0 }),
-            searchMatchCount: layout.searchMatchCount,
-          },
-        };
-      });
+      setProcessedCache((prev) =>
+        applySearchMatchCount(prev, fileId, layout.searchMatchCount, layout.layoutRevision, () => ({
+          layerStats: {},
+          searchMatchCount: 0,
+        })),
+      );
     },
     [setProcessedCache],
   );
@@ -493,14 +484,12 @@ const AppContent: React.FC = () => {
             : f,
         ),
       );
-      setProcessedCache((prev) => {
-        const newCache = { ...prev };
-        newCache[fileId] = {
-          ...(prev[fileId] || {}),
-          searchMatchCount: matchCount,
-        } as ProcessedCache;
-        return newCache;
-      });
+      setProcessedCache((prev) =>
+        applySearchMatchCount(prev, fileId, matchCount, displayLayout?.layoutRevision, () => ({
+          layerStats: {},
+          searchMatchCount: 0,
+        })),
+      );
       triggerUpdate();
 
       if (activeFileIdRef.current === fileId) {

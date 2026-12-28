@@ -326,7 +326,7 @@ describe('LogViewer 显示行窗口与折叠交互', () => {
         layout: gapLayout,
       };
     });
-    render(
+    const { unmount } = render(
       <LogViewer
         totalLines={100}
         visibleLineCount={100}
@@ -337,8 +337,9 @@ describe('LogViewer 显示行窗口与折叠交互', () => {
         searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
       />,
     );
-    await waitFor(() => expect(mockReadDisplayRows).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mockReadDisplayRows.mock.calls.length).toBeGreaterThanOrEqual(2));
     expect(mockReadDisplayRows.mock.calls[1].slice(1, 3)).toEqual([1, 2]);
+    unmount();
   });
 
   it('补拉响应携带新布局时通知上层并丢弃结果', async () => {
@@ -463,6 +464,73 @@ describe('LogViewer 显示行窗口与折叠交互', () => {
     const jump = await waitFor(() => getByRole('button', { name: '回到末尾' }));
     fireEvent.click(jump);
     await waitFor(() => expect(screen.queryByRole('button', { name: '回到末尾' })).toBeNull());
+  });
+
+  it('读取返回 null 时自动重试，恢复后渲染行不永久空白', async () => {
+    mockViewportSize();
+    mockReadDisplayRows.mockResolvedValueOnce(null).mockResolvedValue({
+      rows,
+      sessionId: 's1',
+      revision: 2,
+      layout,
+    });
+    const { container } = render(
+      <LogViewer
+        totalLines={4}
+        visibleLineCount={2}
+        rawLineCount={12}
+        layoutRevision={7}
+        fileId="f1"
+        searchQuery=""
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+      />,
+    );
+    await waitFor(() => expect(mockReadDisplayRows.mock.calls.length).toBeGreaterThanOrEqual(2), {
+      timeout: 3000,
+    });
+    await waitFor(() =>
+      expect(container.querySelector('.log-row[data-physical-index="2"]')).toBeTruthy(),
+    );
+  });
+
+  it('展开段数量未变的计划刷新保留已渲染行，避免大文件空白闪烁', async () => {
+    mockViewportSize();
+    mockReadDisplayRows.mockResolvedValue({
+      rows,
+      sessionId: 's1',
+      revision: 2,
+      layout,
+    });
+    const props = {
+      totalLines: 4,
+      visibleLineCount: 2,
+      rawLineCount: 12,
+      expandedRunCount: 0,
+      fileId: 'f1',
+      searchQuery: '',
+      searchConfig: { regex: false, caseSensitive: false, wholeWord: false },
+    };
+    const { rerender, container } = render(<LogViewer {...props} layoutRevision={7} />);
+    await waitFor(() =>
+      expect(container.querySelector('.log-row[data-physical-index="2"]')).toBeTruthy(),
+    );
+
+    let resolvePending: (value: Awaited<ReturnType<typeof readDisplayRows>>) => void = () => {};
+    mockReadDisplayRows.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolvePending = resolve;
+      }),
+    );
+    rerender(<LogViewer {...props} layoutRevision={8} />);
+    // 新窗口在途期间旧行仍保留，不被清空为空白
+    expect(container.querySelector('.log-row[data-physical-index="2"]')).toBeTruthy();
+    resolvePending({
+      rows,
+      sessionId: 's1',
+      revision: 2,
+      layout: { ...layout, layoutRevision: 8 },
+    });
+    await waitFor(() => expect(mockReadDisplayRows.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
   it('切换 fileId 时重建显示行缓存', async () => {

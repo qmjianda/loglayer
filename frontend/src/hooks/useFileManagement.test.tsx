@@ -146,6 +146,50 @@ describe('mergeFileLoaded', () => {
     });
   });
 
+  it('FileLoaded 快照布局替换旧会话布局（重新打开新会话修订号可从 0 开始）', () => {
+    const prev = [
+      makeFile({
+        displayCount: 5,
+        hiddenRunCount: 2,
+        expandedRunCount: 1,
+        layoutRevision: 7,
+      }),
+    ];
+    const reopened = mergeFileLoaded(prev, 'f1', {
+      ...info,
+      displayLayout: {
+        displayLen: 10,
+        hiddenRunCount: 0,
+        expandedRunCount: 0,
+        layoutRevision: 0,
+        searchMatchCount: 0,
+      },
+    });
+    expect(reopened[0]).toMatchObject({
+      displayCount: 10,
+      hiddenRunCount: 0,
+      expandedRunCount: 0,
+      layoutRevision: 0,
+    });
+
+    const fresh = mergeFileLoaded(prev, 'f1', {
+      ...info,
+      displayLayout: {
+        displayLen: 6,
+        hiddenRunCount: 2,
+        expandedRunCount: 2,
+        layoutRevision: 8,
+        searchMatchCount: 3,
+      },
+    });
+    expect(fresh[0]).toMatchObject({
+      displayCount: 6,
+      hiddenRunCount: 2,
+      expandedRunCount: 2,
+      layoutRevision: 8,
+    });
+  });
+
   it('关闭文件返回原数组', () => {
     const prev = [makeFile({ wasOpen: false })];
 

@@ -61,6 +61,8 @@ export interface FileData {
 export interface ProcessedCache {
   layerStats: Record<string, { count: number; distribution: number[] }>;
   searchMatchCount: number;
+  /** 有效匹配数对应的显示布局修订号（防止迟到事件回退计数） */
+  searchLayoutRevision?: number;
 }
 
 // Global counts cache (replacing window._BRIDGED_COUNTS)
@@ -185,6 +187,8 @@ export function mergeFileLoaded(
   const oldFile = prev[index];
   if (oldFile.wasOpen === false && !isCli && !allowAppend) return prev;
 
+  // FileLoaded 是打开/恢复后的权威快照：即使重新打开的新会话修订号从 0 重新开始，
+  // 也必须以快照布局为准，避免保留旧会话的布局修订号导致新会话读取全部被判过期。
   const next = [...prev];
   next[index] = {
     ...oldFile,

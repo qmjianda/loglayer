@@ -27,7 +27,8 @@ use loglayer_core::search::LineMatcher;
 use loglayer_core::source::{CoreError, SourceFile};
 use loglayer_core::text_validation::{self, TextInspection, ValidationError};
 use loglayer_core::time_index::{
-    build_chunk_time_summaries_with_progress, empty_time_summary_cache, TimeSummaryMap,
+    build_chunk_time_summaries_with_progress, empty_time_summary_cache, CachedTimeSummary,
+    TimeSummaryMap,
 };
 use loglayer_protocol::{
     CacheConfigDto, DiagnosticsReport, DirectoryEntry, DisplayLayout, DisplayRows, EncodingOption,
@@ -1211,9 +1212,15 @@ async fn dispatch_mutation(
                 mode: cfg.mode,
                 include_hidden: cfg.include_hidden,
             });
+            // 计划结果（原始匹配集）与 include_hidden 无关；开关只影响会话有效匹配层，
+            // 缓存键排除该字段以便切换“搜索折叠行”直接命中计划缓存而不重扫大文件。
             let search_key = search_dto
                 .as_ref()
-                .map(|cfg| serde_json::to_string(cfg).unwrap_or_default())
+                .map(|cfg| {
+                    let mut key_cfg = cfg.clone();
+                    key_cfg.include_hidden = false;
+                    serde_json::to_string(&key_cfg).unwrap_or_default()
+                })
                 .unwrap_or_else(|| "null".into());
             spawn_plan_job(
                 state,
@@ -1918,7 +1925,8 @@ fn spawn_plan_job(
                     .lock()
                     .unwrap()
                     .get(format)
-                    .cloned();
+                    .filter(|entry| entry.generation == source_for_job.generation)
+                    .map(|entry| entry.blocks.clone());
                 let blocks = match existing {
                     Some(blocks) => blocks,
                     None => {
@@ -1935,10 +1943,23 @@ fn spawn_plan_job(
                             Some(&cancel_for_job),
                             Some(&callback),
                         )?);
-                        summary_cache_for_job
-                            .lock()
-                            .unwrap()
-                            .insert(format.to_string(), built.clone());
+                        #[cfg(test)]
+                        wait_test_summary_build_gate();
+                        let mut cache = summary_cache_for_job.lock().unwrap();
+                        if cache
+                            .get(format)
+                            .map(|entry| entry.generation <= source_for_job.generation)
+                            .unwrap_or(true)
+                        {
+                            cache.insert(
+                                format.to_string(),
+                                CachedTimeSummary {
+                                    generation: source_for_job.generation,
+                                    blocks: built.clone(),
+                                },
+                            );
+                        }
+                        drop(cache);
                         built
                     }
                 };
@@ -3186,6 +3207,25 @@ fn clear_pending_open(state: &AppState, file_id: &str, request_id: &str) {
 
 
 #[cfg(test)]
+type SummaryBuildGate = (
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[cfg(test)]
+static SUMMARY_BUILD_GATE: Mutex<Option<SummaryBuildGate>> = Mutex::new(None);
+
+/// 测试同步门：在摘要构建完成、写回缓存前暂停一次，用于确定性地制造“在途任务 + watch 追加”交错。
+#[cfg(test)]
+fn wait_test_summary_build_gate() {
+    let gate = SUMMARY_BUILD_GATE.lock().unwrap().take();
+    if let Some((entered, release)) = gate {
+        let _ = entered.send(());
+        let _ = release.recv();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -3263,6 +3303,121 @@ mod tests {
             "anchor=latest 相对时间过滤对同一源版本应可复用计划缓存"
         );
         assert_eq!(diag.cache_stats["pipeline"].memory_hit, 1);
+    }
+
+    fn time_filter_layer(start: &str, end: &str) -> loglayer_protocol::LayerDto {
+        loglayer_protocol::LayerDto {
+            id: "t".into(),
+            kind: "TIME_RANGE_FILTER".into(),
+            name: "time".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([
+                ("start_time".to_string(), json!(start)),
+                ("end_time".to_string(), json!(end)),
+                ("time_format".to_string(), json!("auto")),
+                ("exclude_outside_range".to_string(), json!(true)),
+            ]),
+        }
+    }
+
+    #[tokio::test]
+    async fn inflight_time_summary_build_does_not_poison_cache_after_append_watch() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file = temp_log(
+            "2026-01-01 10:00:00 INFO old1\n2026-01-01 10:00:01 INFO old2\n",
+        );
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *SUMMARY_BUILD_GATE.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let host_q1 = host.clone();
+        let q1 = tokio::spawn(async move {
+            host_q1
+                .execute(
+                    "q1",
+                    None,
+                    view_layers(
+                        vec![time_filter_layer(
+                            "2026-01-01 13:00:00",
+                            "2026-01-01 14:00:00",
+                        )],
+                        None,
+                    ),
+                    None,
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("q1 should reach the summary build gate")
+        })
+        .await
+        .unwrap();
+
+        {
+            let mut handle = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap();
+            handle
+                .write_all(b"2026-01-01 12:30:00 INFO appended\n")
+                .unwrap();
+            handle.flush().unwrap();
+        }
+        let (_, watch_result) = host
+            .execute(
+                "watch-1",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watch_result {
+            RpcResult::FileWatch { status } => assert_eq!(status.state, WatchState::Ready),
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+
+        release_tx.send(()).unwrap();
+        assert!(
+            q1.await.unwrap().is_err(),
+            "旧源版本的在途查询必须因 watch 刷新而被拒绝提交"
+        );
+
+        host.execute(
+            "q2",
+            None,
+            view_layers(
+                vec![time_filter_layer(
+                    "2026-01-01 12:00:00",
+                    "2026-01-01 13:00:00",
+                )],
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let snapshot = host.snapshot().await.unwrap();
+        let visible = snapshot
+            .open_files
+            .iter()
+            .find(|f| f.file_id == "f")
+            .map(|f| f.visible_len)
+            .unwrap_or(0);
+        assert_eq!(
+            visible, 1,
+            "新源版本查询必须看到追加的范围内行，不得复用旧源版本摘要跳过该块"
+        );
     }
 
     fn layer_filter(query: &str) -> loglayer_protocol::LayerDto {
@@ -7364,6 +7519,7 @@ mod tests {
                     case_sensitive: false,
                     whole_word: false,
                     mode: SearchMode::Highlight,
+                    include_hidden: false,
                 }),
             ),
             None,
@@ -8674,18 +8830,91 @@ mod tests {
         assert_eq!(preserved.open_files[0].display_layout.expanded_run_count, 1);
         assert_eq!(preserved.open_files[0].display_layout.display_len, 4);
 
-        // 重新应用不同的视图计划重置展开状态
+        // 搜索查询/模式配置变化（可见布局未变）保留展开状态与布局修订号
+        let search_keep = SearchConfigDto {
+            query: "keep".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: SearchMode::Highlight,
+            include_hidden: false,
+        };
+        let before_search = host.snapshot().await.unwrap().open_files[0]
+            .display_layout
+            .layout_revision;
+        host.execute(
+            "search-same-visible",
+            None,
+            view_layers(vec![layer_filter("ERROR")], Some(search_keep.clone())),
+            None,
+        )
+        .await
+        .unwrap();
+        let search_preserved = host.snapshot().await.unwrap();
+        assert_eq!(
+            search_preserved.open_files[0].display_layout.expanded_run_count,
+            1
+        );
+        assert_eq!(
+            search_preserved.open_files[0].display_layout.display_len,
+            4
+        );
+        assert_eq!(
+            search_preserved.open_files[0].display_layout.layout_revision,
+            before_search
+        );
+        assert_eq!(search_preserved.open_files[0].match_count, 2);
+
+        // 切换 include_hidden 命中计划缓存（不重扫大文件），布局与展开状态保持不变
+        let hits_before = diagnostics_via_host(&host)
+            .await
+            .cache_stats
+            .get("search")
+            .map(|stats| stats.memory_hit)
+            .unwrap_or(0);
+        let mut search_include = search_keep.clone();
+        search_include.include_hidden = true;
+        host.execute(
+            "search-toggle-include",
+            None,
+            view_layers(vec![layer_filter("ERROR")], Some(search_include)),
+            None,
+        )
+        .await
+        .unwrap();
+        let include_snapshot = host.snapshot().await.unwrap();
+        assert_eq!(
+            include_snapshot.open_files[0].display_layout.expanded_run_count,
+            1
+        );
+        assert_eq!(
+            include_snapshot.open_files[0].display_layout.layout_revision,
+            before_search
+        );
+        assert_eq!(include_snapshot.open_files[0].match_count, 2);
+        let hits_after = diagnostics_via_host(&host)
+            .await
+            .cache_stats
+            .get("search")
+            .map(|stats| stats.memory_hit)
+            .unwrap_or(0);
+        assert!(
+            hits_after > hits_before,
+            "include_hidden 切换应命中计划缓存: before={hits_before} after={hits_after}"
+        );
+
+        // 可见集合实际变化的视图才重置展开状态
         host.execute(
             "filter-changed",
             None,
-            view_layers(vec![layer_filter("ERROR keep")], None),
+            view_layers(vec![layer_filter("ERROR keep 0")], None),
             None,
         )
         .await
         .unwrap();
         let reset = host.snapshot().await.unwrap();
         assert_eq!(reset.open_files[0].display_layout.expanded_run_count, 0);
-        assert_eq!(reset.open_files[0].display_layout.display_len, 2);
+        assert_eq!(reset.open_files[0].display_layout.display_len, 1);
     }
 
     #[tokio::test]
@@ -8889,7 +9118,7 @@ mod tests {
         .unwrap();
         let raw_snapshot = host.snapshot().await.unwrap();
         assert_eq!(raw_snapshot.open_files[0].match_count, 2);
-        assert_eq!(raw_snapshot.open_files[0].display_layout.expanded_run_count, 0);
+        assert_eq!(raw_snapshot.open_files[0].display_layout.expanded_run_count, 1);
         assert_eq!(
             raw_snapshot.open_files[0].display_layout.search_match_count,
             2

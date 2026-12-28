@@ -8,18 +8,57 @@ export interface DisplayLayoutFields {
   layoutRevision?: number;
 }
 
-/** 将宿主返回的显示布局字段合并到文件对象（无布局时保持原对象）。 */
+/** 将宿主返回的显示布局字段合并到文件对象（无布局或修订号倒退时保持原布局）。 */
 export function applyDisplayLayoutFields<T extends DisplayLayoutFields>(
   file: T,
   layout: DisplayLayout | null | undefined,
 ): T {
   if (!layout) return file;
+  if (layout.layoutRevision < (file.layoutRevision ?? 0)) return file;
   return {
     ...file,
     displayCount: layout.displayLen,
     hiddenRunCount: layout.hiddenRunCount,
     expandedRunCount: layout.expandedRunCount,
     layoutRevision: layout.layoutRevision,
+  };
+}
+
+export interface SearchMatchCountFields {
+  searchMatchCount?: number;
+  searchLayoutRevision?: number;
+}
+
+/**
+ * 单调应用有效搜索匹配数：忽略携带旧布局修订号的迟到统计，
+ * 避免折叠/搜索/监视事件乱序时匹配计数回退。
+ */
+export function applySearchMatchCount<T extends SearchMatchCountFields>(
+  cache: Record<string, T>,
+  fileId: string,
+  matchCount: number,
+  layoutRevision: number | undefined,
+  createFallback: () => T,
+): Record<string, T> {
+  const existing = cache[fileId];
+  const currentRevision = existing?.searchLayoutRevision ?? -1;
+  if (layoutRevision !== undefined && layoutRevision < currentRevision) return cache;
+  const nextRevision = layoutRevision ?? currentRevision;
+  if (
+    existing &&
+    existing.searchMatchCount === matchCount &&
+    existing.searchLayoutRevision === nextRevision
+  ) {
+    return cache;
+  }
+  const base = existing ?? createFallback();
+  return {
+    ...cache,
+    [fileId]: {
+      ...base,
+      searchMatchCount: matchCount,
+      searchLayoutRevision: nextRevision,
+    },
   };
 }
 

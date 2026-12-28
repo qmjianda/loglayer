@@ -214,7 +214,20 @@ impl DisplayState {
         state
     }
 
+    /// 同步新的计划结果：若可见集合（显示几何基础）未变化则保留当前展开状态与布局修订号，
+    /// 仅替换底层引用；搜索查询变化、装饰层变化或重复应用同一视图不应收起用户展开的折叠段。
+    /// 可见集合实际变化时重置为全部折叠并递增布局修订号。
     pub fn reset_for_plan(&mut self, plan: &PlanResult) {
+        let same_visible = self.universe == plan.universe
+            && self.visible_len == plan.visible_len
+            && match (&self.visible, &plan.visible) {
+                (None, None) => true,
+                (Some(current), Some(next)) => Arc::ptr_eq(current, next) || current == next,
+                _ => false,
+            };
+        if same_visible {
+            return;
+        }
         self.universe = plan.universe;
         self.visible = plan.visible.clone();
         self.visible_len = plan.visible_len;
@@ -917,6 +930,23 @@ mod tests {
         assert_eq!(leading.display_index_of(10), Some(6));
         // 未展开的尾部隐藏段（物理行 11）不占显示行
         assert_eq!(leading.display_index_of(11), None);
+    }
+
+    #[test]
+    fn reset_for_plan_with_same_visible_preserves_expansion_and_revision() {
+        let mut state = DisplayState::new(&plan_with_visible(10, vec![0, 4, 8]));
+        state.set_expanded(1, true).unwrap();
+        let expanded = state.layout();
+        // 新 Arc 但可见集合内容相同（仅搜索匹配/装饰变化）：保留展开状态、修订号与显示行
+        let same_visible = plan_with_visible(10, vec![0, 4, 8]);
+        state.reset_for_plan(&same_visible);
+        assert_eq!(state.layout(), expanded);
+        assert_eq!(state.layout().expanded_run_count, 1);
+        assert_eq!(state.row_window(0, 4)[1].physical(), Some(1));
+        // 可见集合实际变化时才重置
+        state.reset_for_plan(&plan_with_visible(10, vec![0, 2, 4, 6, 8]));
+        assert_eq!(state.layout().expanded_run_count, 0);
+        assert!(state.layout().layout_revision > expanded.layout_revision);
     }
 
     #[test]

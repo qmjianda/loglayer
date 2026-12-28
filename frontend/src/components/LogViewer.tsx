@@ -31,6 +31,8 @@ interface LogViewerProps {
   visibleLineCount?: number;
   /** 宿主显示布局修订号（显示索引缓存失效与过期窗口校验） */
   layoutRevision?: number;
+  /** 当前已展开隐藏段数量（仅展开状态变化时才需要清空按显示索引缓存的行） */
+  expandedRunCount?: number;
   fileId: string | null;
   /** 稳定标识（如文件路径），用于跨重挂载持久化滚动位置 */
   scrollKey?: string;
@@ -106,6 +108,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   totalLines,
   visibleLineCount,
   layoutRevision = 0,
+  expandedRunCount = 0,
   fileId,
   scrollKey,
   searchQuery,
@@ -401,17 +404,44 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     lastGapFetchRef.current = { start: -1, end: -1 };
   }, [updateTrigger, viewKey]);
 
-  // 显示布局变化（展开/折叠隐藏段等）会使显示行索引重排：清空按索引缓存的行并重新拉取。
+  // 显示布局变化：只有展开段数量变化（折叠/展开/全部折叠）才使显示行索引重排，
+  // 需要清空按索引缓存的行；普通计划刷新保留旧行避免占位闪烁（由 updateTrigger 重新拉取覆盖）。
   const lastLayoutRevisionRef = useRef(layoutRevision);
+  const lastExpandedRunCountRef = useRef(expandedRunCount);
   useEffect(() => {
-    if (lastLayoutRevisionRef.current === layoutRevision) return;
+    const revisionChanged = lastLayoutRevisionRef.current !== layoutRevision;
+    const expansionChanged = lastExpandedRunCountRef.current !== expandedRunCount;
+    if (!revisionChanged && !expansionChanged) return;
     lastLayoutRevisionRef.current = layoutRevision;
+    lastExpandedRunCountRef.current = expandedRunCount;
     dataVersionRef.current += 1;
     lastFetchRef.current = { start: -1, end: -1 };
     pendingFetchRef.current = { start: -1, end: -1 };
     lastGapFetchRef.current = { start: -1, end: -1 };
-    setDisplayRows(new Map());
-  }, [layoutRevision]);
+    if (expansionChanged) {
+      setDisplayRows(new Map());
+    }
+  }, [layoutRevision, expandedRunCount]);
+
+  // 读取失败/空响应（含瞬态 stale）时自动重试，避免大文件切换布局后永久空白。
+  const [retryNonce, setRetryNonce] = useState(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const scheduleRetry = useCallback(() => {
+    if (retryTimerRef.current !== null) return;
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      if (mountedRef.current) setRetryNonce((value) => value + 1);
+    }, 200);
+  }, []);
+  useEffect(
+    () => () => {
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -484,13 +514,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         if (!result) {
           lastFetchRef.current = { start: -1, end: -1 };
           pendingFetchRef.current = { start: -1, end: -1 };
+          scheduleRetry();
           return;
         }
         if (result.layout.layoutRevision !== layoutRevisionRef.current) {
           // 宿主布局已更新：通知上层同步布局，本次响应按旧布局丢弃
           lastFetchRef.current = { start: -1, end: -1 };
           pendingFetchRef.current = { start: -1, end: -1 };
-          layoutObservedRef.current?.(result.layout);
+          const observer = layoutObservedRef.current;
+          if (observer) observer(result.layout);
+          else scheduleRetry();
           return;
         }
         const lines = result.rows;
@@ -539,6 +572,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         lastFetchRef.current = { start: -1, end: -1 };
         pendingFetchRef.current = { start: -1, end: -1 };
         logger.error('LogViewer', 'Failed to fetch display rows:', e);
+        scheduleRetry();
       }
     })();
   }, [
@@ -551,6 +585,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     viewKey,
     viewSession,
     viewRevision,
+    retryNonce,
+    scheduleRetry,
   ]);
 
   // D2：渲染窗口覆盖对账——校验 [windowStart, windowEnd) 是否全部命中缓存，缺口子区间合并补拉
@@ -603,11 +639,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           return;
         if (!result) {
           lastGapFetchRef.current = { start: -1, end: -1 };
+          scheduleRetry();
           return;
         }
         if (result.layout.layoutRevision !== layoutRevisionRef.current) {
           lastGapFetchRef.current = { start: -1, end: -1 };
-          layoutObservedRef.current?.(result.layout);
+          const observer = layoutObservedRef.current;
+          if (observer) observer(result.layout);
+          else scheduleRetry();
           return;
         }
         const lines = result.rows;
@@ -635,6 +674,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         // 允许下次对账重试
         lastGapFetchRef.current = { start: -1, end: -1 };
         logger.error('LogViewer', 'Failed to reconcile gaps:', e);
+        scheduleRetry();
       }
     })();
   }, [
@@ -647,6 +687,8 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     viewKey,
     viewSession,
     viewRevision,
+    retryNonce,
+    scheduleRetry,
   ]);
 
   // === 可视范围上报 ===

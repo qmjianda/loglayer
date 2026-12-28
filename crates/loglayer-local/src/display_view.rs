@@ -1,6 +1,6 @@
 //! 会话折叠显示模型到协议 DTO 的适配与按需渲染。
 
-use crate::state::{view_line_text, Session, RENDER_LINE_MAX_BYTES};
+use crate::state::{format_view_line, Session, RENDER_LINE_MAX_BYTES};
 use loglayer_core::bitmap::LineBitmap;
 use loglayer_core::display::{DisplayRow as CoreDisplayRow, RevealOutcome};
 use loglayer_core::plan::PlanResult;
@@ -133,47 +133,70 @@ impl Session {
     }
 
     /// 读取显示行窗口：占位行仅返回折叠元数据，不读取源文本；真实行（可见或展开上下文）按需渲染。
+    /// 连续物理行使用 `read_physical_window` 批量顺序解码，避免逐行 `raw_line` 从稀疏检查点重复扫描。
     pub fn read_display_rows(&self, start_row: u64, count: usize) -> Vec<Option<DisplayRow>> {
         if count == 0 {
             return Vec::new();
         }
         let core_rows = self.display.row_window(start_row, count);
         let mut out = Vec::with_capacity(core_rows.len());
-        for row in core_rows {
-            match row {
+        let mut idx = 0usize;
+        while idx < core_rows.len() {
+            match &core_rows[idx] {
                 CoreDisplayRow::Placeholder { run_start, run_len } => {
-                    out.push(Some(DisplayRow::FoldPlaceholder { run_start, run_len }));
-                }
-                CoreDisplayRow::Line {
-                    physical,
-                    visual_index,
-                    hidden,
-                    fold,
-                } => {
-                    let Some(text) = view_line_text(
-                        &self.source,
-                        &self.layers,
-                        physical,
-                        RENDER_LINE_MAX_BYTES,
-                        true,
-                    ) else {
-                        out.push(None);
-                        continue;
-                    };
-                    let (segments, row_style) = self.rendered_display_parts(physical, &text);
-                    out.push(Some(DisplayRow::Line {
-                        index: physical,
-                        content: text,
-                        segments,
-                        row_style,
-                        visual_index,
-                        hidden,
-                        fold: fold.map(|control| FoldInfo {
-                            run_start: control.run_start,
-                            run_len: control.run_len,
-                            expanded: control.expanded,
-                        }),
+                    out.push(Some(DisplayRow::FoldPlaceholder {
+                        run_start: *run_start,
+                        run_len: *run_len,
                     }));
+                    idx += 1;
+                }
+                CoreDisplayRow::Line { physical, .. } => {
+                    let start_physical = *physical;
+                    let mut end = idx + 1;
+                    while end < core_rows.len() {
+                        match &core_rows[end] {
+                            CoreDisplayRow::Line { physical, .. }
+                                if *physical == start_physical + (end - idx) as u64 =>
+                            {
+                                end += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let window = self.source.read_physical_window(start_physical, end - idx);
+                    for (offset, raw) in window.into_iter().enumerate() {
+                        let core_row = &core_rows[idx + offset];
+                        let CoreDisplayRow::Line {
+                            physical,
+                            visual_index,
+                            hidden,
+                            fold,
+                        } = core_row
+                        else {
+                            unreachable!("contiguous group only contains line rows");
+                        };
+                        let Some(raw) = raw else {
+                            out.push(None);
+                            continue;
+                        };
+                        let text =
+                            format_view_line(&raw, &self.layers, RENDER_LINE_MAX_BYTES, true);
+                        let (segments, row_style) = self.rendered_display_parts(*physical, &text);
+                        out.push(Some(DisplayRow::Line {
+                            index: *physical,
+                            content: text,
+                            segments,
+                            row_style,
+                            visual_index: *visual_index,
+                            hidden: *hidden,
+                            fold: fold.map(|control| FoldInfo {
+                                run_start: control.run_start,
+                                run_len: control.run_len,
+                                expanded: control.expanded,
+                            }),
+                        }));
+                    }
+                    idx = end;
                 }
             }
         }
@@ -252,5 +275,48 @@ impl Session {
                 .unwrap_or(*keys.last().unwrap())
         };
         target as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use std::io::Write;
+
+    #[test]
+    fn read_display_rows_batches_window_across_sparse_checkpoint() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut content = String::new();
+        for i in 0..60_000u64 {
+            content.push_str(&format!("line {i:05} payload\n"));
+        }
+        file.write_all(content.as_bytes()).unwrap();
+        file.flush().unwrap();
+
+        let state = AppState::new();
+        let session = Session::open(&state, "f", file.path().to_str().unwrap(), None).unwrap();
+        assert!(session.source.line_count() > 50_000);
+        let rows = session.read_display_rows(50_000, 30);
+        assert_eq!(rows.len(), 30);
+        for (offset, row) in rows.into_iter().enumerate() {
+            match row.expect("line row") {
+                DisplayRow::Line {
+                    index,
+                    content,
+                    visual_index,
+                    hidden,
+                    fold,
+                    ..
+                } => {
+                    assert_eq!(index, 50_000 + offset as u64);
+                    assert_eq!(content, format!("line {:05} payload", 50_000 + offset));
+                    assert_eq!(visual_index, Some(50_000 + offset as u64));
+                    assert!(!hidden);
+                    assert!(fold.is_none());
+                }
+                other => panic!("unexpected row: {other:?}"),
+            }
+        }
     }
 }

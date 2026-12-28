@@ -326,6 +326,66 @@ def test_hidden_search_result_panel_click_auto_expands(page, tmp_path, frontend_
 
 
 @pytest.mark.usefixtures("frontend_errors")
+def test_search_and_toggle_preserve_expanded_fold(page, tmp_path, frontend_errors):
+    log = tmp_path / "preserve-fold.log"
+    log.write_text(
+        "ERROR keep first\nINFO hidden match\nERROR keep second\n",
+        encoding="utf-8",
+    )
+    helpers.open_file_via_picker(page, str(log))
+    helpers.wait_for_log_canvas(page)
+    _add_filter_layer(page, "keep")
+    page.wait_for_function(
+        """() => document.querySelectorAll('[data-logviewer="true"] .log-row').length === 2""",
+        timeout=15000,
+    )
+
+    anchor = page.locator('.log-row[data-physical-index="0"]')
+    anchor.locator(".log-fold-button").click()
+    page.wait_for_function(
+        """() => {
+            const row = document.querySelector('.log-row[data-physical-index="1"]');
+            return row && row.getAttribute('data-log-context') === 'true';
+        }""",
+        timeout=10000,
+    )
+
+    # 搜索、修改查询、切换“搜索折叠行”与清空搜索都不应收起已展开折叠段
+    page.keyboard.press("Control+f")
+    inp = page.locator('input[placeholder="查找"]:visible')
+    inp.fill("INFO")
+    page.wait_for_timeout(400)
+    expect(page.locator('.log-row[data-physical-index="1"]')).to_be_visible()
+    expect(
+        page.locator('.log-row[data-physical-index="0"] .log-fold-button')
+    ).to_have_attribute("aria-expanded", "true")
+
+    inp.fill("ERROR")
+    page.wait_for_timeout(400)
+    expect(page.locator('.log-row[data-physical-index="1"]')).to_be_visible()
+    expect(
+        page.locator('.log-row[data-physical-index="0"] .log-fold-button')
+    ).to_have_attribute("aria-expanded", "true")
+
+    toggle = page.get_by_role("button", name="搜索折叠行")
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-pressed", "true")
+    page.wait_for_timeout(500)
+    expect(page.locator('.log-row[data-physical-index="1"]')).to_be_visible()
+    expect(
+        page.locator('.log-row[data-physical-index="0"] .log-fold-button')
+    ).to_have_attribute("aria-expanded", "true")
+
+    inp.fill("")
+    page.wait_for_timeout(400)
+    expect(page.locator('.log-row[data-physical-index="1"]')).to_be_visible()
+    expect(
+        page.locator('.log-row[data-physical-index="0"] .log-fold-button')
+    ).to_have_attribute("aria-expanded", "true")
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
 def test_expanded_context_match_becomes_searchable_when_toggle_off(
     page, tmp_path, frontend_errors
 ):

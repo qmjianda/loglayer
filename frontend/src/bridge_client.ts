@@ -505,6 +505,30 @@ export async function readDisplayRows(
     );
     return result.lines;
   } catch (error) {
+    // 布局/视图版本过期时，用不带版本过滤的条件回读一次最新布局窗口，
+    // 让上层通过响应 layout 校正修订号，避免永久空白。
+    if (error instanceof RpcClientError && error.isStale) {
+      try {
+        const fresh = await callAndPick(
+          {
+            kind: 'read_display_rows',
+            fileId,
+            startRow,
+            count,
+            sessionId: null,
+            revision: null,
+            layoutRevision: null,
+          },
+          'display_rows',
+        );
+        return fresh.lines;
+      } catch (retryError) {
+        if (!isSilentError(retryError)) {
+          logger.error('Bridge', 'Failed to resync display rows:', retryError);
+        }
+        return null;
+      }
+    }
     if (!isSilentError(error)) logger.error('Bridge', 'Failed to read display rows:', error);
     return null;
   }

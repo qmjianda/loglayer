@@ -10,7 +10,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub type TimeSummaryMap = BTreeMap<String, Arc<Vec<BlockTimeSummary>>>;
-pub type TimeSummaryCache = Arc<Mutex<TimeSummaryMap>>;
+
+/// 会话级块时间摘要缓存条目：携带构建摘要的源版本，防止旧版本在途任务污染新版本。
+#[derive(Debug, Clone)]
+pub struct CachedTimeSummary {
+    pub generation: u64,
+    pub blocks: Arc<Vec<BlockTimeSummary>>,
+}
+
+pub type TimeSummaryCache = Arc<Mutex<BTreeMap<String, CachedTimeSummary>>>;
 
 pub fn empty_time_summary_cache() -> TimeSummaryCache {
     Arc::new(Mutex::new(BTreeMap::new()))

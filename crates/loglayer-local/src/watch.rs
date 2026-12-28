@@ -8,7 +8,7 @@ use loglayer_core::plan::{
     can_extend_plan_append, compute_plan, extend_plan_append, PlanResult,
 };
 use loglayer_core::source::{CoreError, SourceFile};
-use loglayer_core::time_index::empty_time_summary_cache;
+use loglayer_core::time_index::{empty_time_summary_cache, CachedTimeSummary};
 use loglayer_protocol::WatchState;
 use std::fs;
 use std::path::PathBuf;
@@ -124,6 +124,7 @@ pub fn try_commit_refresh(
     if !fence_ok {
         return false;
     }
+    let old_generation = session.generation;
     let old_line_count = session.source.line_count();
     let WatchRefresh {
         source,
@@ -133,28 +134,32 @@ pub fn try_commit_refresh(
         touched_last_line,
     } = refresh;
     session.source = source;
+    let new_generation = session.source.generation;
     session.json_info = json_info;
     session.replace_result(plan);
     session.watch_state = WatchState::Ready;
-    // 纯追加保留并增量扩展块时间摘要；touched_last_line/截断/替换/重写清空缓存（旧规范口径）。
+    // 纯追加保留并增量扩展当前源版本的块时间摘要；旧版本/非纯追加清空相应条目。
     if change == "append" && !touched_last_line {
         let cache = session.time_summaries.clone();
         let mut guard = cache.lock().unwrap();
-        let keys: Vec<String> = guard.keys().cloned().collect();
-        let mut updated: std::collections::BTreeMap<
-            String,
-            Arc<Vec<loglayer_core::time_index::BlockTimeSummary>>,
-        > = std::collections::BTreeMap::new();
-        for format in keys {
-            if let Some(existing) = guard.get(&format) {
-                if let Ok(extended) = loglayer_core::time_index::extend_chunk_time_summaries(
-                    existing,
-                    &session.source,
-                    &format,
-                    None,
-                ) {
-                    updated.insert(format, Arc::new(extended));
-                }
+        let mut updated = std::collections::BTreeMap::new();
+        for (format, entry) in guard.iter() {
+            if entry.generation != old_generation {
+                continue;
+            }
+            if let Ok(extended) = loglayer_core::time_index::extend_chunk_time_summaries(
+                &entry.blocks,
+                &session.source,
+                format,
+                None,
+            ) {
+                updated.insert(
+                    format.clone(),
+                    CachedTimeSummary {
+                        generation: new_generation,
+                        blocks: Arc::new(extended),
+                    },
+                );
             }
         }
         *guard = updated;
@@ -391,11 +396,24 @@ mod tests {
         session.watch_job_seq = 7;
         let initial = build_chunk_time_summaries(&session.source, "auto", None).unwrap();
         assert!(initial.len() >= 2, "fixture must span multiple blocks: {}", initial.len());
-        session
-            .time_summaries
-            .lock()
-            .unwrap()
-            .insert("auto".into(), Arc::new(initial));
+        let initial_generation = session.generation;
+        {
+            let mut cache = session.time_summaries.lock().unwrap();
+            cache.insert(
+                "auto".into(),
+                CachedTimeSummary {
+                    generation: initial_generation,
+                    blocks: Arc::new(initial),
+                },
+            );
+            cache.insert(
+                "iso".into(),
+                CachedTimeSummary {
+                    generation: initial_generation.wrapping_add(999),
+                    blocks: Arc::new(Vec::new()),
+                },
+            );
+        }
         let snapshot = take_snapshot(&session);
         append(&file, b"2026-01-01 11:00:00 INFO appended\n");
         let meta = read_meta(&file.path()).unwrap();
@@ -408,19 +426,29 @@ mod tests {
             .get("auto")
             .cloned()
             .expect("纯追加必须保留并扩展时间摘要缓存");
+        assert_eq!(
+            cached.generation, session.generation,
+            "扩展后的摘要必须标记为新源版本"
+        );
         let full = build_chunk_time_summaries(&session.source, "auto", None).unwrap();
-        assert_eq!(*cached, full, "扩展后的摘要必须与全量重建一致");
+        assert_eq!(*cached.blocks, full, "扩展后的摘要必须与全量重建一致");
+        assert!(
+            !session.time_summaries.lock().unwrap().contains_key("iso"),
+            "非旧会话版本的摘要条目必须在纯追加刷新时丢弃"
+        );
 
         // 补全未换行末行的追加必须清空摘要缓存（旧规范口径）
         let file2 = large_timed_lines_file(false);
         let mut session2 = open_session_with_plan(&file2, json!([]), None);
         session2.watch_job_seq = 7;
         let init2 = build_chunk_time_summaries(&session2.source, "auto", None).unwrap();
-        session2
-            .time_summaries
-            .lock()
-            .unwrap()
-            .insert("auto".into(), Arc::new(init2));
+        session2.time_summaries.lock().unwrap().insert(
+            "auto".into(),
+            CachedTimeSummary {
+                generation: session2.generation,
+                blocks: Arc::new(init2),
+            },
+        );
         let snap2 = take_snapshot(&session2);
         append(&file2, b" extended 2026-01-01 12:00:00\n");
         let meta2 = read_meta(&file2.path()).unwrap();
