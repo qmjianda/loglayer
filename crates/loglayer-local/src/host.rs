@@ -9,8 +9,8 @@ use crate::cache::CacheStats;
 use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
 use crate::export_view::{ExportError, FILE_VIEW_UNAVAILABLE};
 use crate::state::{
-    layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, PendingOpen,
-    Session, SourceBaselineState,
+    ensure_source_baseline_for_read, layers_allow_cache, parse_render_layers_from_json,
+    plan_cache_key, AppState, PendingOpen, Session, SourceBaselineState,
 };
 use crate::watch;
 use loglayer_core::cancel::CancelToken;
@@ -1065,17 +1065,20 @@ async fn dispatch_mutation(
             file_ids.sort();
             let _ = reply.send(Ok((state.workspace_revision(), RpcResult::OpenFiles { file_ids })));
         }
-        RpcCommand::GetFileInfo { file_id } => match state.file_snapshot(&file_id) {
-            Some(file) => {
+        RpcCommand::GetFileInfo { file_id } => match state.file_snapshot_checked(&file_id) {
+            Ok(Some(file)) => {
                 let _ = reply.send(Ok((
                     state.workspace_revision(),
                     RpcResult::FileInfo { file },
                 )));
             }
-            None => {
+            Ok(None) => {
                 let _ = reply.send(Err(RpcError::not_found("file is not open")
                     .with_request_id(&request_id)
                     .with_context("fileId", &file_id)));
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error.with_request_id(&request_id)));
             }
         },
         RpcCommand::SetFileEncoding { file_id, encoding } => {
@@ -2385,21 +2388,6 @@ fn unavailable_watch_status(
     }
 }
 
-/// 热路径内容读取的共享源基线栅栏：磁盘文件被替换/截断/原地改写后，
-/// 在监视刷新提交新版本前拒绝基于旧索引读取新字节的混合/陈旧视图；
-/// 纯追加且旧前缀未改写时旧快照仍是新文件的一致前缀，继续可读。
-fn ensure_source_baseline_for_read(
-    session: &mut Session,
-    file_id: &str,
-) -> Result<(), RpcError> {
-    if session.source_baseline_state() == SourceBaselineState::Stale {
-        return Err(RpcError::stale("source snapshot changed")
-            .with_context("fileId", file_id)
-            .with_context("reason", FILE_VIEW_UNAVAILABLE));
-    }
-    Ok(())
-}
-
 async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcResult, RpcError> {
     match command {
         RpcCommand::Ping => Ok(RpcResult::Pong {
@@ -2411,10 +2399,12 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             file_ids.sort();
             Ok(RpcResult::OpenFiles { file_ids })
         }
-        RpcCommand::GetFileInfo { file_id } => state
-            .file_snapshot(&file_id)
-            .map(|file| RpcResult::FileInfo { file })
-            .ok_or_else(|| RpcError::not_found("file is not open").with_context("fileId", &file_id)),
+        RpcCommand::GetFileInfo { file_id } => match state.file_snapshot_checked(&file_id)? {
+            Some(file) => Ok(RpcResult::FileInfo { file }),
+            None => Err(
+                RpcError::not_found("file is not open").with_context("fileId", &file_id)
+            ),
+        },
         RpcCommand::ListDirectory { path } => {
             let resolved = resolve_allowed_path(state, &path)?;
             let entries: Vec<DirectoryEntry> =
@@ -9372,6 +9362,141 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(bookmarks, RpcResult::Bookmarks { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_file_info_and_workspace_snapshot_fence_stale_bookmark_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        host.execute(
+            "snapshot-stale-bookmark",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 0,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 纯追加：旧快照仍是新文件的一致前缀，GetFileInfo 继续可用且书签停留在旧行。
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"gamma\n")
+            .unwrap();
+        let (_, append_info) = host
+            .execute(
+                "snapshot-info-append",
+                None,
+                RpcCommand::GetFileInfo {
+                    file_id: "f".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match append_info {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(file.line_count, 2);
+                assert_eq!(file.bookmarks.len(), 1);
+                assert_eq!(file.bookmarks[0].line_index, 0);
+            }
+            other => panic!("unexpected append file info: {other:?}"),
+        }
+
+        // 同 inode 截断重写为更长内容（旧前缀已改写）：书签引文 alpha 在新字节第 1 行，
+        // 旧快照只有 2 行，不得在刷新前基于新字节把书签从第 0 行误重定位到第 1 行。
+        std::fs::write(&path, "abcd\nalpha\nbeta\n").unwrap();
+
+        let (_, snapshot_result) = host
+            .execute("snapshot-stale", None, RpcCommand::GetSnapshot, None)
+            .await
+            .unwrap();
+        let snapshot = match snapshot_result {
+            RpcResult::Snapshot { snapshot } => snapshot,
+            other => panic!("unexpected snapshot result: {other:?}"),
+        };
+        let file = snapshot
+            .open_files
+            .iter()
+            .find(|file| file.file_id == "f")
+            .expect("snapshot should include open file");
+        assert_eq!(file.line_count, 2, "刷新前快照不得混入新行数");
+        assert_eq!(file.bookmarks.len(), 1);
+        assert_eq!(
+            file.bookmarks[0].line_index, 0,
+            "陈旧快照不得将书签误重定位到新字节的第 1 行"
+        );
+        let anchor = file.bookmarks[0]
+            .anchor
+            .as_ref()
+            .expect("应保留持久化锚点元数据");
+        assert!(anchor.dangling, "陈旧源下未解析锚点应标记悬空");
+
+        let info_err = host
+            .execute(
+                "snapshot-info-stale",
+                None,
+                RpcCommand::GetFileInfo {
+                    file_id: "f".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(info_err.code, RpcErrorCode::Stale, "get_file_info: {info_err:?}");
+        assert_eq!(
+            info_err.context.get("reason").map(String::as_str),
+            Some(FILE_VIEW_UNAVAILABLE)
+        );
+
+        // 刷新提交新源版本后，GetFileInfo/快照恢复并按新内容重定位书签。
+        let (_, watch) = host
+            .execute(
+                "snapshot-refresh",
+                None,
+                RpcCommand::CheckFileWatch {
+                    file_id: "f".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(watch, RpcResult::FileWatch { .. }));
+        let (_, refreshed_info) = host
+            .execute(
+                "snapshot-info-refreshed",
+                None,
+                RpcCommand::GetFileInfo {
+                    file_id: "f".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match refreshed_info {
+            RpcResult::FileInfo { file } => {
+                assert_eq!(file.line_count, 3);
+                assert_eq!(file.bookmarks.len(), 1);
+                assert_eq!(file.bookmarks[0].line_index, 1);
+                assert!(
+                    !file.bookmarks[0]
+                        .anchor
+                        .as_ref()
+                        .expect("refreshed anchor")
+                        .dangling
+                );
+            }
+            other => panic!("unexpected refreshed file info: {other:?}"),
+        }
     }
 
     async fn display_rows_via_host(

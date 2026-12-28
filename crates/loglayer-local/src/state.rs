@@ -3,10 +3,11 @@
 use crate::access::AccessPolicy;
 use crate::cache::PlanCache;
 use crate::conversion::{converted_from_to_dto, ConversionService};
+use crate::export_view::FILE_VIEW_UNAVAILABLE;
 use loglayer_protocol::{
     BookmarkEntry, CacheSourceStats, ContentAnchor, FileSnapshot, FileWatchStatus, LayerDto,
-    Principal, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion,
-    StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
+    Principal, RpcError, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId,
+    SourceVersion, StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
 };
 use loglayer_core::anchor::{
     anchor_for_line as core_anchor_for_line, resolve_anchor, AnchorRecord, AnchorResolution,
@@ -191,6 +192,21 @@ pub enum SourceBaselineState {
     SafeAppend,
     /// 文件被替换、截断或原地改写，旧索引与磁盘字节不再一致，读取需等待监视刷新。
     Stale,
+}
+
+/// 热路径内容读取/派生计算/快照读取的共享源基线栅栏：
+/// 磁盘文件被替换/截断/原地改写后，在监视刷新提交新版本前拒绝基于旧索引读取新字节的混合/陈旧视图；
+/// 纯追加且旧前缀未改写时旧快照仍是新文件的一致前缀，继续可读。
+pub(crate) fn ensure_source_baseline_for_read(
+    session: &mut Session,
+    file_id: &str,
+) -> Result<(), RpcError> {
+    if session.source_baseline_state() == SourceBaselineState::Stale {
+        return Err(RpcError::stale("source snapshot changed")
+            .with_context("fileId", file_id)
+            .with_context("reason", FILE_VIEW_UNAVAILABLE));
+    }
+    Ok(())
 }
 
 impl Session {
@@ -468,6 +484,17 @@ impl Session {
     }
 
     pub fn to_file_snapshot(&self, file_id: &str) -> FileSnapshot {
+        self.to_file_snapshot_with_stale_source(file_id, false)
+    }
+
+    /// 构造文件快照；`source_stale=true` 时磁盘源已被外部改写/替换但尚未刷新，
+    /// 不得基于当前映射解析书签锚点（会把旧书签误重定位到新字节），
+    /// 改为保留旧存储行并标记锚点悬空，待监视刷新后按新版本重新解析。
+    pub fn to_file_snapshot_with_stale_source(
+        &self,
+        file_id: &str,
+        source_stale: bool,
+    ) -> FileSnapshot {
         let name = self
             .source_path
             .file_name()
@@ -496,7 +523,11 @@ impl Session {
             layers: self.layers_dto(),
             search: self.search_dto(),
             revision: self.revision,
-            bookmarks: self.bookmarks_dto(),
+            bookmarks: if source_stale {
+                self.bookmarks_dto_stale_fallback()
+            } else {
+                self.bookmarks_dto()
+            },
             display_layout: self.display_layout(),
             watch: Some(self.watch_status(file_id)),
             converted_from: self
@@ -504,6 +535,27 @@ impl Session {
                 .as_ref()
                 .map(converted_from_to_dto),
         }
+    }
+
+    /// 陈旧源快照中的书签 DTO：不使用当前映射解析锚点，仅保留旧行号并将已有锚点标记悬空。
+    fn bookmarks_dto_stale_fallback(&self) -> Vec<BookmarkEntry> {
+        let line_count = self.source.line_count();
+        self.bookmarks
+            .iter()
+            .filter(|(line, _)| **line < line_count)
+            .map(|(line, comment)| {
+                let anchor = self.bookmark_anchors.get(line).map(|existing| {
+                    let mut anchor = existing.clone();
+                    anchor.dangling = true;
+                    anchor
+                });
+                BookmarkEntry {
+                    line_index: *line,
+                    comment: comment.clone(),
+                    anchor,
+                }
+            })
+            .collect()
     }
 
     pub fn visible_len(&self) -> u64 {
@@ -911,8 +963,20 @@ impl AppState {
 
     pub fn file_snapshot(&self, file_id: &str) -> Option<FileSnapshot> {
         let arc = self.get_session(file_id)?;
-        let session = arc.lock().unwrap();
-        Some(session.to_file_snapshot(file_id))
+        let mut session = arc.lock().unwrap();
+        let stale = session.source_baseline_state() == SourceBaselineState::Stale;
+        Some(session.to_file_snapshot_with_stale_source(file_id, stale))
+    }
+
+    /// GetFileInfo 入口的共享栅栏：陈旧源返回可静默丢弃的 `stale`，
+    /// 不基于旧索引/新字节构造不一致的书签快照；安全追加仍可服务旧快照。
+    pub fn file_snapshot_checked(&self, file_id: &str) -> Result<Option<FileSnapshot>, RpcError> {
+        let Some(arc) = self.get_session(file_id) else {
+            return Ok(None);
+        };
+        let mut session = arc.lock().unwrap();
+        ensure_source_baseline_for_read(&mut session, file_id)?;
+        Ok(Some(session.to_file_snapshot(file_id)))
     }
 
     pub fn workspace_descriptor(&self) -> Option<WorkspaceDescriptor> {
@@ -2539,5 +2603,48 @@ mod plan_cache_policy_tests {
         assert!(!layers_allow_cache(&layers_from(serde_json::json!({
             "unit": "hours", "value": "1"
         }))));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn stale_snapshot_fallback_keeps_line_and_marks_anchor_dangling_without_mutating_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = AppState::new();
+        let mut session =
+            Session::open(&state, "f", path.to_str().unwrap(), None).unwrap();
+        let anchor = session.anchor_for_line(0).expect("line 0 anchor");
+        session.bookmarks.insert(0, "note".into());
+        session.bookmark_anchors.insert(0, anchor.clone());
+
+        let fresh = session.to_file_snapshot_with_stale_source("f", false);
+        assert_eq!(fresh.bookmarks.len(), 1);
+        assert_eq!(fresh.bookmarks[0].line_index, 0);
+        assert_eq!(fresh.bookmarks[0].comment, "note");
+        assert!(!fresh.bookmarks[0].anchor.as_ref().unwrap().dangling);
+
+        let stale = session.to_file_snapshot_with_stale_source("f", true);
+        assert_eq!(stale.line_count, 2);
+        assert_eq!(stale.bookmarks.len(), 1);
+        assert_eq!(stale.bookmarks[0].line_index, 0);
+        assert_eq!(stale.bookmarks[0].comment, "note");
+        let stale_anchor = stale.bookmarks[0].anchor.as_ref().unwrap();
+        assert!(stale_anchor.dangling);
+        assert_eq!(stale_anchor.byte_start, anchor.byte_start);
+        assert_eq!(stale_anchor.byte_end, anchor.byte_end);
+
+        // 陈旧视图仅影响 DTO，不改写会话持久化锚点状态；刷新后仍可正常解析。
+        assert_eq!(
+            session.bookmark_anchors.get(&0).map(|a| a.dangling),
+            Some(false)
+        );
+        let recovered = session.to_file_snapshot_with_stale_source("f", false);
+        assert_eq!(recovered.bookmarks[0].line_index, 0);
+        assert!(!recovered.bookmarks[0].anchor.as_ref().unwrap().dangling);
     }
 }
