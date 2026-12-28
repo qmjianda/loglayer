@@ -74,6 +74,37 @@ describe('LogViewerOverlays 浮层', () => {
     expect(p.onCloseContextMenu).toHaveBeenCalled();
   });
 
+  it('行尚未解析时隐藏行操作并禁用行相关回退，避免回调收到未知索引', () => {
+    const p = props({
+      contextMenu: { x: 10, y: 20, text: '', lineContent: '', lineIndex: 0 },
+      displayRows: new Map(),
+    });
+    const { container } = render(<LogViewerOverlays {...p} />);
+
+    expect(screen.queryByRole('menuitem', { name: '切换书签' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '复制整行' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '复制整行（含行号）' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '展开 JSON' })).toBeNull();
+    expect(p.onToggleBookmark).not.toHaveBeenCalled();
+    expect(container).toBeTruthy();
+  });
+
+  it('行内容不是 JSON 时即使选中文本是 JSON 也不提供展开 JSON', () => {
+    const p = props({
+      contextMenu: {
+        x: 10,
+        y: 20,
+        text: '{"selected":true}',
+        lineContent: 'plain log line',
+        lineIndex: 0,
+      },
+    });
+    render(<LogViewerOverlays {...p} />);
+
+    expect(screen.getByRole('menuitem', { name: '复制选中内容' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: '展开 JSON' })).toBeNull();
+  });
+
   it('展开 JSON 回传行号并关闭菜单', () => {
     const p = props({
       contextMenu: {
@@ -83,6 +114,18 @@ describe('LogViewerOverlays 浮层', () => {
         lineContent: '{"level":"ERROR"}',
         lineIndex: 3,
       },
+      displayRows: new Map([
+        [
+          3,
+          {
+            kind: 'line' as const,
+            index: 8,
+            content: '{"level":"ERROR"}',
+            segments: [],
+            hidden: false,
+          },
+        ],
+      ]),
     });
     render(<LogViewerOverlays {...p} />);
 
