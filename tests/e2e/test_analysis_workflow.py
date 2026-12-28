@@ -226,3 +226,29 @@ def test_context_menu_requires_loaded_line_and_supports_light_theme(page, level_
     page.keyboard.press("Escape")
     expect(page.locator(".context-menu-popup")).to_have_count(0)
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_context_menu_traps_tab_and_returns_focus(page, level_log, frontend_errors):
+    helpers.open_file_via_picker(page, str(level_log))
+    row = page.locator(".log-row").first
+    expect(row).to_be_visible()
+    add_button = page.locator('button[title="添加图层"]:visible').first
+    add_button.focus()
+    row.click(button="right")
+    menu = page.locator(".context-menu-popup")
+    expect(menu).to_be_visible(timeout=5000)
+
+    # 打开后焦点位于首个菜单项；Shift+Tab 在菜单内循环，不逃逸到页面其他控件
+    assert page.evaluate(
+        "() => !!document.activeElement?.closest('.context-menu-popup')"
+    ), "右键菜单打开后焦点应位于菜单内"
+    page.keyboard.press("Shift+Tab")
+    assert page.evaluate(
+        "() => !!document.activeElement?.closest('.context-menu-popup')"
+    ), "Shift+Tab 应将焦点限制在菜单内"
+
+    page.keyboard.press("Escape")
+    expect(page.locator(".context-menu-popup")).to_have_count(0)
+    assert page.evaluate("() => document.activeElement?.getAttribute('title')") == "添加图层"
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"

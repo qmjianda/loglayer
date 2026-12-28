@@ -19,6 +19,7 @@ import {
 import type { OpenFileDetailedResult, TextInspection } from '../utils/invalidLogFile';
 import { basename, removeFromSet, addToSet } from '../utils';
 import { baseNameForPath, isAbsoluteFsPath, pathKey } from '../utils/pathIdentity';
+import { invalidateBookmarkCache } from './useBookmarks';
 import { timingLog } from '../utils/timing';
 import type { ConvertedFromMetadata, FileLoadedInfo } from './useBridge';
 
@@ -375,6 +376,7 @@ export function useFileManagement(): UseFileManagementReturn {
 
       // 2. Clean up local metadata（清除计数，重新打开时才能触发 openFile）
       clearBridgedCount(fileId);
+      invalidateBookmarkCache(fileId);
       setProcessedCache((prev) => {
         const next = { ...prev };
         delete next[fileId];
@@ -406,6 +408,7 @@ export function useFileManagement(): UseFileManagementReturn {
       logger.error('useFileManagement', `Error closing file ${fileId}:`, err),
     );
     clearBridgedCount(fileId);
+    invalidateBookmarkCache(fileId);
     setProcessedCache((prev) => {
       const next = { ...prev };
       delete next[fileId];

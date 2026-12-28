@@ -13,6 +13,7 @@ import { FoldPlaceholderRow } from './logViewer/FoldPlaceholderRow';
 import { LogViewerOverlays } from './logViewer/LogViewerOverlays';
 import type { CommentPopoverState, ContextMenuState } from './logViewer/LogViewerOverlays';
 import { computeRevealScrollTop } from '../utils/revealScroll';
+import { trapTabFocus } from '../utils/keyboard';
 import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRange';
 import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
 import { buildLayerPlan } from '../rendering/layerPlan';
@@ -833,8 +834,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     onLineClick?.(index, physical);
   };
 
-  // 右键菜单键盘导航：↑/↓ 循环移动焦点，Home/End 跳到首/末项
+  // 右键菜单键盘导航：Tab/Shift+Tab 在菜单内循环聚焦，↑/↓ 循环移动，Home/End 跳到首/末项
   const handleContextMenuKeyDown = (e: React.KeyboardEvent) => {
+    if (trapTabFocus(e, contextMenuRef.current)) return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
     const items = Array.from(
       contextMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
@@ -942,6 +944,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         <div
           ref={containerRef}
           data-logviewer="true"
+          tabIndex={-1}
           className="h-full w-full overflow-auto relative log-viewer-scroller select-text"
           style={{ backgroundColor: colors.BACKGROUND, overflowAnchor: 'none' }}
           onContextMenu={handleContextMenu}
@@ -1062,6 +1065,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
             contextMenu={contextMenu}
             contextMenuPosition={contextMenuPosition}
             contextMenuRef={contextMenuRef}
+            fallbackFocusRef={containerRef}
             onContextMenuKeyDown={handleContextMenuKeyDown}
             onCloseContextMenu={() => setContextMenu(null)}
             onExpandJson={setExpandedJsonLine}

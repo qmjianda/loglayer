@@ -12,6 +12,11 @@ import {
   useFileManagement,
   type FileData,
 } from './useFileManagement';
+import { invalidateBookmarkCache } from './useBookmarks';
+
+vi.mock('./useBookmarks', () => ({
+  invalidateBookmarkCache: vi.fn(),
+}));
 
 vi.mock('../bridge_client', () => ({
   openFile: vi.fn().mockResolvedValue(true),
@@ -580,5 +585,30 @@ describe('打开文件失败时 loading 状态清理', () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+});
+
+describe('useFileManagement 关闭文件清理书签缓存', () => {
+  it('handleFileRemove 与 handleFileClosed 均使对应文件书签缓存失效', async () => {
+    const invalidate = vi.mocked(invalidateBookmarkCache);
+    invalidate.mockClear();
+    const { result } = renderHook(() => useFileManagement());
+    act(() => {
+      result.current.setFiles([
+        makeFile({ id: 'f1' }),
+        makeFile({ id: 'f2', name: 'b.log', path: '/tmp/b.log' }),
+      ]);
+    });
+
+    act(() => {
+      result.current.handleFileRemove('f1');
+      result.current.handleFileClosed('f2');
+    });
+
+    expect(invalidate).toHaveBeenCalledWith('f1');
+    expect(invalidate).toHaveBeenCalledWith('f2');
+    await act(async () => {
+      await Promise.resolve();
+    });
   });
 });

@@ -247,6 +247,25 @@ describe('useBookmarks 请求竞态', () => {
     expect(result.current.bookmarkAnchors[3]?.quote).toBe('WARN');
   });
 
+  it('invalidateBookmarkCache 清除某文件缓存后重新挂载不展示旧值并重新请求', async () => {
+    getBookmarksMock.mockResolvedValueOnce({ 1: 'cached' });
+    const first = renderHook(() => useBookmarks('A'));
+    await waitFor(() => expect(first.result.current.bookmarks).toEqual({ 1: 'cached' }));
+    first.unmount();
+    invalidateBookmarkCache('A');
+
+    const pending = deferred<Record<number, string>>();
+    getBookmarksMock.mockReturnValueOnce(pending.promise);
+    const second = renderHook(() => useBookmarks('A'));
+    await waitFor(() => expect(getBookmarksMock).toHaveBeenCalledTimes(2));
+    expect(second.result.current.bookmarks).toEqual({});
+
+    await act(async () => {
+      pending.resolve({ 2: 'fresh' });
+    });
+    await waitFor(() => expect(second.result.current.bookmarks).toEqual({ 2: 'fresh' }));
+  });
+
   it('非法行索引不触发书签写入请求，也不污染乐观状态', async () => {
     getBookmarksMock.mockResolvedValue({});
     const { result } = renderHook(() => useBookmarks('A'));

@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { handleActivationKey, isEditableEventTarget, isSelfTargetedEvent } from './keyboard';
+import {
+  getFocusableElements,
+  handleActivationKey,
+  isEditableEventTarget,
+  isSelfTargetedEvent,
+  trapTabFocus,
+} from './keyboard';
 
 describe('isEditableEventTarget', () => {
   it('识别输入、文本域、下拉与 contentEditable 目标', () => {
@@ -70,5 +76,60 @@ describe('handleActivationKey', () => {
     handleActivationKey(nested, action);
     expect(action).not.toHaveBeenCalled();
     expect(nested.preventDefault).not.toHaveBeenCalled();
+  });
+});
+
+describe('getFocusableElements / trapTabFocus', () => {
+  it('收集容器内可聚焦控件（含嵌套子项）并跳过禁用控件', () => {
+    const root = document.createElement('div');
+    const a = document.createElement('button');
+    const nested = document.createElement('div');
+    const b = document.createElement('button');
+    const disabled = document.createElement('button');
+    disabled.disabled = true;
+    const hidden = document.createElement('button');
+    hidden.setAttribute('hidden', '');
+    nested.appendChild(b);
+    root.append(a, nested, disabled, hidden);
+    document.body.appendChild(root);
+    try {
+      expect(getFocusableElements(root)).toEqual([a, b]);
+      expect(getFocusableElements(null)).toEqual([]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('Tab/Shift+Tab 在容器内循环聚焦并仅拦截 Tab', () => {
+    const root = document.createElement('div');
+    const a = document.createElement('button');
+    const b = document.createElement('button');
+    const nested = document.createElement('div');
+    const c = document.createElement('button');
+    nested.appendChild(c);
+    root.append(a, b, nested);
+    document.body.appendChild(root);
+    try {
+      a.focus();
+      const forward = { key: 'Tab', shiftKey: false, preventDefault: vi.fn() };
+      expect(trapTabFocus(forward, root)).toBe(true);
+      expect(forward.preventDefault).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(b);
+
+      trapTabFocus({ key: 'Tab', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(c);
+
+      trapTabFocus({ key: 'Tab', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(a);
+
+      trapTabFocus({ key: 'Tab', shiftKey: true, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(c);
+
+      const other = { key: 'Enter', shiftKey: false, preventDefault: vi.fn() };
+      expect(trapTabFocus(other, root)).toBe(false);
+      expect(other.preventDefault).not.toHaveBeenCalled();
+    } finally {
+      root.remove();
+    }
   });
 });
