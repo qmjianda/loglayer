@@ -640,6 +640,12 @@ async fn run_actor(
                         .with_context("fileId", &file_id)));
                     continue;
                 }
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    // 计算期间磁盘源被替换/原地改写：丢弃基于旧索引得到的计划，不写会话/计划缓存。
+                    session.active_cancel = None;
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 let is_search = search
                     .as_ref()
                     .map(|cfg| !cfg.query.is_empty())
@@ -795,6 +801,9 @@ fn spawn_stats_job(state: &Arc<AppState>, file_id: String, session_arc: Arc<Mute
     }
     let (stats_seq, source, layers, search) = {
         let mut session = session_arc.lock().unwrap();
+        if session.source_baseline_state() == SourceBaselineState::Stale {
+            return;
+        }
         session.stats_seq += 1;
         (
             session.stats_seq,
@@ -818,8 +827,13 @@ fn spawn_stats_job(state: &Arc<AppState>, file_id: String, session_arc: Arc<Mute
         if !Arc::ptr_eq(&current_arc, &session_arc) {
             return;
         }
-        if current_arc.lock().unwrap().stats_seq != stats_seq {
-            return;
+        {
+            let mut session = current_arc.lock().unwrap();
+            if session.stats_seq != stats_seq
+                || session.source_baseline_state() == SourceBaselineState::Stale
+            {
+                return;
+            }
         }
         let stats = stats
             .into_iter()
@@ -1304,6 +1318,10 @@ async fn dispatch_mutation(
             };
             let (visible_len, match_count, display_layout) = {
                 let mut session = session_arc.lock().unwrap();
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
                 session.layers = parsed_layers;
                 session.layers_json = layers_json;
                 session.render_layers = parse_render_layers_from_json(&session.layers_json);
@@ -1337,6 +1355,10 @@ async fn dispatch_mutation(
             };
             let (bookmarks, revision, changed) = {
                 let mut session = session_arc.lock().unwrap();
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
                 let mut changed = false;
                 if let Some(idx) = session.valid_bookmark_index(line_index) {
                     if let Some(key) = session.bookmark_key_for_line(idx) {
@@ -1428,6 +1450,10 @@ async fn dispatch_mutation(
             };
             let (bookmarks, revision, changed) = {
                 let mut session = session_arc.lock().unwrap();
+                if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+                    let _ = reply.send(Err(error.with_request_id(&request_id)));
+                    return;
+                }
                 let mut changed = false;
                 if let Some(idx) = session.valid_bookmark_index(line_index) {
                     if let Some(key) = session.bookmark_key_for_line(idx) {
@@ -1860,6 +1886,12 @@ fn spawn_plan_job(
 
     let (job_seq, source, generation, summary_cache) = {
         let mut session = session_arc.lock().unwrap();
+        // 计划/搜索与热读共用源基线栅栏：磁盘已替换/原地改写时不得基于旧行索引计算新视图，
+        // 否则提交的计划会混合新旧字节；纯追加旧前缀一致仍可继续服务旧快照。
+        if let Err(error) = ensure_source_baseline_for_read(&mut session, &file_id) {
+            let _ = reply.send(Err(error.with_request_id(&request_id)));
+            return;
+        }
         session.job_seq += 1;
         let job_seq = session.job_seq;
         if let Some(previous) = session.active_cancel.replace(cancel.clone()) {
@@ -2677,7 +2709,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
         }
         RpcCommand::GetBookmarks { file_id } => {
             let bookmarks = match state.get_session(&file_id) {
-                Some(arc) => arc.lock().unwrap().bookmarks_dto(),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.bookmarks_dto()
+                }
                 None => Vec::new(),
             };
             Ok(RpcResult::Bookmarks { bookmarks })
@@ -2688,10 +2724,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             direction,
         } => {
             let visual_index = match state.get_session(&file_id) {
-                Some(arc) => arc
-                    .lock()
-                    .unwrap()
-                    .bookmark_nearest_visual(current_index, direction_str(direction)),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.bookmark_nearest_visual(current_index, direction_str(direction))
+                }
                 None => -1,
             };
             Ok(RpcResult::NearestBookmarkIndex { visual_index })
@@ -2702,10 +2739,11 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             direction,
         } => {
             let physical_index = match state.get_session(&file_id) {
-                Some(arc) => arc
-                    .lock()
-                    .unwrap()
-                    .nearest_bookmark_physical(physical_index, direction_str(direction)),
+                Some(arc) => {
+                    let mut session = arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
+                    session.nearest_bookmark_physical(physical_index, direction_str(direction))
+                }
                 None => -1,
             };
             Ok(RpcResult::NearestBookmarkPhysical { physical_index })
@@ -9016,6 +9054,324 @@ mod tests {
             }
             other => panic!("unexpected watch result: {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plan_view_decorations_and_bookmarks_reject_stale_source_before_watch_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+
+        host.execute(
+            "stale-view-initial",
+            None,
+            view_layers(vec![layer_filter("alpha")], None),
+            None,
+        )
+        .await
+        .unwrap();
+        host.execute(
+            "stale-bookmark-initial",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 0,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 同 inode 同大小原地改写：旧索引下的计划计算/锚点解析不得基于新字节提交。
+        std::fs::write(&path, "ALPHA\nBETA\n").unwrap();
+
+        let view_err = host
+            .execute(
+                "stale-view",
+                None,
+                view_layers(vec![layer_filter("ALPHA")], None),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(view_err.code, RpcErrorCode::Stale, "apply_view: {view_err:?}");
+        assert_eq!(
+            view_err.context.get("reason").map(String::as_str),
+            Some(FILE_VIEW_UNAVAILABLE)
+        );
+
+        // 命中旧计划缓存键（filter alpha 在改写前已缓存）同样不得绕过基线栅栏返回陈旧计划。
+        let cached_err = host
+            .execute(
+                "stale-view-cached",
+                None,
+                view_layers(vec![layer_filter("alpha")], None),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            cached_err.code,
+            RpcErrorCode::Stale,
+            "apply_view cached: {cached_err:?}"
+        );
+
+        let search_err = host
+            .execute(
+                "stale-search",
+                None,
+                RpcCommand::Search {
+                    file_id: "f".into(),
+                    query: "ALPHA".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(search_err.code, RpcErrorCode::Stale, "search: {search_err:?}");
+
+        let decorate_err = host
+            .execute(
+                "stale-decorations",
+                None,
+                RpcCommand::SetDecorations {
+                    file_id: "f".into(),
+                    layers: vec![layer_filter("beta")],
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            decorate_err.code,
+            RpcErrorCode::Stale,
+            "set_decorations: {decorate_err:?}"
+        );
+
+        let bookmarks_err = host
+            .execute(
+                "stale-bookmarks",
+                None,
+                RpcCommand::GetBookmarks { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            bookmarks_err.code,
+            RpcErrorCode::Stale,
+            "get_bookmarks: {bookmarks_err:?}"
+        );
+
+        let nearest_err = host
+            .execute(
+                "stale-nearest-bookmark",
+                None,
+                RpcCommand::GetNearestBookmarkIndex {
+                    file_id: "f".into(),
+                    current_index: 0,
+                    direction: NavigationDirection::Next,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            nearest_err.code,
+            RpcErrorCode::Stale,
+            "get_nearest_bookmark_index: {nearest_err:?}"
+        );
+
+        let nearest_physical_err = host
+            .execute(
+                "stale-nearest-bookmark-physical",
+                None,
+                RpcCommand::GetNearestBookmarkPhysical {
+                    file_id: "f".into(),
+                    physical_index: 0,
+                    direction: NavigationDirection::Next,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            nearest_physical_err.code,
+            RpcErrorCode::Stale,
+            "get_nearest_bookmark_physical: {nearest_physical_err:?}"
+        );
+
+        let toggle_err = host
+            .execute(
+                "stale-toggle-bookmark",
+                None,
+                RpcCommand::ToggleBookmark {
+                    file_id: "f".into(),
+                    line_index: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            toggle_err.code,
+            RpcErrorCode::Stale,
+            "toggle_bookmark: {toggle_err:?}"
+        );
+
+        let comment_err = host
+            .execute(
+                "stale-bookmark-comment",
+                None,
+                RpcCommand::UpdateBookmarkComment {
+                    file_id: "f".into(),
+                    line_index: 0,
+                    comment: "changed".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            comment_err.code,
+            RpcErrorCode::Stale,
+            "update_bookmark_comment: {comment_err:?}"
+        );
+
+        // 监视刷新提交新源版本后，视图/搜索/书签恢复可用，且拒绝期间未污染书签。
+        let (_, watch) = host
+            .execute(
+                "stale-watch-refresh",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watch {
+            RpcResult::FileWatch { status } => assert_eq!(status.state, WatchState::Ready),
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+
+        host.execute(
+            "stale-view-refreshed",
+            None,
+            view_layers(vec![layer_filter("ALPHA")], None),
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, refreshed) = host
+            .execute(
+                "stale-visible-refreshed",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match refreshed {
+            RpcResult::VisibleLines { lines } => {
+                let contents: Vec<&str> = lines
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|row| row.content.as_str())
+                    .collect();
+                assert_eq!(contents, vec!["ALPHA"]);
+            }
+            other => panic!("unexpected visible lines result: {other:?}"),
+        }
+        let (_, bookmarks) = host
+            .execute(
+                "stale-bookmarks-refreshed",
+                None,
+                RpcCommand::GetBookmarks { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match bookmarks {
+            RpcResult::Bookmarks { bookmarks } => {
+                assert_eq!(bookmarks.len(), 1);
+                assert_eq!(bookmarks[0].line_index, 0);
+                assert_eq!(bookmarks[0].comment, "");
+            }
+            other => panic!("unexpected bookmarks result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_commands_allow_safe_append_before_watch_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"gamma\n")
+            .unwrap();
+
+        // 纯追加且旧前缀未改写：旧快照仍是新文件的一致前缀，计划/装饰/书签入口可继续服务旧版本。
+        host.execute(
+            "append-view",
+            None,
+            view_layers(vec![layer_filter("alpha")], None),
+            None,
+        )
+        .await
+        .unwrap();
+        host.execute(
+            "append-decorations",
+            None,
+            RpcCommand::SetDecorations {
+                file_id: "f".into(),
+                layers: vec![layer_filter("alpha")],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        host.execute(
+            "append-bookmark",
+            None,
+            RpcCommand::ToggleBookmark {
+                file_id: "f".into(),
+                line_index: 0,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, bookmarks) = host
+            .execute(
+                "append-bookmarks",
+                None,
+                RpcCommand::GetBookmarks { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(bookmarks, RpcResult::Bookmarks { .. }));
     }
 
     async fn display_rows_via_host(
