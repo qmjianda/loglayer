@@ -1,6 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { LayerPreset, LayerRegistryEntry, LayerType } from '../../types';
+import { useFocusReturn } from '../../hooks/useFocusReturn';
+import { trapTabFocus } from '../../utils/keyboard';
 
 const ICON_LIBRARY: Record<string, React.ReactNode> = {
   filter: (
@@ -134,6 +136,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
   onClose,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
+  useFocusReturn(menuRef);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -169,6 +172,7 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
   return createPortal(
     <div
       ref={menuRef}
+      onKeyDown={(event) => trapTabFocus(event, menuRef.current)}
       className="fixed bg-theme-surface border border-theme-default shadow-2xl rounded py-1 z-[2000] animate-in fade-in zoom-in-95 duration-100 overflow-y-auto custom-scrollbar"
       style={{
         top: anchorRect.bottom + 4,
@@ -277,11 +281,12 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
               </button>
               <button
                 type="button"
+                aria-label="删除预设"
                 onClick={(e) => {
                   e.stopPropagation();
                   onDeletePreset(preset.id);
                 }}
-                className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-theme-muted opacity-0 group-hover/preset:opacity-100 hover:text-theme-danger transition-opacity"
+                className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-theme-muted opacity-0 group-hover/preset:opacity-100 focus-visible:opacity-100 hover:text-theme-danger transition-opacity"
                 title="删除预设"
               >
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">

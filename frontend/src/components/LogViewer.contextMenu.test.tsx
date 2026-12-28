@@ -261,4 +261,64 @@ describe('LogViewer 右键菜单视口避让', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: '切换书签' }));
     expect(onToggleBookmark).toHaveBeenCalledWith(2);
   });
+
+  it('Escape 关闭菜单后焦点归还打开前的触发元素', async () => {
+    mockLoadedRow();
+    const { container } = render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
+    const row = await waitForRow();
+    const trigger = document.createElement('button');
+    container.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+    const items = await screen.findAllByRole('menuitem');
+    await waitFor(() => expect(document.activeElement).toBe(items[0]));
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(document.querySelector('.context-menu-popup')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it('无预置焦点时右键关闭菜单后聚焦日志视图容器，焦点不丢到 body', async () => {
+    mockLoadedRow();
+    render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
+    const row = await waitForRow();
+    expect(document.activeElement).toBe(document.body);
+
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+    await screen.findAllByRole('menuitem');
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-logviewer]'));
+    });
+  });
+
+  it('菜单内 Tab/Shift+Tab 循环聚焦并覆盖高亮色板子项，不逃逸出菜单', async () => {
+    mockLoadedRow();
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => 'ERROR failure',
+    } as unknown as Selection);
+    render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+
+    const items = await screen.findAllByRole('menuitem');
+    await waitFor(() => expect(document.activeElement).toBe(items[0]));
+
+    fireEvent.keyDown(items[0], { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    fireEvent.keyDown(items[items.length - 1], { key: 'Tab' });
+    expect(document.activeElement).toBe(items[0]);
+
+    const highlightItem = screen.getByRole('menuitem', { name: /高亮/ });
+    highlightItem.focus();
+    fireEvent.click(highlightItem);
+    const submenu = await screen.findByTestId('highlight-color-submenu');
+    const swatch = submenu.querySelector('button') as HTMLButtonElement;
+    expect(swatch).toBeTruthy();
+    fireEvent.keyDown(highlightItem, { key: 'Tab' });
+    expect(document.activeElement).toBe(swatch);
+  });
 });

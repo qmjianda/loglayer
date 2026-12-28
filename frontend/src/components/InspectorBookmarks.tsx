@@ -69,7 +69,7 @@ export const InspectorBookmarks: React.FC<InspectorBookmarksProps> = ({
                       e.stopPropagation();
                       onToggleBookmark(idx);
                     }}
-                    className="opacity-0 group-hover:opacity-100 text-theme-muted hover:text-theme-danger transition-all p-1"
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-theme-muted hover:text-theme-danger transition-all p-1"
                     title="删除书签"
                   >
                     <svg

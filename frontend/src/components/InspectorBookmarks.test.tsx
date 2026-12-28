@@ -38,6 +38,7 @@ describe('InspectorBookmarks 键盘可访问性', () => {
 
     const remove = screen.getByRole('button', { name: '删除书签' });
     expect(remove.getAttribute('type')).toBe('button');
+    expect(remove.className).toContain('focus-visible:opacity-100');
     fireEvent.keyDown(remove, { key: 'Enter' });
     fireEvent.click(remove);
     expect(onToggleBookmark).toHaveBeenCalledWith(5);

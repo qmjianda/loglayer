@@ -38,3 +38,44 @@ export function handleActivationKey(
   event.preventDefault();
   action();
 }
+
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'a[href]',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+/** 按文档顺序收集容器内可参与 Tab 顺序的可聚焦控件（含嵌套子菜单项）。 */
+export function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
+/**
+ * 弹出菜单 Tab/Shift+Tab 焦点循环防线：焦点仅在容器内可聚焦控件间移动，
+ * 避免菜单打开时焦点逃逸到页面其他区域后方向键/Escape 失效。
+ */
+export function trapTabFocus(
+  event: Pick<ReactKeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'>,
+  container: HTMLElement | null,
+): boolean {
+  if (event.key !== 'Tab') return false;
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) return false;
+  event.preventDefault();
+  const current = focusables.indexOf(document.activeElement as HTMLElement);
+  const delta = event.shiftKey ? -1 : 1;
+  const next =
+    current < 0
+      ? event.shiftKey
+        ? focusables.length - 1
+        : 0
+      : (current + delta + focusables.length) % focusables.length;
+  focusables[next]?.focus();
+  return true;
+}

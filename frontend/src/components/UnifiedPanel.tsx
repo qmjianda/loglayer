@@ -216,7 +216,7 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                     <button
                       type="button"
                       aria-label="从最近文件中移除"
-                      className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-theme-danger/20 hover:text-theme-danger text-theme-muted"
+                      className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-theme-danger/20 hover:text-theme-danger text-theme-muted"
                       title="从最近文件中移除"
                       onClick={(event) => {
                         event.stopPropagation();
@@ -298,7 +298,7 @@ export const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                 <button
                   type="button"
                   aria-label="从历史中删除"
-                  className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-theme-danger/20 hover:text-theme-danger text-theme-muted"
+                  className="w-4 h-4 ml-1 shrink-0 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-theme-danger/20 hover:text-theme-danger text-theme-muted"
                   title="从历史中删除"
                   onClick={(e) => {
                     e.stopPropagation();

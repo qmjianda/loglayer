@@ -120,6 +120,42 @@ describe('AddLayerMenu', () => {
     });
   });
 
+  it('关闭卸载后焦点归还触发元素，Tab 在菜单内循环', async () => {
+    const trigger = document.createElement('button');
+    document.body.appendChild(trigger);
+    trigger.focus();
+    try {
+      const p = props();
+      const { unmount } = render(<AddLayerMenu {...p} />);
+      await waitFor(() => {
+        expect(document.activeElement).toBe(screen.getByText('高亮').closest('button'));
+      });
+
+      const menu = screen.getByText('核心图层').parentElement as HTMLElement;
+      const buttons = Array.from(menu.querySelectorAll('button')) as HTMLButtonElement[];
+      buttons[buttons.length - 1].focus();
+      fireEvent.keyDown(buttons[buttons.length - 1], { key: 'Tab' });
+      expect(document.activeElement).toBe(buttons[0]);
+      fireEvent.keyDown(buttons[0], { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(buttons[buttons.length - 1]);
+
+      unmount();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
+
+  it('删除预设按钮具备可访问名称且键盘聚焦可见', () => {
+    const p = props();
+    render(<AddLayerMenu {...p} />);
+
+    const remove = screen.getByRole('button', { name: '删除预设' });
+    expect(remove.className).toContain('focus-visible:opacity-100');
+    fireEvent.click(remove);
+    expect(p.onDeletePreset).toHaveBeenCalledWith('p1');
+  });
+
   it('点击外部关闭', () => {
     const p = props();
     render(<AddLayerMenu {...p} />);

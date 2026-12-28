@@ -410,7 +410,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                         e.stopPropagation();
                         removeFromHistory(index);
                       }}
-                      className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center text-theme-muted hover:text-theme-danger transition-all"
+                      className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 w-4 h-4 flex items-center justify-center text-theme-muted hover:text-theme-danger transition-all"
                     >
                       <svg
                         className="w-3 h-3"
