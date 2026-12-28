@@ -570,14 +570,16 @@ pub fn render_line_content(
     }
 }
 
-const VIEW_LINE_MAX_BYTES: usize = 10_000;
-const VIEW_LINE_TRUNCATED_MARKER: &str = "... [truncated]";
+pub const VIEW_LINE_MAX_BYTES: usize = 10_000;
+pub const VIEW_LINE_TRUNCATED_MARKER: &str = "... [truncated]";
 
-/// 与宿主行读取契约一致：CR 清除/行内 LF 转空格，按 UTF-8 边界截断到 10000 字节并追加标记，再应用 Transform。
-fn prepare_visible_line_text(raw: &str, transform_layers: &[LayerSpec]) -> String {
+/// 统一的行内容清洗与字节上限截断契约：移除 CR、将行内 LF 替换为空格；
+/// 超过 `max_bytes` 时按 UTF-8 字符边界截断，`mark_truncated` 为真则追加 `... [truncated]`。
+/// 渲染、导出与工作区搜索结果内容共用此函数，避免超长行响应/显示漂移。
+pub fn clean_and_truncate_line(raw: &str, max_bytes: usize, mark_truncated: bool) -> String {
     let cleaned = raw.replace('\r', "").replace('\n', " ");
-    let (mut content, truncated) = if cleaned.len() > VIEW_LINE_MAX_BYTES {
-        let mut end = VIEW_LINE_MAX_BYTES;
+    let (mut content, truncated) = if cleaned.len() > max_bytes {
+        let mut end = max_bytes;
         while end > 0 && !cleaned.is_char_boundary(end) {
             end -= 1;
         }
@@ -585,9 +587,15 @@ fn prepare_visible_line_text(raw: &str, transform_layers: &[LayerSpec]) -> Strin
     } else {
         (cleaned, false)
     };
-    if truncated {
+    if mark_truncated && truncated {
         content.push_str(VIEW_LINE_TRUNCATED_MARKER);
     }
+    content
+}
+
+/// 与宿主行读取契约一致：CR 清除/行内 LF 转空格，按 UTF-8 边界截断到 10000 字节并追加标记，再应用 Transform。
+fn prepare_visible_line_text(raw: &str, transform_layers: &[LayerSpec]) -> String {
+    let content = clean_and_truncate_line(raw, VIEW_LINE_MAX_BYTES, true);
     if transform_layers.is_empty() {
         content
     } else {
@@ -967,6 +975,19 @@ mod tests {
             "渲染前必须移除 CR，不得按 \\r 匹配: {:?}",
             rows[0].segments
         );
+    }
+
+    #[test]
+    fn clean_and_truncate_line_shared_contract_handles_utf8_crlf_and_marker_toggle() {
+        assert_eq!(
+            clean_and_truncate_line("alpha\r\nbeta\n", 100, true),
+            "alpha beta "
+        );
+        let truncated = clean_and_truncate_line("中".repeat(4000).as_str(), 10_000, true);
+        assert_eq!(truncated, format!("{}... [truncated]", "中".repeat(3333)));
+        let plain = clean_and_truncate_line("中".repeat(4000).as_str(), 10_000, false);
+        assert_eq!(plain, "中".repeat(3333));
+        assert_eq!(clean_and_truncate_line("", 10_000, true), "");
     }
 
     #[test]

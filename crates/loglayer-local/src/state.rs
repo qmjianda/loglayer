@@ -1472,8 +1472,7 @@ pub fn layers_allow_cache(layers: &[LayerSpec]) -> bool {
     })
 }
 
-const TRUNCATED_LINE_MARKER: &str = "... [truncated]";
-pub(crate) const RENDER_LINE_MAX_BYTES: usize = 10_000;
+pub(crate) const RENDER_LINE_MAX_BYTES: usize = loglayer_core::render::VIEW_LINE_MAX_BYTES;
 pub(crate) const PREVIEW_LINE_MAX_BYTES: usize = 200;
 
 /// 统一行读取展示语义：移除 CR（行内 LF 替换为空格），按字节上限截断（仅渲染/导出追截断标记），再应用 Transform。
@@ -1483,19 +1482,8 @@ pub(crate) fn format_view_line(
     max_bytes: usize,
     mark_truncated: bool,
 ) -> String {
-    let cleaned = raw.replace('\r', "").replace('\n', " ");
-    let (mut content, truncated) = if cleaned.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !cleaned.is_char_boundary(end) {
-            end -= 1;
-        }
-        (cleaned[..end].to_string(), true)
-    } else {
-        (cleaned, false)
-    };
-    if mark_truncated && truncated {
-        content.push_str(TRUNCATED_LINE_MARKER);
-    }
+    let content =
+        loglayer_core::render::clean_and_truncate_line(raw, max_bytes, mark_truncated);
     transform_content(&content, layers)
 }
 
