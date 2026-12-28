@@ -242,6 +242,57 @@ def test_context_menu_requires_loaded_line_and_supports_light_theme(page, level_
 
 
 @pytest.mark.usefixtures("frontend_errors")
+def test_highlight_submenu_hierarchical_keyboard(page, level_log, frontend_errors):
+    helpers.open_file_via_picker(page, str(level_log))
+    row = page.locator(".log-row").first
+    expect(row).to_be_visible()
+    page.evaluate(
+        """() => {
+            const row = document.querySelector('.log-row');
+            const range = document.createRange();
+            range.selectNodeContents(row);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+        }"""
+    )
+    row.click(button="right")
+    menu = page.locator(".context-menu-popup")
+    expect(menu).to_be_visible(timeout=5000)
+    highlight = menu.get_by_role("menuitem", name="高亮", exact=True)
+    expect(highlight).to_be_visible()
+    highlight.focus()
+    page.keyboard.press("ArrowRight")
+
+    submenu = page.get_by_role("menu", name="高亮颜色")
+    expect(submenu).to_be_visible(timeout=5000)
+    expect(highlight).to_have_attribute("aria-expanded", "true")
+    assert page.evaluate(
+        "() => !!document.activeElement?.closest('[aria-label=\"高亮颜色\"]')"
+    ), "ArrowRight 应将焦点移入高亮色板子菜单"
+
+    # 子菜单内 ArrowLeft 仅收起子菜单并把焦点归还触发项，不关闭右键菜单
+    page.keyboard.press("ArrowLeft")
+    expect(submenu).to_have_count(0)
+    expect(menu).to_be_visible()
+    expect(highlight).to_be_focused()
+    expect(highlight).to_have_attribute("aria-expanded", "false")
+
+    # 子菜单内 Escape 同样只收起子菜单（逐层关闭）
+    page.keyboard.press("ArrowRight")
+    expect(submenu).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(submenu).to_have_count(0)
+    expect(menu).to_be_visible()
+    expect(highlight).to_be_focused()
+
+    # 子菜单已收起后再次 Escape 才关闭整棵右键菜单
+    page.keyboard.press("Escape")
+    expect(page.locator(".context-menu-popup")).to_have_count(0)
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
 def test_context_menu_traps_tab_and_returns_focus(page, level_log, frontend_errors):
     helpers.open_file_via_picker(page, str(level_log))
     row = page.locator(".log-row").first

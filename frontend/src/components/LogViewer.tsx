@@ -211,6 +211,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   }, [contextMenu]);
 
   const [displayRows, setDisplayRows] = useState<Map<number, DisplayRow>>(new Map());
+  // 全局 keydown 监听通过 ref 读取最新行映射，避免状态提交后监听尚未重注册时读到旧闭包
+  const displayRowsRef = useRef(displayRows);
+  displayRowsRef.current = displayRows;
   const lastFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
   const pendingFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
   const lastGapFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
@@ -772,14 +775,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       // Ctrl+Enter 跳转选中行（高亮行）
       if (e.key === 'Enter' && modifier && highlightedIndex != null) {
         e.preventDefault();
-        const row = displayRows.get(highlightedIndex);
+        const row = displayRowsRef.current.get(highlightedIndex);
         onLineClick?.(highlightedIndex, row?.kind === 'line' ? row.index : undefined);
         return;
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [displayRows, highlightedIndex, onLineClick]);
+  }, [highlightedIndex, onLineClick]);
 
   // === context menu ===
   const handleContextMenu = (e: React.MouseEvent) => {

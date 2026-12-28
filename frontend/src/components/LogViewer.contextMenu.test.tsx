@@ -323,4 +323,48 @@ describe('LogViewer 右键菜单视口避让', () => {
     fireEvent.keyDown(highlightItem, { key: 'Tab' });
     expect(document.activeElement).toBe(swatch);
   });
+
+  it('高亮色板子菜单支持 ArrowRight 进入、ArrowLeft/Escape 逐层返回且不误关右键菜单', async () => {
+    mockLoadedRow();
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => 'ERROR failure',
+    } as unknown as Selection);
+    render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+
+    const highlightItem = await screen.findByRole('menuitem', { name: /高亮/ });
+    highlightItem.focus();
+    fireEvent.keyDown(highlightItem, { key: 'ArrowRight' });
+    const submenu = await screen.findByTestId('highlight-color-submenu');
+    const swatch = submenu.querySelector('button') as HTMLButtonElement;
+    expect(document.activeElement).toBe(swatch);
+
+    // 子菜单内 Escape 仅收起子菜单，焦点回到触发项且右键菜单保留
+    let reachedDocument = false;
+    const probe = () => {
+      reachedDocument = true;
+    };
+    document.addEventListener('keydown', probe, true);
+    fireEvent.keyDown(swatch, { key: 'Escape' });
+    document.removeEventListener('keydown', probe, true);
+    await waitFor(() => expect(screen.queryByTestId('highlight-color-submenu')).toBeNull());
+    expect(document.querySelector('.context-menu-popup')).toBeTruthy();
+    expect(document.activeElement).toBe(highlightItem);
+    expect(reachedDocument).toBe(false);
+
+    // ArrowLeft 同样收起子菜单并归还焦点
+    fireEvent.keyDown(highlightItem, { key: 'ArrowRight' });
+    const submenu2 = await screen.findByTestId('highlight-color-submenu');
+    const swatch2 = submenu2.querySelector('button') as HTMLButtonElement;
+    expect(document.activeElement).toBe(swatch2);
+    fireEvent.keyDown(swatch2, { key: 'ArrowLeft' });
+    await waitFor(() => expect(screen.queryByTestId('highlight-color-submenu')).toBeNull());
+    expect(document.querySelector('.context-menu-popup')).toBeTruthy();
+    expect(document.activeElement).toBe(highlightItem);
+
+    // 子菜单已收起时 Escape 关闭整棵右键菜单
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(document.querySelector('.context-menu-popup')).toBeNull());
+  });
 });
