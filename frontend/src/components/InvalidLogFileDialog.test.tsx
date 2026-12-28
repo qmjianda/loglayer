@@ -65,7 +65,7 @@ function renderDialog(
   const inspection = options.inspection ?? makeInspection();
   const onOpenFile = options.onOpenFile ?? vi.fn();
   const onClose = options.onClose ?? vi.fn();
-  render(
+  const view = render(
     <InvalidLogFileDialog
       isOpen
       path="/logs/bad.log"
@@ -75,7 +75,7 @@ function renderDialog(
       onOpenFile={onOpenFile}
     />,
   );
-  return { inspection, onOpenFile, onClose };
+  return { inspection, onOpenFile, onClose, unmount: view.unmount };
 }
 
 afterEach(() => {
@@ -339,5 +339,139 @@ describe('InvalidLogFileDialog', () => {
       expect(cancelInvalidLogConversion).toHaveBeenCalledWith('conv-5');
     });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('关闭对话框后迟到的重新检查结果不再打开文件或重复关闭', async () => {
+    vi.mocked(fetchEncodings).mockResolvedValue([{ id: 'gbk', label: 'GBK' }]);
+    let resolveRecheck!: (value: TextInspection) => void;
+    vi.mocked(inspectTextFile).mockReturnValue(
+      new Promise((resolve) => {
+        resolveRecheck = resolve;
+      }),
+    );
+    const { onOpenFile, onClose } = renderDialog();
+    const select = await screen.findByLabelText('选择编码');
+    fireEvent.change(select, { target: { value: 'gbk' } });
+    fireEvent.click(screen.getByRole('button', { name: '按所选编码重新检查' }));
+    await waitFor(() => expect(inspectTextFile).toHaveBeenCalledWith('/logs/bad.log', 'gbk'));
+
+    const dialog = within(screen.getByTestId('invalid-log-file-dialog'));
+    fireEvent.click(dialog.getAllByRole('button', { name: '关闭' })[0]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    resolveRecheck(
+      makeInspection({
+        status: 'valid',
+        encoding: 'gbk',
+        encodingLabel: 'GBK',
+        requestedEncoding: 'gbk',
+        convertible: false,
+        policies: [],
+        invalidBytes: 0,
+        nulCount: 0,
+      }),
+    );
+    await waitFor(() => expect(inspectTextFile).toHaveBeenCalled());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onOpenFile).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('关闭/卸载对话框后迟到的转换启动结果会取消后端操作且不轮询', async () => {
+    vi.mocked(fetchEncodings).mockResolvedValue([]);
+    let resolveStart!: (value: Awaited<ReturnType<typeof startInvalidLogConversion>>) => void;
+    vi.mocked(startInvalidLogConversion).mockReturnValue(
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      }),
+    );
+    vi.mocked(cancelInvalidLogConversion).mockResolvedValue({
+      operationId: 'conv-late',
+      status: 'cancelled',
+      progress: 0,
+    });
+    const { onOpenFile, onClose } = renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: '创建副本并打开' }));
+    await waitFor(() => expect(startInvalidLogConversion).toHaveBeenCalled());
+    const dialog = within(screen.getByTestId('invalid-log-file-dialog'));
+    fireEvent.click(dialog.getAllByRole('button', { name: '关闭' })[0]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    resolveStart({
+      ok: true,
+      operation: { operationId: 'conv-late', status: 'queued', progress: 0 },
+    });
+    await waitFor(() => {
+      expect(cancelInvalidLogConversion).toHaveBeenCalledWith('conv-late');
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getInvalidLogConversion).not.toHaveBeenCalled();
+    expect(onOpenFile).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('卸载对话框后迟到的转换启动结果同样取消后端操作且不轮询', async () => {
+    vi.mocked(fetchEncodings).mockResolvedValue([]);
+    let resolveStart!: (value: Awaited<ReturnType<typeof startInvalidLogConversion>>) => void;
+    vi.mocked(startInvalidLogConversion).mockReturnValue(
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      }),
+    );
+    vi.mocked(cancelInvalidLogConversion).mockResolvedValue({
+      operationId: 'conv-unmounted',
+      status: 'cancelled',
+      progress: 0,
+    });
+    const { onOpenFile, unmount } = renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: '创建副本并打开' }));
+    await waitFor(() => expect(startInvalidLogConversion).toHaveBeenCalled());
+    unmount();
+
+    resolveStart({
+      ok: true,
+      operation: { operationId: 'conv-unmounted', status: 'queued', progress: 0 },
+    });
+    await waitFor(() => {
+      expect(cancelInvalidLogConversion).toHaveBeenCalledWith('conv-unmounted');
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getInvalidLogConversion).not.toHaveBeenCalled();
+    expect(onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('取消请求在途时关闭对话框不会重复发送取消请求', async () => {
+    vi.mocked(fetchEncodings).mockResolvedValue([]);
+    vi.mocked(startInvalidLogConversion).mockResolvedValue({
+      ok: true,
+      operation: { operationId: 'conv-6', status: 'queued', progress: 0 },
+    });
+    vi.mocked(getInvalidLogConversion).mockResolvedValue({
+      operationId: 'conv-6',
+      status: 'running',
+      progress: 0.4,
+    });
+    let resolveCancel!: (value: Awaited<ReturnType<typeof cancelInvalidLogConversion>>) => void;
+    vi.mocked(cancelInvalidLogConversion).mockReturnValue(
+      new Promise((resolve) => {
+        resolveCancel = resolve;
+      }),
+    );
+    const { onClose } = renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: '创建副本并打开' }));
+    const cancelButton = await screen.findByRole('button', { name: '取消转换' });
+    await waitFor(() => expect(screen.getByText('40%')).toBeTruthy());
+    fireEvent.click(cancelButton);
+    await waitFor(() => expect(cancelInvalidLogConversion).toHaveBeenCalledTimes(1));
+    const dialog = within(screen.getByTestId('invalid-log-file-dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: '关闭' }));
+    expect(cancelInvalidLogConversion).toHaveBeenCalledTimes(1);
+    resolveCancel({ operationId: 'conv-6', status: 'cancelled', progress: 0.4 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

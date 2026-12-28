@@ -63,6 +63,8 @@ export function InvalidLogFileDialog({
   const [operation, setOperation] = useState<ConversionOperation | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const activeOperationRef = useRef<string | null>(null);
+  // 对话框上下文代次：关闭/卸载/切换检查结果后在途请求结果一律作废，避免迟到结果打开文件或遗留转换任务
+  const sessionRef = useRef(0);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -99,6 +101,7 @@ export function InvalidLogFileDialog({
 
   useEffect(
     () => () => {
+      sessionRef.current += 1;
       clearPoll();
       void cancelActiveOperation();
     },
@@ -106,6 +109,7 @@ export function InvalidLogFileDialog({
   );
 
   useEffect(() => {
+    sessionRef.current += 1;
     clearPoll();
     void cancelActiveOperation();
     if (!isOpen || !inspection) {
@@ -121,6 +125,7 @@ export function InvalidLogFileDialog({
   }, [inspection, isOpen, clearPoll, cancelActiveOperation]);
 
   const handleRequestClose = useCallback(() => {
+    sessionRef.current += 1;
     clearPoll();
     void cancelActiveOperation();
     onClose();
@@ -167,10 +172,12 @@ export function InvalidLogFileDialog({
 
   const handleRecheck = useCallback(async () => {
     if (!selectedEncoding || busy) return;
+    const token = sessionRef.current;
     setBusy('recheck');
     setError(null);
     try {
       const result = await inspectTextFile(path, selectedEncoding);
+      if (token !== sessionRef.current) return;
       setLocalInspection(result);
       if (result.status === 'valid') {
         onOpenFile(path, result.encoding || selectedEncoding, fileName);
@@ -179,18 +186,27 @@ export function InvalidLogFileDialog({
       }
       setSelectedPolicy(result.policies[0]?.id || '');
     } catch (recheckError) {
+      if (token !== sessionRef.current) return;
       setError(errorMessage(recheckError));
     } finally {
-      setBusy(null);
+      if (token === sessionRef.current) setBusy(null);
     }
   }, [busy, fileName, onClose, onOpenFile, path, selectedEncoding]);
 
   const handleConvert = useCallback(async () => {
     if (!localInspection || !selectedPolicy || busy) return;
+    const token = sessionRef.current;
     setBusy('convert');
     setError(null);
     try {
       const started = await startInvalidLogConversion(path, localInspection, selectedPolicy);
+      if (token !== sessionRef.current) {
+        // 对话框已关闭/卸载但后端已受理：立即请求取消，避免遗留无人轮询的转换任务
+        if (started.ok && started.operation) {
+          void cancelInvalidLogConversion(started.operation.operationId).catch(() => {});
+        }
+        return;
+      }
       if (!started.ok || !started.operation) {
         if (started.inspection) setLocalInspection(started.inspection);
         setBusy(null);
@@ -204,6 +220,7 @@ export function InvalidLogFileDialog({
       setBusy(null);
       pollOperation(started.operation.operationId);
     } catch (convertError) {
+      if (token !== sessionRef.current) return;
       setBusy(null);
       setError(errorMessage(convertError));
     }
@@ -212,17 +229,24 @@ export function InvalidLogFileDialog({
   const handleCancelConversion = useCallback(async () => {
     const currentOperation = operation;
     if (!isActiveOperation(currentOperation) || busy || !currentOperation) return;
+    const token = sessionRef.current;
+    const operationId = currentOperation.operationId;
     setBusy('cancel');
     clearPoll();
+    // 先清空活动操作再发请求，避免关闭对话框时重复取消同一操作
+    activeOperationRef.current = null;
     try {
-      const cancelled = await cancelInvalidLogConversion(currentOperation.operationId);
+      const cancelled = await cancelInvalidLogConversion(operationId);
+      if (token !== sessionRef.current) return;
       setOperation(cancelled);
-      activeOperationRef.current = null;
       setError('转换已取消，原文件未被修改');
     } catch (cancelError) {
+      if (token !== sessionRef.current) return;
+      // 取消失败时操作仍可能在后端运行，关闭/卸载仍应重试取消
+      activeOperationRef.current = operationId;
       setError(errorMessage(cancelError));
     } finally {
-      setBusy(null);
+      if (token === sessionRef.current) setBusy(null);
     }
   }, [busy, clearPoll, operation]);
 
