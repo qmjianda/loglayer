@@ -40,6 +40,15 @@ Supported targets: Linux x86_64 and Windows x64. macOS/arm64 is not built yet.
 - **UI preserved**: workspace sidebar/file tree, dockview split panels, command palette, keyboard shortcuts, right inspector, debug overlay (`Ctrl/Cmd+Shift+D`), light/dark themes, plugin slots.
 - **Access control**: Bearer token (`--token`), read-only mode (`--read-only`), allowed roots (`--allowed-root`), automatic token for non-loopback hosts.
 
+### Install from PyPI (Linux x86_64 / Windows x64)
+
+```bash
+pip install --upgrade loglayer
+loglayer --no-browser --port 12345
+```
+
+Each platform wheel bundles the matching native release binary (Linux static musl, Windows `loglayer.exe`) and a zero-dependency launcher; no network access is required after `pip install`. Setting `LOGLAYER_BIN=/path/to/loglayer` runs a local binary instead of the bundled one for development or offline testing. The previous Python/FastAPI backend remains available only as the legacy `0.5.0` PyPI release.
+
 ### Quick start (from source)
 
 Requirements: Node.js 22.12+ and Rust stable.
@@ -151,6 +160,15 @@ LogLayer 是面向开发者、SRE 与运维的本地日志查看与分析工具�
 - **文件监视**：尾部追加只扩展目录并扫描新增字节（含增量计划合并）；同大小改写、截断、轮转/替换重建索引；版本栅栏丢弃迟到任务结果。
 - **UI 交互保留**：工作区侧栏/文件树、dockview 分屏、命令面板、快捷键、右侧检视台、搜索与查找条（per-tab）、图层与调试浮层、明暗主题、插件槽位。
 - **访问控制**：`--token` Bearer 令牌、`--read-only` 只读模式、可重复 `--allowed-root` 允许根目录；非回环地址未显式配置 token 时自动生成并打印带 `?token=` 的访问 URL。
+
+### 通过 pip 安装（Linux x86_64 / Windows x64）
+
+```bash
+pip install --upgrade loglayer
+loglayer --no-browser --port 12345
+```
+
+每个平台 wheel 内置对应的原生可执行文件（Linux 为静态 musl 构建，Windows 为 `loglayer.exe`），Python 层只是零依赖启动器；`pip install` 完成后无需联网下载。开发/离线测试可设置 `LOGLAYER_BIN=/path/to/loglayer` 覆盖内置二进制。旧 Python/FastAPI 实现仅保留在 PyPI 历史版本 `0.5.0`，不再作为当前分发形态。
 
 ### 源码运行
 

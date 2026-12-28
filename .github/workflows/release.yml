@@ -4,6 +4,12 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: '仅构建并发布当前版本到 PyPI（用于回填已发布 tag）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin: target/release/loglayer
+            bin: target/x86_64-unknown-linux-musl/release/loglayer
             asset: loglayer-linux-x86_64
           - os: windows-latest
             bin: target/release/loglayer.exe
@@ -32,13 +38,22 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Add Linux musl target
+        if: matrix.os == 'ubuntu-latest'
+        run: rustup target add x86_64-unknown-linux-musl
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Build frontend + embedded single binary
+        shell: bash
         run: |
           npm ci
           npm run build
-          cargo build --release -p loglayer-local --features embed-frontend
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            cargo build --release --target x86_64-unknown-linux-musl -p loglayer-local --features embed-frontend
+          else
+            cargo build --release -p loglayer-local --features embed-frontend
+          fi
 
       - name: Smoke test binary
         shell: bash
@@ -56,6 +71,91 @@ jobs:
           path: dist_release/${{ matrix.asset }}
           if-no-files-found: error
 
+  python-wheel:
+    name: Build Python wheels
+    runs-on: ubuntu-latest
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_pypi == true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "setuptools>=77" build wheel twine
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: loglayer-linux-x86_64
+          path: artifacts/linux
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: loglayer-windows-x86_64.exe
+          path: artifacts/windows
+
+      - name: Launcher unit tests
+        run: python -m unittest discover -s python/tests -v
+
+      - name: Build platform wheels
+        run: |
+          python tools/build_pip_wheel.py --platform linux --binary artifacts/linux/loglayer-linux-x86_64 --outdir dist_pypi
+          python tools/build_pip_wheel.py --platform windows --binary artifacts/windows/loglayer-windows-x86_64.exe --outdir dist_pypi
+          python -m twine check dist_pypi/*
+
+      - name: Smoke test Linux wheel
+        shell: bash
+        run: |
+          python -m venv /tmp/loglayer-wheel-smoke
+          /tmp/loglayer-wheel-smoke/bin/python -m pip install --no-deps dist_pypi/loglayer-*-manylinux_2_17_x86_64.whl
+          expected="$(python -c 'import re, pathlib; print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("python/loglayer/__init__.py").read_text(encoding="utf-8")).group(1))')"
+          actual="$(/tmp/loglayer-wheel-smoke/bin/loglayer --version)"
+          echo "[wheel-smoke] expected=$expected actual=$actual"
+          test "$actual" = "$expected"
+
+      - name: Inspect Windows wheel
+        run: |
+          python - <<'PY'
+          import glob
+          import zipfile
+          wheels = glob.glob("dist_pypi/loglayer-*-win_amd64.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              assert "loglayer/_bin/loglayer.exe" in zf.namelist()
+          print("[wheel-smoke] windows wheel contents OK:", wheels[0])
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: loglayer-pypi-wheels
+          path: dist_pypi/*.whl
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    needs: python-wheel
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_pypi == true
+    environment:
+      name: pypi
+      url: https://pypi.org/p/loglayer
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: loglayer-pypi-wheels
+          path: dist_pypi
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist_pypi/
+          skip-existing: true
+
   release:
     name: GitHub Release
     runs-on: ubuntu-latest
@@ -68,6 +168,12 @@ jobs:
         with:
           path: dist_release
           merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist_release
+          sha256sum loglayer-linux-x86_64 loglayer-windows-x86_64.exe > SHA256SUMS
+          cat SHA256SUMS
 
       - uses: softprops/action-gh-release@v3
         with:
