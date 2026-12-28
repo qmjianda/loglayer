@@ -32,7 +32,7 @@ pub struct WatchSnapshot {
     pub old_result: Arc<PlanResult>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchMeta {
     pub size: u64,
     pub mtime_ns: i128,
@@ -172,6 +172,7 @@ pub fn try_commit_refresh(
     session.last_ctime_ns = meta.ctime_ns;
     session.file_dev = meta.dev;
     session.file_ino = meta.ino;
+    session.verified_append_meta = None;
     session.revision += 1;
     session.sequence += 1;
     if change == "append" {
