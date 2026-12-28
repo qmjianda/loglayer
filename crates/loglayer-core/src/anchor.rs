@@ -76,6 +76,94 @@ fn context_slices(data: &[u8], start: usize, end: usize) -> (&[u8], &[u8]) {
     (&data[before_start..start], &data[end..after_end])
 }
 
+/// 去掉引文尾部属于行尾的 CR（兼容 UTF-8/GBK 单字节 CR 与 UTF-16 LE/BE 码元 CR）。
+fn trim_trailing_line_cr(bytes: &[u8]) -> &[u8] {
+    if let Some(rest) = bytes.strip_suffix(b"\r\0") {
+        return rest;
+    }
+    if let Some(rest) = bytes.strip_suffix(b"\0\r") {
+        return rest;
+    }
+    if let Some(rest) = bytes.strip_suffix(b"\r") {
+        return rest;
+    }
+    bytes
+}
+
+/// 将 CRLF 归一化为 LF（含 UTF-16 LE `0D 00 0A 00` 与 BE `00 0D 00 0A`），
+/// 使锚点上下文在换行符表示变化后仍按逻辑内容匹配。
+fn normalize_eol(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 < bytes.len()
+            && bytes[i] == b'\r'
+            && bytes[i + 1] == 0
+            && bytes[i + 2] == b'\n'
+            && bytes[i + 3] == 0
+        {
+            out.extend_from_slice(b"\n\0");
+            i += 4;
+        } else if i + 3 < bytes.len()
+            && bytes[i] == 0
+            && bytes[i + 1] == b'\r'
+            && bytes[i + 2] == 0
+            && bytes[i + 3] == b'\n'
+        {
+            out.extend_from_slice(b"\0\n");
+            i += 4;
+        } else if i + 1 < bytes.len() && bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 将归一化 LF 上下文转为 CRLF 变体（含 UTF-16 LE/BE），用于在原始数据中直接搜索。
+fn to_crlf_eol(normalized: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(normalized.len() + 16);
+    let mut i = 0usize;
+    while i < normalized.len() {
+        if i + 1 < normalized.len() && normalized[i] == b'\n' && normalized[i + 1] == 0 {
+            out.extend_from_slice(b"\r\0\n\0");
+            i += 2;
+        } else if i + 1 < normalized.len() && normalized[i] == 0 && normalized[i + 1] == b'\n' {
+            out.extend_from_slice(b"\0\r\0\n");
+            i += 2;
+        } else if normalized[i] == b'\n' {
+            out.extend_from_slice(b"\r\n");
+            i += 1;
+        } else {
+            out.push(normalized[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 上下文比较用归一化：统一 EOL 并丢弃截断在 CRLF 中间时残留的尾部 CR 码元。
+fn normalize_context(bytes: &[u8]) -> Vec<u8> {
+    let mut normalized = normalize_eol(bytes);
+    loop {
+        if normalized.ends_with(b"\r\0") || normalized.ends_with(b"\0\r") {
+            normalized.truncate(normalized.len() - 2);
+        } else if normalized.ends_with(b"\r") {
+            normalized.pop();
+        } else {
+            break;
+        }
+    }
+    normalized
+}
+
+fn eol_context_eq(actual: &[u8], expected: &[u8]) -> bool {
+    actual == expected || normalize_context(actual) == normalize_context(expected)
+}
+
 /// 从字节范围创建锚点；范围越界返回 None。
 pub fn anchor_for_range(data: &[u8], byte_start: u64, byte_end: u64) -> Option<AnchorRecord> {
     let start = usize::try_from(byte_start).ok()?;
@@ -98,10 +186,15 @@ pub fn anchor_for_range(data: &[u8], byte_start: u64, byte_end: u64) -> Option<A
     })
 }
 
-/// 从源版本某物理行创建锚点（默认锚定整行内容，不含换行）。
+/// 从源版本某物理行创建锚点（锚定统一行内容语义：不含换行与 CRLF 残留的行尾 CR）。
 pub fn anchor_for_line(source: &SourceFile, line: u64) -> Option<AnchorRecord> {
     let (start, end) = source.line_byte_range(line)?;
-    anchor_for_range(source.data(), start, end)
+    let data = source.data();
+    let start_usize = usize::try_from(start).ok()?;
+    let end_usize = usize::try_from(end).ok()?;
+    let content = source.line_content_bytes(&data[start_usize..end_usize]);
+    let content_end = start + content.len() as u64;
+    anchor_for_range(data, start, content_end)
 }
 
 fn find_next(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -126,15 +219,39 @@ fn anchor_context<'a>(anchor: &'a AnchorRecord) -> (&'a [u8], &'a [u8]) {
 }
 
 fn empty_line_before_matches(data: &[u8], pos: usize, expected_before: &[u8]) -> bool {
-    if expected_before.is_empty() {
+    let normalized_expected = normalize_context(expected_before);
+    if normalized_expected.is_empty() {
         if pos == 0 {
             return true;
+        }
+        if pos >= 2 {
+            let prev_unit = &data[pos - 2..pos];
+            if prev_unit == b"\n\0" || prev_unit == b"\0\n" {
+                return true;
+            }
         }
         let prev = data[pos - 1];
         return prev == b'\n' || prev == b'\r' || prev == 0;
     }
-    let start = pos.saturating_sub(ANCHOR_CONTEXT_BYTES);
-    data[start..pos].ends_with(expected_before)
+    let window_len = normalized_expected
+        .len()
+        .saturating_mul(2)
+        .saturating_add(8);
+    let start = pos.saturating_sub(window_len);
+    normalize_context(&data[start..pos]).ends_with(&normalized_expected)
+}
+
+fn context_after_matches(data: &[u8], pos: usize, expected_after: &[u8]) -> bool {
+    if expected_after.is_empty() {
+        return true;
+    }
+    let normalized_expected = normalize_context(expected_after);
+    let window_len = expected_after
+        .len()
+        .saturating_mul(2)
+        .saturating_add(8);
+    let end = (pos.saturating_add(window_len)).min(data.len());
+    normalize_eol(&data[pos..end]).starts_with(&normalized_expected)
 }
 
 fn resolve_empty_line_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
@@ -143,41 +260,55 @@ fn resolve_empty_line_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolu
         usize::try_from(anchor.byte_start),
         usize::try_from(anchor.byte_end),
     ) {
-        if start == end && end <= data.len() {
-            let (before, after) = context_slices(data, start, start);
-            let before_ok = if expected_before.is_empty() {
-                start == 0 || empty_line_before_matches(data, start, expected_before)
-            } else {
-                before.ends_with(expected_before)
+        if start == end
+            && end <= data.len()
+            && empty_line_before_matches(data, start, expected_before)
+            && context_after_matches(data, start, expected_after)
+        {
+            return AnchorResolution::Exact {
+                byte_start: anchor.byte_start,
+                byte_end: anchor.byte_end,
             };
-            if before_ok && after.starts_with(expected_after) {
-                return AnchorResolution::Exact {
-                    byte_start: anchor.byte_start,
-                    byte_end: anchor.byte_end,
-                };
-            }
         }
     }
     // 空行没有引文可搜索：用原上下文后段字节定位候选空行，并校验前上下文后缀，
-    // 多个候选无法消歧时悬空，避免静默跳到不同位置。
-    if expected_after.is_empty() || expected_after.len() > data.len() {
+    // 多个候选无法消歧时悬空，避免静默跳到不同位置；上下文按 EOL 归一化比较。
+    let normalized_after = normalize_context(expected_after);
+    if normalized_after.is_empty() {
         return AnchorResolution::Dangling;
     }
+    let crlf_after = to_crlf_eol(&normalized_after);
+    let mut needles: Vec<&[u8]> = Vec::with_capacity(3);
+    needles.push(expected_after);
+    if normalized_after.as_slice() != expected_after {
+        needles.push(&normalized_after);
+    }
+    if crlf_after.as_slice() != expected_after && crlf_after != normalized_after {
+        needles.push(&crlf_after);
+    }
     let mut found: Option<usize> = None;
-    let mut search_from = 0usize;
     let mut checked = 0usize;
-    while let Some(pos) = find_next(data, expected_after, search_from) {
-        checked += 1;
-        if checked > 256 {
-            return AnchorResolution::Dangling;
+    for needle in needles {
+        if needle.is_empty() || needle.len() > data.len() {
+            continue;
         }
-        if empty_line_before_matches(data, pos, expected_before) {
-            if found.is_some() {
+        let mut search_from = 0usize;
+        while let Some(pos) = find_next(data, needle, search_from) {
+            checked += 1;
+            if checked > 256 {
                 return AnchorResolution::Dangling;
             }
-            found = Some(pos);
+            if empty_line_before_matches(data, pos, expected_before) {
+                if let Some(existing) = found {
+                    if existing != pos {
+                        return AnchorResolution::Dangling;
+                    }
+                } else {
+                    found = Some(pos);
+                }
+            }
+            search_from = pos + 1;
         }
-        search_from = pos + 1;
     }
     match found {
         Some(pos) => AnchorResolution::Relocated {
@@ -208,12 +339,17 @@ pub fn resolve_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
         }
     }
 
-    let needle: &[u8] = if anchor.quote_raw.is_empty() {
+    let raw_needle: &[u8] = if anchor.quote_raw.is_empty() {
         anchor.quote.as_bytes()
     } else {
         anchor.quote_raw.as_slice()
     };
-    if needle.is_empty() || needle.len() > data.len() {
+    // 兼容旧版持久化锚点（CRLF 行尾 CR 混入引文）：按逻辑行内容搜索，去掉尾部行尾 CR。
+    let needle = trim_trailing_line_cr(raw_needle);
+    if needle.is_empty() {
+        return resolve_empty_line_anchor(data, anchor);
+    }
+    if needle.len() > data.len() {
         return AnchorResolution::Dangling;
     }
     let expected_before: &[u8] = if anchor.context_before_raw.is_empty() {
@@ -240,10 +376,10 @@ pub fn resolve_anchor(data: &[u8], anchor: &AnchorRecord) -> AnchorResolution {
         let end = pos + needle.len();
         let (before, after) = context_slices(data, pos, end);
         let mut score = 0u8;
-        if !expected_before.is_empty() && before == expected_before {
+        if !expected_before.is_empty() && eol_context_eq(before, expected_before) {
             score += 1;
         }
-        if !expected_after.is_empty() && after == expected_after {
+        if !expected_after.is_empty() && eol_context_eq(after, expected_after) {
             score += 1;
         }
         match best {
@@ -503,6 +639,164 @@ mod tests {
                 byte_end: expected_end as u64,
             },
             "非 UTF-8 引文应能按原始字节与上下文重定位到第二次出现的行"
+        );
+    }
+
+    #[test]
+    fn crlf_line_anchor_excludes_cr_and_relocates_across_line_ending_normalization() {
+        let original = b"alpha\r\nneedle line\r\nomega\r\n";
+        let source = memory_source(original);
+        let anchor = anchor_for_line(&source, 1).unwrap();
+        let (start, end_with_cr) = source.line_byte_range(1).unwrap();
+        assert_eq!(
+            (anchor.byte_start, anchor.byte_end),
+            (start, end_with_cr - 1),
+            "行锚点应使用统一行内容语义，不包含行尾 CR"
+        );
+        assert_eq!(anchor.quote, "needle line");
+        assert_eq!(anchor.quote_hash, content_hash(b"needle line"));
+        assert_eq!(
+            resolve_anchor(original, &anchor),
+            AnchorResolution::Exact {
+                byte_start: start,
+                byte_end: end_with_cr - 1,
+            }
+        );
+
+        let head_inserted_crlf = b"header\r\nalpha\r\nneedle line\r\nomega\r\n";
+        let expected_start = "header\r\nalpha\r\n".len() as u64;
+        assert_eq!(
+            resolve_anchor(head_inserted_crlf, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected_start,
+                byte_end: expected_start + "needle line".len() as u64,
+            }
+        );
+
+        // CRLF -> LF 归一化：仅换行表示变化时书签锚点应仍能重定位到原内容行
+        let normalized = b"header\nalpha\nneedle line\nomega\n";
+        let expected_start = "header\nalpha\n".len() as u64;
+        assert_eq!(
+            resolve_anchor(normalized, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected_start,
+                byte_end: expected_start + "needle line".len() as u64,
+            }
+        );
+    }
+
+    #[test]
+    fn crlf_anchor_context_disambiguates_duplicate_lines_after_eol_normalization() {
+        let original = b"ctxA\r\nsame line\r\nctxB\r\nmid\r\nctxC\r\nsame line\r\nctxD\r\n";
+        let source = memory_source(original);
+        let anchor = anchor_for_line(&source, 5).unwrap();
+        let normalized = b"ctxA\nsame line\nctxB\nmid\nctxC\nsame line\nctxD\n";
+        let expected_start = "ctxA\nsame line\nctxB\nmid\nctxC\n".len() as u64;
+        assert_eq!(
+            resolve_anchor(normalized, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected_start,
+                byte_end: expected_start + "same line".len() as u64,
+            },
+            "重复行必须使用 EOL 归一化后的上下文消歧"
+        );
+    }
+
+    #[test]
+    fn crlf_empty_line_anchor_relocates_across_line_ending_normalization() {
+        let original = b"alpha\r\n\r\nomega\r\n";
+        let source = memory_source(original);
+        let anchor = anchor_for_line(&source, 1).unwrap();
+        assert_eq!(anchor.quote, "");
+        assert_eq!(anchor.byte_start, anchor.byte_end);
+        assert_eq!(
+            resolve_anchor(original, &anchor),
+            AnchorResolution::Exact {
+                byte_start: anchor.byte_start,
+                byte_end: anchor.byte_end,
+            }
+        );
+        let normalized = b"header\nalpha\n\nomega\n";
+        let expected = "header\nalpha\n".len() as u64;
+        assert_eq!(
+            resolve_anchor(normalized, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected,
+                byte_end: expected,
+            }
+        );
+
+        let lf_source = memory_source(b"alpha\n\nomega\n");
+        let lf_anchor = anchor_for_line(&lf_source, 1).unwrap();
+        let crlf = b"header\r\nalpha\r\n\r\nomega\r\n";
+        let expected = "header\r\nalpha\r\n".len() as u64;
+        assert_eq!(
+            resolve_anchor(crlf, &lf_anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected,
+                byte_end: expected,
+            },
+            "LF 空行锚点在 CRLF 文件中同样应可重定位"
+        );
+    }
+
+    #[test]
+    fn legacy_crlf_anchor_with_trailing_cr_relocates_after_eol_normalization() {
+        let original = b"alpha\r\nneedle line\r\nomega\r\n";
+        let source = memory_source(original);
+        let (start, end_with_cr) = source.line_byte_range(1).unwrap();
+        let legacy = anchor_for_range(original, start, end_with_cr).unwrap();
+        assert_eq!(legacy.quote, "needle line\r");
+        let normalized = b"header\nalpha\nneedle line\nomega\n";
+        let expected_start = "header\nalpha\n".len() as u64;
+        assert_eq!(
+            resolve_anchor(normalized, &legacy),
+            AnchorResolution::Relocated {
+                byte_start: expected_start,
+                byte_end: expected_start + "needle line".len() as u64,
+            },
+            "旧版持久化锚点（引文含尾 CR）在换行符归一化后仍应可重定位"
+        );
+
+        let empty_original = b"alpha\r\n\r\nomega\r\n";
+        let empty_source = memory_source(empty_original);
+        let (start, end_with_cr) = empty_source.line_byte_range(1).unwrap();
+        let legacy_empty = anchor_for_range(empty_original, start, end_with_cr).unwrap();
+        assert_eq!(legacy_empty.quote, "\r");
+        assert_eq!(
+            resolve_anchor(b"alpha\n\nomega\n", &legacy_empty),
+            AnchorResolution::Relocated {
+                byte_start: 6,
+                byte_end: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn utf16_crlf_line_anchor_relocates_across_line_ending_normalization() {
+        fn utf16le(text: &str) -> Vec<u8> {
+            text.encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect()
+        }
+        let original = utf16le("alpha\r\nneedle line\r\nomega\r\n");
+        let source =
+            SourceFile::from_memory("u16.log", original.clone(), Some("utf-16-le"), 1).unwrap();
+        let anchor = anchor_for_line(&source, 1).unwrap();
+        assert_eq!(anchor.quote_raw, utf16le("needle line"));
+        assert_eq!(
+            resolve_anchor(&original, &anchor),
+            AnchorResolution::Exact {
+                byte_start: anchor.byte_start,
+                byte_end: anchor.byte_end,
+            }
+        );
+        let normalized = utf16le("header\nalpha\nneedle line\nomega\n");
+        let expected_start = utf16le("header\nalpha\n").len() as u64;
+        assert_eq!(
+            resolve_anchor(&normalized, &anchor),
+            AnchorResolution::Relocated {
+                byte_start: expected_start,
+                byte_end: expected_start + utf16le("needle line").len() as u64,
+            }
         );
     }
 

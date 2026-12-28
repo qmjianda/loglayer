@@ -8,7 +8,9 @@ use loglayer_protocol::{
     Principal, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId, SourceVersion,
     StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
 };
-use loglayer_core::anchor::{anchor_for_range, resolve_anchor, AnchorRecord, AnchorResolution};
+use loglayer_core::anchor::{
+    anchor_for_line as core_anchor_for_line, resolve_anchor, AnchorRecord, AnchorResolution,
+};
 use loglayer_core::bitmap::LineBitmap;
 use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
@@ -193,8 +195,7 @@ impl Session {
     }
 
     pub fn anchor_for_line(&self, line: u64) -> Option<ContentAnchor> {
-        let (start, end) = self.source.line_byte_range(line)?;
-        let record = anchor_for_range(self.source.data(), start, end)?;
+        let record = core_anchor_for_line(&self.source, line)?;
         Some(anchor_protocol_from_record(
             &self.source_id(),
             &self.source_version(),
@@ -315,15 +316,13 @@ impl Session {
                             }
                         }
                     }
-                    None => self.source.line_byte_range(*line).and_then(|(start, end)| {
-                        anchor_for_range(data, start, end).map(|record| {
-                            anchor_protocol_from_record(
-                                &source_id,
-                                &source_version,
-                                &record,
-                                false,
-                            )
-                        })
+                    None => core_anchor_for_line(&self.source, *line).map(|record| {
+                        anchor_protocol_from_record(
+                            &source_id,
+                            &source_version,
+                            &record,
+                            false,
+                        )
                     }),
                 };
                 BookmarkEntry {
