@@ -8,6 +8,13 @@ const srcRoot = path.resolve(here, '..');
 const indexCssPath = path.resolve(here, '../index.css');
 
 const css = fs.readFileSync(indexCssPath, 'utf8');
+const remotePickerCss = fs.readFileSync(
+  path.resolve(here, '../components/RemotePathPicker.css'),
+  'utf8',
+);
+
+const ARBITRARY_HEX_COLOR_CLASS_RE =
+  /(?<![\w-])(?:[a-z-]+:)*(?:bg|text|border|ring|fill|stroke|divide|outline|shadow|accent|decoration|placeholder|caret|from|to|via)-\[#[0-9a-fA-F]{3,8}\]/g;
 
 const PALETTE_COLOR_CLASS_RE =
   /(?<![\w-])(?:[a-z-]+:)*(?:bg|text|border|ring|fill|stroke|divide|outline|shadow|accent|decoration|placeholder|caret|from|to|via)-(?:gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-[0-9]{2,3}(?:\/[0-9]+)?/g;
@@ -175,5 +182,123 @@ describe('浅色主题语义 Token 收敛', () => {
         ).toBeGreaterThanOrEqual(4.5);
       }
     }
+  });
+
+  it('非测试源码不使用任意内联 hex 颜色类', () => {
+    const offenders: string[] = [];
+    for (const file of collectSourceFiles(srcRoot)) {
+      const text = fs.readFileSync(file, 'utf8');
+      for (const match of text.matchAll(ARBITRARY_HEX_COLOR_CLASS_RE)) {
+        offenders.push(`${path.relative(srcRoot, file)}: ${match[0]}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('弱化文字在输入/悬停/活动表面上同样达到 WCAG AA', () => {
+    const { dark, light } = parseCssVariables();
+    for (const [themeName, vars] of [
+      ['dark', dark],
+      ['light', light],
+    ] as const) {
+      for (const surface of [
+        '--bg-primary',
+        '--bg-secondary',
+        '--bg-elevated',
+        '--input-bg',
+        '--hover-bg',
+        '--active-bg',
+      ]) {
+        expect(
+          contrastRatio(vars['--fg-muted'], vars[surface]),
+          `${themeName} --fg-muted on ${surface}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it('RemotePathPicker 自定义 CSS 复用语义 Token 且各状态达到 WCAG AA', () => {
+    const { dark, light } = parseCssVariables();
+    const rppVars: Record<string, string> = {};
+    for (const match of remotePickerCss.matchAll(/--([\w-]+)\s*:\s*([^;]+);/g)) {
+      rppVars[`--${match[1]}`] = match[2].trim();
+    }
+    const resolveColor = (value: string, themeVars: Record<string, string>): string => {
+      let current = value.trim();
+      for (let depth = 0; depth < 8; depth += 1) {
+        const alias = current.match(/^var\((--[\w-]+)\)$/);
+        if (!alias) break;
+        current = (themeVars[alias[1]] ?? rppVars[alias[1]] ?? '').trim();
+      }
+      return current;
+    };
+    // 防止组件自建调色板绕过语义 Token：文本/背景声明不得直接写死 hex。
+    const rawHexDeclarations = [
+      ...remotePickerCss.matchAll(
+        /^\s*(?:color|background(?:-color)?)\s*:\s*#[0-9a-fA-F]{3,8}\s*;/gm,
+      ),
+    ];
+    expect(
+      rawHexDeclarations.map((match) => match[0].trim()),
+      'RemotePathPicker.css 不允许硬编码 hex 文本/背景色',
+    ).toEqual([]);
+
+    const requiredVars = [
+      '--rpp-bg-primary',
+      '--rpp-bg-secondary',
+      '--rpp-bg-tertiary',
+      '--rpp-bg-input',
+      '--rpp-text-primary',
+      '--rpp-text-secondary',
+      '--rpp-accent',
+      '--rpp-accent-hover',
+      '--rpp-accent-bg',
+      '--rpp-on-accent',
+      '--rpp-selected-bg',
+      '--rpp-error',
+    ];
+    for (const name of requiredVars) {
+      expect(rppVars[name], `RemotePathPicker.css 缺少 ${name}`).toBeDefined();
+    }
+
+    for (const [themeName, vars] of [
+      ['dark', dark],
+      ['light', light],
+    ] as const) {
+      const color = (name: string) => resolveColor(rppVars[name], vars);
+      const pairs: Array<[string, string, string]> = [
+        ['--rpp-text-primary', '--rpp-bg-primary', '主要文本/主背景'],
+        ['--rpp-text-primary', '--rpp-bg-secondary', '主要文本/次背景'],
+        ['--rpp-text-secondary', '--rpp-bg-primary', '次要文本/主背景'],
+        ['--rpp-text-secondary', '--rpp-bg-secondary', '次要文本/次背景'],
+        ['--rpp-text-secondary', '--rpp-bg-tertiary', '次要文本/悬停背景'],
+        ['--rpp-text-secondary', '--rpp-bg-input', '占位/输入框背景'],
+        ['--rpp-accent', '--rpp-bg-primary', '面包屑链接/主背景'],
+        ['--rpp-accent-hover', '--rpp-bg-primary', '面包屑悬停/主背景'],
+        ['--rpp-error', '--rpp-bg-primary', '错误提示/主背景'],
+        ['--rpp-on-accent', '--rpp-accent-bg', '主按钮文字/主按钮背景'],
+        ['--rpp-on-accent', '--rpp-selected-bg', '选中行文字/选中背景'],
+      ];
+      for (const [fgName, bgName, label] of pairs) {
+        const fg = color(fgName);
+        const bg = color(bgName);
+        expect(fg, `${themeName} ${fgName} 未解析为颜色`).toMatch(/^#[0-9a-fA-F]{3,8}$/);
+        expect(bg, `${themeName} ${bgName} 未解析为颜色`).toMatch(/^#[0-9a-fA-F]{3,8}$/);
+        expect(
+          contrastRatio(fg, bg),
+          `${themeName} ${label} (${fg} on ${bg})`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    expect(remotePickerCss).toMatch(
+      /\.rpp-item\[data-selected="true"\]\s*\{[^}]*background:\s*var\(--rpp-selected-bg\)/s,
+    );
+    expect(remotePickerCss).toMatch(
+      /\.rpp-item\[data-selected="true"\]\s+\.rpp-item-(?:name|path|size|icon)[^{]*\{[^}]*color:\s*var\(--rpp-on-accent\)/s,
+    );
+    expect(remotePickerCss).toMatch(
+      /\.rpp-btn-primary\s*\{[^}]*background:\s*var\(--rpp-accent-bg\)/s,
+    );
   });
 });

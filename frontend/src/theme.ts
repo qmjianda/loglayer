@@ -10,7 +10,7 @@ export const DARK_THEME = {
   foreground: {
     primary: '#e5e5e5',
     secondary: '#a1a1a1',
-    muted: '#8f969f',
+    muted: '#a3a9b3',
   },
   border: {
     default: '#444444',
@@ -40,7 +40,7 @@ export const LIGHT_THEME = {
   foreground: {
     primary: '#0f172a',
     secondary: '#334155',
-    muted: '#526074',
+    muted: '#475569',
   },
   border: {
     default: '#cbd5e1',

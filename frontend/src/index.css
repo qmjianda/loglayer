@@ -46,7 +46,7 @@
   /* ---------- 文本色 (3 层) ---------- */
   --fg-primary: #e5e5e5;
   --fg-secondary: #a1a1a1;
-  --fg-muted: #8f969f;
+  --fg-muted: #a3a9b3;
 
   /* ---------- 边框色 (2 层) ---------- */
   --border-default: #444444;
@@ -92,7 +92,7 @@
 
   --fg-primary: #0f172a;
   --fg-secondary: #334155;
-  --fg-muted: #526074;
+  --fg-muted: #475569;
 
   --border-default: #cbd5e1;
   --border-subtle: #e2e8f0;

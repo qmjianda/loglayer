@@ -151,6 +151,34 @@ describe('FileTree 交互', () => {
     await waitFor(() => expect(screen.getByText('空文件夹')).toBeTruthy());
   });
 
+  it('文件类型徽标使用语义主题色并标记装饰性 aria-hidden', async () => {
+    vi.mocked(listDirectory).mockResolvedValue([
+      { name: 'tsconfig.json', path: '/tmp/ws/tsconfig.json', isDir: false, size: 1 },
+      { name: 'vite.config.ts', path: '/tmp/ws/vite.config.ts', isDir: false, size: 1 },
+      { name: 'app.ts', path: '/tmp/ws/app.ts', isDir: false, size: 1 },
+      { name: 'index.js', path: '/tmp/ws/index.js', isDir: false, size: 1 },
+      { name: 'run.sh', path: '/tmp/ws/run.sh', isDir: false, size: 1 },
+      { name: 'notes.md', path: '/tmp/ws/notes.md', isDir: false, size: 1 },
+      { name: '.gitignore', path: '/tmp/ws/.gitignore', isDir: false, size: 1 },
+    ] as any);
+    renderTree({ openedFiles: [] });
+
+    await screen.findByText('tsconfig.json');
+    const tsBadges = screen.getAllByText('TS');
+    expect(tsBadges).toHaveLength(2);
+    for (const badge of tsBadges) {
+      expect(badge.closest('[aria-hidden="true"]')).not.toBeNull();
+      expect(badge.className).toContain('text-theme-accent-text');
+      expect(badge.className).not.toMatch(/\[#/);
+    }
+    const viteBadge = screen.getByText('V');
+    expect(viteBadge.getAttribute('aria-hidden')).toBe('true');
+    expect(viteBadge.className).toContain('text-theme-violet');
+    expect(screen.getByText('JS').closest('[aria-hidden="true"]')).not.toBeNull();
+    expect(screen.getByText('JS').className).toContain('text-theme-warning');
+    expect(screen.getByText('>_').className).toContain('text-theme-success');
+  });
+
   it('ArrowRight/ArrowLeft 展开与折叠文件夹', async () => {
     const folder = { name: 'logs', path: '/tmp/ws/logs', isDir: true, size: 0 };
     vi.mocked(listDirectory).mockImplementation(async (path: string) => {
