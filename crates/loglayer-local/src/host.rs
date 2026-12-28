@@ -2858,7 +2858,11 @@ async fn search_workspace_impl(
                         truncated = true;
                         break;
                     }
-                    let content = source.decode_line(bytes);
+                    let content = loglayer_core::render::clean_and_truncate_line(
+                        &source.decode_line(bytes),
+                        loglayer_core::render::VIEW_LINE_MAX_BYTES,
+                        true,
+                    );
                     matches.push(WorkspaceSearchMatch {
                         line: idx + 1,
                         content,
@@ -6536,6 +6540,60 @@ mod tests {
                 }
                 other => panic!("unexpected result: {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_search_truncates_oversized_match_content_by_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ascii_line = format!("{}ERROR{}\n", "x".repeat(4000), "y".repeat(8000));
+        let utf8_long_line = format!("{}ERROR\n", "中".repeat(4000));
+        std::fs::write(
+            dir.path().join("long.log"),
+            format!("ERROR short\n{ascii_line}{utf8_long_line}"),
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let (_, result) = host
+            .execute(
+                "ws-long-content",
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: dir.path().to_string_lossy().to_string(),
+                    query: "ERROR".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results: 100,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkspaceSearch { result } => {
+                assert_eq!(result.total, 3);
+                let contents: Vec<&str> = result.files[0]
+                    .matches
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect();
+                assert_eq!(contents[0], "ERROR short");
+                let expected_ascii = format!(
+                    "{}ERROR{}{}",
+                    "x".repeat(4000),
+                    "y".repeat(5995),
+                    "... [truncated]"
+                );
+                assert_eq!(contents[1], expected_ascii);
+                let expected_utf8 = format!("{}... [truncated]", "中".repeat(3333));
+                assert_eq!(contents[2], expected_utf8);
+                for content in contents {
+                    assert!(content.len() <= 10_000 + "... [truncated]".len());
+                }
+            }
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 
