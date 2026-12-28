@@ -248,7 +248,15 @@ def test_context_menu_traps_tab_and_returns_focus(page, level_log, frontend_erro
         "() => !!document.activeElement?.closest('.context-menu-popup')"
     ), "Shift+Tab 应将焦点限制在菜单内"
 
+    # 右键按下时浏览器将焦点移到可聚焦的日志视图容器；关闭后应归还到该容器而非 body
     page.keyboard.press("Escape")
     expect(page.locator(".context-menu-popup")).to_have_count(0)
+    assert page.evaluate("() => document.activeElement?.getAttribute('data-logviewer')") == "true"
+
+    # 添加图层菜单：从触发按钮打开后 Escape 关闭，焦点归还触发按钮
+    add_button.click()
+    expect(page.get_by_text("核心图层", exact=True)).to_be_visible(timeout=5000)
+    page.keyboard.press("Escape")
+    expect(page.get_by_text("核心图层", exact=True)).to_have_count(0)
     assert page.evaluate("() => document.activeElement?.getAttribute('title')") == "添加图层"
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
