@@ -1,7 +1,8 @@
 # cache-lru-eviction Specification
 
 ## Purpose
-TBD - created by change vfs-sqlite-cache. Update Purpose after archive.
+
+定义内存结果缓存的容量配置、LRU 字节预算淘汰（含条目真实占用核算与超限活动结果处理）以及活动视图结果保留语义。
 
 ## Requirements
 
@@ -51,3 +52,25 @@ TBD - created by change vfs-sqlite-cache. Update Purpose after archive.
 
 - **WHEN** 多个结果总占用超限且用户在当前文件操作
 - **THEN** 保留当前活动视图结果并优先淘汰更久未用的旧结果
+
+### Requirement: 缓存预算按条目实际开销核算且超限活动结果淘汰旧条目
+
+内存结果缓存的字节预算 MUST 按条目实际占用核算，至少包含位图/结果负载字节数、缓存键长度以及条目、键字符串、`Arc` 控制块与哈希表桶的固定开销；空匹配结果（负载字节数为 0）MUST NOT 被当作零占用而不触发淘汰。当新计算的活动结果自身超过预算上限时，系统 MUST NOT 将其放入缓存，但仍 MUST 淘汰缓存内全部其余非活动旧条目并归零已用字节，同时保留活动会话对结果的使用。正常预算内的插入、替换与 LRU 淘汰语义保持不变。
+
+#### Scenario: 空结果条目仍受预算约束
+
+- **WHEN** 以较小预算连续插入多个空匹配（位图负载字节数为 0）的计划结果
+- **THEN** 缓存条目数保持在预算允许范围内，超出预算的旧条目被淘汰且 `evictions` 增长
+- **AND** `used_bytes` 不超过 `capacity_bytes` 且最新插入的条目仍可命中
+
+#### Scenario: 超限活动结果淘汰其余旧条目
+
+- **WHEN** 缓存中已有预算内旧结果，随后插入一个自身占用超过预算的新结果
+- **THEN** 新结果不进入缓存且旧结果全部被淘汰，`entries` 与 `used_bytes` 归零并累计淘汰计数
+- **AND** 调用方/活动会话仍持有并使用该新结果
+
+#### Scenario: 预算核算包含条目固定开销
+
+- **WHEN** 插入一个非空计划结果
+- **THEN** 缓存 `used_bytes` 大于该结果的位图负载 `byte_size()`
+- **AND** `used_bytes` 不超过 `capacity_bytes`

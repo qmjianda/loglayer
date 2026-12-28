@@ -21,6 +21,21 @@ struct CacheEntry {
     last_used: u64,
 }
 
+/// 单条缓存记录的固定开销估算：条目/键/Arc 控制块/分配器元数据。
+/// 必须计入预算，否则空结果（位图字节数为 0）会被当作零占用导致缓存无界增长。
+const ENTRY_FIXED_BYTES: u64 = std::mem::size_of::<CacheEntry>() as u64
+    + std::mem::size_of::<String>() as u64
+    + std::mem::size_of::<PlanResult>() as u64
+    + 128;
+const MAP_BUCKET_OVERHEAD_BYTES: u64 = 32;
+
+fn entry_bytes(key: &str, value: &PlanResult) -> u64 {
+    ENTRY_FIXED_BYTES
+        .saturating_add(MAP_BUCKET_OVERHEAD_BYTES)
+        .saturating_add(key.len() as u64)
+        .saturating_add(value.byte_size())
+}
+
 pub struct PlanCache {
     capacity_bytes: u64,
     used_bytes: u64,
@@ -68,9 +83,18 @@ impl PlanCache {
     }
 
     pub fn insert(&mut self, key: String, value: Arc<PlanResult>) {
-        let bytes = value.byte_size();
+        let bytes = entry_bytes(&key, &value);
         if bytes > self.capacity_bytes {
-            // 超大结果不进入缓存，但活动会话仍持有它。
+            // 超大结果不进入缓存（活动会话仍持有它），但必须淘汰其余旧结果：
+            // 当前活动结果已是预算内唯一应保留的最小结果集。
+            let mut evicted = 0u64;
+            if self.entries.remove(&key).is_some() {
+                evicted += 1;
+            }
+            evicted += self.entries.len() as u64;
+            self.entries.clear();
+            self.used_bytes = 0;
+            self.evictions = self.evictions.saturating_add(evicted);
             return;
         }
         if let Some(replaced) = self.entries.remove(&key) {
@@ -139,7 +163,7 @@ mod tests {
     #[test]
     fn lru_evicts_oldest_and_keeps_active_results() {
         let sample = plan_of((0..1000).step_by(4).collect(), 4000);
-        let bytes = sample.byte_size();
+        let bytes = entry_bytes("a", &sample);
         assert!(bytes > 0);
         let mut cache = PlanCache::new(bytes * 2);
         let active = sample.clone();
@@ -187,5 +211,58 @@ mod tests {
         assert_eq!(cache.stats().used_bytes, 0);
         // 仍可被活动会话持有
         assert_eq!(entry.matches.count(), 100);
+    }
+
+    #[test]
+    fn zero_byte_plan_results_are_accounted_and_evicted() {
+        let empty = || plan_of(Vec::new(), 1000);
+        assert_eq!(empty().byte_size(), 0, "空位图自身字节数为 0 是本用例前提");
+        let mut cache = PlanCache::new(512);
+        for index in 0..20 {
+            cache.insert(format!("empty-key-{index}"), empty());
+        }
+        let stats = cache.stats();
+        assert!(
+            stats.entries <= 1,
+            "空结果也必须按条目开销计入预算并触发淘汰，实际 entries={}",
+            stats.entries
+        );
+        assert!(stats.used_bytes <= stats.capacity_bytes);
+        assert!(stats.evictions >= 19, "实际 evictions={}", stats.evictions);
+        assert!(cache.get("empty-key-19").is_some());
+        assert!(cache.get("empty-key-0").is_none());
+    }
+
+    #[test]
+    fn oversized_active_result_evicts_stale_entries() {
+        let small = plan_of(vec![1, 2, 3], 100);
+        let mut cache = PlanCache::new(400);
+        cache.insert("small".into(), small);
+        assert_eq!(cache.stats().entries, 1);
+
+        let big = plan_of((0..2000).collect(), 4000);
+        assert!(big.byte_size() > 400);
+        cache.insert("big".into(), big);
+
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 0, "活动结果超限时须淘汰其余旧结果");
+        assert_eq!(stats.used_bytes, 0);
+        assert_eq!(stats.evictions, 1);
+        assert!(cache.get("small").is_none());
+    }
+
+    #[test]
+    fn cache_budget_counts_entry_and_key_overhead() {
+        let value = plan_of(vec![1, 2, 3], 100);
+        let mut cache = PlanCache::new(1024);
+        cache.insert("k".into(), value.clone());
+        let stats = cache.stats();
+        assert!(
+            stats.used_bytes > value.byte_size(),
+            "缓存占用必须包含条目/键/Arc 固定开销：used={} payload={}",
+            stats.used_bytes,
+            value.byte_size()
+        );
+        assert!(stats.used_bytes <= stats.capacity_bytes);
     }
 }
