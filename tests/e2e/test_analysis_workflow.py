@@ -192,3 +192,37 @@ def test_copy_line_with_number(page, level_log, frontend_errors):
     assert copied.startswith("1: ")
     assert "INFO boot" in copied
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_context_menu_requires_loaded_line_and_supports_light_theme(page, level_log, frontend_errors):
+    helpers.open_file_via_picker(page, str(level_log))
+    row = page.locator(".log-row").first
+    expect(row).to_be_visible()
+    viewer = page.locator('[data-logviewer="true"]:visible').first
+    viewer_box = viewer.bounding_box()
+    last_row_box = page.locator(".log-row").last.bounding_box()
+    assert viewer_box and last_row_box
+    # 空白区域右键（无选区、无日志行）不弹出空菜单
+    page.mouse.click(
+        viewer_box["x"] + 80,
+        last_row_box["y"] + last_row_box["height"] + 40,
+        button="right",
+    )
+    expect(page.locator(".context-menu-popup")).to_have_count(0)
+
+    # 浅色主题下日志行右键菜单使用浅色主题 token
+    page.keyboard.press("Control+,")
+    page.get_by_text("设置", exact=True).wait_for(state="visible", timeout=5000)
+    page.get_by_role("button", name="外观").click()
+    page.get_by_role("button", name="浅色").click()
+    page.get_by_test_id("settings-panel").get_by_role("button", name="保存").click()
+    row.click(button="right")
+    menu = page.locator(".context-menu-popup")
+    expect(menu).to_be_visible(timeout=5000)
+    assert menu.evaluate("(el) => getComputedStyle(el).backgroundColor") == "rgb(255, 255, 255)"
+    first_item = menu.get_by_role("menuitem").first
+    assert first_item.evaluate("(el) => getComputedStyle(el).color") == "rgb(15, 23, 42)"
+    page.keyboard.press("Escape")
+    expect(page.locator(".context-menu-popup")).to_have_count(0)
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"

@@ -63,6 +63,7 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
     if (!row || row.kind !== 'line') return null;
     return { index: row.index, content: row.content };
   };
+  const contextLine = contextMenu ? lineAt(contextMenu.lineIndex) : null;
   return (
     <>
       {contextMenu &&
@@ -111,10 +112,12 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
                 >
                   以此过滤
                 </button>
-                <div role="separator" className="h-[1px] bg-theme-subtle my-1" />
               </>
             )}
-            {detectJson(contextMenu.text || contextMenu.lineContent || '').valid && (
+            {contextMenu.text && contextLine && (
+              <div role="separator" className="h-[1px] bg-theme-subtle my-1" />
+            )}
+            {contextLine && detectJson(contextLine.content).valid && (
               <button
                 role="menuitem"
                 className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
@@ -126,41 +129,43 @@ export const LogViewerOverlays: React.FC<LogViewerOverlaysProps> = ({
                 展开 JSON
               </button>
             )}
-            <button
-              role="menuitem"
-              className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
-              onClick={() => {
-                const line = lineAt(contextMenu.lineIndex);
-                onToggleBookmark?.(line?.index ?? contextMenu.lineIndex!);
-                onCloseContextMenu();
-              }}
-            >
-              切换书签
-            </button>
-            <button
-              role="menuitem"
-              className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
-              onClick={() => {
-                const line = lineAt(contextMenu.lineIndex);
-                void copyTextWithFeedback(line?.content ?? '', '已复制整行');
-                onCloseContextMenu();
-              }}
-            >
-              复制整行
-            </button>
-            <button
-              role="menuitem"
-              className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
-              onClick={() => {
-                const line = lineAt(contextMenu.lineIndex);
-                const content = line?.content ?? '';
-                const physical = line?.index ?? contextMenu.lineIndex ?? 0;
-                void copyTextWithFeedback(`${physical + 1}: ${content}`, '已复制整行（含行号）');
-                onCloseContextMenu();
-              }}
-            >
-              复制整行（含行号）
-            </button>
+            {contextLine && (
+              <>
+                <button
+                  role="menuitem"
+                  className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
+                  onClick={() => {
+                    onToggleBookmark?.(contextLine.index);
+                    onCloseContextMenu();
+                  }}
+                >
+                  切换书签
+                </button>
+                <button
+                  role="menuitem"
+                  className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
+                  onClick={() => {
+                    void copyTextWithFeedback(contextLine.content, '已复制整行');
+                    onCloseContextMenu();
+                  }}
+                >
+                  复制整行
+                </button>
+                <button
+                  role="menuitem"
+                  className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary"
+                  onClick={() => {
+                    void copyTextWithFeedback(
+                      `${contextLine.index + 1}: ${contextLine.content}`,
+                      '已复制整行（含行号）',
+                    );
+                    onCloseContextMenu();
+                  }}
+                >
+                  复制整行（含行号）
+                </button>
+              </>
+            )}
           </div>,
           document.body,
         )}

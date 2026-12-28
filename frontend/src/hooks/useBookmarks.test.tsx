@@ -16,6 +16,8 @@ import {
   getBookmarkEntries,
   getLinesByIndices,
   revealPhysicalLine,
+  toggleBookmark,
+  updateBookmarkComment,
 } from '../bridge_client';
 import { invalidateBookmarkCache, useBookmarks } from './useBookmarks';
 
@@ -23,6 +25,8 @@ const getBookmarksMock = getBookmarks as ReturnType<typeof vi.fn>;
 const getBookmarkEntriesMock = getBookmarkEntries as ReturnType<typeof vi.fn>;
 const getLinesMock = getLinesByIndices as ReturnType<typeof vi.fn>;
 const revealPhysicalMock = revealPhysicalLine as ReturnType<typeof vi.fn>;
+const toggleBookmarkMock = toggleBookmark as ReturnType<typeof vi.fn>;
+const updateBookmarkCommentMock = updateBookmarkComment as ReturnType<typeof vi.fn>;
 
 const displayLayout = {
   displayLen: 10,
@@ -50,6 +54,8 @@ afterEach(() => {
   getLinesMock.mockReset();
   getLinesMock.mockResolvedValue([]);
   revealPhysicalMock.mockReset();
+  toggleBookmarkMock.mockReset();
+  updateBookmarkCommentMock.mockReset();
 });
 
 describe('useBookmarks 请求竞态', () => {
@@ -239,5 +245,26 @@ describe('useBookmarks 请求竞态', () => {
     await waitFor(() => expect(result.current.bookmarks).toEqual({ 3: '检查超时', 5: '' }));
     expect(result.current.danglingBookmarks).toEqual({ 3: true });
     expect(result.current.bookmarkAnchors[3]?.quote).toBe('WARN');
+  });
+
+  it('非法行索引不触发书签写入请求，也不污染乐观状态', async () => {
+    getBookmarksMock.mockResolvedValue({});
+    const { result } = renderHook(() => useBookmarks('A'));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    await act(async () => {
+      await result.current.toggle(undefined as unknown as number);
+      await result.current.toggle(Number.NaN);
+      await result.current.toggle(-1);
+      await result.current.toggle(1.5);
+      await result.current.updateComment(undefined as unknown as number, 'bad');
+      await result.current.updateComment(-2, 'bad');
+      await result.current.jumpTo(Number.NaN, vi.fn());
+    });
+
+    expect(toggleBookmarkMock).not.toHaveBeenCalled();
+    expect(updateBookmarkCommentMock).not.toHaveBeenCalled();
+    expect(revealPhysicalMock).not.toHaveBeenCalled();
+    expect(result.current.bookmarks).toEqual({});
   });
 });

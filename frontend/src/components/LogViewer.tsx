@@ -787,13 +787,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const sel = window.getSelection();
     const selectedText = sel ? sel.toString().trim() : '';
     const row = index !== null ? displayRows.get(index) : undefined;
-    const lineContent = row?.kind === 'line' ? row.content : '';
+    const line = row?.kind === 'line' ? row : undefined;
+    // 行操作必须以已解析的日志行（含物理行号）为前提；骨架行/空白区域仅在有选区时提供选区操作，
+    // 禁止把可视索引兜底当物理行号写入书签。
+    if (!line && !selectedText) return;
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
       text: selectedText,
-      lineContent,
-      lineIndex: index ?? undefined,
+      lineContent: line?.content ?? '',
+      lineIndex: line && index !== null ? index : undefined,
     });
   };
 

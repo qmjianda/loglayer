@@ -142,9 +142,16 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
     [],
   );
 
+  // 共享输入防线：所有书签写入/跳转只接受非负安全整数行号（0-based 物理行），
+  // 防止右键菜单/骨架行/脏调用以 undefined、NaN、负数或小数写入乐观缓存或 RPC。
+  const isValidLineIndex = useCallback(
+    (lineIndex: number) => Number.isSafeInteger(lineIndex) && lineIndex >= 0,
+    [],
+  );
+
   const toggle = useCallback(
     async (lineIndex: number) => {
-      if (!activeFileId) return;
+      if (!activeFileId || !isValidLineIndex(lineIndex)) return;
 
       // Optimistic update
       setBookmarks((prev) => {
@@ -167,12 +174,12 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
         setRefreshTrigger((t) => t + 1); // Rollback/Refresh
       }
     },
-    [activeFileId, writeCache],
+    [activeFileId, writeCache, isValidLineIndex],
   );
 
   const updateComment = useCallback(
     async (lineIndex: number, comment: string) => {
-      if (!activeFileId) return;
+      if (!activeFileId || !isValidLineIndex(lineIndex)) return;
 
       // Optimistic update
       setBookmarks((prev) => {
@@ -193,7 +200,7 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
         setRefreshTrigger((t) => t + 1);
       }
     },
-    [activeFileId, writeCache],
+    [activeFileId, writeCache, isValidLineIndex],
   );
 
   const clear = useCallback(async () => {
@@ -219,14 +226,14 @@ export const useBookmarks = (activeFileId: string | null, fileGeneration = 0) =>
       lineIndex: number,
       onJump: (displayIndex: number, layout: DisplayLayout, physicalIndex: number) => void,
     ) => {
-      if (!activeFileId) return;
+      if (!activeFileId || !isValidLineIndex(lineIndex)) return;
       const token = beginRequest('bookmarks-jump');
       const revealed = await revealPhysicalLine(activeFileId, lineIndex);
       // 等待期间已切换文件/卸载：丢弃旧文件跳转结果，避免滚动到新文件错误行
       if (!isRequestCurrent(token) || !revealed || revealed.displayIndex < 0) return;
       onJump(revealed.displayIndex, revealed.layout, lineIndex);
     },
-    [activeFileId],
+    [activeFileId, isValidLineIndex],
   );
 
   const danglingBookmarks = useMemo(() => {

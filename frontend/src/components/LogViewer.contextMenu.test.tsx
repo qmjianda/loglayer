@@ -1,21 +1,58 @@
 /**
- * 日志行右键菜单视口避让验收测试。
+ * 日志行右键菜单验收测试（视口避让、键盘导航与行操作前提）。
  *
- * 问题：菜单以鼠标坐标作为 fixed 定位，靠近视口右/下边缘时会被裁切，
- * 用户只能看到几像素宽的菜单条，无法操作。
- * 期望：菜单渲染前按实际尺寸夹取到视口内（与 BookmarkPopover 一致）。
+ * 问题：
+ * - 菜单以鼠标坐标作为 fixed 定位，靠近视口右/下边缘时会被裁切。
+ * - 空白区域/尚未加载的骨架行没有已解析物理行，曾以可视索引兜底触发书签写入。
+ *
+ * 期望：菜单夹取到视口内；仅对已加载日志行提供行操作。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { LogViewer } from './LogViewer';
 
-vi.mock('../bridge_client', () => ({
-  readDisplayRows: vi.fn(async () => null),
+const { readDisplayRowsMock } = vi.hoisted(() => ({
+  readDisplayRowsMock: vi.fn(),
 }));
+
+vi.mock('../bridge_client', () => ({
+  readDisplayRows: readDisplayRowsMock,
+}));
+
+const ROW = {
+  kind: 'line' as const,
+  index: 2,
+  content: 'ERROR failure',
+  segments: [],
+  visualIndex: 0,
+  hidden: false,
+  fold: undefined,
+};
+
+const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+
+function mockViewportSize() {
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get: () => 600,
+  });
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+    configurable: true,
+    get: () => 900,
+  });
+}
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  readDisplayRowsMock.mockReset();
+  if (originalClientHeight) {
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', originalClientHeight);
+  }
+  if (originalClientWidth) {
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', originalClientWidth);
+  }
 });
 
 const baseProps = {
@@ -23,10 +60,30 @@ const baseProps = {
   fileId: 'f1',
   searchQuery: '',
   searchConfig: { regex: false, caseSensitive: false, wholeWord: false },
+  onAddLayer: vi.fn(),
 };
+
+function mockLoadedRow() {
+  mockViewportSize();
+  readDisplayRowsMock.mockResolvedValue({
+    rows: [ROW],
+    sessionId: 's1',
+    revision: 1,
+    layout: { displayLen: 1, hiddenRunCount: 0, expandedRunCount: 0, layoutRevision: 0 },
+  });
+}
+
+async function waitForRow(): Promise<HTMLElement> {
+  return waitFor(() => {
+    const row = document.querySelector('.log-row') as HTMLElement | null;
+    expect(row).toBeTruthy();
+    return row as HTMLElement;
+  });
+}
 
 describe('LogViewer 右键菜单视口避让', () => {
   it('靠近视口右下角时菜单完整显示在视口内', async () => {
+    mockLoadedRow();
     // 菜单实际尺寸 160x200；视口 1280x577，鼠标落点 (1270, 570)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
       width: 160,
@@ -43,8 +100,8 @@ describe('LogViewer 右键菜单视口避让', () => {
     Object.defineProperty(window, 'innerHeight', { value: 577, configurable: true });
 
     render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
-    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
-    fireEvent.contextMenu(viewer, { clientX: 1270, clientY: 570 });
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 1270, clientY: 570 });
 
     const menu = document.querySelector('.context-menu-popup') as HTMLElement;
     expect(menu).toBeTruthy();
@@ -57,9 +114,10 @@ describe('LogViewer 右键菜单视口避让', () => {
   });
 
   it('菜单项具备 menuitem 语义并支持方向键导航', async () => {
+    mockLoadedRow();
     render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
-    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
-    fireEvent.contextMenu(viewer, { clientX: 100, clientY: 100 });
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
 
     const items = await screen.findAllByRole('menuitem');
     expect(items.length).toBeGreaterThanOrEqual(3);
@@ -78,9 +136,10 @@ describe('LogViewer 右键菜单视口避让', () => {
   });
 
   it('按 Escape 关闭菜单且不触发全局 Escape 行为', async () => {
+    mockLoadedRow();
     const { container } = render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
-    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
-    fireEvent.contextMenu(viewer, { clientX: 100, clientY: 100 });
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
     expect(document.querySelector('.context-menu-popup')).toBeTruthy();
 
     // 捕获阶段拦截：事件不应继续冒泡到 window 的全局 Escape 处理器
@@ -100,9 +159,10 @@ describe('LogViewer 右键菜单视口避让', () => {
   });
 
   it('点击菜单外部时关闭', async () => {
+    mockLoadedRow();
     render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
-    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
-    fireEvent.contextMenu(viewer, { clientX: 100, clientY: 100 });
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
     expect(document.querySelector('.context-menu-popup')).toBeTruthy();
 
     fireEvent.mouseDown(document.body);
@@ -113,6 +173,7 @@ describe('LogViewer 右键菜单视口避让', () => {
   });
 
   it('正常位置不受影响（不被无故挪动）', async () => {
+    mockLoadedRow();
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
       width: 160,
       height: 200,
@@ -128,13 +189,76 @@ describe('LogViewer 右键菜单视口避让', () => {
     Object.defineProperty(window, 'innerHeight', { value: 577, configurable: true });
 
     render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
-    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
-    fireEvent.contextMenu(viewer, { clientX: 120, clientY: 100 });
+    const row = await waitForRow();
+    fireEvent.contextMenu(row, { clientX: 120, clientY: 100 });
 
     const menu = document.querySelector('.context-menu-popup') as HTMLElement;
     await waitFor(() => {
       expect(menu.style.left).toBe('120px');
       expect(menu.style.top).toBe('100px');
     });
+  });
+
+  it('空白区域无选区时不打开空菜单，也不触发书签操作', async () => {
+    mockLoadedRow();
+    const onToggleBookmark = vi.fn();
+    render(<LogViewer {...baseProps} onAddLayer={vi.fn()} onToggleBookmark={onToggleBookmark} />);
+    await waitForRow();
+    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
+    fireEvent.contextMenu(viewer, { clientX: 100, clientY: 100 });
+
+    expect(document.querySelector('.context-menu-popup')).toBeNull();
+    expect(onToggleBookmark).not.toHaveBeenCalled();
+  });
+
+  it('骨架行尚未解析物理行时不提供行操作，避免把可视索引当物理行写书签', async () => {
+    mockViewportSize();
+    // 行数据永不返回：渲染骨架行（data-log-index=0，但无物理行号映射）
+    readDisplayRowsMock.mockReturnValue(new Promise(() => {}));
+    const onToggleBookmark = vi.fn();
+    render(
+      <LogViewer
+        {...baseProps}
+        totalLines={10}
+        onAddLayer={vi.fn()}
+        onToggleBookmark={onToggleBookmark}
+      />,
+    );
+    const skeleton = document.querySelector('.log-row') as HTMLElement;
+    expect(skeleton).toBeTruthy();
+    expect(skeleton.dataset.logIndex).toBe('0');
+
+    fireEvent.contextMenu(skeleton, { clientX: 100, clientY: 100 });
+
+    expect(document.querySelector('.context-menu-popup')).toBeNull();
+    expect(onToggleBookmark).not.toHaveBeenCalled();
+  });
+
+  it('空白区域有选区时仅提供选区操作，不显示行操作', async () => {
+    mockLoadedRow();
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => 'ERROR',
+    } as unknown as Selection);
+    render(<LogViewer {...baseProps} onAddLayer={vi.fn()} />);
+    await waitForRow();
+    const viewer = document.querySelector('[data-logviewer]') as HTMLElement;
+    fireEvent.contextMenu(viewer, { clientX: 100, clientY: 100 });
+
+    expect(screen.getByRole('menuitem', { name: '复制选中内容' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: '切换书签' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '复制整行' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '复制整行（含行号）' })).toBeNull();
+  });
+
+  it('过滤视图下右键行操作使用物理行号而非可视索引', async () => {
+    mockLoadedRow();
+    const onToggleBookmark = vi.fn();
+    render(<LogViewer {...baseProps} onAddLayer={vi.fn()} onToggleBookmark={onToggleBookmark} />);
+    const row = await waitForRow();
+    expect(row.dataset.logIndex).toBe('0');
+    expect(row.dataset.physicalIndex).toBe('2');
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '切换书签' }));
+    expect(onToggleBookmark).toHaveBeenCalledWith(2);
   });
 });
