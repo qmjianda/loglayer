@@ -79,10 +79,10 @@ cargo check --workspace
 - 前端别名 `@/*` → `frontend/src/*`（tsconfig 与 vite 同时配置）。
 - **lint 门槛策略**：error 级必须为 0；存量 warning/ignore 规则按模块渐进收敛，新改动不得引入 error。
 - **CI**：`.github/workflows/ci.yml` 在推送 main/dev 与 PR 时运行 Rust 单测/单二进制冒烟（Ubuntu+Windows）、前端 tsc + eslint + prettier + vitest + build、Docker 构建冒烟、改动行覆盖率；`.github/workflows/e2e.yml` 跑 light E2E；heavy 大文件由 `heavy-e2e.yml` 定时/手动运行。本地全绿后再推送。
-- **版本同步**：`package.json`、`package-lock.json`、`Cargo.toml` 的 `[workspace.package].version`、`Cargo.lock` 三个 `loglayer-*` 包、`python/loglayer/__init__.py`、README badge 与 AGENTS 当前版本（当前 0.5.1）必须一致；用 `python3 tools/release.py --check` 校验，`python3 tools/release.py --version X.Y.Z` 一次同步（先加 `--dry-run` 可预览）。
-- **发布节奏**：合并到 main 不触发发版；默认不升版本、不发版，日常改动先累积，仅当用户明确要求发版且满足下方「版本发布标准」时统一发版。
+- **版本同步**：`package.json`、`package-lock.json`、`Cargo.toml` 的 `[workspace.package].version`、`Cargo.lock` 三个 `loglayer-*` 包、`python/loglayer/__init__.py`、README badge 与 AGENTS 当前版本（当前 0.5.2）必须一致；用 `python3 tools/release.py --check` 校验，`python3 tools/release.py --version X.Y.Z` 一次同步（先加 `--dry-run` 可预览）。
+- **发布节奏**：合并到 main 不触发发版；默认不升版本、不发版，日常改动先累积，仅当用户明确要求发版且满足下方「版本发布标准」时统一发版。**Python/PyPI 版本发布必须经用户明确同意；未获同意不得发布 Python/PyPI 版本，tag 发布默认只产出 GitHub Release（原生二进制与 `SHA256SUMS`）与 Docker 镜像。**
 - **CHANGELOG**：`npm run changelog`（git-cliff 全量）/ `npm run changelog:unreleased`（仅未发布改动）；日常只累积未发布条目，发布打 tag 后重新生成。
-- 打包/发布：`.github/workflows/release.yml` 在 tag `v*` 构建 Linux（musl 静态）/Windows 内嵌前端单二进制并运行 `scripts/smoke.mjs`，创建 GitHub Release（含 `SHA256SUMS`）并推送 `ghcr.io/<owner>/loglayer` Docker 镜像；同时构建平台专用 PyPI wheel（`python/loglayer` 零依赖启动器 + 内置原生二进制，`tools/build_pip_wheel.py`，Linux `manylinux_2_17_x86_64` / Windows `win_amd64`）并通过 trusted publishing 发布到 PyPI（`workflow_dispatch` + `publish_pypi=true` 可回填）。
+- 打包/发布：`.github/workflows/release.yml` 在 tag `v*` 构建 Linux（musl 静态）/Windows 内嵌前端单二进制并运行 `scripts/smoke.mjs`，创建 GitHub Release（含 `SHA256SUMS`）并推送 `ghcr.io/<owner>/loglayer` Docker 镜像；**tag 默认不发布 PyPI**。平台专用 PyPI wheel（`python/loglayer` 零依赖启动器 + 内置原生二进制，`tools/build_pip_wheel.py`，Linux `manylinux_2_17_x86_64` / Windows `win_amd64`）仅在用户明确同意发布 Python 版本后，通过 `workflow_dispatch` + `publish_pypi=true` 手动触发构建并发布到 PyPI。
 
 ## 版本发布标准（防止版本号膨胀）
 
@@ -94,7 +94,7 @@ cargo check --workspace
   - 版本号按“发布批次”只升一次，禁止跳号或为同一批改动重复打 tag；纯文档、测试、CI、内部重构、依赖维护不单独发版，随下一次批次累积。
 - **质量门槛**：版本同步校验（`python3 tools/release.py --check`）、`CHANGELOG` 更新、`bash scripts/build-release.sh` 冒烟、相关单测/静态检查及 CI + light E2E 全绿，缺一不可跳过。
 - **CHANGELOG 纪律**：日常改动只累积未发布条目/草稿，不提前写死版本号和发布日期；只有真正发版时才固化 `[X.Y.Z] - YYYY-MM-DD` 段落。
-- **禁止事项**：完成实现后擅自升版本、单个小改动直接递增第二位、无用户发版指令创建 tag、为同一批改动重复打 tag、跳过 CI/E2E 或本地二进制冒烟直接发布。
+- **禁止事项**：完成实现后擅自升版本、单个小改动直接递增第二位、无用户发版指令创建 tag、为同一批改动重复打 tag、跳过 CI/E2E 或本地二进制冒烟直接发布、未经用户明确同意发布或自动发布 Python/PyPI 版本（含 tag 自动触发 PyPI；tag 默认只发布 GitHub Release 与 Docker）。
 
 ## 架构地图（粗略快照，细节以代码为准）
 

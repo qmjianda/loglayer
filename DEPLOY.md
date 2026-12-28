@@ -78,6 +78,6 @@ docker run --rm -p 12345:12345 -v "$PWD:/workspace" loglayer
   - Windows x64：`loglayer-<version>-py3-none-win_amd64.whl`（内置 `loglayer.exe`）
   - 启动器最低要求 Python 3.6（兼容 CentOS 7 EPEL python36；纯标准库、无第三方依赖），`Requires-Python: >=3.6`；CI 通过 `python:3.6-slim` 校验导入/执行。
   - 使用 `python3 tools/build_pip_wheel.py --platform linux|windows --binary <path> --outdir dist_pypi` 构建；可执行文件支持哪些平台，发布矩阵就构建哪些平台 wheel；不提供 sdist。
-  - release workflow 通过 PyPI trusted publishing（GitHub environment `pypi`）发布平台 wheel；可用 `workflow_dispatch` + `publish_pypi=true` 回填发布当前版本。
+  - PyPI 发布必须经用户明确同意；tag `v*` 默认只发布 GitHub Release（含 `SHA256SUMS`）与 Docker 镜像，不自动构建/上传 PyPI。获同意后通过 `workflow_dispatch` + `publish_pypi=true` 手动触发 Python wheel 构建并发布到 PyPI（PyPI trusted publishing，GitHub environment `pypi`）。
   - 启动器优先执行 `LOGLAYER_BIN` 指定路径（本地开发/离线），否则执行包内 `_bin/` 二进制并透传参数/退出码。
 - 版本同步：`python3 tools/release.py --check` / `--version X.Y.Z` 同步 `package.json`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`python/loglayer/__init__.py`、README badge 与 AGENTS 当前版本。
