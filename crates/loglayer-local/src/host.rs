@@ -10,7 +10,7 @@ use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
 use crate::export_view::{ExportError, FILE_VIEW_UNAVAILABLE};
 use crate::state::{
     layers_allow_cache, parse_render_layers_from_json, plan_cache_key, AppState, PendingOpen,
-    Session,
+    Session, SourceBaselineState,
 };
 use crate::watch;
 use loglayer_core::cancel::CancelToken;
@@ -561,6 +561,7 @@ async fn run_actor(
                 } else {
                     WatchState::Ready
                 };
+                session.verified_append_meta = None;
                 session.generation = new_generation;
                 session.revision += 1;
                 session.sequence += 1;
@@ -2219,6 +2220,7 @@ fn spawn_watch_job(
                             previous.cancel();
                         }
                         session.last_ctime_ns = meta.ctime_ns;
+                        session.verified_append_meta = None;
                         session.revision += 1;
                         session.sequence += 1;
                         changed = true;
@@ -2351,6 +2353,21 @@ fn unavailable_watch_status(
     }
 }
 
+/// 热路径内容读取的共享源基线栅栏：磁盘文件被替换/截断/原地改写后，
+/// 在监视刷新提交新版本前拒绝基于旧索引读取新字节的混合/陈旧视图；
+/// 纯追加且旧前缀未改写时旧快照仍是新文件的一致前缀，继续可读。
+fn ensure_source_baseline_for_read(
+    session: &mut Session,
+    file_id: &str,
+) -> Result<(), RpcError> {
+    if session.source_baseline_state() == SourceBaselineState::Stale {
+        return Err(RpcError::stale("source snapshot changed")
+            .with_context("fileId", file_id)
+            .with_context("reason", FILE_VIEW_UNAVAILABLE));
+    }
+    Ok(())
+}
+
 async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcResult, RpcError> {
     match command {
         RpcCommand::Ping => Ok(RpcResult::Pong {
@@ -2440,7 +2457,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let Some(session_arc) = state.get_session(&file_id) else {
                 return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
             };
-            let session = session_arc.lock().unwrap();
+            let mut session = session_arc.lock().unwrap();
             if let Some(sid) = session_id.as_deref() {
                 if !sid.is_empty() && sid != session.instance_id {
                     return Err(RpcError::stale("stale file view")
@@ -2456,6 +2473,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                         .with_context("currentRevision", session.revision.to_string()));
                 }
             }
+            ensure_source_baseline_for_read(&mut session, &file_id)?;
             let render_started = Instant::now();
             let bounded_count = usize::try_from(count)
                 .unwrap_or(usize::MAX)
@@ -2491,7 +2509,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let Some(session_arc) = state.get_session(&file_id) else {
                 return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
             };
-            let session = session_arc.lock().unwrap();
+            let mut session = session_arc.lock().unwrap();
             if let Some(sid) = session_id.as_deref() {
                 if !sid.is_empty() && sid != session.instance_id {
                     return Err(RpcError::stale("stale file view")
@@ -2516,6 +2534,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                         .with_context("currentLayoutRevision", layout.layout_revision.to_string()));
                 }
             }
+            ensure_source_baseline_for_read(&mut session, &file_id)?;
             let render_started = Instant::now();
             let bounded_count = (count.max(0) as usize).min(MAX_VISIBLE_LINE_WINDOW);
             let rows = session.read_display_rows(start_row, bounded_count);
@@ -2533,7 +2552,8 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let Some(session_arc) = state.get_session(&file_id) else {
                 return Err(RpcError::not_found("file is not open").with_context("fileId", &file_id));
             };
-            let session = session_arc.lock().unwrap();
+            let mut session = session_arc.lock().unwrap();
+            ensure_source_baseline_for_read(&mut session, &file_id)?;
             let rows = session
                 .read_lines_by_indices(&indices)
                 .into_iter()
@@ -2622,16 +2642,16 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             start_rank,
             count,
         } => {
-            let rows = match state.get_session(&file_id) {
-                Some(arc) => arc
-                    .lock()
-                    .unwrap()
-                    .search_results_page(start_rank, count)
-                    .into_iter()
-                    .filter_map(|value| serde_json::from_value::<SearchPageRow>(value).ok())
-                    .collect(),
-                None => Vec::new(),
+            let Some(arc) = state.get_session(&file_id) else {
+                return Ok(RpcResult::SearchPage { rows: Vec::new() });
             };
+            let mut session = arc.lock().unwrap();
+            ensure_source_baseline_for_read(&mut session, &file_id)?;
+            let rows = session
+                .search_results_page(start_rank, count)
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<SearchPageRow>(value).ok())
+                .collect();
             Ok(RpcResult::SearchPage { rows })
         }
         RpcCommand::PhysicalToVisualIndex {
@@ -2700,7 +2720,8 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
             let _flight_guard = flight.lock().await;
             loop {
                 let (source, source_key) = {
-                    let session = session_arc.lock().unwrap();
+                    let mut session = session_arc.lock().unwrap();
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
                     let source_key = (session.source.generation, session.source.size);
                     if let Some((cached_key, stats)) = &session.level_stats_cache {
                         if *cached_key == source_key {
@@ -2722,6 +2743,7 @@ async fn execute_read(state: &Arc<AppState>, command: RpcCommand) -> Result<RpcR
                 state.record_cache_source("level_stats", false);
                 let mut session = session_arc.lock().unwrap();
                 if (session.source.generation, session.source.size) == source_key {
+                    ensure_source_baseline_for_read(&mut session, &file_id)?;
                     session.level_stats_cache = Some((source_key, stats.clone()));
                     return Ok(RpcResult::LogLevelStats { stats });
                 }
@@ -8542,6 +8564,327 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, RpcErrorCode::Unavailable, "{error:?}");
         assert_eq!(error.message, "file_view_unavailable");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hot_read_paths_reject_same_size_in_place_rewrite_before_watch_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        // 建立可返回行的有效搜索匹配（旧视图匹配 alpha；改写后同一物理行字节变为 ALPHA）。
+        host.execute(
+            "hot-view",
+            None,
+            view_layers(
+                vec![],
+                Some(SearchConfigDto {
+                    query: "alpha".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: false,
+                    mode: SearchMode::Highlight,
+                    include_hidden: false,
+                }),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        // 预热级别统计缓存，验证缓存命中路径同样受源基线栅栏保护。
+        host.execute(
+            "hot-stats-warm",
+            None,
+            RpcCommand::GetLogLevelStats { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 同 inode 同大小原地改写：会话旧索引/旧匹配仍映射到新字节，读路径必须拒绝混合视图。
+        std::fs::write(&path, "ALPHA\nBETA\ngamma\n").unwrap();
+
+        let visible = host
+            .execute(
+                "hot-visible-stale",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(visible.code, RpcErrorCode::Stale, "read_visible_lines: {visible:?}");
+
+        let display = host
+            .execute(
+                "hot-display-stale",
+                None,
+                RpcCommand::ReadDisplayRows {
+                    file_id: "f".into(),
+                    start_row: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                    layout_revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(display.code, RpcErrorCode::Stale, "read_display_rows: {display:?}");
+
+        let lines = host
+            .execute(
+                "hot-indices-stale",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "f".into(),
+                    indices: vec![0, 1],
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(lines.code, RpcErrorCode::Stale, "get_lines_by_indices: {lines:?}");
+
+        let page = host
+            .execute(
+                "hot-search-page-stale",
+                None,
+                RpcCommand::GetSearchResultsPage {
+                    file_id: "f".into(),
+                    start_rank: 0,
+                    count: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(page.code, RpcErrorCode::Stale, "get_search_results_page: {page:?}");
+
+        let stats = host
+            .execute(
+                "hot-stats-stale",
+                None,
+                RpcCommand::GetLogLevelStats { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stats.code, RpcErrorCode::Stale, "get_log_level_stats: {stats:?}");
+
+        // 监视刷新提交新版本后，读路径恢复并返回新内容。
+        let (_, watch) = host
+            .execute(
+                "hot-watch-refresh",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watch {
+            RpcResult::FileWatch { status } => assert_eq!(status.state, WatchState::Ready),
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let (_, refreshed) = host
+            .execute(
+                "hot-visible-refreshed",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match refreshed {
+            RpcResult::VisibleLines { lines } => {
+                let contents: Vec<&str> = lines
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|row| row.content.as_str())
+                    .collect();
+                assert_eq!(contents, vec!["ALPHA", "BETA", "gamma"]);
+            }
+            other => panic!("unexpected visible lines result: {other:?}"),
+        }
+        let (_, stats_after) = host
+            .execute(
+                "hot-stats-refreshed",
+                None,
+                RpcCommand::GetLogLevelStats { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(stats_after, RpcResult::LogLevelStats { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hot_read_paths_reject_external_replacement_before_watch_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+
+        // 外部轮转替换：路径指向新 inode，旧会话快照不得继续作为当前视图内容返回。
+        let replacement = dir.path().join("app.log.new");
+        std::fs::write(&replacement, "changed\ncontent\nextra\n").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        let visible = host
+            .execute(
+                "hot-replaced-visible",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(visible.code, RpcErrorCode::Stale, "{visible:?}");
+        let display = host
+            .execute(
+                "hot-replaced-display",
+                None,
+                RpcCommand::ReadDisplayRows {
+                    file_id: "f".into(),
+                    start_row: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                    layout_revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(display.code, RpcErrorCode::Stale, "{display:?}");
+
+        let (_, watch) = host
+            .execute(
+                "hot-replaced-watch",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watch {
+            RpcResult::FileWatch { status } => assert_eq!(status.state, WatchState::Ready),
+            other => panic!("unexpected watch result: {other:?}"),
+        }
+        let (_, fresh) = host
+            .execute(
+                "hot-replaced-read",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "f".into(),
+                    indices: vec![0],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match fresh {
+            RpcResult::LinesByIndices { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].text, "changed");
+            }
+            other => panic!("unexpected lines result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hot_read_paths_keep_serving_safe_append_prefix_before_watch_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+
+        // 仅尾部追加：旧前缀未改写，旧快照仍是新文件的一致前缀，读路径可在刷新前继续服务旧版本。
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"gamma\n")
+            .unwrap();
+
+        let (_, visible) = host
+            .execute(
+                "hot-append-visible",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 10,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match visible {
+            RpcResult::VisibleLines { lines } => {
+                let contents: Vec<&str> = lines
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|row| row.content.as_str())
+                    .collect();
+                assert_eq!(contents, vec!["alpha", "beta"]);
+            }
+            other => panic!("unexpected visible lines result: {other:?}"),
+        }
+        let display = display_rows_via_host(&host, 0, 10, None).await.unwrap();
+        assert_eq!(display.rows.len(), 2);
+        match display.rows[0].as_ref().unwrap() {
+            loglayer_protocol::DisplayRow::Line { content, .. } => assert_eq!(content, "alpha"),
+            other => panic!("unexpected display row: {other:?}"),
+        }
+
+        let (_, watch) = host
+            .execute(
+                "hot-append-watch",
+                None,
+                RpcCommand::CheckFileWatch { file_id: "f".into() },
+                None,
+            )
+            .await
+            .unwrap();
+        match watch {
+            RpcResult::FileWatch { status } => {
+                assert_eq!(status.state, WatchState::Ready);
+                assert_eq!(status.raw_line_count, 3);
+            }
+            other => panic!("unexpected watch result: {other:?}"),
+        }
     }
 
     async fn display_rows_via_host(

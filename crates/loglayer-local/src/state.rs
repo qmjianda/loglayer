@@ -115,6 +115,20 @@ pub struct Session {
     pub active_cancel: Option<CancelToken>,
     pub watch_job_seq: u64,
     pub watch_cancel: Option<CancelToken>,
+    /// 最近一次经有界前缀指纹确认的“纯追加”磁盘元数据缓存：
+    /// 仅用于追加窗口内避免每次热读重复采样，源刷新/编码提交后清空。
+    pub verified_append_meta: Option<crate::watch::WatchMeta>,
+}
+
+/// 热路径读取前的轻量源基线判定结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceBaselineState {
+    /// 磁盘元数据与会话基线一致（或压缩派生源等不可变快照）。
+    Current,
+    /// 磁盘仅尾部追加且旧前缀指纹未变：旧快照仍是新文件的一致前缀，可继续安全读取。
+    SafeAppend,
+    /// 文件被替换、截断或原地改写，旧索引与磁盘字节不再一致，读取需等待监视刷新。
+    Stale,
 }
 
 impl Session {
@@ -319,6 +333,52 @@ impl Session {
                 }
             })
             .collect()
+    }
+
+    /// 热路径读取的轻量源基线栅栏：
+    /// 常驻路径仅做一次 O(1) 元数据 stat 比较（不读取/哈希文件内容）；
+    /// 仅在元数据已变化时才对旧前缀做一次有界（≤512KiB 采样）指纹校验，
+    /// 以区分“安全追加”（旧快照仍是新文件的一致前缀）与替换/截断/原地改写，
+    /// 并按磁盘元数据缓存安全追加结果，避免追加窗口内重复采样。
+    pub fn source_baseline_state(&mut self) -> SourceBaselineState {
+        if self.compressed {
+            // gzip 会话读取受管解压派生副本，不随源路径原地字节变化而漂移。
+            return SourceBaselineState::Current;
+        }
+        let baseline_unknown = self.last_size == 0
+            && self.last_mtime_ns == 0
+            && self.last_ctime_ns == 0
+            && self.file_dev == 0
+            && self.file_ino == 0;
+        if baseline_unknown {
+            return SourceBaselineState::Current;
+        }
+        let Ok(meta) = crate::watch::read_meta(&self.source_path) else {
+            // 路径暂时不可访问时旧 mmap 快照仍是稳定的最后版本（由 CheckFileWatch 标记 unavailable）。
+            return SourceBaselineState::Current;
+        };
+        let meta_same = meta.size == self.last_size
+            && meta.mtime_ns == self.last_mtime_ns
+            && meta.ctime_ns == self.last_ctime_ns
+            && meta.dev == self.file_dev
+            && meta.ino == self.file_ino;
+        if meta_same {
+            return SourceBaselineState::Current;
+        }
+        if self.verified_append_meta == Some(meta) {
+            return SourceBaselineState::SafeAppend;
+        }
+        let same_identity = meta.dev == self.file_dev && meta.ino == self.file_ino;
+        if same_identity && meta.size > self.source.size {
+            let prefix_ok = self
+                .source
+                .prefix_matches_fingerprint(self.source.size, self.source.content_fingerprint());
+            if prefix_ok {
+                self.verified_append_meta = Some(meta);
+                return SourceBaselineState::SafeAppend;
+            }
+        }
+        SourceBaselineState::Stale
     }
 
     pub fn watch_status(&self, file_id: &str) -> FileWatchStatus {
@@ -1676,6 +1736,7 @@ impl Session {
             active_cancel: None,
             watch_job_seq: 0,
             watch_cancel: None,
+            verified_append_meta: None,
         };
         // 旧文档没有锚点时，基于当前源版本为已有书签补齐锚点数据。
         let missing_lines: Vec<u64> = session
