@@ -155,11 +155,12 @@ jobs:
 
       - name: Import and execute launcher on Python 3.6
         run: |
-          docker run --rm -e LOGLAYER_BIN=/bin/echo -v "$PWD:/workspace:ro" -w /workspace python:3.6-slim sh -c "
-            python --version
-            PYTHONPATH=python python -c \"from loglayer import cli; assert cli.supported_asset_name('Linux', 'x86_64') == 'loglayer'; assert cli.supported_asset_name('Windows', 'AMD64') == 'loglayer.exe'\"
-            test \"\$(PYTHONPATH=python python -m loglayer --version)\" = '--version'
-          "
+          docker run --rm -v "$PWD:/workspace:ro" -e PYTHONPATH=/workspace/python -w /workspace python:3.6-slim \
+            python -c "from loglayer import cli; assert cli.supported_asset_name('Linux', 'x86_64') == 'loglayer'; assert cli.supported_asset_name('Windows', 'AMD64') == 'loglayer.exe'; print('python36 import ok')"
+          output="$(docker run --rm -v "$PWD:/workspace:ro" -e PYTHONPATH=/workspace/python -e LOGLAYER_BIN=/bin/echo -w /workspace python:3.6-slim \
+            python -m loglayer --version)"
+          echo "launcher output: $output"
+          test "$output" = "--version"
 
   docker:
     name: Docker image (build + smoke)
