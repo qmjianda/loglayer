@@ -6,10 +6,12 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static MANAGED_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 将任意用户标识（UID/USER/USERNAME 环境变量）净化为安全的单级目录名片段。
 pub fn sanitize_scope_component(raw: &str) -> String {
@@ -198,6 +200,71 @@ pub fn validate_managed_dir(
     ensure_safe_subdir(base, parts, false, private, require_writable)
 }
 
+/// 读取受管目录内普通文件的 UTF-8 文本：仅接受真实普通文件，拒绝预置的
+/// 符号链接/目录/设备条目，防止经叶节点链接读取工作区或派生目录外部内容。
+pub fn read_managed_text(dir: &Path, file_name: &str) -> Option<String> {
+    validate_component(file_name).ok()?;
+    let path = dir.join(file_name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    fs::read_to_string(&path).ok()
+}
+
+/// 原子写入受管目录内文件：使用唯一临时文件名 + `create_new`（不跟随预置
+/// 符号链接/硬链接占位），写入并同步后替换目标；目标若为符号链接仅移除链接
+/// 本身（不触碰链接目标），再原子落盘，避免非受信任工作区预置条目越界写。
+pub fn write_managed_file_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+    validate_component(file_name)?;
+    let path = dir.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&path)?;
+        } else if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("managed file path is not a regular file: {}", path.display()),
+            ));
+        }
+    }
+    let mut last_exists = None;
+    for _ in 0..64 {
+        let counter = MANAGED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".{file_name}.{}.{counter}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut file) => {
+                let write_result = file
+                    .write_all(bytes)
+                    .and_then(|_| file.sync_all());
+                drop(file);
+                if let Err(error) = write_result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(error);
+                }
+                if let Err(error) = fs::rename(&tmp, &path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_exists = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_exists.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique managed temp file",
+        )
+    }))
+}
+
 /// 系统临时目录下的按用户隔离回退目录：`<temp_root>/loglayer-<scope>/<leaf>`。
 pub fn managed_temp_subdir(temp_root: &Path, leaf: &str) -> io::Result<PathBuf> {
     let scope = format!("loglayer-{}", user_scope_component());
@@ -246,6 +313,50 @@ mod tests {
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         // 只读校验同样拒绝符号链接。
         assert!(validate_managed_dir(base.path(), &["link", "child"], true, false).is_err());
+    }
+
+    #[test]
+    fn managed_file_helpers_reject_symlink_entries_and_write_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = ensure_managed_dir(dir.path(), &["leaf"]).unwrap();
+        assert!(write_managed_file_atomic(&managed, "doc.json", b"hello").is_ok());
+        assert_eq!(
+            read_managed_text(&managed, "doc.json").as_deref(),
+            Some("hello")
+        );
+        assert!(read_managed_text(&managed, "../outside.json").is_none());
+        assert!(write_managed_file_atomic(&managed, "../evil.json", b"x").is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 目标为符号链接：读取返回 None，写入替换链接本身且不改外部目标。
+            fs::remove_file(managed.join("doc.json")).unwrap();
+            symlink(&victim, managed.join("doc.json")).unwrap();
+            assert!(read_managed_text(&managed, "doc.json").is_none());
+            assert!(write_managed_file_atomic(&managed, "doc.json", b"next").is_ok());
+            assert_eq!(fs::read(&victim).unwrap(), b"keep");
+            assert_eq!(
+                read_managed_text(&managed, "doc.json").as_deref(),
+                Some("next")
+            );
+            // 预置任意旧临时文件名符号链接不影响原子写。
+            symlink(&victim, managed.join("doc.tmp")).unwrap();
+            assert!(write_managed_file_atomic(&managed, "doc.json", b"third").is_ok());
+            assert_eq!(fs::read(&victim).unwrap(), b"keep");
+            assert_eq!(
+                read_managed_text(&managed, "doc.json").as_deref(),
+                Some("third")
+            );
+            // 目录占位不得被当成普通文件读取或覆盖。
+            fs::create_dir(managed.join("subdir")).unwrap();
+            assert!(read_managed_text(&managed, "subdir").is_none());
+            assert!(write_managed_file_atomic(&managed, "subdir", b"x").is_err());
+        }
+        let _ = victim;
     }
 
     #[cfg(unix)]

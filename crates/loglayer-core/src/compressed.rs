@@ -116,7 +116,16 @@ fn cleanup_stale(cache_dir: &Path, source_id: &str, keep: &Path) {
 
 fn prepare_in_dir(source: &Path, cache_dir: &Path, source_id: &str, snapshot: &str) -> Result<PathBuf, CoreError> {
     let target = cache_dir.join(format!("{source_id}-{snapshot}.log"));
-    if !target.is_file() {
+    // 仅复用真实普通文件缓存条目；预置符号链接/目录等占位只移除链接/文件本身
+    // （绝不跟随目标）后重新解压，防止读取派生目录外的任意文件。
+    let existing_is_regular = matches!(
+        fs::symlink_metadata(&target),
+        Ok(meta) if meta.file_type().is_file()
+    );
+    if !existing_is_regular {
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::remove_file(&target).map_err(CoreError::Io)?;
+        }
         if let Err(err) = decompress_to(source, &target) {
             let _ = fs::remove_file(&target);
             return Err(err);
@@ -327,6 +336,41 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preplanted_symlink_cache_entry_is_replaced_not_followed() {
+        use std::os::unix::fs::symlink;
+        let temp_base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let gz_path = workspace.path().join("app.log.gz");
+        fs::write(&gz_path, gzip_bytes(b"line1\n")).unwrap();
+        let (source_id, snapshot) = source_ids(&gz_path);
+        let cache_dir = workspace.path().join(".loglayer").join("decompressed");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let target = cache_dir.join(format!("{source_id}-{snapshot}.log"));
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, b"TOP SECRET OUTSIDE FILE\n").unwrap();
+        symlink(&secret, &target).unwrap();
+
+        let result = materialize_gzip_with_temp(&gz_path, Some(workspace.path()), temp_base.path())
+            .expect("预置符号链接缓存条目不得阻止正常解压");
+        assert_eq!(result, target);
+        assert!(
+            !fs::symlink_metadata(&result)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "缓存条目必须是重新生成的普通文件，不得保留符号链接"
+        );
+        assert_eq!(fs::read(&result).unwrap(), b"line1\n");
+        assert_eq!(
+            fs::read(&secret).unwrap(),
+            b"TOP SECRET OUTSIDE FILE\n",
+            "外部目标文件不得被读取或改写"
+        );
     }
 
     #[test]
