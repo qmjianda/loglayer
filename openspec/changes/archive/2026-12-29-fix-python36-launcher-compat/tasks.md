@@ -13,4 +13,4 @@
 ## 3. 验证
 
 - [x] 3.1 单测、wheel 构建/twine check、venv 安装、verify.sh、openspec strict 校验通过。
-- [ ] 3.2 PR CI + light E2E 全绿后合并并归档变更。
+- [x] 3.2 PR CI + light E2E 全绿后合并并归档变更。
