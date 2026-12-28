@@ -51,6 +51,59 @@ export interface ProjectedOperation {
   error?: string;
 }
 
+/** 诊断视图展示的最近已应用事件摘要（有界，不包含高频 operationProgress）。 */
+export interface ProjectedEvent {
+  sequence: number;
+  workspaceRevision: number;
+  summary: string;
+}
+
+export const MAX_RECENT_EVENTS = 50;
+
+/** 将一条已通过的 RPC 事件转为简短可诊断摘要；操作进度不计入关键事件流。 */
+export function summarizeRpcEvent(event: RpcEvent): string {
+  const kind = event.event;
+  switch (kind.kind) {
+    case 'fileLoaded':
+      return `fileLoaded: ${kind.file.fileId} (${kind.file.name})`;
+    case 'fileClosed':
+      return `fileClosed: ${kind.fileId}`;
+    case 'pipelineFinished':
+      return `pipelineFinished: ${kind.fileId} visible=${kind.visibleLen} matches=${kind.matchCount}`;
+    case 'statsFinished':
+      return `statsFinished: ${kind.fileId} layers=${Object.keys(kind.stats).length}`;
+    case 'operationStarted':
+      return `operationStarted: ${kind.fileId} ${kind.operation}`;
+    case 'operationProgress':
+      return '';
+    case 'operationError':
+      return `operationError: ${kind.fileId} ${kind.operation}: ${kind.error.message}`;
+    case 'operationStatusChanged':
+      return `operationStatusChanged: ${kind.fileId} ${kind.status} ${kind.percent}%`;
+    case 'fileWatchUpdated':
+      return `fileWatchUpdated: ${kind.status.fileId} ${kind.status.state}${
+        kind.status.change ? ` (${kind.status.change})` : ''
+      }`;
+    case 'workspaceOpened':
+      return `workspaceOpened: ${kind.workspace.name}`;
+    case 'pendingFilesCount':
+      return `pendingFilesCount: ${kind.count}`;
+    case 'bookmarksChanged':
+      return `bookmarksChanged: ${kind.fileId} (${kind.bookmarks.length})`;
+    case 'workspaceChanged':
+      return `workspaceChanged: rev=${kind.snapshot.workspaceRevision} seq=${kind.snapshot.eventSequence}`;
+  }
+}
+
+function appendRecentEvent(events: ProjectedEvent[], event: RpcEvent): ProjectedEvent[] {
+  const summary = summarizeRpcEvent(event);
+  if (!summary) return events;
+  return [
+    ...events,
+    { sequence: event.sequence, workspaceRevision: event.workspaceRevision, summary },
+  ].slice(-MAX_RECENT_EVENTS);
+}
+
 export interface WorkspaceProjectionState {
   workspaceRevision: number;
   eventSequence: number;
@@ -61,6 +114,8 @@ export interface WorkspaceProjectionState {
   fileOrder: string[];
   pendingCliFiles: number;
   operations: Record<string, ProjectedOperation>;
+  /** 最近已应用的 RPC 事件摘要（按 sequence 升序，最多 MAX_RECENT_EVENTS 条）。 */
+  recentEvents: ProjectedEvent[];
   applySnapshot: (snapshot: WorkspaceSnapshot) => void;
   /** 应用一条事件；重复/乱序/旧 revision 返回 false 且不改变状态。 */
   applyEvent: (event: RpcEvent) => boolean;
@@ -122,6 +177,7 @@ export const useWorkspaceProjection = create<WorkspaceProjectionState>()((set, g
   fileOrder: [],
   pendingCliFiles: 0,
   operations: {},
+  recentEvents: [],
 
   applySnapshot: (snapshot) => {
     const { files, fileOrder } = toFileMap(snapshot);
@@ -150,6 +206,7 @@ export const useWorkspaceProjection = create<WorkspaceProjectionState>()((set, g
     const operations = { ...state.operations };
     let workspace = state.workspace;
     let pendingCliFiles = state.pendingCliFiles;
+    const recentEvents = appendRecentEvent(state.recentEvents, event);
     let replacedSnapshot: WorkspaceSnapshot | null = null;
 
     switch (kind.kind) {
@@ -264,6 +321,7 @@ export const useWorkspaceProjection = create<WorkspaceProjectionState>()((set, g
         fileOrder: snapshotOrder,
         pendingCliFiles: replacedSnapshot.pendingCliFiles,
         operations: {},
+        recentEvents,
       });
       return true;
     }
@@ -276,6 +334,7 @@ export const useWorkspaceProjection = create<WorkspaceProjectionState>()((set, g
       files,
       fileOrder,
       operations,
+      recentEvents,
     });
     return true;
   },
@@ -290,6 +349,7 @@ export const useWorkspaceProjection = create<WorkspaceProjectionState>()((set, g
       fileOrder: [],
       pendingCliFiles: 0,
       operations: {},
+      recentEvents: [],
     }),
 }));
 
