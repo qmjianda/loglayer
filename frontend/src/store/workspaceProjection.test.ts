@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { FileSnapshot, RpcEvent, RpcEventKind, WorkspaceSnapshot } from '../generated/rpc';
 import {
+  MAX_RECENT_EVENTS,
   isResponseStale,
   selectProjectedFile,
   selectProjectedFiles,
@@ -279,6 +280,68 @@ describe('workspaceProjection 快照与事件投影', () => {
       ),
     ).toBe(true);
     expect(useWorkspaceProjection.getState().files.new.bookmarks).toHaveLength(1);
+  });
+
+  it('记录有界最近事件摘要供诊断视图展示且忽略被丢弃事件', () => {
+    const store = useWorkspaceProjection.getState();
+    store.applySnapshot(snapshot(1, 1, []));
+    const apply = useWorkspaceProjection.getState().applyEvent;
+
+    expect(apply(event(2, 2, { kind: 'fileLoaded', file: fileSnapshot('f1') }))).toBe(true);
+    // 重复事件被拒绝，不进入事件流
+    expect(apply(event(2, 2, { kind: 'fileClosed', fileId: 'f1' }))).toBe(false);
+    expect(
+      apply(
+        event(3, 3, {
+          kind: 'pipelineFinished',
+          fileId: 'f1',
+          visibleLen: 4,
+          matchCount: 2,
+          revision: 1,
+          displayLayout: defaultDisplayLayout,
+        }),
+      ),
+    ).toBe(true);
+
+    let state = useWorkspaceProjection.getState();
+    expect(state.recentEvents).toHaveLength(2);
+    expect(state.recentEvents[0]).toMatchObject({ sequence: 2 });
+    expect(state.recentEvents[0].summary).toContain('fileLoaded: f1');
+    expect(state.recentEvents[1].summary).toContain('pipelineFinished: f1 visible=4 matches=2');
+
+    // 高频进度事件不挤占事件流
+    for (let i = 0; i < 60; i += 1) {
+      expect(
+        apply(
+          event(4 + i, 4 + i, {
+            kind: 'operationProgress',
+            fileId: 'f1',
+            operation: 'indexing',
+            percent: i,
+          }),
+        ),
+      ).toBe(true);
+    }
+    state = useWorkspaceProjection.getState();
+    expect(state.recentEvents).toHaveLength(2);
+
+    // 其他事件超过上限时只保留最新 MAX_RECENT_EVENTS 条
+    for (let i = 0; i < MAX_RECENT_EVENTS + 5; i += 1) {
+      expect(
+        apply(
+          event(70 + i, 70 + i, {
+            kind: 'pendingFilesCount',
+            count: i,
+          }),
+        ),
+      ).toBe(true);
+    }
+    state = useWorkspaceProjection.getState();
+    expect(state.recentEvents).toHaveLength(MAX_RECENT_EVENTS);
+    expect(state.recentEvents[state.recentEvents.length - 1].summary).toBe('pendingFilesCount: 54');
+
+    state.reset();
+    expect(useWorkspaceProjection.getState().recentEvents).toEqual([]);
   });
 
   it('WorkspaceChanged 事件以权威快照重建投影', () => {

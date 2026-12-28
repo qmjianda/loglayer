@@ -78,6 +78,12 @@ def test_debug_overlay_toggle(page, small_log_path):
     assert page.locator("text=缓存命中统计").count() > 0, "缺少缓存统计区"
     assert page.locator("text=管线阶段耗时").count() > 0, "缺少管线耗时区"
     assert page.locator("text=当前面板搜索状态").count() > 0, "缺少 per-tab 状态区"
+    # 缓存统计展示全部来源（含 level_stats）与容量摘要
+    page.wait_for_selector('text=level_stats', timeout=10000)
+    assert page.locator("text=缓存条目").count() > 0, "缺少结果缓存容量摘要"
+    # 事件流展示工作区投影的真实最近事件
+    assert page.locator("text=事件流").count() > 0, "缺少事件流区"
+    page.wait_for_selector('text=/pipelineFinished: .* matches=/', timeout=10000)
     # 面板状态区展示搜索词
     body_text = page.locator("body").inner_text()
     assert "needle" in body_text, "Debug overlay 未展示当前搜索词"
