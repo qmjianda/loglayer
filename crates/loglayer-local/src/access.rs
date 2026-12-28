@@ -89,39 +89,102 @@ pub(crate) fn expand_tilde_with_home(raw: &str, home: &str) -> PathBuf {
     }
 }
 
-fn normalize_existing_or_parent(path: &Path) -> PathBuf {
+enum PathPart {
+    Prefix(std::ffi::OsString),
+    Root,
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+fn owned_components(path: &Path) -> std::collections::VecDeque<PathPart> {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(PathPart::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(PathPart::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PathPart::Parent),
+            Component::Normal(name) => Some(PathPart::Normal(name.to_os_string())),
+        })
+        .collect()
+}
+
+/// 对已存在的最长前缀做 `canonicalize`，缺失后缀按字面拼回；
+/// 保留平台真实路径语义（Windows verbatim/UNC 前缀与大小写）。
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir().unwrap_or_default().join(path)
-    };
-    let mut base = absolute.clone();
+    let mut base = path.to_path_buf();
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     while let Some(name) = base.file_name().map(|n| n.to_os_string()) {
         suffix.push(name);
         if !base.pop() {
             break;
         }
-        if base.exists() {
-            break;
+        if let Ok(canonical) = std::fs::canonicalize(&base) {
+            let mut resolved = canonical;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
         }
     }
-    let mut resolved = std::fs::canonicalize(&base).unwrap_or(base);
-    for part in suffix.into_iter().rev() {
-        // Drop `.` / collapse `..` lexically when parent does not exist yet.
-        if part == "." {
-            continue;
-        }
-        if part == ".." {
-            resolved.pop();
-        } else {
-            resolved.push(part);
+    path.to_path_buf()
+}
+
+/// 物理展开路径中的符号链接分量（含指向尚未创建目标的悬空链接与最终分量链接），
+/// 再规范化已存在前缀。链接环（超过上限）返回 `None`，调用方必须按越界拒绝。
+fn resolve_access_path(path: &Path) -> Option<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    let mut pending = owned_components(&absolute);
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        match part {
+            PathPart::Parent => {
+                resolved.pop();
+            }
+            PathPart::Prefix(value) => resolved.push(value),
+            PathPart::Root => resolved.push(std::path::MAIN_SEPARATOR_STR),
+            PathPart::Normal(name) => {
+                resolved.push(&name);
+                let is_symlink = std::fs::symlink_metadata(&resolved)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_symlink {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let target = std::fs::read_link(&resolved).ok()?;
+                    resolved.pop();
+                    if target.has_root() {
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else {
+                            // Windows 根相对链接（\foo）：保留当前盘符或 UNC 前缀后重新从根解析。
+                            let prefix = match resolved.components().next() {
+                                Some(Component::Prefix(prefix)) => {
+                                    Some(prefix.as_os_str().to_os_string())
+                                }
+                                _ => None,
+                            };
+                            resolved = prefix.map(PathBuf::from).unwrap_or_default();
+                        }
+                    }
+                    let mut target_parts = owned_components(&target);
+                    target_parts.extend(pending);
+                    pending = target_parts;
+                }
+            }
         }
     }
-    resolved
+    Some(canonicalize_existing_prefix(&resolved))
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {
@@ -207,8 +270,9 @@ impl AccessPolicy {
             if trimmed.is_empty() {
                 continue;
             }
-            let normalized =
-                normalize_lexically(&normalize_existing_or_parent(&expand_tilde(trimmed)));
+            let expanded = expand_tilde(trimmed);
+            let normalized = resolve_access_path(&expanded)
+                .unwrap_or_else(|| normalize_lexically(&expanded));
             if !roots.contains(&normalized) {
                 roots.push(normalized);
             }
@@ -252,7 +316,10 @@ impl AccessPolicy {
         if path.trim().is_empty() {
             return false;
         }
-        let target = normalize_lexically(&normalize_existing_or_parent(&expand_tilde(path)));
+        let expanded = expand_tilde(path);
+        let Some(target) = resolve_access_path(&expanded) else {
+            return false;
+        };
         self.allowed_roots.iter().any(|root| {
             #[cfg(windows)]
             {
@@ -414,6 +481,60 @@ mod tests {
         let unrestricted = AccessPolicy::resolve("127.0.0.1", None, false, vec![]);
         assert!(unrestricted.path_allowed(&outside.to_string_lossy()));
         assert!(unrestricted.path_allowed(""));
+    }
+
+    #[test]
+    fn allowed_roots_reject_dangling_symlink_escapes() {
+        let tmp = temp_dir();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let policy = AccessPolicy::resolve(
+            "127.0.0.1",
+            None,
+            false,
+            vec![root.to_string_lossy().to_string()],
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 最终分量是悬空符号链接且指向白名单外：目标尚不存在也必须拒绝。
+            let escape_file = root.join("escape.log");
+            symlink(outside.join("secret.log"), &escape_file).unwrap();
+            assert!(
+                !policy.path_allowed(&escape_file.to_string_lossy()),
+                "悬空符号链接指向白名单外必须拒绝"
+            );
+
+            // 悬空目录符号链接同样不得借后续路径逃逸。
+            let escape_dir = root.join("escape-dir");
+            symlink(outside.join("newdir"), &escape_dir).unwrap();
+            assert!(
+                !policy.path_allowed(&escape_dir.join("out.log").to_string_lossy()),
+                "悬空目录符号链接逃逸必须拒绝"
+            );
+
+            // 指向白名单内的悬空符号链接仍应允许。
+            let inside_link = root.join("inside-link.log");
+            symlink(root.join("created.log"), &inside_link).unwrap();
+            assert!(
+                policy.path_allowed(&inside_link.to_string_lossy()),
+                "指向白名单内目标的悬空符号链接应允许"
+            );
+
+            // 符号链接环不得被当作白名单内路径放行。
+            let loop_a = root.join("loop-a");
+            let loop_b = root.join("loop-b");
+            symlink(&loop_b, &loop_a).unwrap();
+            symlink(&loop_a, &loop_b).unwrap();
+            assert!(
+                !policy.path_allowed(&loop_a.to_string_lossy()),
+                "符号链接环必须拒绝"
+            );
+        }
+        let _ = &outside;
     }
 
     #[test]

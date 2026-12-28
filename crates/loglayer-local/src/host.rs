@@ -6402,6 +6402,52 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_logs_rejects_dangling_symlink_escape_outside_allowed_root() {
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let source = workspace.join("app.log");
+        std::fs::write(&source, "alpha\nbeta\n").unwrap();
+        let outside_target = outside.join("leaked-export.txt");
+        let escape = workspace.join("escape.txt");
+        std::os::unix::fs::symlink(&outside_target, &escape).unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut policy = crate::access::AccessPolicy::default();
+        policy.allowed_roots = vec![std::fs::canonicalize(&workspace).unwrap()];
+        state.set_access_policy(policy);
+        let host = WorkspaceHost::spawn(state);
+        open_via_host(&host, "f", source.to_str().unwrap()).await;
+
+        let error = host
+            .execute(
+                "export-symlink-escape",
+                None,
+                RpcCommand::ExportLogs {
+                    file_id: "f".into(),
+                    output_path: escape.to_string_lossy().to_string(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            RpcErrorCode::Unauthorized,
+            "悬空符号链接指向白名单外必须按越界路径拒绝: {error:?}"
+        );
+        assert!(
+            !outside_target.exists(),
+            "拒绝后不得在白名单外创建导出目标文件"
+        );
+    }
+
     #[tokio::test]
     async fn workspace_search_crlf_matches_anchored_regex_and_strips_trailing_cr() {
         let dir = tempfile::tempdir().unwrap();
