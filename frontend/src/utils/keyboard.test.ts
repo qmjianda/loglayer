@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { handleActivationKey, isEditableEventTarget } from './keyboard';
+import { handleActivationKey, isEditableEventTarget, isSelfTargetedEvent } from './keyboard';
 
 describe('isEditableEventTarget', () => {
   it('识别输入、文本域、下拉与 contentEditable 目标', () => {
@@ -26,6 +26,15 @@ describe('isEditableEventTarget', () => {
   it('普通元素与空目标不视为可编辑', () => {
     expect(isEditableEventTarget(document.createElement('div'))).toBe(false);
     expect(isEditableEventTarget(null)).toBe(false);
+  });
+});
+
+describe('isSelfTargetedEvent', () => {
+  it('仅当前目标自身触发时返回 true，嵌套子元素冒泡返回 false', () => {
+    const currentTarget = document.createElement('div');
+    const child = document.createElement('span');
+    expect(isSelfTargetedEvent({ target: currentTarget, currentTarget })).toBe(true);
+    expect(isSelfTargetedEvent({ target: child, currentTarget })).toBe(false);
   });
 });
 

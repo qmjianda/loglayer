@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Copy } from 'lucide-react';
 import { JsonTreeNode, parseJsonToTree } from '../utils/jsonTree';
 import { copyTextWithFeedback } from '../utils/clipboard';
+import { isSelfTargetedEvent } from '../utils/keyboard';
 
 interface JsonTreeViewProps {
   jsonString: string;
@@ -58,8 +59,9 @@ const TreeNode: React.FC<{ node: JsonTreeNode; depth: number }> = ({ node, depth
       tabIndex={0}
       className="ml-3 text-[12px] font-mono rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-theme-accent"
       onKeyDown={(event) => {
-        const target = event.target as HTMLElement;
-        if (target.closest('button')) return;
+        // 嵌套节点的树项 DOM 互为祖先：只处理当前聚焦节点自身的按键，
+        // 避免 Enter/方向键冒泡折叠或展开祖先节点。
+        if (!isSelfTargetedEvent(event)) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           toggle();

@@ -328,7 +328,7 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
     }
   }, [currentPath, loadDirectory]);
 
-  // 打开时加载初始目录
+  // 打开时加载初始目录；关闭/卸载/重新打开时使在途目录请求失效
   useEffect(() => {
     if (open) {
       // 优先级：initialPath > localStorage > quickAccess[0] > empty
@@ -339,7 +339,14 @@ export const RemotePathPicker: React.FC<RemotePathPickerProps> = ({
       if (startPath) {
         loadDirectory(startPath);
       }
+    } else {
+      setLoading(false);
+      setError(null);
     }
+    return () => {
+      // 关闭、卸载或依赖变化后递增代次：迟到响应不写目录/错误状态与上次路径记忆
+      loadRequestRef.current += 1;
+    };
   }, [open, initialPath, loadDirectory, quickAccessItems]);
 
   // 监听键盘快捷键 (Ctrl+R 刷新，Esc 取消/关闭)

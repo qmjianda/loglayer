@@ -22,6 +22,28 @@ describe('JsonTreeView', () => {
     expect(screen.queryByText('level:')).toBeNull();
   });
 
+  it('嵌套节点键盘操作不冒泡影响祖先节点', () => {
+    const deep = JSON.stringify({ outer: { inner: { leaf: 1 } } });
+    render(<JsonTreeView jsonString={deep} />);
+    const outer = screen.getByText('outer:').closest('[role="treeitem"]')!;
+    const inner = screen.getByText('inner:').closest('[role="treeitem"]')!;
+    const leaf = screen.getByText('leaf:').closest('[role="treeitem"]')!;
+    expect(outer.getAttribute('aria-expanded')).toBe('true');
+    expect(inner.getAttribute('aria-expanded')).toBe('true');
+
+    // Enter 仅折叠 inner，不应冒泡折叠 outer
+    fireEvent.keyDown(inner, { key: 'Enter' });
+    expect(outer.getAttribute('aria-expanded')).toBe('true');
+    expect(inner.getAttribute('aria-expanded')).toBe('false');
+
+    // 重新展开 inner，再对叶子按 ArrowLeft 不应折叠任何祖先
+    fireEvent.keyDown(inner, { key: 'Enter' });
+    expect(inner.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.keyDown(leaf, { key: 'ArrowLeft' });
+    expect(outer.getAttribute('aria-expanded')).toBe('true');
+    expect(inner.getAttribute('aria-expanded')).toBe('true');
+  });
+
   it('复制叶子值', () => {
     copyTextWithFeedback.mockClear();
     render(<JsonTreeView jsonString={json} />);

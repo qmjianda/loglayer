@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { RemotePathPicker, buildRemoteBreadcrumbs, getRemoteParentPath } from './RemotePathPicker';
+import { STORAGE_KEYS } from '../utils/storage';
 
 vi.mock('../hooks/usePlatformInfo', () => ({
   usePlatformInfo: () => ({ isWindows: false, loading: false }),
@@ -62,6 +63,60 @@ describe('RemotePathPicker', () => {
 
     expect(screen.queryByText('root.txt')).toBeNull();
     expect(screen.getByText('target.log')).toBeTruthy();
+  });
+
+  it('关闭后迟到的目录响应不覆盖上次路径记忆', async () => {
+    localStorage.setItem(STORAGE_KEYS.remotePickerLastPath, '/saved');
+    const pending = defer<{ name: string; path: string; isDir: boolean; size: number }[]>();
+    const listDirectory = vi.fn(() => pending.promise);
+    const { rerender } = render(
+      <RemotePathPicker
+        open
+        initialPath="/tmp/"
+        onOpenChange={vi.fn()}
+        onSelect={vi.fn()}
+        listDirectory={listDirectory}
+        mode="both"
+      />,
+    );
+
+    rerender(
+      <RemotePathPicker
+        open={false}
+        initialPath="/tmp/"
+        onOpenChange={vi.fn()}
+        onSelect={vi.fn()}
+        listDirectory={listDirectory}
+        mode="both"
+      />,
+    );
+
+    await act(async () => {
+      pending.resolve([{ name: 'late.log', path: '/tmp/late.log', isDir: false, size: 1 }]);
+    });
+
+    expect(localStorage.getItem(STORAGE_KEYS.remotePickerLastPath)).toBe('/saved');
+  });
+
+  it('卸载后迟到的目录响应不写入上次路径记忆', async () => {
+    localStorage.setItem(STORAGE_KEYS.remotePickerLastPath, '/saved');
+    const pending = defer<{ name: string; path: string; isDir: boolean; size: number }[]>();
+    const listDirectory = vi.fn(() => pending.promise);
+    const { unmount } = render(
+      <RemotePathPicker
+        open
+        initialPath="/var/"
+        onOpenChange={vi.fn()}
+        onSelect={vi.fn()}
+        listDirectory={listDirectory}
+        mode="both"
+      />,
+    );
+    unmount();
+    await act(async () => {
+      pending.resolve([{ name: 'late.log', path: '/var/late.log', isDir: false, size: 1 }]);
+    });
+    expect(localStorage.getItem(STORAGE_KEYS.remotePickerLastPath)).toBe('/saved');
   });
 
   it('Unix 家目录路径保持 ~ 前缀面包屑且不显示错误父级', async () => {
