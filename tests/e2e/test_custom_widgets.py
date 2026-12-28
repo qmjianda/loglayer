@@ -99,6 +99,109 @@ def test_light_theme_layer_widgets_and_overlays(page, widget_log, frontend_error
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
 
+_PICKER_CONTRAST_JS = """(selector) => {
+  const parse = (value) => {
+    const match = String(value || '').match(/rgba?\\(([^)]+)\\)/);
+    if (!match) return null;
+    const parts = match[1].split(',').map((item) => parseFloat(item.trim()));
+    return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+  };
+  const blend = (top, bottom) => ({
+    r: top.r * top.a + bottom.r * (1 - top.a),
+    g: top.g * top.a + bottom.g * (1 - top.a),
+    b: top.b * top.a + bottom.b * (1 - top.a),
+    a: 1,
+  });
+  const backgroundOf = (element) => {
+    const layers = [];
+    let current = element;
+    while (current) {
+      const color = parse(getComputedStyle(current).backgroundColor);
+      if (color && color.a > 0) layers.push(color);
+      current = current.parentElement;
+    }
+    let result = { r: 255, g: 255, b: 255, a: 1 };
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      result = blend(layers[index], result);
+    }
+    return result;
+  };
+  const luminance = (color) => {
+    const channels = [color.r, color.g, color.b].map((channel) => {
+      const value = channel / 255;
+      return value <= 0.03928 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrast = (foreground, background) => {
+    const left = luminance(foreground);
+    const right = luminance(background);
+    return (Math.max(left, right) + 0.05) / (Math.min(left, right) + 0.05);
+  };
+  const ratioOf = (element, pseudo) => {
+    const style = getComputedStyle(element, pseudo || null);
+    const foreground = parse(style.color);
+    if (!foreground) return null;
+    return Number(contrast(foreground, backgroundOf(element)).toFixed(2));
+  };
+  const ratios = {};
+  const input = document.querySelector('.rpp-input');
+  if (input) {
+    ratios['input'] = ratioOf(input);
+    ratios['input-placeholder'] = ratioOf(input, '::placeholder');
+    ratios['input-bg'] = ratioOf(input);
+  }
+  const command = document.querySelector('.remote-path-picker-command');
+  if (command) {
+    const style = getComputedStyle(command);
+    const fg = parse(style.color);
+    ratios['command'] = fg ? Number(contrast(fg, backgroundOf(command)).toFixed(2)) : null;
+  }
+  document.querySelectorAll('.rpp-breadcrumb-item').forEach((element, index) => {
+    ratios[`breadcrumb-${index}`] = ratioOf(element);
+  });
+  const primary = document.querySelector('.rpp-btn-primary');
+  if (primary) ratios['primary-button'] = ratioOf(primary);
+  document.querySelectorAll('.rpp-item').forEach((item, index) => {
+    ['name', 'path', 'size'].forEach((part) => {
+      const child = item.querySelector(`.rpp-item-${part}`);
+      if (child) ratios[`item-${index}-${part}`] = ratioOf(child);
+    });
+  });
+  return ratios;
+}"""
+
+
+def _assert_picker_contrast(page, folder: str, name: str, label: str) -> None:
+    page.locator(".rpp-input").first.fill(folder.replace("\\", "/") + "/")
+    page.locator(f'.rpp-item:has-text("{name}")').first.wait_for(state="visible", timeout=15000)
+    ratios = page.evaluate(_PICKER_CONTRAST_JS)
+    assert ratios, f"{label} 未采集到 RemotePathPicker 对比度数据"
+    low = {key: value for key, value in ratios.items() if value is not None and value < 4.5}
+    assert not low, f"{label} RemotePathPicker 文本对比度低于 WCAG AA 4.5: {low} (all={ratios})"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_remote_path_picker_contrast_dark_and_light(page, widget_log, frontend_errors):
+    folder = os.path.dirname(widget_log)
+    name = os.path.basename(widget_log)
+
+    page.locator('button:has-text("浏览并打开")').first.click(timeout=10000)
+    page.wait_for_selector(".rpp-input", timeout=10000)
+    _assert_picker_contrast(page, folder, name, "深色主题")
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".rpp-input", state="detached", timeout=5000)
+
+    _switch_light_theme(page)
+    page.locator('button:has-text("浏览并打开")').first.click(timeout=10000)
+    page.wait_for_selector(".rpp-input", timeout=10000)
+    _assert_picker_contrast(page, folder, name, "浅色主题")
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".rpp-input", state="detached", timeout=5000)
+
+    assert not frontend_errors, f"前端出现错误: {frontend_errors}"
+
+
 @pytest.mark.usefixtures("frontend_errors")
 def test_search_results_highlight_and_jump(page, widget_log, frontend_errors):
     _open_log(page, widget_log)

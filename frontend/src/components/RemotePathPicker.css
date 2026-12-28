@@ -1,35 +1,26 @@
 /**
  * RemotePathPicker.css - 远程路径选择器样式
- * 
- * 使用 CSS 变量支持亮色/暗色主题
+ *
+ * 所有颜色复用全局语义主题 Token（随 [data-theme] 自动切换），不得自建
+ * 独立调色板，确保明暗主题都满足 WCAG AA 文本对比度。
  */
 
 :root {
-  --rpp-bg-primary: #1e1e1e;
-  --rpp-bg-secondary: #252526;
-  --rpp-bg-tertiary: #2d2d2d;
-  --rpp-bg-input: #3c3c3c;
-  --rpp-text-primary: #cccccc;
-  --rpp-text-secondary: #6e6e6e;
-  --rpp-border-primary: #3c3c3c;
-  --rpp-border-secondary: #4c4c4c;
-  --rpp-accent: #0078d4;
-  --rpp-accent-hover: #1084d8;
-  --rpp-scrollbar: #424242;
-}
-
-[data-theme="light"] {
-  --rpp-bg-primary: #ffffff;
-  --rpp-bg-secondary: #f1f5f9;
-  --rpp-bg-tertiary: #e2e8f0;
-  --rpp-bg-input: #f1f5f9;
-  --rpp-text-primary: #0f172a;
-  --rpp-text-secondary: #64748b;
-  --rpp-border-primary: #cbd5e1;
-  --rpp-border-secondary: #e2e8f0;
-  --rpp-accent: #0078d4;
-  --rpp-accent-hover: #005a9e;
-  --rpp-scrollbar: #cbd5e1;
+  --rpp-bg-primary: var(--bg-secondary);
+  --rpp-bg-secondary: var(--bg-tertiary);
+  --rpp-bg-tertiary: var(--bg-elevated);
+  --rpp-bg-input: var(--input-bg);
+  --rpp-text-primary: var(--fg-primary);
+  --rpp-text-secondary: var(--fg-muted);
+  --rpp-border-primary: var(--border-default);
+  --rpp-border-secondary: var(--border-subtle);
+  --rpp-accent: var(--color-primary-text);
+  --rpp-accent-hover: var(--fg-primary);
+  --rpp-accent-bg: var(--color-primary-strong);
+  --rpp-on-accent: #ffffff;
+  --rpp-selected-bg: var(--rpp-accent-bg);
+  --rpp-error: var(--color-danger);
+  --rpp-scrollbar: var(--border-default);
 }
 
 /* 遮罩层 */
@@ -276,7 +267,7 @@
 }
 
 .rpp-item[data-selected="true"] {
-  background: #094771;
+  background: var(--rpp-selected-bg);
 }
 
 .rpp-item:not([data-selected="true"]):hover {
@@ -313,8 +304,11 @@
   white-space: nowrap;
 }
 
-.rpp-item[data-selected="true"] .rpp-item-name {
-  color: #ffffff;
+.rpp-item[data-selected="true"] .rpp-item-name,
+.rpp-item[data-selected="true"] .rpp-item-path,
+.rpp-item[data-selected="true"] .rpp-item-size,
+.rpp-item[data-selected="true"] .rpp-item-icon {
+  color: var(--rpp-on-accent);
 }
 
 .rpp-item-path {
@@ -360,7 +354,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  color: #f48771;
+  color: var(--rpp-error);
   font-size: 13px;
 }
 
@@ -431,14 +425,15 @@
 }
 
 .rpp-btn-primary {
-  background: var(--rpp-accent);
-  border-color: var(--rpp-accent);
-  color: #ffffff;
+  background: var(--rpp-accent-bg);
+  border-color: var(--rpp-accent-bg);
+  color: var(--rpp-on-accent);
 }
 
 .rpp-btn-primary:hover {
-  background: var(--rpp-accent-hover);
-  border-color: var(--rpp-accent-hover);
+  background: var(--rpp-accent-bg);
+  border-color: var(--rpp-accent-bg);
+  filter: brightness(0.9);
 }
 
 /* 响应式适配 */
