@@ -47,7 +47,7 @@ pip install --upgrade loglayer
 loglayer --no-browser --port 12345
 ```
 
-Each platform wheel bundles the matching native release binary (Linux static musl, Windows `loglayer.exe`) and a zero-dependency launcher; no network access is required after `pip install`. Setting `LOGLAYER_BIN=/path/to/loglayer` runs a local binary instead of the bundled one for development or offline testing. The previous Python/FastAPI backend remains available only as the legacy `0.5.0` PyPI release.
+Each platform wheel bundles the matching native release binary (Linux static musl, Windows `loglayer.exe`) and a zero-dependency launcher; no network access is required after `pip install`. The launcher requires only Python 3.6+ (including CentOS 7 EPEL `python36`) and uses basic standard-library syntax. Setting `LOGLAYER_BIN=/path/to/loglayer` runs a local binary instead of the bundled one for development or offline testing. The previous Python/FastAPI backend remains available only as the legacy `0.5.0` PyPI release.
 
 ### Quick start (from source)
 
@@ -168,7 +168,7 @@ pip install --upgrade loglayer
 loglayer --no-browser --port 12345
 ```
 
-每个平台 wheel 内置对应的原生可执行文件（Linux 为静态 musl 构建，Windows 为 `loglayer.exe`），Python 层只是零依赖启动器；`pip install` 完成后无需联网下载。开发/离线测试可设置 `LOGLAYER_BIN=/path/to/loglayer` 覆盖内置二进制。旧 Python/FastAPI 实现仅保留在 PyPI 历史版本 `0.5.0`，不再作为当前分发形态。
+每个平台 wheel 内置对应的原生可执行文件（Linux 为静态 musl 构建，Windows 为 `loglayer.exe`），Python 层只是零依赖启动器，仅要求 Python 3.6+（兼容 CentOS 7 EPEL `python36` 的基础标准库语法）；`pip install` 完成后无需联网下载。开发/离线测试可设置 `LOGLAYER_BIN=/path/to/loglayer` 覆盖内置二进制。旧 Python/FastAPI 实现仅保留在 PyPI 历史版本 `0.5.0`，不再作为当前分发形态。
 
 ### 源码运行
 

@@ -146,6 +146,27 @@ jobs:
           /tmp/loglayer-ci-smoke/bin/python -m pip install --no-deps dist_pypi/loglayer-*-manylinux_2_17_x86_64.whl
           version="$(python -c 'import re, pathlib; print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("python/loglayer/__init__.py").read_text(encoding="utf-8")).group(1))')"
           test "$(/tmp/loglayer-ci-smoke/bin/loglayer --version)" = "$version"
+          if [ "${{ matrix.python-version }}" = "3.10" ]; then
+            docker run --rm -v "$PWD/dist_pypi:/wheels:ro" python:3.6-slim sh -c 'python -m pip install --no-deps --disable-pip-version-check /wheels/loglayer-*.whl && loglayer --version'
+          fi
+
+  python-legacy:
+    name: Python launcher (3.6 / CentOS 7 baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Import and execute launcher on Python 3.6
+        run: |
+          docker run --rm -v "$PWD:/workspace:ro" -e PYTHONPATH=/workspace/python -w /workspace python:3.6-slim \
+            python -c "from loglayer import cli; assert cli.supported_asset_name('Linux', 'x86_64') == 'loglayer'; assert cli.supported_asset_name('Windows', 'AMD64') == 'loglayer.exe'; print('python36 import ok')"
+          output="$(docker run --rm -v "$PWD:/workspace:ro" -e PYTHONPATH=/workspace/python -e LOGLAYER_BIN=/usr/local/bin/python -w /workspace python:3.6-slim \
+            python -m loglayer --version)"
+          echo "launcher output: $output"
+          case "$output" in
+            "Python 3.6."*) ;;
+            *) echo "unexpected launcher output"; exit 1 ;;
+          esac
 
   docker:
     name: Docker image (build + smoke)
