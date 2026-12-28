@@ -5551,6 +5551,76 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn crlf_bookmark_anchor_relocates_after_line_ending_normalization() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "alpha\r\nneedle line\r\n\r\nomega\r\n").unwrap();
+        open_via_host(&host, "f", path.to_str().unwrap()).await;
+        for (req, line_index) in [("bm-crlf-toggle", 1), ("bm-crlf-empty-toggle", 2)] {
+            host.execute(
+                req,
+                None,
+                RpcCommand::ToggleBookmark {
+                    file_id: "f".into(),
+                    line_index,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let before = bookmarks_via_host(&host).await;
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            before[0].anchor.as_ref().unwrap().quote,
+            "needle line",
+            "CRLF 行锚点引文不应包含行尾 CR"
+        );
+        assert_eq!(before[1].anchor.as_ref().unwrap().quote, "");
+
+        // 头部插入 CRLF 行
+        std::fs::write(&path, "header\r\nalpha\r\nneedle line\r\n\r\nomega\r\n").unwrap();
+        host.execute(
+            "bm-crlf-insert",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_insert = bookmarks_via_host(&host).await;
+        assert_eq!(after_insert.len(), 2);
+        assert_eq!(after_insert[0].line_index, 2);
+        assert_eq!(after_insert[1].line_index, 3);
+        assert!(!after_insert[0].anchor.as_ref().unwrap().dangling);
+        assert!(!after_insert[1].anchor.as_ref().unwrap().dangling);
+
+        // 整体归一化为 LF 换行后书签仍指向原内容行且不悬空
+        std::fs::write(&path, "header\nalpha\nneedle line\n\nomega\n").unwrap();
+        host.execute(
+            "bm-crlf-normalize",
+            None,
+            RpcCommand::CheckFileWatch { file_id: "f".into() },
+            None,
+        )
+        .await
+        .unwrap();
+        let after_normalize = bookmarks_via_host(&host).await;
+        assert_eq!(after_normalize.len(), 2);
+        assert_eq!(after_normalize[0].line_index, 2);
+        assert_eq!(after_normalize[1].line_index, 3);
+        let anchor = after_normalize[0].anchor.as_ref().unwrap();
+        assert!(!anchor.dangling, "换行符归一化后书签不应悬空: {anchor:?}");
+        assert_eq!(anchor.quote, "needle line");
+        let empty_anchor = after_normalize[1].anchor.as_ref().unwrap();
+        assert!(!empty_anchor.dangling, "空行书签不应悬空: {empty_anchor:?}");
+        assert_eq!(empty_anchor.quote, "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn relocated_bookmark_old_key_actions_do_not_target_relocated_entry() {
         let state = Arc::new(AppState::new());
         let host = WorkspaceHost::spawn(state);
