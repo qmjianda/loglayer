@@ -20,6 +20,8 @@ LogLayer 的图层执行已迁移到 Rust 原生引擎（`crates/loglayer-core/s
 | 转换 | `demo.basics:anonymize` | 将 IPv4 替换为 `[MASKED]` |
 | 渲染 | `HIGHLIGHT`、`ROWTINT` 等 | 元数据在 `registry.json`，由前端 `frontend/src/rendering/` 计算显示段/行背景 |
 
+正则语法：后端 Rust 引擎支持起始全局内联标志 `(?i)`/`(?-i)`/`(?m)`/`(?s)` 与命名捕获组 `(?P<name>...)`；前端本地高亮、搜索结果行高亮与渲染图层校验经共享 `utils/regexCompat.ts` 等价转换后同样支持，JS 无法等价表示的作用域/扩展标志（如 `(?x)`、中间位置改标志）在本地高亮按错误隔离降级（后端引擎渲染不受影响）。
+
 内置图层的 UI 元数据（表单 schema、图标、分类）由
 `crates/loglayer-local/src/registry.json` 提供，widget 元数据由 `widgets.json` 提供，
 前端通过 RPC `get_layer_registry` 与 `get_ui_widgets` 读取。

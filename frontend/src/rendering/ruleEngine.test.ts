@@ -23,6 +23,20 @@ describe('applyRules - highlight 动作', () => {
     expect(r.segments.map((s) => s.start)).toEqual([0, 7]);
   });
 
+  it('regex 模式支持后端宽松正则语法（内联标志/命名组）', () => {
+    const inline = applyRules('error ERROR', [
+      { pattern: '(?i)ERROR', action: 'highlight', color: '#0f0', regex: true, flags: '' },
+    ]);
+    expect(inline.segments.map((s) => [s.start, s.end])).toEqual([
+      [0, 5],
+      [6, 11],
+    ]);
+    const named = applyRules('xx ERROR yy', [
+      { pattern: '(?P<word>ERROR)', action: 'highlight', color: '#0f0', regex: true },
+    ]);
+    expect(named.segments.map((s) => [s.start, s.end])).toEqual([[3, 8]]);
+  });
+
   it('opacity/isSearch 透传到 segments', () => {
     const r = applyRules('abc', [
       { pattern: 'a', action: 'highlight', color: '#00f', opacity: 50, isSearch: true },

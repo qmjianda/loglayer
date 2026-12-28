@@ -5,6 +5,7 @@ import { HighlightSegment, Renderer, RenderResult } from './types';
 import { JSON_STRUCTURED_TYPE, jsonStructuredRenderer } from './jsonRenderer';
 import { JSON_FIELD_HIGHLIGHT_TYPE, jsonFieldHighlightRenderer } from './jsonHighlightRenderer';
 import { tintBackground } from './color';
+import { translateRustRegex } from '../utils/regexCompat';
 import type {
   WidgetRenderInput,
   WidgetRenderOutput,
@@ -173,15 +174,20 @@ export function buildMatcher(source: string, config: TextMatchConfig, global = f
   const baseFlags = config.caseSensitive ? '' : 'i';
   const flags = global && !baseFlags.includes('g') ? baseFlags + 'g' : baseFlags;
   const raw = config.regex ? source : source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const base = new RegExp(raw, flags);
+  // 兼容后端宽松正则（(?i)/(?-i)/(?P<name>...) 等）；无法等价转换时抛错由错误隔离降级。
+  const translated = translateRustRegex(raw, flags);
+  if (!translated) throw new SyntaxError('unsupported regex construct for local rendering');
+  const base = new RegExp(translated.source, translated.flags);
   let matcher = base;
   if (config.wholeWord) {
     // 与后端 search::is_word_char 一致：Unicode 字母/数字/下划线为词字符（lookbehind 不吞前导分隔符）
     try {
-      const unicodeFlags = flags.includes('u') ? flags : `${flags}u`;
+      const unicodeFlags = translated.flags.includes('u')
+        ? translated.flags
+        : `${translated.flags}u`;
       matcher = new RegExp(`(?<![\\p{L}\\p{N}_])(${base.source})(?![\\p{L}\\p{N}_])`, unicodeFlags);
     } catch {
-      matcher = new RegExp(`(?:^|[^\\w])(${base.source})(?=$|[^\\w])`, flags);
+      matcher = new RegExp(`(?:^|[^\\w])(${base.source})(?=$|[^\\w])`, translated.flags);
     }
   }
 

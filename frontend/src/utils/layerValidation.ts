@@ -1,5 +1,6 @@
 import { LayerType, type LayerConfig } from '../types';
 import { parseFiniteNumberText } from './numberText';
+import { isRustOnlyFlagSyntax, translateRustRegex } from './regexCompat';
 
 const JSON_OPERATORS = new Set(['equals', 'contains', 'regex', 'exists', 'gt', 'lt']);
 // 后端时间边界仅把 10 位秒 / 13 位毫秒 Unix 时间戳解析为时间；其他数字不得静默通过校验。
@@ -42,12 +43,21 @@ function textOf(value: unknown): string {
   return String(value);
 }
 
-const NON_JS_REGEX_CONSTRUCTS = /\(\?P[<=]|\(\?#|\(\?[imsx]+[):]|\(\?\(/;
-
 function regexInvalid(pattern: string, jsEngine = true): boolean {
-  // 后端 Rust 正则引擎支持部分 JS 不具备的语法；这些构造不能仅因
-  // JS RegExp 编译失败就提示无效（渲染层仍按 JS 严格校验）。
-  if (!jsEngine && NON_JS_REGEX_CONSTRUCTS.test(pattern)) return false;
+  // 先把后端宽松语法（(?i)/(?-i)/(?P<name>...)）转换为等价 JS 正则再校验，
+  // 既避免误报，也避免宽松前缀掩盖其后的非法语法（如 `(?i)[`）。
+  const translated = translateRustRegex(pattern, '');
+  if (translated) {
+    try {
+      new RegExp(translated.source, translated.flags);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  // 后端 Rust 合法但 JS 无法等价表示的标志语法（x/U/u/R、作用域修饰符）：
+  // 后端执行层保持宽松不误报；浏览器本地渲染层仍按 JS 严格校验。
+  if (!jsEngine && isRustOnlyFlagSyntax(pattern)) return false;
   try {
     new RegExp(pattern);
     return false;

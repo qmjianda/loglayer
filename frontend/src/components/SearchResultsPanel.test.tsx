@@ -48,6 +48,27 @@ describe('SearchResultsPanel 分页', () => {
     expect(screen.getByText('50 / 500')).toBeTruthy();
   });
 
+  it('后端宽松正则搜索词在结果行内仍高亮匹配片段', async () => {
+    vi.mocked(getSearchResultsPage).mockResolvedValue([
+      { rank: 0, visualIndex: 2, content: 'xx error yy', hidden: false },
+    ]);
+    const { container } = render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="(?i)ERROR"
+        matchCount={1}
+        currentRank={-1}
+        searchConfig={{ regex: true, caseSensitive: true, wholeWord: false }}
+        onJumpToRank={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
+    const highlighted = Array.from(container.querySelectorAll('span.rounded-sm')).map(
+      (el) => el.textContent,
+    );
+    expect(highlighted).toEqual(['error']);
+  });
+
   it('点击结果传出匹配 rank', async () => {
     const onJump = vi.fn();
     render(

@@ -40,6 +40,19 @@ describe('JSON 字段高亮渲染器', () => {
     expect(tintOf(content, { field: 'a', value: '1' })).toBe('rgba(239, 68, 68, 0.2)');
   });
 
+  it('regex 条件支持后端宽松正则语法', () => {
+    const content = '{"level":"error"}';
+    expect(
+      tintOf(content, { field: 'level', operator: 'regex', value: '(?i)ERROR' }),
+    ).toBeDefined();
+    expect(
+      tintOf(content, { field: 'level', operator: 'regex', value: '(?i)(?P<level>ERROR)' }),
+    ).toBeDefined();
+    expect(
+      tintOf(content, { field: 'level', operator: 'regex', value: '(?i)WARN' }),
+    ).toBeUndefined();
+  });
+
   it('支持嵌套字段与数组下标', () => {
     const content = '{"items":[{"id":1},{"id":2}]}';
     expect(tintOf(content, { field: 'items.1.id', operator: 'gt', value: '1' })).toBeDefined();
