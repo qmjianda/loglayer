@@ -1,7 +1,7 @@
 # hidden-line-folding-controls Specification
 
 ## Purpose
-TBD - created by archiving change add-fold-search-toggle-and-collapse-all. Update Purpose after archive.
+定义折叠隐藏行场景下的搜索控制语义：默认关闭“搜索折叠行”时仅统计并跳转当前显示的真实行，开启后覆盖全部物理行并可自动展开隐藏段；提供全部折叠操作，并在搜索或普通计划刷新保持可见集合不变时保留用户已展开的折叠段。
 
 ## Requirements
 
