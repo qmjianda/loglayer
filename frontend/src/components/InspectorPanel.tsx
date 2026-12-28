@@ -492,6 +492,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     }}
                     className={`w-6 h-6 flex items-center justify-center rounded transition-colors ${addMenuRect ? 'bg-theme-accent-strong text-white' : 'text-theme-primary hover:bg-theme-elevated'}`}
                     title="添加图层"
+                    aria-label="添加图层"
+                    aria-haspopup="menu"
+                    aria-expanded={addMenuRect !== null}
                   >
                     <svg
                       className="w-3.5 h-3.5"

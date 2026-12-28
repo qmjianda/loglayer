@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   getFocusableElements,
+  getMenuItems,
   handleActivationKey,
+  handleMenuKeyDown,
   isEditableEventTarget,
   isSelfTargetedEvent,
+  syncRovingTabIndex,
   trapTabFocus,
 } from './keyboard';
 
@@ -95,6 +98,89 @@ describe('getFocusableElements / trapTabFocus', () => {
     try {
       expect(getFocusableElements(root)).toEqual([a, b]);
       expect(getFocusableElements(null)).toEqual([]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('菜单项收集跳过禁用/隐藏/非 menuitem 控件', () => {
+    const root = document.createElement('div');
+    const item = document.createElement('button');
+    item.setAttribute('role', 'menuitem');
+    const disabled = document.createElement('button');
+    disabled.setAttribute('role', 'menuitem');
+    disabled.disabled = true;
+    const ariaDisabled = document.createElement('button');
+    ariaDisabled.setAttribute('role', 'menuitem');
+    ariaDisabled.setAttribute('aria-disabled', 'true');
+    const plain = document.createElement('button');
+    const hidden = document.createElement('button');
+    hidden.setAttribute('role', 'menuitem');
+    hidden.setAttribute('hidden', '');
+    root.append(item, disabled, ariaDisabled, plain, hidden);
+    document.body.appendChild(root);
+    try {
+      expect(getMenuItems(root)).toEqual([item]);
+      expect(getMenuItems(null)).toEqual([]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('菜单方向键在 menuitem 间循环移动并支持 Home/End', () => {
+    const root = document.createElement('div');
+    const items = [0, 1, 2].map(() => {
+      const el = document.createElement('button');
+      el.setAttribute('role', 'menuitem');
+      return el;
+    });
+    const plain = document.createElement('button');
+    root.append(items[0], plain, items[1], items[2]);
+    document.body.appendChild(root);
+    try {
+      items[0].focus();
+      const down = { key: 'ArrowDown', shiftKey: false, preventDefault: vi.fn() };
+      expect(handleMenuKeyDown(down, root)).toBe(true);
+      expect(down.preventDefault).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(items[1]);
+
+      handleMenuKeyDown({ key: 'ArrowDown', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(items[2]);
+      handleMenuKeyDown({ key: 'ArrowDown', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(items[0]);
+      handleMenuKeyDown({ key: 'ArrowUp', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(items[2]);
+      handleMenuKeyDown({ key: 'Home', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(items[0]);
+      handleMenuKeyDown({ key: 'End', shiftKey: false, preventDefault: vi.fn() }, root);
+      expect(document.activeElement).toBe(items[2]);
+
+      const enter = { key: 'Enter', shiftKey: false, preventDefault: vi.fn() };
+      expect(handleMenuKeyDown(enter, root)).toBe(false);
+      expect(enter.preventDefault).not.toHaveBeenCalled();
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('roving tabIndex 仅当前激活菜单项为 0，其余为 -1', () => {
+    const root = document.createElement('div');
+    const items = [0, 1].map(() => {
+      const el = document.createElement('button');
+      el.setAttribute('role', 'menuitem');
+      return el;
+    });
+    root.append(items[0], items[1]);
+    document.body.appendChild(root);
+    try {
+      syncRovingTabIndex(root, null);
+      expect(items.map((i) => i.tabIndex)).toEqual([0, -1]);
+      syncRovingTabIndex(root, items[1]);
+      expect(items.map((i) => i.tabIndex)).toEqual([-1, 0]);
+      // 容器外元素不会成为 roving 目标，回退首项
+      syncRovingTabIndex(root, document.body);
+      expect(items.map((i) => i.tabIndex)).toEqual([0, -1]);
+      syncRovingTabIndex(null, null);
     } finally {
       root.remove();
     }

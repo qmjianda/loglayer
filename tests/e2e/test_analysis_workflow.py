@@ -225,6 +225,19 @@ def test_context_menu_requires_loaded_line_and_supports_light_theme(page, level_
     assert first_item.evaluate("(el) => getComputedStyle(el).color") == "rgb(15, 23, 42)"
     page.keyboard.press("Escape")
     expect(page.locator(".context-menu-popup")).to_have_count(0)
+
+    # 浅色主题下添加图层菜单同样使用浅色主题 token
+    add_button = page.locator('button[title="添加图层"]:visible').first
+    add_button.click()
+    add_menu = page.get_by_role("menu", name="添加图层")
+    expect(add_menu).to_be_visible(timeout=5000)
+    assert add_menu.evaluate("(el) => getComputedStyle(el).backgroundColor") == "rgb(255, 255, 255)"
+    assert (
+        add_menu.get_by_role("menuitem").first.evaluate("(el) => getComputedStyle(el).color")
+        == "rgb(15, 23, 42)"
+    )
+    page.keyboard.press("Escape")
+    expect(add_menu).to_have_count(0)
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"
 
 
@@ -253,10 +266,25 @@ def test_context_menu_traps_tab_and_returns_focus(page, level_log, frontend_erro
     expect(page.locator(".context-menu-popup")).to_have_count(0)
     assert page.evaluate("() => document.activeElement?.getAttribute('data-logviewer')") == "true"
 
-    # 添加图层菜单：从触发按钮打开后 Escape 关闭，焦点归还触发按钮
+    # 添加图层菜单：菜单 ARIA 语义 + 方向键 roving 聚焦 + Escape 关闭归还触发焦点
     add_button.click()
-    expect(page.get_by_text("核心图层", exact=True)).to_be_visible(timeout=5000)
+    add_menu = page.get_by_role("menu", name="添加图层")
+    expect(add_menu).to_be_visible(timeout=5000)
+    assert add_button.get_attribute("aria-haspopup") == "menu"
+    assert add_button.get_attribute("aria-expanded") == "true"
+    items = add_menu.get_by_role("menuitem")
+    assert items.count() >= 2
+    expect(items.first).to_be_focused()
+    expect(add_menu.locator('[role="menuitem"][tabindex="0"]')).to_have_count(1)
+    page.keyboard.press("ArrowDown")
+    expect(items.nth(1)).to_be_focused()
+    expect(add_menu.locator('[role="menuitem"][tabindex="0"]')).to_have_count(1)
+    page.keyboard.press("End")
+    expect(items.last).to_be_focused()
+    page.keyboard.press("Home")
+    expect(items.first).to_be_focused()
     page.keyboard.press("Escape")
-    expect(page.get_by_text("核心图层", exact=True)).to_have_count(0)
+    expect(add_menu).to_have_count(0)
+    assert add_button.get_attribute("aria-expanded") == "false"
     assert page.evaluate("() => document.activeElement?.getAttribute('title')") == "添加图层"
     assert not frontend_errors, f"前端出现错误: {frontend_errors}"

@@ -59,6 +59,15 @@ describe('HighlightColorMenu 右键色板子菜单（右键创建带色高亮）
     expect(getRecentColors()).toContain(RECOMMENDED_COLORS[2]);
   });
 
+  it('色板子菜单声明 menu/menuitem 语义供方向键导航', () => {
+    render(<HighlightColorMenu asMenuItem onPick={vi.fn()} />);
+    fireEvent.mouseEnter(screen.getByRole('menuitem', { name: /高亮/ }));
+
+    const submenu = screen.getByRole('menu', { name: '高亮颜色' });
+    expect(submenu).toBeTruthy();
+    expect(screen.getAllByRole('menuitem')).toHaveLength(RECOMMENDED_COLORS.length + 1);
+  });
+
   it('右侧空间不足时向左展开色板，避免溢出视口', () => {
     // 按钮右边缘距视口仅 80px，不足以容纳 132px 宽的色板
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
