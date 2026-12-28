@@ -150,7 +150,7 @@ describe('AddLayerMenu', () => {
     const p = props();
     render(<AddLayerMenu {...p} />);
 
-    const remove = screen.getByRole('button', { name: '删除预设' });
+    const remove = screen.getByRole('menuitem', { name: '删除预设' });
     expect(remove.className).toContain('focus-visible:opacity-100');
     fireEvent.click(remove);
     expect(p.onDeletePreset).toHaveBeenCalledWith('p1');
@@ -163,5 +163,45 @@ describe('AddLayerMenu', () => {
     fireEvent.mouseDown(document.body);
 
     expect(p.onClose).toHaveBeenCalled();
+  });
+
+  it('具备菜单与菜单项 ARIA 语义（分组标题不误作菜单项）', () => {
+    render(<AddLayerMenu {...props()} />);
+
+    const menu = screen.getByRole('menu', { name: '添加图层' });
+    expect(menu).toBeTruthy();
+    const items = screen.getAllByRole('menuitem');
+    expect(
+      items.map((item) => item.getAttribute('aria-label') ?? item.textContent?.trim()),
+    ).toEqual(['高亮', '插件过滤', '我的预设', '删除预设']);
+    expect(screen.queryByRole('button', { name: '删除预设' })).toBeNull();
+  });
+
+  it('方向键/Home/End 在菜单项间 roving 聚焦并同步 tabIndex', async () => {
+    render(<AddLayerMenu {...props()} />);
+    const items = screen.getAllByRole('menuitem') as HTMLButtonElement[];
+    await waitFor(() => expect(document.activeElement).toBe(items[0]));
+
+    expect(items.map((item) => item.tabIndex)).toEqual([0, -1, -1, -1]);
+
+    fireEvent.keyDown(items[0], { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(items[1]);
+    expect(items.map((item) => item.tabIndex)).toEqual([-1, 0, -1, -1]);
+
+    fireEvent.keyDown(items[1], { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(items[0], { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(items[3]);
+    fireEvent.keyDown(items[3], { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(items[0], { key: 'End' });
+    expect(document.activeElement).toBe(items[3]);
+    expect(items.map((item) => item.tabIndex)).toEqual([-1, -1, -1, 0]);
+    fireEvent.keyDown(items[3], { key: 'Home' });
+    expect(document.activeElement).toBe(items[0]);
+    expect(items.map((item) => item.tabIndex)).toEqual([0, -1, -1, -1]);
+
+    items[2].focus();
+    await waitFor(() => expect(items.map((item) => item.tabIndex)).toEqual([-1, -1, 0, -1]));
   });
 });

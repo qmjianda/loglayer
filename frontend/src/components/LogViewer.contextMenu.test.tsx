@@ -121,11 +121,13 @@ describe('LogViewer 右键菜单视口避让', () => {
 
     const items = await screen.findAllByRole('menuitem');
     expect(items.length).toBeGreaterThanOrEqual(3);
-    // 打开后聚焦第一项
+    // 打开后聚焦第一项并建立 roving tabIndex（仅当前项为 0）
     await waitFor(() => expect(document.activeElement).toBe(items[0]));
+    expect(items.map((item) => item.tabIndex)).toEqual(items.map((_, i) => (i === 0 ? 0 : -1)));
 
     fireEvent.keyDown(items[0], { key: 'ArrowDown' });
     expect(document.activeElement).toBe(items[1]);
+    expect(items.map((item) => item.tabIndex)).toEqual(items.map((_, i) => (i === 1 ? 0 : -1)));
 
     fireEvent.keyDown(items[1], { key: 'ArrowUp' });
     expect(document.activeElement).toBe(items[0]);

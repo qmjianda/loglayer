@@ -487,6 +487,21 @@ describe('InspectorPanel 菜单与折叠区状态', () => {
     await waitFor(() => expect(screen.queryByText('核心图层')).toBeNull());
   });
 
+  it('添加图层触发按钮声明菜单语义并同步展开状态', async () => {
+    renderPanel({});
+
+    const trigger = screen.getByTitle('添加图层') as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-haspopup')).toBe('menu');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(trigger);
+    await screen.findByRole('menu', { name: '添加图层' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'));
+  });
+
   it('保存预设浮层确认后回调并关闭', () => {
     const { onSavePresetWithName } = renderPanel({});
 

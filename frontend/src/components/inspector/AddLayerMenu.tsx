@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { LayerPreset, LayerRegistryEntry, LayerType } from '../../types';
 import { useFocusReturn } from '../../hooks/useFocusReturn';
-import { trapTabFocus } from '../../utils/keyboard';
+import { getMenuItems, handleMenuKeyDown, syncRovingTabIndex } from '../../utils/keyboard';
 
 const ICON_LIBRARY: Record<string, React.ReactNode> = {
   filter: (
@@ -148,9 +148,11 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [onClose]);
 
-  // 键盘可操作：打开即聚焦首个菜单项，Escape 关闭并拦截全局冒泡
+  // 键盘可操作：打开即聚焦首个菜单项并建立 roving tabIndex，Escape 关闭并拦截全局冒泡
   useEffect(() => {
-    menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+    const first = getMenuItems(menuRef.current)[0] ?? null;
+    first?.focus();
+    syncRovingTabIndex(menuRef.current, first);
   }, []);
 
   useEffect(() => {
@@ -172,7 +174,10 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
   return createPortal(
     <div
       ref={menuRef}
-      onKeyDown={(event) => trapTabFocus(event, menuRef.current)}
+      role="menu"
+      aria-label="添加图层"
+      onKeyDown={(event) => handleMenuKeyDown(event, menuRef.current)}
+      onFocus={(event) => syncRovingTabIndex(menuRef.current, event.target as Element)}
       className="fixed bg-theme-surface border border-theme-default shadow-2xl rounded py-1 z-[2000] animate-in fade-in zoom-in-95 duration-100 overflow-y-auto custom-scrollbar"
       style={{
         top: anchorRect.bottom + 4,
@@ -188,13 +193,15 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
         <button
           key={entry.type}
           type="button"
+          role="menuitem"
+          tabIndex={-1}
           title={entry.description || entry.display_name}
           onClick={(e) => {
             e.stopPropagation();
             onAddLayer(entry.type as LayerType);
             onClose();
           }}
-          className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white transition-colors"
+          className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white focus-visible:bg-theme-accent-strong focus-visible:text-white transition-colors"
         >
           <span className="mr-3 w-4 flex justify-center shrink-0">
             {ICON_LIBRARY[entry.icon] || ICON_LIBRARY.default}
@@ -212,13 +219,15 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
             <button
               key={entry.type}
               type="button"
+              role="menuitem"
+              tabIndex={-1}
               title={entry.description || entry.display_name}
               onClick={(e) => {
                 e.stopPropagation();
                 onAddLayer(entry.type as LayerType);
                 onClose();
               }}
-              className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white transition-colors"
+              className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white focus-visible:bg-theme-accent-strong focus-visible:text-white transition-colors"
             >
               <span className="mr-3 w-4 flex justify-center shrink-0">
                 <svg
@@ -248,12 +257,14 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
             <div key={preset.id} className="relative group/preset">
               <button
                 type="button"
+                role="menuitem"
+                tabIndex={-1}
                 onClick={(e) => {
                   e.stopPropagation();
                   onApplyPreset(preset);
                   onClose();
                 }}
-                className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white transition-colors"
+                className="w-full flex items-center px-3 py-1.5 text-[12px] text-theme-primary hover:bg-theme-accent-strong hover:text-white focus-visible:bg-theme-accent-strong focus-visible:text-white transition-colors"
                 title="应用预设（合并语义：同类型图层启用，缺失图层新增）"
               >
                 <span className="mr-3 w-4 flex justify-center shrink-0">
@@ -281,6 +292,8 @@ export const AddLayerMenu: React.FC<AddLayerMenuProps> = ({
               </button>
               <button
                 type="button"
+                role="menuitem"
+                tabIndex={-1}
                 aria-label="删除预设"
                 onClick={(e) => {
                   e.stopPropagation();

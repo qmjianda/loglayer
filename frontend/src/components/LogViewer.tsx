@@ -13,7 +13,7 @@ import { FoldPlaceholderRow } from './logViewer/FoldPlaceholderRow';
 import { LogViewerOverlays } from './logViewer/LogViewerOverlays';
 import type { CommentPopoverState, ContextMenuState } from './logViewer/LogViewerOverlays';
 import { computeRevealScrollTop } from '../utils/revealScroll';
-import { trapTabFocus } from '../utils/keyboard';
+import { handleMenuKeyDown, syncRovingTabIndex } from '../utils/keyboard';
 import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRange';
 import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
 import { buildLayerPlan } from '../rendering/layerPlan';
@@ -181,8 +181,10 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       left: Math.min(Math.max(CONTEXT_MENU_VIEWPORT_MARGIN, contextMenu.x), maxLeft),
       top: Math.min(Math.max(CONTEXT_MENU_VIEWPORT_MARGIN, contextMenu.y), maxTop),
     });
-    // 菜单打开后聚焦第一项，键盘用户可直接用方向键导航
-    contextMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    // 菜单打开后聚焦第一项并建立 roving tabIndex，键盘用户可直接用方向键导航
+    const first = contextMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]') ?? null;
+    first?.focus();
+    syncRovingTabIndex(contextMenuRef.current, first);
   }, [contextMenu]);
 
   // 点击菜单外部关闭（菜单自身已 stopPropagation，不会触发此逻辑）；
@@ -834,27 +836,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     onLineClick?.(index, physical);
   };
 
-  // 右键菜单键盘导航：Tab/Shift+Tab 在菜单内循环聚焦，↑/↓ 循环移动，Home/End 跳到首/末项
+  // 右键菜单键盘导航：Tab 循环 + ↑/↓/Home/End roving 聚焦（与添加图层菜单共享防线）
   const handleContextMenuKeyDown = (e: React.KeyboardEvent) => {
-    if (trapTabFocus(e, contextMenuRef.current)) return;
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
-    const items = Array.from(
-      contextMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
-    );
-    if (items.length === 0) return;
-    e.preventDefault();
-    const current = items.indexOf(document.activeElement as HTMLElement);
-    let next = current;
-    if (e.key === 'ArrowDown') {
-      next = current < 0 ? 0 : (current + 1) % items.length;
-    } else if (e.key === 'ArrowUp') {
-      next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
-    } else if (e.key === 'Home') {
-      next = 0;
-    } else if (e.key === 'End') {
-      next = items.length - 1;
-    }
-    items[next]?.focus();
+    handleMenuKeyDown(e, contextMenuRef.current);
   };
 
   const handleDoubleClick = (e: React.MouseEvent) => {

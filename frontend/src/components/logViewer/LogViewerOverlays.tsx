@@ -6,6 +6,7 @@ import { HighlightColorMenu } from './HighlightColorMenu';
 import { detectJson } from '../../utils/jsonTree';
 import { copyTextWithFeedback } from '../../utils/clipboard';
 import { useFocusReturn } from '../../hooks/useFocusReturn';
+import { syncRovingTabIndex } from '../../utils/keyboard';
 import { LayerType } from '../../types';
 import type { DisplayRow } from '../../generated/rpc';
 
@@ -81,6 +82,7 @@ const ContextMenuPopup: React.FC<ContextMenuPopupProps> = ({
       }}
       onMouseDown={(e) => e.stopPropagation()}
       onKeyDown={onContextMenuKeyDown}
+      onFocus={(e) => syncRovingTabIndex(contextMenuRef.current, e.target as Element)}
     >
       {contextMenu.text && (
         <>

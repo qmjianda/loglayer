@@ -59,7 +59,7 @@ def test_light_theme_layer_widgets_and_overlays(page, widget_log, frontend_error
     # 添加一个图层并选中，检查图层行与配置表单
     page.locator('button[title="添加图层"]').first.click()
     page.get_by_text("核心图层", exact=True).wait_for(state="visible", timeout=5000)
-    page.get_by_role("button", name="高亮图层").click()
+    page.get_by_role("menuitem", name="高亮图层").click()
     layer_row = page.locator(".layer-row").first
     layer_row.wait_for(state="visible", timeout=10000)
     _assert_light_background(layer_row, "图层行")

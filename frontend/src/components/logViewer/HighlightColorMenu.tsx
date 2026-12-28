@@ -51,14 +51,15 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
       onMouseLeave={() => setOpen(false)}
     >
       <button
+        type="button"
         role={asMenuItem ? 'menuitem' : undefined}
-        className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white text-theme-primary flex items-center gap-2"
+        className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white focus-visible:bg-theme-accent-strong focus-visible:text-white text-theme-primary flex items-center gap-2"
         onClick={() => {
           if (!open) updatePlacement();
           setOpen((v) => !v);
         }}
         aria-expanded={open}
-        aria-haspopup="true"
+        aria-haspopup="menu"
       >
         <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
@@ -81,6 +82,8 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
       {open && (
         <div
           data-testid="highlight-color-submenu"
+          role="menu"
+          aria-label="高亮颜色"
           className={`absolute top-0 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[1001] min-w-[132px] -mt-2 pt-3 ${
             flipLeft ? 'right-full -mr-1 pr-2.5' : 'left-full -ml-1 pl-2.5'
           }`}
@@ -93,6 +96,8 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
                   <button
                     key={c}
                     type="button"
+                    role="menuitem"
+                    tabIndex={-1}
                     title={c}
                     aria-label={c}
                     onClick={() => handlePick(c)}
@@ -108,6 +113,8 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
               <button
                 key={c}
                 type="button"
+                role="menuitem"
+                tabIndex={-1}
                 title={c}
                 aria-label={c}
                 onClick={() => handlePick(c)}
