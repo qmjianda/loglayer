@@ -34,6 +34,8 @@ export function gutterStarSlot(fontSize: number): number {
 }
 /** 列内侧留白（px，与字号无关的布局间距） */
 export const GUTTER_PADDING = 4;
+/** 折叠控件列宽（px，20px 命中区；日志行高密度场景例外见 DESIGN.md） */
+export const FOLD_COLUMN_WIDTH = 20;
 
 /**
  * 行号列宽字符数：按 toLocaleString 千分位格式后的显示宽度计算
@@ -53,6 +55,7 @@ export function computeGutterWidth(
   totalLines: number,
   virtualVisible: boolean,
   fontSize = 12,
+  foldVisible = false,
 ): number {
   const char = gutterCharWidth(fontSize);
   const star = gutterStarSlot(fontSize);
@@ -60,8 +63,9 @@ export function computeGutterWidth(
   const virtDigits = gutterDigits(totalLines, 2);
   const physWidth = physDigits * char + star + GUTTER_PADDING;
   const virtWidth = virtualVisible ? virtDigits * char + GUTTER_PADDING : 0;
+  const foldWidth = foldVisible ? FOLD_COLUMN_WIDTH : 0;
   // +2 余量：LogRow 内部含 paddingLeft/borderLeft，理论总宽略大于列宽之和
-  return Math.round(physWidth + virtWidth + 2);
+  return Math.round(physWidth + virtWidth + foldWidth + 2);
 }
 
 export const KEYBOARD_SHORTCUTS = {

@@ -380,4 +380,57 @@ describe('FilterBar', () => {
     expect(screen.getByText('空范围')).toBeTruthy();
     expect(screen.getByText('空替换')).toBeTruthy();
   });
+
+  it('存在隐藏段时显示全部折叠按钮，无展开段禁用，点击触发回调', () => {
+    const onCollapseAll = vi.fn();
+    const { rerender } = render(
+      <FilterBar
+        layers={[]}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+        hiddenRunCount={2}
+        expandedRunCount={0}
+        onCollapseAll={onCollapseAll}
+      />,
+    );
+    const disabled = screen.getByRole('button', { name: '全部折叠隐藏段' }) as HTMLButtonElement;
+    expect(disabled.disabled).toBe(true);
+    expect(disabled.getAttribute('title')).toContain('全部折叠隐藏段');
+
+    rerender(
+      <FilterBar
+        layers={[]}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+        hiddenRunCount={2}
+        expandedRunCount={1}
+        onCollapseAll={onCollapseAll}
+      />,
+    );
+    const enabled = screen.getByRole('button', { name: '全部折叠隐藏段' }) as HTMLButtonElement;
+    expect(enabled.disabled).toBe(false);
+    fireEvent.click(enabled);
+    expect(onCollapseAll).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <FilterBar
+        layers={[]}
+        searchQuery=""
+        searchConfig={config}
+        onSelectLayer={vi.fn()}
+        onRemoveLayer={vi.fn()}
+        onClearSearchFilter={vi.fn()}
+        hiddenRunCount={0}
+        expandedRunCount={0}
+        onCollapseAll={onCollapseAll}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '全部折叠隐藏段' })).toBeNull();
+  });
 });

@@ -21,11 +21,11 @@ describe('useSearchHistory 持久化兼容', () => {
     await waitFor(() => expect(result.current.searchHistory).toHaveLength(2));
     expect(result.current.searchHistory[0]).toMatchObject({
       query: 'ERROR',
-      config: { regex: false, caseSensitive: false, wholeWord: false },
+      config: { regex: false, caseSensitive: false, wholeWord: false, includeHidden: false },
     });
     expect(result.current.searchHistory[1]).toMatchObject({
       query: 'WARN',
-      config: { regex: false, caseSensitive: false, wholeWord: false },
+      config: { regex: false, caseSensitive: false, wholeWord: false, includeHidden: false },
     });
 
     // 迁移结果写回，后续加载不再出现字符串条目
@@ -36,6 +36,7 @@ describe('useSearchHistory 持久化兼容', () => {
       regex: false,
       caseSensitive: false,
       wholeWord: false,
+      includeHidden: false,
     });
   });
 
@@ -47,7 +48,7 @@ describe('useSearchHistory 持久化兼容', () => {
     await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
     expect(result.current.searchHistory[0]).toMatchObject({
       query: 'timeout',
-      config: { regex: false, caseSensitive: false, wholeWord: false },
+      config: { regex: false, caseSensitive: false, wholeWord: false, includeHidden: false },
     });
   });
 
@@ -67,7 +68,7 @@ describe('useSearchHistory 持久化兼容', () => {
       {
         query: 'ERROR.*',
         timestamp: 1700000000000,
-        config: { regex: true, caseSensitive: true, wholeWord: true },
+        config: { regex: true, caseSensitive: true, wholeWord: true, includeHidden: false },
       },
     ];
     localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
@@ -76,6 +77,27 @@ describe('useSearchHistory 持久化兼容', () => {
 
     await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
     expect(result.current.searchHistory[0]).toEqual(stored[0]);
+  });
+
+  it('搜索折叠行选项随搜索历史保存，旧数据缺省为关闭', async () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          query: 'INCLUDE',
+          timestamp: 1700000000000,
+          config: {
+            regex: false,
+            caseSensitive: false,
+            wholeWord: false,
+            includeHidden: true,
+          },
+        },
+      ]),
+    );
+    const { result } = renderHook(() => useSearchHistory());
+    await waitFor(() => expect(result.current.searchHistory).toHaveLength(1));
+    expect(result.current.searchHistory[0].config.includeHidden).toBe(true);
   });
 
   it('历史条数设置非法时回退默认上限，新增历史不被截断为空', async () => {
@@ -100,7 +122,7 @@ describe('useSearchHistory 持久化兼容', () => {
     const stored = Array.from({ length: 8 }, (_, i) => ({
       query: `q${i}`,
       timestamp: 1700000000000 + i,
-      config: { regex: false, caseSensitive: false, wholeWord: false },
+      config: { regex: false, caseSensitive: false, wholeWord: false, includeHidden: false },
     }));
     localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
 
@@ -116,7 +138,7 @@ describe('useSearchHistory 持久化兼容', () => {
     const stored = Array.from({ length: 20 }, (_, i) => ({
       query: `old${i}`,
       timestamp: 1700000000000 + i,
-      config: { regex: false, caseSensitive: false, wholeWord: false },
+      config: { regex: false, caseSensitive: false, wholeWord: false, includeHidden: false },
     }));
     localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
 
@@ -141,7 +163,7 @@ describe('useSearchHistory 持久化兼容', () => {
     const stored = Array.from({ length: 8 }, (_, i) => ({
       query: `h${i}`,
       timestamp: 1700000000000 + i,
-      config: { regex: false, caseSensitive: false, wholeWord: false },
+      config: { regex: false, caseSensitive: false, wholeWord: false, includeHidden: false },
     }));
     localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
 

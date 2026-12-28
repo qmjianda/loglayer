@@ -158,6 +158,16 @@ describe('useUIState 跳转滚动重置定时器清理', () => {
     vi.useRealTimers();
   });
 
+  it('handleJumpToLine 同时记录显示行索引与物理行号', () => {
+    const { result } = renderHook(() => useUIState(baseProps()));
+    act(() => {
+      result.current.handleJumpToLine(4, 10, 17776);
+    });
+    expect(result.current.scrollToIndex).toBe(4);
+    expect(result.current.highlightedIndex).toBe(4);
+    expect(result.current.highlightedPhysical).toBe(17776);
+  });
+
   it('跳转后组件卸载时清理未触发的滚动重置定时器', () => {
     vi.useFakeTimers();
     const { result, unmount } = renderHook(() => useUIState(baseProps()));

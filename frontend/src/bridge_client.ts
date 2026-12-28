@@ -19,6 +19,8 @@ import type { FileBridgeAPI, LayerRegistryEntry, LogLayer } from './types';
 import type {
   BookmarkEntry,
   ConversionOperationDto,
+  DisplayLayout,
+  DisplayRow,
   ExportFormat,
   FileSnapshot,
   LayerDto,
@@ -169,6 +171,7 @@ function toSearchDto(raw: unknown): SearchConfigDto | null {
     caseSensitive: raw.caseSensitive === true,
     wholeWord: raw.wholeWord === true,
     mode: raw.mode === 'filter' ? 'filter' : 'highlight',
+    includeHidden: raw.includeHidden === true,
   };
 }
 
@@ -197,6 +200,7 @@ function fileLoadedInfo(file: FileSnapshot, localPath?: string | null) {
     jsonLines: file.jsonLines,
     jsonFieldPaths: file.jsonFieldPaths,
     jsonFieldValues: file.jsonFieldValues,
+    displayLayout: file.displayLayout,
     isConverted: Boolean(file.convertedFrom),
     convertedFrom: file.convertedFrom ?? undefined,
   };
@@ -343,7 +347,16 @@ class TypedBridge implements FileBridgeAPI {
         this.fileLoaded.emit(kind.file.fileId, fileLoadedInfo(kind.file, kind.localPath));
         break;
       case 'pipelineFinished':
-        this.pipelineFinished.emit(kind.fileId, kind.visibleLen, kind.matchCount);
+        if (kind.displayLayout) {
+          this.pipelineFinished.emit(
+            kind.fileId,
+            kind.visibleLen,
+            kind.matchCount,
+            kind.displayLayout,
+          );
+        } else {
+          this.pipelineFinished.emit(kind.fileId, kind.visibleLen, kind.matchCount);
+        }
         break;
       case 'statsFinished':
         this.statsFinished.emit(kind.fileId, JSON.stringify(kind.stats));
@@ -458,6 +471,120 @@ export async function readProcessedLines(
   }
 }
 
+export interface ReadDisplayRowsResult {
+  rows: Array<DisplayRow | null>;
+  sessionId: string;
+  revision: number;
+  layout: DisplayLayout;
+}
+
+/**
+ * 按显示行窗口读取日志（可见行 + 展开的隐藏上下文行 + 前导折叠占位行）。
+ * 失败/过期返回 null（调用方不得标记该区间已拉取，允许重试）。
+ */
+export async function readDisplayRows(
+  fileId: string,
+  startRow: number,
+  count: number,
+  sessionId?: string,
+  revision?: number,
+  layoutRevision?: number,
+): Promise<ReadDisplayRowsResult | null> {
+  try {
+    const result = await callAndPick(
+      {
+        kind: 'read_display_rows',
+        fileId,
+        startRow,
+        count,
+        sessionId: sessionId ?? null,
+        revision: revision ?? null,
+        layoutRevision: layoutRevision ?? null,
+      },
+      'display_rows',
+    );
+    return result.lines;
+  } catch (error) {
+    // 布局/视图版本过期时，用不带版本过滤的条件回读一次最新布局窗口，
+    // 让上层通过响应 layout 校正修订号，避免永久空白。
+    if (error instanceof RpcClientError && error.isStale) {
+      try {
+        const fresh = await callAndPick(
+          {
+            kind: 'read_display_rows',
+            fileId,
+            startRow,
+            count,
+            sessionId: null,
+            revision: null,
+            layoutRevision: null,
+          },
+          'display_rows',
+        );
+        return fresh.lines;
+      } catch (retryError) {
+        if (!isSilentError(retryError)) {
+          logger.error('Bridge', 'Failed to resync display rows:', retryError);
+        }
+        return null;
+      }
+    }
+    if (!isSilentError(error)) logger.error('Bridge', 'Failed to read display rows:', error);
+    return null;
+  }
+}
+
+export async function setHiddenRunExpanded(
+  fileId: string,
+  runStart: number,
+  expanded: boolean,
+): Promise<DisplayLayout | null> {
+  try {
+    const result = await callAndPick(
+      { kind: 'set_hidden_run_expanded', fileId, runStart, expanded },
+      'display_layout',
+    );
+    return result.layout;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'setHiddenRunExpanded error:', error);
+    return null;
+  }
+}
+
+export async function collapseAllHiddenRuns(fileId: string): Promise<DisplayLayout | null> {
+  try {
+    const result = await callAndPick(
+      { kind: 'collapse_all_hidden_runs', fileId },
+      'display_layout',
+    );
+    return result.layout;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'collapseAllHiddenRuns error:', error);
+    return null;
+  }
+}
+
+export interface RevealPhysicalLineResult {
+  displayIndex: number;
+  layout: DisplayLayout;
+}
+
+export async function revealPhysicalLine(
+  fileId: string,
+  physicalIndex: number,
+): Promise<RevealPhysicalLineResult | null> {
+  try {
+    const result = await callAndPick(
+      { kind: 'reveal_physical_line', fileId, physicalIndex },
+      'reveal_line',
+    );
+    return { displayIndex: result.displayIndex, layout: result.layout };
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'revealPhysicalLine error:', error);
+    return null;
+  }
+}
+
 export function syncAll(
   fileId: string,
   layers: any[],
@@ -538,6 +665,34 @@ export async function getNearestSearchRank(
   try {
     const result = await callAndPick(
       { kind: 'get_nearest_search_rank', fileId, currentIndex, direction },
+      'search_rank',
+    );
+    return result.rank;
+  } catch {
+    return -1;
+  }
+}
+
+export async function getSearchMatchPhysical(fileId: string, rank: number): Promise<number> {
+  try {
+    const result = await callAndPick(
+      { kind: 'get_search_match_physical', fileId, rank },
+      'search_match_physical',
+    );
+    return result.physicalIndex;
+  } catch {
+    return -1;
+  }
+}
+
+export async function getNearestSearchRankAtPhysical(
+  fileId: string,
+  physicalIndex: number,
+  direction: 'next' | 'prev',
+): Promise<number> {
+  try {
+    const result = await callAndPick(
+      { kind: 'get_nearest_search_rank_at_physical', fileId, physicalIndex, direction },
       'search_rank',
     );
     return result.rank;
@@ -1174,6 +1329,23 @@ export async function getNearestBookmarkIndex(
     return result.visualIndex;
   } catch (error) {
     if (!isSilentError(error)) logger.error('Bridge', 'getNearestBookmarkIndex error:', error);
+    return -1;
+  }
+}
+
+export async function getNearestBookmarkPhysical(
+  fileId: string,
+  physicalIndex: number,
+  direction: 'next' | 'prev',
+): Promise<number> {
+  try {
+    const result = await callAndPick(
+      { kind: 'get_nearest_bookmark_physical', fileId, physicalIndex, direction },
+      'nearest_bookmark_physical',
+    );
+    return result.physicalIndex;
+  } catch (error) {
+    if (!isSilentError(error)) logger.error('Bridge', 'getNearestBookmarkPhysical error:', error);
     return -1;
   }
 }

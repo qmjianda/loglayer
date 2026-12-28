@@ -7,22 +7,36 @@ import type {
   WorkspaceSnapshot,
 } from './generated/rpc';
 import {
+  collapseAllHiddenRuns,
   ensureBridge,
   exportVisibleContent,
   getOpenFileIds,
   getSearchMatchIndex,
+  getSearchMatchPhysical,
+  getNearestBookmarkPhysical,
+  getNearestSearchRankAtPhysical,
   listDirectory,
   openFile,
+  readDisplayRows,
   readProcessedLines,
   resetRpcClientForTests,
+  revealPhysicalLine,
   searchWorkspace,
   setFileEncoding,
+  setHiddenRunExpanded,
   syncAll,
   toggleBookmark,
   visualToPhysicalIndex,
 } from './bridge_client';
 import { useWorkspaceProjection } from './store/workspaceProjection';
 import { FakeRpcSocket } from './test/fakeRpcSocket';
+
+const defaultLayout = {
+  displayLen: 3,
+  hiddenRunCount: 0,
+  expandedRunCount: 0,
+  layoutRevision: 0,
+};
 
 function snapshot(sequence = 1, files: FileSnapshot[] = []): WorkspaceSnapshot {
   return {
@@ -62,6 +76,7 @@ function fileSnapshot(fileId: string): FileSnapshot {
     search: null,
     revision: 0,
     bookmarks: [],
+    displayLayout: defaultLayout,
     watch: null,
   };
 }
@@ -155,11 +170,40 @@ describe('类型化 RPC 桥接适配', () => {
     );
     expect(useWorkspaceProjection.getState().files.f1?.visibleLen).toBe(3);
 
+    const pipelineLayout = {
+      displayLen: 2,
+      hiddenRunCount: 1,
+      expandedRunCount: 0,
+      layoutRevision: 1,
+    };
     emitEvent(socket, {
       sequence: 5,
       workspaceRevision: 5,
-      event: { kind: 'pipelineFinished', fileId: 'f1', visibleLen: 2, matchCount: 1, revision: 1 },
+      event: {
+        kind: 'pipelineFinished',
+        fileId: 'f1',
+        visibleLen: 2,
+        matchCount: 1,
+        revision: 1,
+        displayLayout: pipelineLayout,
+      },
     });
+    expect(pipelineFinished).toHaveBeenCalledWith('f1', 2, 1, pipelineLayout);
+    expect(useWorkspaceProjection.getState().files.f1?.displayLayout).toEqual(pipelineLayout);
+
+    // 兼容缺少 displayLayout 的旧宿主事件：仅传三个参数
+    pipelineFinished.mockClear();
+    emitEvent(socket, {
+      sequence: 5.2,
+      workspaceRevision: 5,
+      event: {
+        kind: 'pipelineFinished',
+        fileId: 'f1',
+        visibleLen: 2,
+        matchCount: 1,
+        revision: 1,
+      },
+    } as unknown as Parameters<typeof emitEvent>[1]);
     expect(pipelineFinished).toHaveBeenCalledWith('f1', 2, 1);
 
     emitEvent(socket, {
@@ -436,5 +480,186 @@ describe('类型化 RPC 桥接适配', () => {
 
     expect(controller).toBeInstanceOf(AbortController);
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('显示行窗口/折叠布局/物理行导航 RPC 适配', async () => {
+    const expandedLayout = {
+      displayLen: 5,
+      hiddenRunCount: 1,
+      expandedRunCount: 1,
+      layoutRevision: 2,
+    };
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type !== 'request') return;
+      switch (frame.command.kind) {
+        case 'read_display_rows':
+          socket.respond(id, {
+            kind: 'display_rows',
+            lines: {
+              rows: [
+                { kind: 'fold_placeholder', runStart: 0, runLen: 2 },
+                {
+                  kind: 'line',
+                  index: 2,
+                  content: 'ERROR alpha',
+                  segments: [],
+                  visualIndex: 0,
+                  hidden: false,
+                  fold: { runStart: 3, runLen: 1, expanded: false },
+                },
+              ],
+              sessionId: 's1',
+              revision: 1,
+              layout: { ...expandedLayout, displayLen: 3, expandedRunCount: 0, layoutRevision: 1 },
+            },
+          });
+          break;
+        case 'set_hidden_run_expanded':
+          socket.respond(id, { kind: 'display_layout', layout: expandedLayout });
+          break;
+        case 'reveal_physical_line':
+          socket.respond(id, {
+            kind: 'reveal_line',
+            displayIndex: 4,
+            layout: expandedLayout,
+          });
+          break;
+        case 'collapse_all_hidden_runs':
+          socket.respond(id, {
+            kind: 'display_layout',
+            layout: { ...expandedLayout, expandedRunCount: 0 },
+          });
+          break;
+        case 'get_search_match_physical':
+          socket.respond(id, { kind: 'search_match_physical', physicalIndex: 7 });
+          break;
+        case 'get_nearest_search_rank_at_physical':
+          socket.respond(id, { kind: 'search_rank', rank: 3 });
+          break;
+        case 'get_nearest_bookmark_physical':
+          socket.respond(id, { kind: 'nearest_bookmark_physical', physicalIndex: 9 });
+          break;
+        default:
+          socket.respondError(id, 'unavailable', `unexpected ${frame.command.kind}`);
+      }
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+
+    const display = await readDisplayRows('f1', 0, 30, 's1', 1, 1);
+    expect(display?.rows).toHaveLength(2);
+    expect(display?.rows[0]).toEqual({ kind: 'fold_placeholder', runStart: 0, runLen: 2 });
+    expect(display?.layout.hiddenRunCount).toBe(1);
+    const readCommand = socket.sent.find(
+      (f) => f.type === 'request' && f.command.kind === 'read_display_rows',
+    );
+    expect(readCommand?.type === 'request' && readCommand.command).toMatchObject({
+      kind: 'read_display_rows',
+      startRow: 0,
+      count: 30,
+      layoutRevision: 1,
+    });
+
+    // 省略可选参数时以 null 传给宿主
+    await readDisplayRows('f1', 0, 5);
+    const minimalRead = socket.sent
+      .filter((f) => f.type === 'request' && f.command.kind === 'read_display_rows')
+      .at(-1);
+    expect(minimalRead?.type === 'request' && minimalRead.command).toMatchObject({
+      sessionId: null,
+      revision: null,
+      layoutRevision: null,
+    });
+
+    await expect(setHiddenRunExpanded('f1', 3, true)).resolves.toEqual(expandedLayout);
+    await expect(revealPhysicalLine('f1', 3)).resolves.toEqual({
+      displayIndex: 4,
+      layout: expandedLayout,
+    });
+    await expect(getSearchMatchPhysical('f1', 2)).resolves.toBe(7);
+    await expect(getNearestSearchRankAtPhysical('f1', 3, 'next')).resolves.toBe(3);
+    await expect(getNearestBookmarkPhysical('f1', 7, 'prev')).resolves.toBe(9);
+    await expect(collapseAllHiddenRuns('f1')).resolves.toMatchObject({
+      expandedRunCount: 0,
+      layoutRevision: expandedLayout.layoutRevision,
+    });
+
+    // 宿主返回错误时按契约降级，允许调用方重试
+    FakeRpcSocket.handler = (sock, frame) => {
+      const id = requestIdOf(frame);
+      if (id && frame.type === 'request') sock.respondError(id, 'invalid_input', 'bad input');
+    };
+    await expect(readDisplayRows('f1', 0, 5)).resolves.toBeNull();
+    await expect(setHiddenRunExpanded('f1', 3, true)).resolves.toBeNull();
+    await expect(revealPhysicalLine('f1', 3)).resolves.toBeNull();
+    await expect(getSearchMatchPhysical('f1', 2)).resolves.toBe(-1);
+    await expect(getNearestSearchRankAtPhysical('f1', 3, 'next')).resolves.toBe(-1);
+    await expect(getNearestBookmarkPhysical('f1', 7, 'prev')).resolves.toBe(-1);
+    await expect(collapseAllHiddenRuns('f1')).resolves.toBeNull();
+  });
+
+  it('读取显示行遇到过期布局/视图版本时自动回读最新布局', async () => {
+    let readCalls = 0;
+    FakeRpcSocket.handler = (socket, frame) => {
+      const id = requestIdOf(frame);
+      if (!id) return;
+      if (frame.type === 'subscribe') {
+        socket.respond(id, { kind: 'snapshot', snapshot: snapshot(1) });
+        return;
+      }
+      if (frame.type !== 'request') return;
+      if (frame.command.kind === 'read_display_rows') {
+        readCalls += 1;
+        if (frame.command.layoutRevision !== null) {
+          socket.respondError(id, 'stale', 'stale display layout', {
+            currentLayoutRevision: '3',
+          });
+          return;
+        }
+        socket.respond(id, {
+          kind: 'display_rows',
+          lines: {
+            rows: [],
+            sessionId: 's2',
+            revision: 2,
+            layout: {
+              displayLen: 0,
+              hiddenRunCount: 0,
+              expandedRunCount: 0,
+              layoutRevision: 3,
+              searchMatchCount: 0,
+            },
+          },
+        });
+        return;
+      }
+      socket.respondError(id, 'unavailable', `unexpected ${frame.command.kind}`);
+    };
+    const api = await ensureBridge();
+    if (!api) throw new Error('bridge init failed');
+    const socket = FakeRpcSocket.instances[0];
+    socket.open();
+    await waitFor(() => socket.sent.some((f) => f.type === 'subscribe'));
+
+    const result = await readDisplayRows('f1', 0, 5, 's1', 1, 2);
+    expect(result?.layout.layoutRevision).toBe(3);
+    expect(readCalls).toBe(2);
+    const lastRead = socket.sent
+      .filter((f) => f.type === 'request' && f.command.kind === 'read_display_rows')
+      .at(-1);
+    expect(lastRead?.type === 'request' && lastRead.command).toMatchObject({
+      sessionId: null,
+      revision: null,
+      layoutRevision: null,
+    });
   });
 });

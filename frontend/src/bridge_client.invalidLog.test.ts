@@ -93,6 +93,12 @@ function fileSnapshot(fileId: string): FileSnapshot {
     search: null,
     revision: 0,
     bookmarks: [],
+    displayLayout: {
+      displayLen: 1,
+      hiddenRunCount: 0,
+      expandedRunCount: 0,
+      layoutRevision: 0,
+    },
     watch: null,
   };
 }

@@ -16,6 +16,7 @@ import type {
   RpcEvent,
   RpcEventKind,
   SearchConfigDto,
+  DisplayLayout,
   WorkspaceDescriptor,
   WorkspaceSnapshot,
 } from '../generated/rpc';
@@ -39,6 +40,7 @@ export interface ProjectedFile {
   search: SearchConfigDto | null;
   revision: number;
   bookmarks: BookmarkEntry[];
+  displayLayout: DisplayLayout;
   watch: FileWatchStatus | null;
 }
 
@@ -85,6 +87,7 @@ export function toProjectedFile(file: FileSnapshot): ProjectedFile {
     search: file.search ? { ...file.search } : null,
     revision: file.revision,
     bookmarks: file.bookmarks.map((bookmark) => ({ ...bookmark })),
+    displayLayout: { ...file.displayLayout },
     watch: file.watch ? { ...file.watch } : null,
   };
 }
@@ -172,6 +175,7 @@ export const useWorkspaceProjection = create<WorkspaceProjectionState>()((set, g
             visibleLen: kind.visibleLen,
             matchCount: kind.matchCount,
             revision: kind.revision,
+            displayLayout: { ...kind.displayLayout },
           };
         }
         delete operations[kind.fileId];

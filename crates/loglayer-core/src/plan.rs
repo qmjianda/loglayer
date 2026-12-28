@@ -355,6 +355,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "highlight".into(),
+            include_hidden: false,
         };
         let initial = "keep needle 1\nother\nkeep 3\nkeep needle 4\n";
         let f = write_source(initial.as_bytes());
@@ -406,6 +407,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "filter".into(),
+            include_hidden: false,
         };
         let plan = compute_plan(&src, &layers, Some(&search), None).unwrap();
         assert_eq!(plan.visible_len, 0, "过滤模式可见集应为空");
@@ -449,6 +451,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "filter".into(),
+            include_hidden: false,
         };
         let f = write_source(b"alpha hit\nalpha no\nbeta");
         let old_source = SourceFile::open(f.path(), f.path(), false, None, 1).unwrap();
@@ -609,6 +612,7 @@ mod view_plan_tests {
             case_sensitive: true,
             whole_word: false,
             mode: "highlight".into(),
+            include_hidden: false,
         };
         let plan = ViewPlan::new(layers.clone(), Some(search_cfg.clone()));
         let same = ViewPlan::new(layers.clone(), Some(search_cfg.clone()));

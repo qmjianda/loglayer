@@ -218,6 +218,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "highlight".into(),
+            include_hidden: false,
         };
         let stats = compute_layer_stats(&src, &layers, Some(&search));
 

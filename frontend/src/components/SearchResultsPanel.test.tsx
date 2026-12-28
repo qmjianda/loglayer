@@ -89,9 +89,10 @@ describe('SearchResultsPanel 分页', () => {
     expect(onJump).toHaveBeenCalledWith(0);
 
     const hidden = screen.getByTitle(/^该匹配被当前过滤层隐藏/) as HTMLButtonElement;
-    expect(hidden.disabled).toBe(true);
+    expect(hidden.disabled).toBe(false);
     fireEvent.click(hidden);
-    expect(onJump).toHaveBeenCalledTimes(1);
+    expect(onJump).toHaveBeenCalledTimes(2);
+    expect(onJump).toHaveBeenLastCalledWith(1);
   });
   it('结果 tooltip 包含完整内容，隐藏结果标注原因', async () => {
     vi.mocked(getSearchResultsPage).mockResolvedValue([
@@ -267,6 +268,63 @@ describe('SearchResultsPanel 管线刷新', () => {
     await waitFor(() => expect(screen.getByTitle(/^该匹配被当前过滤层隐藏/)).toBeTruthy());
     expect(getSearchResultsPage).toHaveBeenCalledTimes(2);
     const hidden = screen.getByTitle(/^该匹配被当前过滤层隐藏/) as HTMLButtonElement;
-    expect(hidden.disabled).toBe(true);
+    expect(hidden.disabled).toBe(false);
+    expect(hidden.title).toContain('展开所在隐藏段');
+  });
+
+  it('layoutRevision 变化时重载结果；includeHidden 配置变化也触发重载', async () => {
+    vi.mocked(getSearchResultsPage)
+      .mockReset()
+      .mockResolvedValueOnce([{ rank: 0, visualIndex: 0, content: 'first', hidden: false }])
+      .mockResolvedValueOnce([{ rank: 0, visualIndex: 0, content: 'expanded match', hidden: true }])
+      .mockResolvedValueOnce([{ rank: 0, visualIndex: -1, content: 'hidden match', hidden: true }]);
+    const { rerender } = render(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={1}
+        currentRank={-1}
+        pipelineRevision={0}
+        layoutRevision={0}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToRank={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTitle(/^跳转到第 1 个匹配/)).toBeTruthy());
+
+    rerender(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={1}
+        currentRank={-1}
+        pipelineRevision={0}
+        layoutRevision={1}
+        searchConfig={{ regex: false, caseSensitive: false, wholeWord: false }}
+        onJumpToRank={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(2));
+    expect(screen.getByTitle(/expanded match/)).toBeTruthy();
+
+    rerender(
+      <SearchResultsPanel
+        fileId="f1"
+        query="match"
+        matchCount={1}
+        currentRank={-1}
+        pipelineRevision={0}
+        layoutRevision={1}
+        searchConfig={{
+          regex: false,
+          caseSensitive: false,
+          wholeWord: false,
+          includeHidden: true,
+        }}
+        onJumpToRank={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(getSearchResultsPage).toHaveBeenCalledTimes(3));
+    expect(screen.getByTitle(/^该匹配被当前过滤层隐藏/)).toBeTruthy();
   });
 });

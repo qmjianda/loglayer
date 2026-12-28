@@ -1,13 +1,24 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { FoldVertical } from 'lucide-react';
 import { useSearchHistory, SearchHistoryItem } from '../hooks/useSearchHistory';
 import { handleActivationKey } from '../utils/keyboard';
 import { isBackendRegexInvalid } from '../utils/layerValidation';
 
 interface SearchPanelProps {
   onSearch: (query: string) => void;
-  config: { regex: boolean; caseSensitive: boolean; wholeWord?: boolean };
+  config: {
+    regex: boolean;
+    caseSensitive: boolean;
+    wholeWord?: boolean;
+    includeHidden?: boolean;
+  };
   setConfig: React.Dispatch<
-    React.SetStateAction<{ regex: boolean; caseSensitive: boolean; wholeWord?: boolean }>
+    React.SetStateAction<{
+      regex: boolean;
+      caseSensitive: boolean;
+      wholeWord?: boolean;
+      includeHidden?: boolean;
+    }>
   >;
   matchCount?: number;
   currentIndex?: number;
@@ -117,6 +128,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
           regex: config.regex,
           caseSensitive: config.caseSensitive,
           wholeWord: config.wholeWord,
+          includeHidden: Boolean(config.includeHidden),
         });
       }
       if (e.shiftKey) {
@@ -149,6 +161,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
       regex: item.config.regex,
       caseSensitive: item.config.caseSensitive,
       wholeWord: item.config.wholeWord || false,
+      includeHidden: Boolean(item.config.includeHidden),
     }));
     onSearch(item.query);
     setShowHistory(false);
@@ -328,6 +341,16 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
               title="使用正则表达式 (Alt+R)"
             >
               .*
+            </button>
+            <button
+              type="button"
+              aria-label="搜索折叠行"
+              aria-pressed={Boolean(config.includeHidden)}
+              onClick={() => setConfig((prev) => ({ ...prev, includeHidden: !prev.includeHidden }))}
+              className={`w-6 h-6 flex items-center justify-center rounded text-[11px] transition-colors cursor-pointer ${config.includeHidden ? 'bg-theme-accent-strong text-white shadow-inner' : 'text-theme-secondary hover:bg-theme-hover'}`}
+              title="搜索折叠行（开启后搜索折叠隐藏文本）"
+            >
+              <FoldVertical size={13} aria-hidden="true" />
             </button>
           </div>
         </div>

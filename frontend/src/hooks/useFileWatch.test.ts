@@ -33,6 +33,12 @@ const status = (overrides: Partial<FileWatchStatus> = {}): FileWatchStatus => ({
   rawLineCount: 2,
   lineCount: 2,
   matchCount: 0,
+  displayLayout: {
+    displayLen: 2,
+    hiddenRunCount: 0,
+    expandedRunCount: 0,
+    layoutRevision: 0,
+  },
   size: 20,
   ...overrides,
 });

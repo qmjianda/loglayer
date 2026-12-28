@@ -319,6 +319,156 @@ impl LineBitmap {
         }
     }
 
+    /// 按固定块统计隐藏段（零段）起点数量，不物化隐藏段列表或补集位图。
+    /// `block_lines` 必须为 64 的倍数且大于 0；返回每个块内的隐藏段起点计数。
+    pub(crate) fn hidden_run_starts_per_block(&self, block_lines: u64) -> Vec<u64> {
+        debug_assert!(block_lines > 0 && block_lines % 64 == 0);
+        if self.universe == 0 {
+            return Vec::new();
+        }
+        let blocks = self.universe.div_ceil(block_lines) as usize;
+        let mut counts = vec![0u64; blocks];
+        match &self.repr {
+            Repr::Sparse(items) => {
+                if items.is_empty() {
+                    counts[0] = 1;
+                    return counts;
+                }
+                if items[0] > 0 {
+                    counts[0] += 1;
+                }
+                for (i, &v) in items.iter().enumerate() {
+                    let next = items.get(i + 1).copied().unwrap_or(self.universe);
+                    if next > v + 1 {
+                        let start = v + 1;
+                        if start < self.universe {
+                            counts[(start / block_lines) as usize] += 1;
+                        }
+                    }
+                }
+                counts
+            }
+            Repr::Dense { words, .. } => {
+                let words_per_block = (block_lines / 64).max(1) as usize;
+                let mut prev_bit = 1u64;
+                for (wi, &w) in words.iter().enumerate() {
+                    let mut starts = !w & ((w << 1) | prev_bit);
+                    let base = wi as u64 * 64;
+                    if base + 64 > self.universe {
+                        let valid = (self.universe.saturating_sub(base)).min(64) as u32;
+                        let mask = if valid >= 64 {
+                            u64::MAX
+                        } else if valid == 0 {
+                            0
+                        } else {
+                            (1u64 << valid) - 1
+                        };
+                        starts &= mask;
+                    }
+                    counts[wi / words_per_block] += starts.count_ones() as u64;
+                    prev_bit = (w >> 63) & 1;
+                }
+                counts
+            }
+        }
+    }
+
+    /// 定位指定块内第 `ordinal` 个（0-based）隐藏段起点；无则返回 None。
+    /// `block_lines` 必须为 64 的倍数且大于 0。
+    pub(crate) fn hidden_run_start_in_block(
+        &self,
+        block_lines: u64,
+        block_index: u64,
+        ordinal: u64,
+    ) -> Option<u64> {
+        debug_assert!(block_lines > 0 && block_lines % 64 == 0);
+        let block_start = block_index.checked_mul(block_lines)?;
+        if block_start >= self.universe {
+            return None;
+        }
+        let block_end = (block_start + block_lines).min(self.universe);
+        match &self.repr {
+            Repr::Sparse(items) => {
+                let mut remaining = ordinal;
+                if block_start == 0 && (items.is_empty() || items[0] > 0) {
+                    if remaining == 0 {
+                        return Some(0);
+                    }
+                    remaining -= 1;
+                }
+                if items.is_empty() {
+                    return None;
+                }
+                let min_v = block_start.saturating_sub(1);
+                let mut i = items.partition_point(|&v| v < min_v);
+                while i < items.len() {
+                    let v = items[i];
+                    let start = v + 1;
+                    if start >= block_end {
+                        break;
+                    }
+                    if start >= block_start {
+                        let next = items.get(i + 1).copied().unwrap_or(self.universe);
+                        if next > start {
+                            if remaining == 0 {
+                                return Some(start);
+                            }
+                            remaining -= 1;
+                        }
+                    }
+                    i += 1;
+                }
+                None
+            }
+            Repr::Dense { words, .. } => {
+                if words.is_empty() {
+                    return None;
+                }
+                let word_start = (block_start / 64) as usize;
+                if word_start >= words.len() {
+                    return None;
+                }
+                let words_per_block = (block_lines / 64).max(1) as usize;
+                let word_end = (word_start + words_per_block).min(words.len());
+                let mut remaining = ordinal;
+                let mut prev_bit = if block_start == 0 {
+                    1u64
+                } else {
+                    (words[word_start - 1] >> 63) & 1
+                };
+                for wi in word_start..word_end {
+                    let w = words[wi];
+                    let mut starts = !w & ((w << 1) | prev_bit);
+                    let base = wi as u64 * 64;
+                    if base + 64 > self.universe {
+                        let valid = (self.universe.saturating_sub(base)).min(64) as u32;
+                        let mask = if valid >= 64 {
+                            u64::MAX
+                        } else if valid == 0 {
+                            0
+                        } else {
+                            (1u64 << valid) - 1
+                        };
+                        starts &= mask;
+                    }
+                    let count = starts.count_ones() as u64;
+                    if remaining < count {
+                        let mut bits = starts;
+                        for _ in 0..remaining {
+                            bits &= bits - 1;
+                        }
+                        let bit = bits.trailing_zeros() as u64;
+                        let start = base + bit;
+                        return (start < block_end).then_some(start);
+                    }
+                    remaining -= count;
+                    prev_bit = (w >> 63) & 1;
+                }
+                None
+            }
+        }
+    }
+
     pub fn and(&self, other: &LineBitmap) -> LineBitmap {
         debug_assert_eq!(self.universe, other.universe);
         let universe = self.universe.min(other.universe);
@@ -555,6 +705,139 @@ mod tests {
                     assert_eq!(got.count(), expected_count);
                 }
             }
+        }
+    }
+
+    fn reference_hidden_runs(bitmap: &LineBitmap, universe: u64) -> Vec<(u64, u64)> {
+        let mut runs = Vec::new();
+        let mut line = 0u64;
+        while line < universe {
+            if bitmap.contains(line) {
+                line += 1;
+                continue;
+            }
+            let start = line;
+            while line < universe && !bitmap.contains(line) {
+                line += 1;
+            }
+            runs.push((start, line));
+        }
+        runs
+    }
+
+    #[test]
+    fn hidden_run_block_prefix_and_lookup_match_reference() {
+        const BLOCK_LINES: u64 = 4096;
+        for &universe in &[0u64, 1, 2, 63, 64, 65, 127, 128, 4095, 4096, 4097, 9000] {
+            for &density_percent in &[0u64, 1, 3, 10, 50, 90, 100] {
+                let mut state = universe.wrapping_mul(131) + density_percent * 17 + 3;
+                let mut indices = Vec::new();
+                for i in 0..universe {
+                    if lcg(&mut state) % 100 < density_percent {
+                        indices.push(i);
+                    }
+                }
+                let bitmap = LineBitmap::from_sorted_indices(universe, indices);
+                let expected = reference_hidden_runs(&bitmap, universe);
+                let counts = bitmap.hidden_run_starts_per_block(BLOCK_LINES);
+                let block_count = if universe == 0 {
+                    0
+                } else {
+                    (universe.div_ceil(BLOCK_LINES)) as usize
+                };
+                assert_eq!(counts.len(), block_count, "u={universe} d={density_percent}");
+                let total: u64 = counts.iter().sum();
+                assert_eq!(
+                    total,
+                    expected.len() as u64,
+                    "u={universe} d={density_percent}"
+                );
+                for (run_index, &(expected_start, _)) in expected.iter().enumerate() {
+                    let mut block = (expected_start / BLOCK_LINES) as usize;
+                    let mut before = 0u64;
+                    while block > 0 {
+                        block -= 1;
+                        before += counts[block];
+                    }
+                    block = (expected_start / BLOCK_LINES) as usize;
+                    let ordinal = run_index as u64 - before;
+                    assert_eq!(
+                        bitmap.hidden_run_start_in_block(BLOCK_LINES, block as u64, ordinal),
+                        Some(expected_start),
+                        "u={universe} d={density_percent} run={run_index} block={block} ordinal={ordinal}"
+                    );
+                }
+                // 越界 ordinal 返回 None，而不是 panic 或错误起点
+                for block in 0..block_count {
+                    assert_eq!(
+                        bitmap.hidden_run_start_in_block(
+                            BLOCK_LINES,
+                            block as u64,
+                            counts[block],
+                        ),
+                        None,
+                        "u={universe} d={density_percent} block={block}"
+                    );
+                }
+                if block_count == 0 {
+                    assert_eq!(
+                        bitmap.hidden_run_start_in_block(BLOCK_LINES, 0, 0),
+                        None
+                    );
+                }
+                // 以全隐藏/全可见固定模式覆盖稀疏与稠密两条路径
+                let all_hidden = LineBitmap::from_sorted_indices(universe, Vec::<u64>::new());
+                let hidden_runs = reference_hidden_runs(&all_hidden, universe);
+                assert_eq!(
+                    hidden_runs,
+                    if universe == 0 { vec![] } else { vec![(0, universe)] }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_run_helpers_cover_dense_and_sparse_windows() {
+        const BLOCK_LINES: u64 = 4096;
+        let universe = 20_000u64;
+        // 稀疏：每 5000 行仅 1 个可见
+        let sparse_indices = vec![7u64, 5000, 12_345, 19_999];
+        let sparse = LineBitmap::from_sorted_indices(universe, sparse_indices);
+        let expected = reference_hidden_runs(&sparse, universe);
+        assert_eq!(expected.len(), 4);
+        let counts = sparse.hidden_run_starts_per_block(BLOCK_LINES);
+        assert_eq!(counts.iter().sum::<u64>(), 4);
+        // 每块第一个起点用累计块号定位
+        let mut seen = Vec::new();
+        let mut before = 0u64;
+        for (block, &count) in counts.iter().enumerate() {
+            for ordinal in 0..count {
+                seen.push(
+                    sparse
+                        .hidden_run_start_in_block(BLOCK_LINES, block as u64, ordinal)
+                        .unwrap(),
+                );
+            }
+            before += count;
+        }
+        assert_eq!(seen, expected.iter().map(|&(start, _)| start).collect::<Vec<_>>());
+        assert_eq!(before, 4);
+
+        // 稠密：交替模式（配对在 4096 边界附近）
+        let alternating: Vec<u64> = (0..universe).filter(|i| i % 2 == 0).collect();
+        let dense = LineBitmap::from_sorted_indices(universe, alternating);
+        let expected_dense = reference_hidden_runs(&dense, universe);
+        let counts_dense = dense.hidden_run_starts_per_block(BLOCK_LINES);
+        assert_eq!(counts_dense.iter().sum::<u64>(), expected_dense.len() as u64);
+        let mut before = 0u64;
+        for (block, &count) in counts_dense.iter().enumerate() {
+            for ordinal in 0..count {
+                assert_eq!(
+                    dense.hidden_run_start_in_block(BLOCK_LINES, block as u64, ordinal),
+                    Some(expected_dense[(before + ordinal) as usize].0),
+                );
+            }
+            before += count;
         }
     }
 

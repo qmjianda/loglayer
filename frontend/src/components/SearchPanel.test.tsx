@@ -229,6 +229,41 @@ describe('SearchPanel 查询语义', () => {
     expect(screen.getByText('无效的正则表达式')).toBeTruthy();
   });
 
+  it('搜索折叠行开关默认关闭，可切换并写入搜索历史配置', () => {
+    const setConfig = vi.fn();
+    const onSearch = vi.fn();
+    const { unmount } = render(
+      <SearchPanel
+        onSearch={onSearch}
+        config={{ ...config, includeHidden: false }}
+        setConfig={setConfig}
+      />,
+    );
+    const toggle = screen.getByRole('button', { name: '搜索折叠行' });
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(toggle);
+    const updater = setConfig.mock.calls[0][0] as (prev: typeof config) => {
+      includeHidden?: boolean;
+    };
+    expect(updater(config)).toEqual({ ...config, includeHidden: true });
+    unmount();
+
+    render(
+      <SearchPanel
+        onSearch={onSearch}
+        config={{ ...config, includeHidden: true }}
+        setConfig={setConfig}
+      />,
+    );
+    const pressed = screen.getByRole('button', { name: '搜索折叠行' });
+    expect(pressed.getAttribute('aria-pressed')).toBe('true');
+    const input = screen.getByPlaceholderText('搜索日志...');
+    fireEvent.change(input, { target: { value: 'ERROR' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const history = JSON.parse(localStorage.getItem('loglayer_search_history') ?? '[]');
+    expect(history[0]?.config?.includeHidden).toBe(true);
+  });
+
   it('未定义的 Alt 组合不切换选项且不阻止默认行为', () => {
     const setConfig = vi.fn();
     render(<SearchPanel onSearch={vi.fn()} config={config} setConfig={setConfig} />);

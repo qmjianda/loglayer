@@ -207,7 +207,7 @@ mod tests {
         let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
         session.layers = layers;
         session.search_config = search;
-        session.result = Arc::new(plan);
+        session.replace_result(Arc::new(plan));
         // 返回临时文件守卫，导出基线校验要求源文件在测试期间保持存在。
         (session, f)
     }
@@ -309,6 +309,7 @@ mod tests {
             case_sensitive: false,
             whole_word: false,
             mode: "highlight".into(),
+            include_hidden: false,
         });
         let (session, _file) = open_with_plan(&content, layers, search);
 

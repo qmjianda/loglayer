@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
+import { FoldVertical } from 'lucide-react';
 import { isBackendRegexInvalid } from '../utils/layerValidation';
 import { useSearchStore } from '../store/searchStore';
 import { useGlobalDrag } from '../hooks/useGlobalDrag';
@@ -15,9 +16,19 @@ interface EditorFindWidgetProps {
   focusRequest: number;
   query: string;
   onQueryChange: (q: string) => void;
-  config: { regex: boolean; caseSensitive: boolean; wholeWord?: boolean };
+  config: {
+    regex: boolean;
+    caseSensitive: boolean;
+    wholeWord?: boolean;
+    includeHidden?: boolean;
+  };
   onConfigChange: React.Dispatch<
-    React.SetStateAction<{ regex: boolean; caseSensitive: boolean; wholeWord?: boolean }>
+    React.SetStateAction<{
+      regex: boolean;
+      caseSensitive: boolean;
+      wholeWord?: boolean;
+      includeHidden?: boolean;
+    }>
   >;
   matchCount: number;
   currentMatch: number;
@@ -267,6 +278,22 @@ export const EditorFindWidget: React.FC<EditorFindWidgetProps> = ({
             title="使用正则表达式 (Alt+R)"
           >
             .*
+          </button>
+          <button
+            type="button"
+            aria-label="搜索折叠行"
+            aria-pressed={Boolean(config.includeHidden)}
+            onClick={() =>
+              onConfigChange((prev) => ({ ...prev, includeHidden: !prev.includeHidden }))
+            }
+            className={`w-[22px] h-[22px] flex items-center justify-center rounded text-[11px] transition-colors ${
+              config.includeHidden
+                ? 'bg-theme-accent-strong text-white'
+                : 'text-theme-secondary hover:bg-theme-hover'
+            }`}
+            title="搜索折叠行（开启后搜索折叠隐藏文本）"
+          >
+            <FoldVertical size={13} aria-hidden="true" />
           </button>
         </div>
       </div>

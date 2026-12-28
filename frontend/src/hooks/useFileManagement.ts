@@ -27,8 +27,18 @@ export interface FileData {
   id: string;
   name: string;
   size: number;
+  /** 当前可见命中行数（过滤/搜索过滤后；状态栏主计数） */
   lineCount: number;
+  /** 原始物理总行数（物理行号/Ctrl+G 范围） */
   rawCount: number;
+  /** 当前显示行总数（可见行 + 展开上下文 + 前导占位；虚拟滚动几何用） */
+  displayCount?: number;
+  /** 隐藏段数量（状态栏「隐藏 N 段」） */
+  hiddenRunCount?: number;
+  /** 已展开隐藏段数量（调试/展示用，不纳入状态栏主计数） */
+  expandedRunCount?: number;
+  /** 宿主显示布局修订号（展示行缓存失效与过期请求校验） */
+  layoutRevision?: number;
   layers: LogLayer[];
   isBridged: true;
   path?: string;
@@ -51,6 +61,8 @@ export interface FileData {
 export interface ProcessedCache {
   layerStats: Record<string, { count: number; distribution: number[] }>;
   searchMatchCount: number;
+  /** 有效匹配数对应的显示布局修订号（防止迟到事件回退计数） */
+  searchLayoutRevision?: number;
 }
 
 // Global counts cache (replacing window._BRIDGED_COUNTS)
@@ -151,6 +163,10 @@ export function mergeFileLoaded(
         size: info.size,
         lineCount: info.lineCount,
         rawCount: info.lineCount,
+        displayCount: info.displayLayout?.displayLen ?? info.lineCount,
+        hiddenRunCount: info.displayLayout?.hiddenRunCount ?? 0,
+        expandedRunCount: info.displayLayout?.expandedRunCount ?? 0,
+        layoutRevision: info.displayLayout?.layoutRevision ?? 0,
         layers: [],
         isBridged: true,
         path: info.path || info.name,
@@ -171,11 +187,17 @@ export function mergeFileLoaded(
   const oldFile = prev[index];
   if (oldFile.wasOpen === false && !isCli && !allowAppend) return prev;
 
+  // FileLoaded 是打开/恢复后的权威快照：即使重新打开的新会话修订号从 0 重新开始，
+  // 也必须以快照布局为准，避免保留旧会话的布局修订号导致新会话读取全部被判过期。
   const next = [...prev];
   next[index] = {
     ...oldFile,
     lineCount: info.lineCount,
     rawCount: info.lineCount,
+    displayCount: info.displayLayout?.displayLen ?? info.lineCount,
+    hiddenRunCount: info.displayLayout?.hiddenRunCount ?? oldFile.hiddenRunCount ?? 0,
+    expandedRunCount: info.displayLayout?.expandedRunCount ?? 0,
+    layoutRevision: info.displayLayout?.layoutRevision ?? oldFile.layoutRevision ?? 0,
     size: info.size,
     path: info.path || oldFile.path,
     encoding: info.encoding ?? oldFile.encoding,

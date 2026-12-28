@@ -55,6 +55,10 @@ fn root_types(cfg: &Config, out_dir: &Path) -> Result<(), String> {
     export(RenderSegment::export_all(cfg))?;
     export(RowStyleTokens::export_all(cfg))?;
     export(VisibleLines::export_all(cfg))?;
+    export(DisplayLayout::export_all(cfg))?;
+    export(FoldInfo::export_all(cfg))?;
+    export(DisplayRow::export_all(cfg))?;
+    export(DisplayRows::export_all(cfg))?;
     export(LineByIndex::export_all(cfg))?;
     export(SearchPageRow::export_all(cfg))?;
     export(DirectoryEntry::export_all(cfg))?;

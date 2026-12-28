@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { checkFileWatch, initBridge } from '../bridge_client';
+import type { DisplayLayout } from '../generated/rpc';
 
 export interface FileWatchStatus {
   fileId: string;
@@ -13,6 +14,7 @@ export interface FileWatchStatus {
   rawLineCount: number;
   lineCount: number;
   matchCount: number;
+  displayLayout: DisplayLayout;
   size: number;
 }
 

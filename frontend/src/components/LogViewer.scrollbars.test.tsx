@@ -3,7 +3,7 @@ import { cleanup, render, waitFor } from '@testing-library/react';
 import { LogViewer } from './LogViewer';
 
 vi.mock('../bridge_client', () => ({
-  readProcessedLines: vi.fn().mockResolvedValue([]),
+  readDisplayRows: vi.fn().mockResolvedValue(null),
 }));
 
 const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');

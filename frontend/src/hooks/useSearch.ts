@@ -6,7 +6,7 @@
  */
 
 import React, { useCallback, useMemo, useEffect, useRef } from 'react';
-import { syncAll, getSearchMatchIndex, getNearestSearchRank } from '../bridge_client';
+import { syncAll, getSearchMatchPhysical, getNearestSearchRankAtPhysical } from '../bridge_client';
 import { LogLayer } from '../types';
 import type { SearchConfig, SearchMode } from '../types';
 import { useSearchStore } from '../store/searchStore';
@@ -48,9 +48,12 @@ export interface UseSearchReturn {
   searchMatchCount: number;
   currentMatchNumber: number;
 
-  // Operations
-  findNextSearchMatch: (direction: 'next' | 'prev', fromIndex?: number | null) => Promise<number>;
-  /** 跳到指定 rank 的匹配（返回过滤视图下的 0-based 可视行索引，-1 失败） */
+  // Operations（返回值均为原始物理行号，调用方再经宿主 reveal 自动展开并定位）
+  findNextSearchMatch: (
+    direction: 'next' | 'prev',
+    fromPhysicalIndex?: number | null,
+  ) => Promise<number>;
+  /** 跳到指定 rank 的匹配（返回物理行号，-1 失败） */
   jumpToRank: (rank: number) => Promise<number>;
   clearSearch: () => void;
 }
@@ -88,10 +91,11 @@ export function useSearch({
         caseSensitive: false,
         wholeWord: false,
         mode: 'highlight' as SearchMode,
+        includeHidden: false,
       },
     [tab?.config],
   );
-  const searchConfigKey = `${!!searchConfig.regex}${!!searchConfig.caseSensitive}${!!searchConfig.wholeWord}${searchConfig.mode ?? 'highlight'}`;
+  const searchConfigKey = `${!!searchConfig.regex}${!!searchConfig.caseSensitive}${!!searchConfig.wholeWord}${searchConfig.mode ?? 'highlight'}${!!searchConfig.includeHidden}`;
   // 导航请求新鲜度：集中协调文件/面板/查询/配置变化与乱序返回，不在 hook 内手写序号。
   const navScope = `search-nav:${activePanelId ?? 'none'}`;
   const navContext = `${activeFileId ?? ''}|${searchQuery}|${searchConfigKey}`;
@@ -135,6 +139,7 @@ export function useSearch({
           caseSensitive: searchConfig.caseSensitive,
           wholeWord: searchConfig.wholeWord ?? false,
           mode: searchConfig.mode ?? 'highlight',
+          includeHidden: searchConfig.includeHidden === true,
         }
       : null;
 
@@ -197,9 +202,9 @@ export function useSearch({
 
   // Find next/prev match
   const findNextSearchMatch = useCallback(
-    async (direction: 'next' | 'prev', fromIndex?: number | null): Promise<number> => {
+    async (direction: 'next' | 'prev', fromPhysicalIndex?: number | null): Promise<number> => {
       // [MODIFIED] Robust check - searchQuery, activeFileId, activePanelId are mandatory.
-      // searchMatchCount might be 0 in current render but we still want to try backend jump if fromIndex is provided.
+      // searchMatchCount might be 0 in current render but we still want to try backend jump if fromPhysicalIndex is provided.
       if (!searchQuery || !activeFileId || !activePanelId) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
@@ -208,13 +213,18 @@ export function useSearch({
 
       let nextRank: number;
 
-      // Logic: If fromIndex is provided (e.g., current highlighted/cursor line),
+      // Logic: If fromPhysicalIndex is provided (e.g., current highlighted physical line),
       // we find the nearest match from there. Otherwise we use currentMatchRank.
-      const effectiveCurrentIndex = fromIndex !== undefined && fromIndex !== null ? fromIndex : -1;
+      const effectiveCurrentIndex =
+        fromPhysicalIndex !== undefined && fromPhysicalIndex !== null ? fromPhysicalIndex : -1;
 
       if (effectiveCurrentIndex !== -1) {
-        // Use backend to find nearest match rank from current line
-        nextRank = await getNearestSearchRank(requestFileId, effectiveCurrentIndex, direction);
+        // Use backend to find nearest match rank from current physical line
+        nextRank = await getNearestSearchRankAtPhysical(
+          requestFileId,
+          effectiveCurrentIndex,
+          direction,
+        );
         if (isStale()) return -1;
       } else {
         // Sequential navigation. Even if searchMatchCount is stale/0, a
@@ -237,10 +247,11 @@ export function useSearch({
 
       // Final safety check for rank validity
       if (nextRank !== -1) {
-        const index = await getSearchMatchIndex(requestFileId, nextRank);
+        const physicalIndex = await getSearchMatchPhysical(requestFileId, nextRank);
         if (isStale()) return -1;
-        setCurrentMatch(requestPanelId, nextRank, index);
-        return index;
+        if (physicalIndex < 0) return -1;
+        setCurrentMatch(requestPanelId, nextRank, physicalIndex);
+        return physicalIndex;
       }
 
       return -1;
@@ -265,19 +276,19 @@ export function useSearch({
     [activePanelId, setQuery],
   );
 
-  // Jump to specific rank (returns 0-based visual index, -1 on failure)
+  // Jump to specific rank (returns physical line index, -1 on failure)
   const jumpToRank = useCallback(
     async (rank: number): Promise<number> => {
       if (!searchQuery || !activeFileId || !activePanelId || rank < 0) return -1;
       const requestFileId = activeFileId;
       const requestPanelId = activePanelId;
       const token = beginRequest(navScope);
-      const visualIndex = await getSearchMatchIndex(requestFileId, rank);
-      if (visualIndex === -1) return -1;
+      const physicalIndex = await getSearchMatchPhysical(requestFileId, rank);
+      if (physicalIndex < 0) return -1;
       // 等待期间切换文件/面板、查询/配置变化或有更新导航请求：丢弃过期跳转
       if (!isRequestCurrent(token)) return -1;
-      setCurrentMatch(requestPanelId, rank, visualIndex);
-      return visualIndex;
+      setCurrentMatch(requestPanelId, rank, physicalIndex);
+      return physicalIndex;
     },
     [searchQuery, navScope, activeFileId, activePanelId, setCurrentMatch],
   );
@@ -287,20 +298,6 @@ export function useSearch({
     if (!activePanelId) return;
     clearSearchStore(activePanelId);
   }, [activePanelId, clearSearchStore]);
-
-  // F3/Shift+F3 keyboard shortcuts for search result navigation
-  useEffect(() => {
-    const handleF3 = async (e: KeyboardEvent) => {
-      if (e.key !== 'F3') return;
-      e.preventDefault();
-
-      const direction = e.shiftKey ? 'prev' : 'next';
-      await findNextSearchMatch(direction);
-    };
-
-    window.addEventListener('keydown', handleF3);
-    return () => window.removeEventListener('keydown', handleF3);
-  }, [findNextSearchMatch]);
 
   return {
     searchQuery,

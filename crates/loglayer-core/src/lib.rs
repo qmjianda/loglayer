@@ -4,6 +4,7 @@ pub mod anchor;
 pub mod bitmap;
 pub mod cancel;
 pub mod compressed;
+pub mod display;
 pub mod encoding;
 pub mod export;
 pub mod json_data;

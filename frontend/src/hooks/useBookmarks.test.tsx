@@ -8,21 +8,28 @@ vi.mock('../bridge_client', () => ({
   updateBookmarkComment: vi.fn(),
   clearBookmarks: vi.fn(),
   getLinesByIndices: vi.fn(),
-  physicalToVisualIndex: vi.fn(),
+  revealPhysicalLine: vi.fn(),
 }));
 
 import {
   getBookmarks,
   getBookmarkEntries,
   getLinesByIndices,
-  physicalToVisualIndex,
+  revealPhysicalLine,
 } from '../bridge_client';
 import { invalidateBookmarkCache, useBookmarks } from './useBookmarks';
 
 const getBookmarksMock = getBookmarks as ReturnType<typeof vi.fn>;
 const getBookmarkEntriesMock = getBookmarkEntries as ReturnType<typeof vi.fn>;
 const getLinesMock = getLinesByIndices as ReturnType<typeof vi.fn>;
-const physicalToVisualMock = physicalToVisualIndex as ReturnType<typeof vi.fn>;
+const revealPhysicalMock = revealPhysicalLine as ReturnType<typeof vi.fn>;
+
+const displayLayout = {
+  displayLen: 10,
+  hiddenRunCount: 1,
+  expandedRunCount: 1,
+  layoutRevision: 3,
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -42,7 +49,7 @@ afterEach(() => {
   getBookmarkEntriesMock.mockResolvedValue(undefined);
   getLinesMock.mockReset();
   getLinesMock.mockResolvedValue([]);
-  physicalToVisualMock.mockReset();
+  revealPhysicalMock.mockReset();
 });
 
 describe('useBookmarks 请求竞态', () => {
@@ -165,8 +172,8 @@ describe('useBookmarks 请求竞态', () => {
 
   it('切换文件后旧文件书签跳转请求迟到不触发新文件滚动', async () => {
     getBookmarksMock.mockResolvedValue({});
-    const jump = deferred<number>();
-    physicalToVisualMock.mockReturnValueOnce(jump.promise);
+    const jump = deferred<{ displayIndex: number; layout: typeof displayLayout }>();
+    revealPhysicalMock.mockReturnValueOnce(jump.promise);
 
     const { result, rerender } = renderHook(({ id }) => useBookmarks(id), {
       initialProps: { id: 'A' as string | null },
@@ -180,10 +187,24 @@ describe('useBookmarks 请求竞态', () => {
 
     rerender({ id: 'B' });
     await act(async () => {
-      jump.resolve(5);
+      jump.resolve({ displayIndex: 5, layout: displayLayout });
       await promise;
     });
     expect(onJump).not.toHaveBeenCalled();
+  });
+
+  it('同文件书签跳转通过宿主展开隐藏段并回传显示索引/布局/物理行', async () => {
+    getBookmarksMock.mockResolvedValue({});
+    revealPhysicalMock.mockResolvedValueOnce({ displayIndex: 5, layout: displayLayout });
+
+    const { result } = renderHook(() => useBookmarks('A'));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    const onJump = vi.fn();
+    await act(async () => {
+      await result.current.jumpTo(1, onJump);
+    });
+    expect(revealPhysicalMock).toHaveBeenCalledWith('A', 1);
+    expect(onJump).toHaveBeenCalledWith(5, displayLayout, 1);
   });
 
   it('读取内容锚点并暴露悬空书签（记录与注释保留）', async () => {

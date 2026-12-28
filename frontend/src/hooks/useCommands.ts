@@ -41,6 +41,7 @@ interface UseCommandsDeps {
   canReopenClosed: boolean;
   onReopenClosed: () => void;
   onExportVisible: (format: 'txt' | 'json' | 'csv') => void;
+  onCollapseAllHiddenRuns: () => void;
 }
 
 export const useCommands = ({
@@ -69,6 +70,7 @@ export const useCommands = ({
   canReopenClosed,
   onReopenClosed,
   onExportVisible,
+  onCollapseAllHiddenRuns,
 }: UseCommandsDeps) => {
   const commands: Command[] = [
     {
@@ -137,6 +139,14 @@ export const useCommands = ({
       category: '面板',
       action: onClosePanel,
       enabled: Boolean(activeFileId),
+    },
+    {
+      id: 'view.collapseAll',
+      label: '全部折叠隐藏段',
+      shortcut: formatShortcut('Mod+Alt+['),
+      category: '面板',
+      action: onCollapseAllHiddenRuns,
+      enabled: Boolean(activeFileId) && (activeFile?.expandedRunCount ?? 0) > 0,
     },
     {
       id: 'view.toggleSidebar',
@@ -300,6 +310,18 @@ export const useCommands = ({
   // 命令面板与全局快捷键监听
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // F3/Shift+F3 搜索匹配导航：经 App 编排自动展开隐藏段并定位物理行（输入框聚焦时也生效）
+      if (matchesShortcut(e, 'F3')) {
+        e.preventDefault();
+        findNextSearchMatchWithJump('next');
+        return;
+      }
+      if (matchesShortcut(e, 'Shift+F3')) {
+        e.preventDefault();
+        findNextSearchMatchWithJump('prev');
+        return;
+      }
+
       const isInputTarget = isEditableEventTarget(e.target);
       // 命令面板是全局导航入口，输入框聚焦时也允许打开；
       // 其它快捷键（包括单键 ?）仍让位给文本输入。
@@ -346,6 +368,12 @@ export const useCommands = ({
       if (matchesShortcut(e, 'Alt+W')) {
         e.preventDefault();
         onClosePanel();
+        return;
+      }
+
+      if (matchesShortcut(e, 'Mod+Alt+[')) {
+        e.preventDefault();
+        onCollapseAllHiddenRuns();
         return;
       }
 
@@ -423,6 +451,8 @@ export const useCommands = ({
     setActiveView,
     canReopenClosed,
     onReopenClosed,
+    onCollapseAllHiddenRuns,
+    findNextSearchMatchWithJump,
   ]);
 
   return commands;

@@ -10,6 +10,10 @@ import { Profiler } from 'react';
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { LogViewer } from './LogViewer';
 
+vi.mock('../bridge_client', () => ({
+  readDisplayRows: vi.fn(async () => null),
+}));
+
 afterEach(cleanup);
 
 describe('LogViewer 横向滚动渲染开销', () => {

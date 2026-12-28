@@ -13,18 +13,18 @@ import { SEARCH_DEBOUNCE_MS } from './useDebouncedValue';
 
 vi.mock('../bridge_client', () => ({
   syncAll: vi.fn(),
-  getSearchMatchIndex: vi.fn(),
-  getNearestSearchRank: vi.fn(),
+  getSearchMatchPhysical: vi.fn(),
+  getNearestSearchRankAtPhysical: vi.fn(),
 }));
 
-import { syncAll, getSearchMatchIndex, getNearestSearchRank } from '../bridge_client';
+import { syncAll, getSearchMatchPhysical, getNearestSearchRankAtPhysical } from '../bridge_client';
 import { useSearchStore } from '../store/searchStore';
 import { LayerType } from '../types';
 import type { LogLayer } from '../types';
 
 const mockSyncAll = syncAll as ReturnType<typeof vi.fn>;
-const mockGetSearchMatchIndex = getSearchMatchIndex as ReturnType<typeof vi.fn>;
-const mockGetNearestSearchRank = getNearestSearchRank as ReturnType<typeof vi.fn>;
+const mockGetSearchMatchIndex = getSearchMatchPhysical as ReturnType<typeof vi.fn>;
+const mockGetNearestSearchRank = getNearestSearchRankAtPhysical as ReturnType<typeof vi.fn>;
 
 const baseProps = () => ({
   activeFileId: 'f1',
@@ -129,10 +129,39 @@ describe('useSearch 数据层配置防抖（配置生效策略）', () => {
         caseSensitive: false,
         wholeWord: true,
         mode: 'filter',
+        includeHidden: false,
       },
       expect.any(AbortSignal),
     );
   });
+  it('搜索折叠行配置默认关闭、透传 includeHidden 且变更时重置当前匹配', () => {
+    renderHook((p) => useSearch(p), { initialProps: baseProps() });
+    expect(useSearchStore.getState().tabs.p1.config.includeHidden).toBe(false);
+
+    act(() => {
+      useSearchStore.getState().setQuery('p1', 'ERROR');
+      useSearchStore.getState().setCurrentMatch('p1', 2, 20);
+    });
+    act(() => {
+      useSearchStore.getState().setConfig('p1', { includeHidden: true });
+    });
+    expect(useSearchStore.getState().tabs.p1.currentMatchRank).toBe(-1);
+    expect(useSearchStore.getState().tabs.p1.config.includeHidden).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS);
+    });
+    act(() => {
+      vi.advanceTimersByTime(LAYER_SYNC_DEBOUNCE_MS);
+    });
+    expect(mockSyncAll).toHaveBeenCalledWith(
+      'f1',
+      [],
+      expect.objectContaining({ query: 'ERROR', includeHidden: true }),
+      expect.any(AbortSignal),
+    );
+  });
+
   it('新搜索在 matchCount 尚未提交时仍请求第一条匹配', async () => {
     mockGetSearchMatchIndex.mockResolvedValue(7);
     const { result } = renderHook((p) => useSearch(p), {

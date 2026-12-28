@@ -23,7 +23,18 @@ function props(overrides: Record<string, unknown> = {}) {
     onAddLayer: vi.fn(),
     onToggleBookmark: vi.fn(),
     onUpdateBookmarkComment: vi.fn(),
-    bridgedLines: new Map([[0, { index: 5, content: 'ERROR boom' }]]),
+    displayRows: new Map([
+      [
+        0,
+        {
+          kind: 'line' as const,
+          index: 5,
+          content: 'ERROR boom',
+          segments: [],
+          hidden: false,
+        },
+      ],
+    ]),
     commentPopover: null,
     onCloseComment: vi.fn(),
     expandedJsonLine: null,
@@ -85,7 +96,18 @@ describe('LogViewerOverlays 浮层', () => {
     const p = props({
       contextMenu: null,
       expandedJsonLine: 0,
-      bridgedLines: new Map([[0, '{"level":"ERROR"}']]),
+      displayRows: new Map([
+        [
+          0,
+          {
+            kind: 'line' as const,
+            index: 5,
+            content: '{"level":"ERROR"}',
+            segments: [],
+            hidden: false,
+          },
+        ],
+      ]),
     });
     render(<LogViewerOverlays {...p} />);
 

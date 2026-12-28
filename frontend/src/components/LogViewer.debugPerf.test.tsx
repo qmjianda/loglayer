@@ -19,10 +19,9 @@ vi.mock('../hooks/useVirtualScroll', () => ({
   }),
 }));
 
-vi.mock('../bridge_client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../bridge_client')>();
-  return { ...actual, readProcessedLines: vi.fn(async () => []) };
-});
+vi.mock('../bridge_client', () => ({
+  readDisplayRows: vi.fn(async () => null),
+}));
 
 import { LogViewer } from './LogViewer';
 

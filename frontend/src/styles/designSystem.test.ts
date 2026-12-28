@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DARK_THEME, LIGHT_THEME, LOG_VIEWER_COLORS } from '../theme';
+import { THEME_PRESETS } from '../theme/presets';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const srcRoot = path.resolve(here, '..');
@@ -212,6 +213,50 @@ describe('设计系统基础契约', () => {
     expect(
       contrastRatio(LOG_VIEWER_COLORS.LIGHT.GUTTER_TEXT, LOG_VIEWER_COLORS.LIGHT.BACKGROUND),
     ).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('折叠上下文、占位行与控件达到可读性对比度', () => {
+    for (const [name, colors] of [
+      ['dark', LOG_VIEWER_COLORS.DARK],
+      ['light', LOG_VIEWER_COLORS.LIGHT],
+    ] as const) {
+      expect(
+        contrastRatio(colors.FOLD_CONTEXT_TEXT, colors.FOLD_CONTEXT_BACKGROUND),
+        `${name} context text`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(colors.FOLD_PLACEHOLDER_TEXT, colors.FOLD_PLACEHOLDER_BACKGROUND),
+        `${name} placeholder text`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(colors.FOLD_CONTROL, colors.GUTTER),
+        `${name} fold control`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(colors.FOLD_BADGE_TEXT, colors.FOLD_BADGE_BACKGROUND),
+        `${name} fold badge`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('所有主题预设都定义了折叠语义颜色 Token', () => {
+    const requiredKeys = [
+      'FOLD_CONTEXT_BACKGROUND',
+      'FOLD_CONTEXT_TEXT',
+      'FOLD_PLACEHOLDER_BACKGROUND',
+      'FOLD_PLACEHOLDER_TEXT',
+      'FOLD_CONTROL',
+      'FOLD_BADGE_BACKGROUND',
+      'FOLD_BADGE_TEXT',
+    ] as const;
+    const presetIds = Object.keys(THEME_PRESETS);
+    expect(presetIds.length).toBeGreaterThan(0);
+    for (const presetId of presetIds) {
+      const logViewer = THEME_PRESETS[presetId].logViewer as Record<string, unknown>;
+      for (const key of requiredKeys) {
+        expect(typeof logViewer[key], `${presetId}.${key}`).toBe('string');
+      }
+    }
   });
 
   it('CSS 主题变量与 theme.ts 的明暗基础 Token 一致', () => {

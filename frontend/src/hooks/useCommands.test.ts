@@ -35,6 +35,7 @@ const baseDeps = () => ({
   canReopenClosed: false,
   onReopenClosed: vi.fn(),
   onExportVisible: vi.fn(),
+  onCollapseAllHiddenRuns: vi.fn(),
 });
 
 const mockSelection = (text: string) => {
@@ -270,6 +271,76 @@ describe('useCommands - 快捷键监听', () => {
       }),
     );
     expect(deps.onReopenClosed).not.toHaveBeenCalled();
+  });
+
+  it('全部折叠隐藏段命令与 Mod+Alt+[ 快捷键（输入框让位）', () => {
+    const deps = baseDeps();
+    deps.activeFile = {
+      ...deps.activeFile,
+      hiddenRunCount: 2,
+      expandedRunCount: 1,
+    } as typeof deps.activeFile;
+    const { result } = renderHook(() => useCommands(deps));
+    const cmd = result.current.find((c) => c.id === 'view.collapseAll');
+    expect(cmd).toBeTruthy();
+    expect(cmd?.label).toBe('全部折叠隐藏段');
+    expect(cmd?.enabled).toBe(true);
+    expect(cmd?.shortcut).toContain('Alt');
+    cmd?.action();
+    expect(deps.onCollapseAllHiddenRuns).toHaveBeenCalledTimes(1);
+
+    deps.onCollapseAllHiddenRuns.mockClear();
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '{',
+        code: 'BracketLeft',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onCollapseAllHiddenRuns).toHaveBeenCalledTimes(1);
+
+    deps.onCollapseAllHiddenRuns.mockClear();
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '[',
+        code: 'BracketLeft',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(deps.onCollapseAllHiddenRuns).not.toHaveBeenCalled();
+    input.remove();
+
+    // 无展开段时命令禁用
+    deps.activeFile = { ...deps.activeFile, expandedRunCount: 0 } as typeof deps.activeFile;
+    const disabledRender = renderHook(() => useCommands(deps));
+    expect(disabledRender.result.current.find((c) => c.id === 'view.collapseAll')?.enabled).toBe(
+      false,
+    );
+  });
+
+  it('F3 / Shift+F3 经全局导航回调定位下一个/上一个匹配（输入框内也生效）', () => {
+    const deps = baseDeps();
+    renderHook(() => useCommands(deps));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', bubbles: true }));
+    expect(deps.findNextSearchMatchWithJump).toHaveBeenLastCalledWith('next');
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'F3', shiftKey: true, bubbles: true }),
+    );
+    expect(deps.findNextSearchMatchWithJump).toHaveBeenLastCalledWith('prev');
+
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', bubbles: true }));
+    expect(deps.findNextSearchMatchWithJump).toHaveBeenLastCalledWith('next');
+    input.remove();
   });
 
   it('Ctrl+= / Ctrl+- / Ctrl+0 调整字体', () => {

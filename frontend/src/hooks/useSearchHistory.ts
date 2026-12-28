@@ -8,6 +8,7 @@ export interface SearchHistoryItem {
     regex: boolean;
     caseSensitive: boolean;
     wholeWord?: boolean;
+    includeHidden?: boolean;
   };
 }
 
@@ -43,6 +44,7 @@ function normalizeConfig(raw: unknown): SearchHistoryItem['config'] {
     regex: config.regex === true,
     caseSensitive: config.caseSensitive === true,
     wholeWord: config.wholeWord === true,
+    includeHidden: config.includeHidden === true,
   };
 }
 
