@@ -1,4 +1,5 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { getMenuItems } from '../../utils/keyboard';
 import {
   RECOMMENDED_COLORS,
   RECENT_COLORS_LIMIT,
@@ -23,6 +24,10 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
   const [open, setOpen] = useState(false);
   const [flipLeft, setFlipLeft] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const submenuRef = useRef<HTMLDivElement>(null);
+  // 仅在键盘主动展开时把焦点移入首个子项；鼠标 hover 展开不抢焦点
+  const focusFirstOnOpenRef = useRef(false);
   const recent = getRecentColors();
 
   const handlePick = (color: string) => {
@@ -38,9 +43,77 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
     setFlipLeft(window.innerWidth - rect.right < SUBMENU_WIDTH + VIEWPORT_MARGIN);
   };
 
-  const handleOpen = () => {
+  const focusFirstSwatch = () => {
+    getMenuItems(submenuRef.current)[0]?.focus();
+  };
+
+  const openSubmenu = (focusFirst: boolean) => {
+    focusFirstOnOpenRef.current = focusFirst;
     updatePlacement();
     setOpen(true);
+  };
+
+  const closeSubmenu = (restoreFocus: boolean) => {
+    focusFirstOnOpenRef.current = false;
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus();
+  };
+
+  const handleOpen = () => {
+    openSubmenu(false);
+  };
+
+  // 键盘展开后子菜单方完成渲染，此时把焦点移入首个色块
+  useEffect(() => {
+    if (!open || !focusFirstOnOpenRef.current) return;
+    focusFirstOnOpenRef.current = false;
+    focusFirstSwatch();
+  }, [open]);
+
+  // 子菜单展开时在 window 捕获阶段优先消费 Escape：
+  // 只收起子菜单并把焦点还给触发项，避免被父级 document 捕获监听直接关闭整棵菜单。
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!anchorRef.current?.contains(document.activeElement)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeSubmenu(true);
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [open]);
+
+  const handleTriggerKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (open) focusFirstSwatch();
+      else openSubmenu(true);
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      if (!open) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeSubmenu(true);
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      // 由触发器自行展开并聚焦首项，避免原生 click 只切换展开态不移动焦点
+      event.preventDefault();
+      event.stopPropagation();
+      if (open) focusFirstSwatch();
+      else openSubmenu(true);
+    }
+  };
+
+  const handleSubmenuKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeSubmenu(true);
   };
 
   return (
@@ -48,16 +121,18 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
       ref={anchorRef}
       className="relative"
       onMouseEnter={handleOpen}
-      onMouseLeave={() => setOpen(false)}
+      onMouseLeave={() => closeSubmenu(false)}
     >
       <button
+        ref={triggerRef}
         type="button"
         role={asMenuItem ? 'menuitem' : undefined}
         className="w-full text-left px-3 py-1.5 hover:bg-theme-accent-strong hover:text-white focus-visible:bg-theme-accent-strong focus-visible:text-white text-theme-primary flex items-center gap-2"
         onClick={() => {
-          if (!open) updatePlacement();
-          setOpen((v) => !v);
+          if (!open) openSubmenu(false);
+          else closeSubmenu(false);
         }}
+        onKeyDown={handleTriggerKeyDown}
         aria-expanded={open}
         aria-haspopup="menu"
       >
@@ -81,9 +156,11 @@ export const HighlightColorMenu: React.FC<HighlightColorMenuProps> = ({
 
       {open && (
         <div
+          ref={submenuRef}
           data-testid="highlight-color-submenu"
           role="menu"
           aria-label="高亮颜色"
+          onKeyDown={handleSubmenuKeyDown}
           className={`absolute top-0 bg-theme-surface border border-theme-default shadow-2xl rounded p-2 z-[1001] min-w-[132px] -mt-2 pt-3 ${
             flipLeft ? 'right-full -mr-1 pr-2.5' : 'left-full -ml-1 pl-2.5'
           }`}

@@ -6,7 +6,7 @@
  * - 点选颜色即回调 onPick(color)，一步创建带色高亮
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, within } from '@testing-library/react';
 import { HighlightColorMenu } from './HighlightColorMenu';
 import { RECOMMENDED_COLORS, addRecentColor, getRecentColors } from '../../constants/colors';
 
@@ -16,6 +16,7 @@ describe('HighlightColorMenu 右键色板子菜单（右键创建带色高亮）
   });
 
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -88,5 +89,46 @@ describe('HighlightColorMenu 右键色板子菜单（右键创建带色高亮）
 
     const submenu = screen.getByTestId('highlight-color-submenu');
     expect(submenu.className).toContain('right-full');
+  });
+
+  it('ArrowRight 展开子菜单并聚焦首个色块，ArrowLeft 收起并归还触发项焦点', () => {
+    render(<HighlightColorMenu asMenuItem onPick={vi.fn()} />);
+    const trigger = screen.getByRole('menuitem', { name: /高亮/ });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+
+    const submenu = screen.getByRole('menu', { name: '高亮颜色' });
+    const swatches = within(submenu).getAllByRole('menuitem');
+    expect(document.activeElement).toBe(swatches[0]);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    fireEvent.keyDown(swatches[0], { key: 'ArrowLeft' });
+    expect(screen.queryByRole('menu', { name: '高亮颜色' })).toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it.each(['Enter', ' '])('触发项按 %s 展开子菜单并聚焦首个色块', (key) => {
+    render(<HighlightColorMenu asMenuItem onPick={vi.fn()} />);
+    const trigger = screen.getByRole('menuitem', { name: /高亮/ });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key });
+
+    const submenu = screen.getByRole('menu', { name: '高亮颜色' });
+    expect(document.activeElement).toBe(within(submenu).getAllByRole('menuitem')[0]);
+  });
+
+  it('子菜单聚焦时 Escape 仅收起子菜单并归还触发项焦点', () => {
+    render(<HighlightColorMenu asMenuItem onPick={vi.fn()} />);
+    const trigger = screen.getByRole('menuitem', { name: /高亮/ });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+    const submenu = screen.getByRole('menu', { name: '高亮颜色' });
+    const first = within(submenu).getAllByRole('menuitem')[0];
+    expect(document.activeElement).toBe(first);
+
+    fireEvent.keyDown(first, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: '高亮颜色' })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 });
