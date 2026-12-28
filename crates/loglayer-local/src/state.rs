@@ -23,7 +23,7 @@ use loglayer_core::source::SourceFile;
 use loglayer_core::text_validation::{self, ConvertedFromMetadata};
 use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +57,8 @@ fn normalize_absolute_path(path: PathBuf) -> PathBuf {
 }
 /// 工作区文档 schema 版本；升级时在 normalize 中迁移旧结构。
 pub const WORKSPACE_DOC_VERSION: u32 = 2;
+/// 内存工作区文档缓存上限（按最近使用顺序保留的根数量）。
+const MAX_CACHED_WORKSPACES: usize = 32;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceDoc {
@@ -66,6 +68,64 @@ pub struct WorkspaceDoc {
     pub kv: BTreeMap<String, String>,
     #[serde(default)]
     pub files: Vec<Value>,
+}
+
+/// 有界 LRU 工作区文档缓存：按最近使用顺序保留最多 `max_entries` 个根。
+/// 缓存只是磁盘文档的加速层，淘汰后下次访问会从 `.loglayer/workspace.json` 重新加载。
+struct WorkspaceCache {
+    docs: HashMap<PathBuf, WorkspaceDoc>,
+    recent: VecDeque<PathBuf>,
+    max_entries: usize,
+}
+
+impl WorkspaceCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            docs: HashMap::new(),
+            recent: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, root: &Path) -> bool {
+        self.docs.contains_key(root)
+    }
+
+    fn touch(&mut self, root: &Path) {
+        if let Some(position) = self.recent.iter().position(|entry| entry == root) {
+            self.recent.remove(position);
+        }
+        self.recent.push_back(root.to_path_buf());
+    }
+
+    fn get_or_load<F>(&mut self, root: &Path, load: F) -> &mut WorkspaceDoc
+    where
+        F: FnOnce(&Path) -> WorkspaceDoc,
+    {
+        if self.docs.contains_key(root) {
+            self.touch(root);
+        } else {
+            let doc = load(root);
+            self.docs.insert(root.to_path_buf(), doc);
+            self.recent.push_back(root.to_path_buf());
+            // 新插入的根位于队尾，超限时从队首淘汰最久未使用的旧根。
+            while self.docs.len() > self.max_entries {
+                let Some(oldest) = self.recent.pop_front() else {
+                    break;
+                };
+                self.docs.remove(&oldest);
+            }
+        }
+        self.docs
+            .get_mut(root)
+            .expect("workspace doc must exist after load")
+    }
 }
 
 fn default_version() -> u32 {
@@ -734,7 +794,7 @@ pub struct AppState {
     pub sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
     pub pending_opens: Mutex<HashMap<String, PendingOpen>>,
     pub workspace_dir: Mutex<Option<PathBuf>>,
-    pub workspaces: Mutex<HashMap<PathBuf, WorkspaceDoc>>,
+    workspaces: Mutex<WorkspaceCache>,
     pub cache_size_mb: Mutex<u64>,
     pub max_workers: Mutex<usize>,
     pub plan_cache: Mutex<PlanCache>,
@@ -771,7 +831,7 @@ impl AppState {
             sessions: Mutex::new(HashMap::new()),
             pending_opens: Mutex::new(HashMap::new()),
             workspace_dir: Mutex::new(None),
-            workspaces: Mutex::new(HashMap::new()),
+            workspaces: Mutex::new(WorkspaceCache::new(MAX_CACHED_WORKSPACES)),
             cache_size_mb: Mutex::new(DEFAULT_CACHE_MB),
             max_workers: Mutex::new(4),
             plan_cache: Mutex::new(PlanCache::new(DEFAULT_CACHE_MB * 1024 * 1024)),
@@ -1099,9 +1159,7 @@ impl AppState {
     {
         let root = self.workspace_root_for(folder_path)?;
         let mut docs = self.workspaces.lock().unwrap();
-        let doc = docs
-            .entry(root.clone())
-            .or_insert_with(|| Self::load_doc(&root));
+        let doc = docs.get_or_load(&root, Self::load_doc);
         // 持久化失败时回滚内存文档，避免返回失败却让后续读取看到未落盘的脏状态。
         let previous = doc.clone();
         let result = f(doc, &root);
@@ -1119,7 +1177,7 @@ impl AppState {
         F: FnOnce(&WorkspaceDoc) -> R,
     {
         let mut docs = self.workspaces.lock().unwrap();
-        let doc = docs.entry(root.to_path_buf()).or_insert_with(|| Self::load_doc(root));
+        let doc = docs.get_or_load(root, Self::load_doc);
         f(doc)
     }
 
@@ -2060,6 +2118,92 @@ mod persistence_tests {
         let restarted = AppState::new();
         assert_eq!(restarted.get_workspace_state("b", Some(&root)), "2");
         assert_eq!(restarted.get_workspace_state("c", Some(&root)), "3");
+    }
+
+    #[test]
+    fn workspace_doc_cache_is_lru_bounded_and_reloads_evicted_roots() {
+        let dirs: Vec<tempfile::TempDir> = (0..MAX_CACHED_WORKSPACES + 5)
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
+        let roots: Vec<String> = dirs.iter().map(workspace_root).collect();
+        let state = AppState::new();
+        // 写入超过上限的不同工作区根：缓存必须在每次写入后仍保持有界。
+        for (i, root) in roots[..MAX_CACHED_WORKSPACES + 4].iter().enumerate() {
+            assert!(
+                state.put_workspace_state(Some(root), "k", &format!("v{i}")),
+                "write root {i}"
+            );
+            assert!(
+                state.workspaces.lock().unwrap().len() <= MAX_CACHED_WORKSPACES,
+                "cache must stay bounded after writing root {i}"
+            );
+        }
+        assert_eq!(
+            state.workspaces.lock().unwrap().len(),
+            MAX_CACHED_WORKSPACES
+        );
+        {
+            let cache = state.workspaces.lock().unwrap();
+            assert!(!cache.contains_key(Path::new(&roots[0])));
+            assert!(!cache.contains_key(Path::new(&roots[3])));
+            assert!(cache.contains_key(Path::new(
+                &roots[MAX_CACHED_WORKSPACES + 3]
+            )));
+        }
+
+        // 读取刷新 LRU：访问最旧缓存根后再写入新根，应淘汰未访问的次旧根而不是刚访问者。
+        assert_eq!(state.get_workspace_state("k", Some(&roots[4])), "v4");
+        assert!(state.put_workspace_state(
+            Some(&roots[MAX_CACHED_WORKSPACES + 4]),
+            "k",
+            "v-new"
+        ));
+        assert_eq!(
+            state.workspaces.lock().unwrap().len(),
+            MAX_CACHED_WORKSPACES
+        );
+        {
+            let cache = state.workspaces.lock().unwrap();
+            assert!(cache.contains_key(Path::new(&roots[4])));
+            assert!(cache.contains_key(Path::new(
+                &roots[MAX_CACHED_WORKSPACES + 4]
+            )));
+            assert!(
+                !cache.contains_key(Path::new(&roots[5])),
+                "unused older root should be evicted"
+            );
+        }
+
+        // 被淘汰根的后续写入必须先重新加载磁盘旧文档再合并，不能从空文档覆盖导致旧键丢失。
+        assert!(state.put_workspace_state(Some(&roots[0]), "k2", "updated"));
+        assert_eq!(
+            state.workspaces.lock().unwrap().len(),
+            MAX_CACHED_WORKSPACES
+        );
+        assert!(state.workspaces.lock().unwrap().contains_key(Path::new(&roots[0])));
+        assert_eq!(state.get_workspace_state("k", Some(&roots[0])), "v0");
+        assert_eq!(state.get_workspace_state("k2", Some(&roots[0])), "updated");
+        // 重启后从磁盘恢复，淘汰与重新加载不丢失持久化状态。
+        let restarted = AppState::new();
+        assert_eq!(restarted.get_workspace_state("k", Some(&roots[0])), "v0");
+        assert_eq!(restarted.get_workspace_state("k2", Some(&roots[0])), "updated");
+        assert_eq!(restarted.get_workspace_state("k", Some(&roots[4])), "v4");
+    }
+
+    #[test]
+    fn workspace_doc_cache_bounds_read_only_roots() {
+        let dirs: Vec<tempfile::TempDir> = (0..MAX_CACHED_WORKSPACES + 3)
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
+        let state = AppState::new();
+        for dir in &dirs {
+            let root = workspace_root(dir);
+            assert_eq!(state.get_workspace_state("missing", Some(&root)), "");
+            assert!(
+                state.workspaces.lock().unwrap().len() <= MAX_CACHED_WORKSPACES,
+                "read-only loads must stay bounded"
+            );
+        }
     }
 
     #[test]
