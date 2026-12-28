@@ -217,6 +217,20 @@ describe('LEVEL 渲染器', () => {
     });
   });
 
+  it('级别正则缓存命中刷新最近使用并淘汰最久未用级别', () => {
+    const prefix = 'LRU_EVICT_LEVEL_';
+    const first = getLevelMatcher(`${prefix}0`);
+    const second = getLevelMatcher(`${prefix}1`);
+    for (let i = 2; i < 64; i += 1) {
+      getLevelMatcher(`${prefix}${i}`);
+    }
+    // 命中刷新首个级别，缓存满后再插入新级别应淘汰长期未用的第二个
+    expect(getLevelMatcher(`${prefix}0`)).toBe(first);
+    getLevelMatcher(`${prefix}64`);
+    expect(getLevelMatcher(`${prefix}0`)).toBe(first);
+    expect(getLevelMatcher(`${prefix}1`)).not.toBe(second);
+  });
+
   it('自定义 levels 仅高亮配置级别，非法 levels 回退默认', () => {
     const onlyWarn = renderWithIsolation('LEVEL', 'ERROR WARN', { levels: ['WARN'] });
     expect(onlyWarn.segments).toHaveLength(1);

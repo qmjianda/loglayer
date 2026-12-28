@@ -268,7 +268,12 @@ const levelMatcherCache = new Map<string, RegExp>();
 /** 取级别整词匹配正则：有界缓存跨可见行复用，避免每行每级别重新编译 */
 export function getLevelMatcher(level: string): RegExp {
   const cached = levelMatcherCache.get(level);
-  if (cached) return cached;
+  if (cached) {
+    // 命中移到末尾保持 LRU 序（与 matcherCache 一致），避免高频级别被新级别挤出
+    levelMatcherCache.delete(level);
+    levelMatcherCache.set(level, cached);
+    return cached;
+  }
   const escaped = level.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let matcher: RegExp;
   try {
