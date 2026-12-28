@@ -19,4 +19,4 @@
 
 - [x] 3.1 目标测试转绿；`cargo test --workspace`、`cargo check --workspace`、`perf_gate` 通过。
 - [x] 3.2 `openspec-cn validate fix-managed-dir-leaf-symlinks --strict` 通过并归档主规范。
-- [ ] 3.3 推送分支、PR CI 与 light E2E 全绿后合并。
+- [x] 3.3 推送分支、PR CI 与 light E2E 全绿后合并。
