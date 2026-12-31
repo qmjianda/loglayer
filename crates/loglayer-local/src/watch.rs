@@ -62,7 +62,7 @@ pub fn take_snapshot(session: &Session) -> WatchSnapshot {
         file_ino: session.file_ino,
         source_path: session.source_path.clone(),
         source: session.source.clone(),
-        layers: session.layers.clone(),
+        layers: session.layers().to_vec(),
         search_config: session.search_config.clone(),
         old_result: session.result.clone(),
     }
@@ -135,7 +135,7 @@ pub fn try_commit_refresh(
     } = refresh;
     session.source = source;
     let new_generation = session.source.generation;
-    session.json_info = json_info;
+    session.set_json_info(json_info);
     session.replace_result(plan);
     session.watch_state = WatchState::Ready;
     // 纯追加保留并增量扩展当前源版本的块时间摘要；旧版本/非纯追加清空相应条目。
@@ -330,7 +330,7 @@ mod tests {
             Session::open(&state, "f", file.path().to_str().unwrap(), None).unwrap();
         let layers = parse_layers(&layers_value).unwrap();
         let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
-        session.layers = layers;
+        session.install_layers(layers, "[]".into());
         session.search_config = search;
         session.replace_result(Arc::new(plan));
         session
@@ -690,5 +690,29 @@ mod tests {
             meta.dev,
             meta.ino
         );
+    }
+
+    #[test]
+    fn watch_refresh_rebuilds_render_plan_when_json_lines_detection_changes() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"plain line\n").unwrap();
+        file.flush().unwrap();
+        let mut session = open_session_with_plan(&file, json!([]), None);
+        let before = session.render_plan().clone();
+        assert!(session.read_display_rows(0, 1)[0]
+            .as_ref()
+            .map(|row| matches!(row, loglayer_protocol::DisplayRow::Line { segments, .. } if segments.is_empty()))
+            .unwrap_or(false));
+        // 重写文件为 JSON 行并走 watch 提交路径，json_info.is_json_lines 变为 true。
+        std::fs::write(file.path(), "{\"level\":\"ERROR\",\"n\":1}\n").unwrap();
+        let snapshot = take_snapshot(&session);
+        let meta = read_meta(&file.path()).unwrap();
+        let refresh = compute_refresh(&snapshot, meta, 900, &CancelToken::new()).unwrap();
+        assert!(refresh.json_info.is_json_lines, "重写后的 JSON 行应被检测为 json_lines");
+        assert!(try_commit_refresh(&mut session, &snapshot, refresh, meta, 0));
+        assert!(!Arc::ptr_eq(&before, session.render_plan()));
+        let rows = session.read_display_rows(0, 1);
+        let Some(loglayer_protocol::DisplayRow::Line { segments, .. }) = rows[0].as_ref() else { panic!("line row") };
+        assert!(!segments.is_empty(), "watch 刷新后自动 JSON 结构化计划必须重建并生效");
     }
 }

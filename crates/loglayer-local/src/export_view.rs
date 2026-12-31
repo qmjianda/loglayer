@@ -1,14 +1,12 @@
 //! 导出视图快照：在会话锁内取不可变源/结果/图层快照，随后锁外流式读取窗口。
 
-use crate::state::{
-    format_view_line, view_line_text, Session, RENDER_LINE_MAX_BYTES,
-};
+use crate::state::{format_view_line_with_plan, Session, RENDER_LINE_MAX_BYTES};
 use crate::watch::{read_meta, WatchMeta};
 use loglayer_core::bitmap::LineBitmap;
 use loglayer_core::export::{
     write_export as core_write_export, ExportOptions, ExportSummary,
 };
-use loglayer_core::layers::LayerSpec;
+use loglayer_core::layers::{LayerSpec, TransformPlan};
 use loglayer_core::source::{file_content_fingerprint, SourceFile};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,7 +70,10 @@ impl ExportSourceBaseline {
 pub struct ExportSnapshot {
     pub source: Arc<SourceFile>,
     pub visible: Option<Arc<LineBitmap>>,
+    #[allow(dead_code)]
     pub layers: Vec<LayerSpec>,
+    /// 快照时预编译变换计划：导出窗口逐行复用，不受会话后续图层修改影响。
+    pub transform_plan: Arc<TransformPlan>,
     pub visible_len: u64,
     pub source_path: PathBuf,
     source_baseline: ExportSourceBaseline,
@@ -88,7 +89,8 @@ impl Session {
         .map_err(|_| ExportError::SourceUnavailable)?;
         Ok(ExportSnapshot {
             visible: self.result.visible.clone(),
-            layers: self.layers.clone(),
+            layers: self.layers().to_vec(),
+            transform_plan: self.transform_plan().clone(),
             visible_len: self.result.visible_len,
             source_path: self.source_path.clone(),
             source,
@@ -148,9 +150,9 @@ impl ExportSnapshot {
                     let Some(raw) = maybe_content else {
                         continue;
                     };
-                    let content = format_view_line(
+                    let content = format_view_line_with_plan(
                         &raw,
-                        &self.layers,
+                        self.transform_plan.as_ref(),
                         RENDER_LINE_MAX_BYTES,
                         true,
                     );
@@ -158,19 +160,23 @@ impl ExportSnapshot {
                 }
             }
             Some(visible) => {
+                let mut physicals: Vec<u64> = Vec::with_capacity(expected);
                 for visual in visual_start..end {
-                    let Some(physical) = visible.select(visual) else {
+                    if let Some(physical) = visible.select(visual) {
+                        physicals.push(physical);
+                    }
+                }
+                let raws = self.source.read_physical_lines(&physicals);
+                for (physical, raw) in physicals.into_iter().zip(raws) {
+                    let Some(raw) = raw else {
                         continue;
                     };
-                    let Some(content) = view_line_text(
-                        &self.source,
-                        &self.layers,
-                        physical,
+                    let content = format_view_line_with_plan(
+                        &raw,
+                        self.transform_plan.as_ref(),
                         RENDER_LINE_MAX_BYTES,
                         true,
-                    ) else {
-                        continue;
-                    };
+                    );
                     out.push((physical, content));
                 }
             }
@@ -183,7 +189,7 @@ impl ExportSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
+    use crate::state::{view_line_text_with_plan, AppState};
     use loglayer_core::export::ExportFormat;
     use loglayer_core::export::{write_export, ExportOptions};
     use loglayer_core::layers::{parse_layers, SearchConfig};
@@ -205,7 +211,7 @@ mod tests {
             Session::open(&state, "f", f.path().to_str().unwrap(), None).unwrap();
         let layers = parse_layers(&layers).unwrap();
         let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
-        session.layers = layers;
+        session.install_layers(layers, "[]".into());
         session.search_config = search;
         session.replace_result(Arc::new(plan));
         // 返回临时文件守卫，导出基线校验要求源文件在测试期间保持存在。
@@ -421,5 +427,108 @@ mod tests {
             "导出过程中源变化必须返回 SourceUnavailable: {error:?}"
         );
         assert!(writer.mutated);
+    }
+
+    #[test]
+    fn export_snapshot_holds_own_transform_plan_across_session_layer_update() {
+        use loglayer_core::layers::parse_layers;
+        let (mut session, _file) = open_with_plan(
+            "foo\n",
+            json!([{"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"foo","replace":"bar"}}]),
+            None,
+        );
+        let snapshot = session.export_snapshot().unwrap();
+        assert_eq!(snapshot.rows_window(0, 1), vec![(0, "bar".to_string())]);
+        let old_snapshot_plan = snapshot.transform_plan.clone();
+        let old_session_plan = session.transform_plan().clone();
+        assert!(Arc::ptr_eq(&old_snapshot_plan, &old_session_plan));
+
+        let updated = json!([{"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"foo","replace":"baz"}}]);
+        session.install_layers(parse_layers(&updated).unwrap(), updated.to_string());
+        assert!(!Arc::ptr_eq(&old_snapshot_plan, session.transform_plan()));
+        assert_eq!(
+            snapshot.rows_window(0, 1),
+            vec![(0, "bar".to_string())],
+            "导出快照必须使用快照时计划，不受会话后续图层修改影响"
+        );
+        assert_eq!(
+            session.export_snapshot().unwrap().rows_window(0, 1),
+            vec![(0, "baz".to_string())]
+        );
+    }
+
+    #[test]
+    fn export_snapshot_filtered_sparse_windows_match_reference_across_blocks() {
+        let mut content = String::new();
+        for i in 0..30_000u32 {
+            if i % 6 == 0 {
+                content.push_str(&format!(
+                    "keep ERROR line {i:05} payload=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                ));
+            } else {
+                content.push_str(&format!(
+                    "hidden INFO line {i:05} payload=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+                ));
+            }
+        }
+        let layers = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"keep"}},
+            {"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"payload","replace":"data"}}
+        ]);
+        let (session, _file) = open_with_plan(&content, layers, None);
+        let snapshot = session.export_snapshot().unwrap();
+        assert!(snapshot.source.index.checkpoints.len() >= 2);
+        let second_cp = snapshot.source.index.checkpoints[1].line;
+        let start_visible = (second_cp / 6).saturating_sub(20);
+        for (start, count) in [
+            (start_visible, 100usize),
+            (0, 50),
+            (snapshot.visible_len.saturating_sub(5), 20),
+            (0, 0),
+            (snapshot.visible_len, 5),
+        ] {
+            let expected: Vec<(u64, String)> = if count == 0 || start >= snapshot.visible_len {
+                Vec::new()
+            } else {
+                let visible = snapshot.visible.as_ref().unwrap();
+                let end = (start + count as u64).min(snapshot.visible_len);
+                (start..end)
+                    .filter_map(|visual| {
+                        let physical = visible.select(visual)?;
+                        let text = view_line_text_with_plan(
+                            &snapshot.source,
+                            snapshot.transform_plan.as_ref(),
+                            physical,
+                            RENDER_LINE_MAX_BYTES,
+                            true,
+                        )?;
+                        Some((physical, text))
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                snapshot.rows_window(start, count),
+                expected,
+                "start={start} count={count}"
+            );
+        }
+
+        let (plain, _plain_file) = open_with_plan(&content, json!([]), None);
+        let plain_snapshot = plain.export_snapshot().unwrap();
+        let rows = plain_snapshot.rows_window(100, 20);
+        let expected_plain: Vec<(u64, String)> = (100..120)
+            .map(|physical| {
+                let content = view_line_text_with_plan(
+                    &plain.source,
+                    plain.transform_plan().as_ref(),
+                    physical,
+                    RENDER_LINE_MAX_BYTES,
+                    true,
+                )
+                .unwrap();
+                (physical, content)
+            })
+            .collect();
+        assert_eq!(rows, expected_plain);
     }
 }

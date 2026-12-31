@@ -2,9 +2,11 @@
 
 use crate::source::{file_content_fingerprint, CoreError};
 use flate2::read::MultiGzDecoder;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::UNIX_EPOCH;
 
 pub fn is_gzip_path(path: &Path) -> bool {
@@ -23,9 +25,21 @@ fn fnv1a_hex(data: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn source_ids(source_path: &Path) -> (String, String) {
+/// 与缓存 source_id 共用的规范化源身份键：仅符号链接别名会规范化到同一路径；
+/// 硬链接的规范化路径不同，拥有独立缓存与独立锁。
+fn canonical_source_key(source_path: &Path) -> String {
     let canonical = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
-    let source_id = fnv1a_hex(canonical.to_string_lossy().as_bytes());
+    canonical.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+fn source_ids(source_path: &Path) -> (String, String) {
+    let key = canonical_source_key(source_path);
+    source_ids_with_key(source_path, &key)
+}
+
+fn source_ids_with_key(source_path: &Path, canonical_key: &str) -> (String, String) {
+    let source_id = fnv1a_hex(canonical_key.as_bytes());
     let mut snapshot = String::from("0");
     if let Ok(meta) = fs::metadata(source_path) {
         let mtime = meta
@@ -85,6 +99,8 @@ fn copy_gzip_decoded<R: Read, W: Write>(decoder: &mut R, out: &mut W) -> Result<
 }
 
 fn decompress_to(source: &Path, target: &Path) -> Result<(), CoreError> {
+    #[cfg(test)]
+    let _test_hook = test_hook::enter(source);
     let parent = target.parent().ok_or_else(|| CoreError::InvalidData("invalid gzip target".into()))?;
     // parent 目录由 materialize_gzip 经 managed_dir 共享防线校验/创建，此处不再盲目 create_dir_all
     // （避免在竞态下重新跟随符号链接创建目录）。
@@ -140,12 +156,34 @@ pub fn materialize_gzip(source_path: &Path, workspace_dir: Option<&Path>) -> Res
     materialize_gzip_with_temp(source_path, workspace_dir, &std::env::temp_dir())
 }
 
+fn source_locks() -> &'static Mutex<HashMap<String, Weak<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn source_lock(key: &str) -> Arc<Mutex<()>> {
+    let mut map = source_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
 fn materialize_gzip_with_temp(
     source_path: &Path,
     workspace_dir: Option<&Path>,
     temp_root: &Path,
 ) -> Result<PathBuf, CoreError> {
-    let (source_id, snapshot) = source_ids(source_path);
+    // 同一规范化源身份（含符号链接别名）串行准备并复用缓存；不同源仍并行。
+    let identity = canonical_source_key(source_path);
+    let lock = source_lock(&identity);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (source_id, snapshot) = source_ids_with_key(source_path, &identity);
     if let Some(workspace) = workspace_dir {
         let loglayer_dir = workspace.join(".loglayer");
         let primary_guess = loglayer_dir.join("decompressed");
@@ -181,7 +219,98 @@ fn materialize_gzip_with_temp(
 }
 
 #[cfg(test)]
+mod test_hook {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::MutexGuard;
+    use std::time::Duration;
+
+    static TEST_GUARD: Mutex<()> = Mutex::new(());
+    static ACTIVE_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static DELAY_MS: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static MAX_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct HookGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            *ACTIVE_ROOT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            DELAY_MS.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn test_hook_begin(root: &Path, delay_ms: u64) -> HookGuard {
+        let guard = TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *ACTIVE_ROOT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(root.to_path_buf());
+        DELAY_MS.store(delay_ms, Ordering::SeqCst);
+        CALLS.store(0, Ordering::SeqCst);
+        IN_FLIGHT.store(0, Ordering::SeqCst);
+        MAX_IN_FLIGHT.store(0, Ordering::SeqCst);
+        HookGuard { _guard: guard }
+    }
+
+    pub struct InFlightGuard;
+
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn enter(source: &Path) -> Option<InFlightGuard> {
+        let active = ACTIVE_ROOT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        if !source.starts_with(active) {
+            return None;
+        }
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let current = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+        MAX_IN_FLIGHT.fetch_max(current, Ordering::SeqCst);
+        let delay = DELAY_MS.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        Some(InFlightGuard)
+    }
+
+    pub fn test_hook_decompress_calls() -> usize {
+        CALLS.load(Ordering::SeqCst)
+    }
+
+    pub fn test_hook_max_in_flight() -> usize {
+        MAX_IN_FLIGHT.load(Ordering::SeqCst)
+    }
+
+    pub fn test_hook_clear_decompression_stats() {
+        CALLS.store(0, Ordering::SeqCst);
+        IN_FLIGHT.store(0, Ordering::SeqCst);
+        MAX_IN_FLIGHT.store(0, Ordering::SeqCst);
+    }
+
+    pub fn test_hook_source_lock_entries() -> usize {
+        let mut map = source_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.len()
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_hook::*;
     use super::*;
     use std::io;
     use flate2::write::GzEncoder;
@@ -386,5 +515,127 @@ mod tests {
         fs::write(&gz_path, bytes).unwrap();
         let target = materialize_gzip(&gz_path, Some(tmp.path())).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"member1 line\nmember2 line\n");
+    }
+
+    fn gzip_file(content: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(content).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn concurrent_same_source_prepare_decompresses_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gz_path = tmp.path().join("same.log.gz");
+        fs::write(&gz_path, gzip_file(b"line1\nline2\n")).unwrap();
+        let _hook = test_hook_begin(tmp.path(), 40);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let barrier = barrier.clone();
+            let gz = gz_path.clone();
+            let workspace = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                materialize_gzip(&gz, Some(&workspace)).unwrap()
+            }));
+        }
+        let targets: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(targets.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(fs::read(&targets[0]).unwrap(), b"line1\nline2\n");
+        assert_eq!(
+            test_hook_decompress_calls(),
+            1,
+            "同一源并发 prepare 只应解压一次"
+        );
+        assert_eq!(test_hook_max_in_flight(), 1, "同一源解压必须串行");
+        test_hook_clear_decompression_stats();
+        drop(_hook);
+        assert_eq!(test_hook_source_lock_entries(), 0, "弱引用锁表应可回收");
+    }
+
+    #[test]
+    fn concurrent_different_sources_prepare_in_parallel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("a.log.gz");
+        let second = tmp.path().join("b.log.gz");
+        fs::write(&first, gzip_file(b"alpha\n")).unwrap();
+        fs::write(&second, gzip_file(b"beta\n")).unwrap();
+        let _hook = test_hook_begin(tmp.path(), 60);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for path in [first.clone(), second.clone()] {
+            let barrier = barrier.clone();
+            let workspace = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                materialize_gzip(&path, Some(&workspace)).unwrap()
+            }));
+        }
+        let targets: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_ne!(targets[0], targets[1]);
+        assert_eq!(test_hook_decompress_calls(), 2);
+        assert_eq!(test_hook_max_in_flight(), 2, "不同源应可并行解压");
+        test_hook_clear_decompression_stats();
+        drop(_hook);
+        assert_eq!(test_hook_source_lock_entries(), 0, "弱引用锁表应可回收");
+    }
+
+    #[test]
+    fn concurrent_same_source_prepare_in_fallback_decompresses_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let gz_path = workspace.path().join("fallback.log.gz");
+        fs::write(&gz_path, gzip_file(b"fallback line\n")).unwrap();
+        // 阻塞工作区缓存目录，强制走受管临时目录回退路径。
+        fs::write(workspace.path().join(".loglayer"), b"blocked").unwrap();
+        let _hook = test_hook_begin(workspace.path(), 40);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let barrier = barrier.clone();
+            let gz = gz_path.clone();
+            let workspace = workspace.path().to_path_buf();
+            let temp_base = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                materialize_gzip_with_temp(&gz, Some(&workspace), &temp_base).unwrap()
+            }));
+        }
+        let targets: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(targets[0], targets[1]);
+        assert!(targets[0].starts_with(tmp.path()));
+        assert_eq!(fs::read(&targets[0]).unwrap(), b"fallback line\n");
+        assert_eq!(test_hook_decompress_calls(), 1);
+        test_hook_clear_decompression_stats();
+        drop(_hook);
+        assert_eq!(test_hook_source_lock_entries(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_symlink_alias_prepare_reuses_same_cache_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gz_path = tmp.path().join("source.log.gz");
+        fs::write(&gz_path, gzip_file(b"alias line\n")).unwrap();
+        let alias = tmp.path().join("alias.log.gz");
+        std::os::unix::fs::symlink(&gz_path, &alias).unwrap();
+        let _hook = test_hook_begin(tmp.path(), 40);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for path in [gz_path.clone(), alias.clone()] {
+            let barrier = barrier.clone();
+            let workspace = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                materialize_gzip(&path, Some(&workspace)).unwrap()
+            }));
+        }
+        let targets: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(targets[0], targets[1], "规范化到同一源的符号链接共享缓存");
+        assert_eq!(test_hook_decompress_calls(), 1);
+        test_hook_clear_decompression_stats();
+        drop(_hook);
+        assert_eq!(test_hook_source_lock_entries(), 0);
     }
 }

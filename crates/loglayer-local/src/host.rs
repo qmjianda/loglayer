@@ -9,12 +9,12 @@ use crate::cache::CacheStats;
 use crate::conversion::{inspection_to_dto, snapshot_dto_to_core};
 use crate::export_view::{ExportError, FILE_VIEW_UNAVAILABLE};
 use crate::state::{
-    ensure_source_baseline_for_read, layers_allow_cache, parse_render_layers_from_json,
+    ensure_source_baseline_for_read, layers_allow_cache,
     plan_cache_key, AppState, PendingOpen, Session, SourceBaselineState,
 };
 use crate::watch;
 use loglayer_core::cancel::CancelToken;
-use loglayer_core::compressed::is_gzip_path;
+use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
 use loglayer_core::export::{
     ExportFormat as CoreExportFormat, ExportOptions, MAX_EXPORT_LINES,
 };
@@ -24,7 +24,7 @@ use loglayer_core::layers::{
 };
 use loglayer_core::plan::{compute_plan_with_summaries_and_progress, PlanResult};
 use loglayer_core::search::LineMatcher;
-use loglayer_core::source::{CoreError, SourceFile};
+use loglayer_core::source::{CoreError, ScanSource, SourceFile};
 use loglayer_core::text_validation::{self, TextInspection, ValidationError};
 use loglayer_core::time_index::{
     build_chunk_time_summaries_with_progress, empty_time_summary_cache, CachedTimeSummary,
@@ -40,10 +40,10 @@ use loglayer_protocol::{
     WorkspaceSnapshot, RPC_PROTOCOL_VERSION,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -548,7 +548,7 @@ async fn run_actor(
                 }
                 let previous_watch_state = session.watch_state;
                 session.source = Arc::new(new_source);
-                session.json_info = json_info;
+                session.set_json_info(json_info);
                 session.replace_result(Arc::new(plan));
                 session.time_summaries = empty_time_summary_cache();
                 // 新源版本生效前失效任何在途旧源监视任务，避免迟到提交覆盖新源。
@@ -562,6 +562,7 @@ async fn run_actor(
                     WatchState::Ready
                 };
                 session.verified_append_meta = None;
+                session.stats_cache = None;
                 session.generation = new_generation;
                 session.revision += 1;
                 session.sequence += 1;
@@ -650,9 +651,7 @@ async fn run_actor(
                     .as_ref()
                     .map(|cfg| !cfg.query.is_empty())
                     .unwrap_or(false);
-                session.layers = layers;
-                session.layers_json = layers_json;
-                session.render_layers = parse_render_layers_from_json(&session.layers_json);
+                session.install_layers(layers, layers_json);
                 session.search_config = search;
                 session.replace_result(plan.clone());
                 session.active_cancel = None;
@@ -730,6 +729,7 @@ async fn run_actor(
                     )));
                     continue;
                 }
+                session.stats_cache = None;
                 let status = session.watch_status(&file_id);
                 let visible_len = session.visible_len();
                 let match_count = session.match_len() as u64;
@@ -791,7 +791,29 @@ fn emit_counts_events(
 }
 
 /// 提交视图/装饰层/源变化后异步重算图层统计并发布 `StatsFinished`；
-/// `stats_seq` 栅栏确保过期任务结果不覆盖新状态。
+/// `stats_seq` 栅栏 + 协作式取消令牌 + 会话身份/源基线栅栏确保过期任务不发布，
+/// 最终校验与事件发送在同一会话锁内原子完成，消除释放锁后再发送的竞态窗口。
+/// 命中已完成缓存时跳过全文件扫描，但仍推进 seq/令牌并走同一最终发布栅栏。
+enum StatsJobInput {
+    Cached,
+    Compute {
+        source: Arc<SourceFile>,
+        layers: Vec<LayerSpec>,
+        search: Option<SearchConfig>,
+    },
+}
+
+enum StatsJobOutcome {
+    Cached,
+    Computed(BTreeMap<String, loglayer_core::stats::LayerStats>),
+}
+
+#[cfg(test)]
+async fn wait_publish_gate_for_test(file_id: &str) {
+    let file_id = file_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || stats_test_hook::wait_publish_gate(&file_id)).await;
+}
+
 fn spawn_stats_job(state: &Arc<AppState>, file_id: String, session_arc: Arc<Mutex<Session>>) {
     let Some(current_arc) = state.get_session(&file_id) else {
         return;
@@ -799,59 +821,163 @@ fn spawn_stats_job(state: &Arc<AppState>, file_id: String, session_arc: Arc<Mute
     if !Arc::ptr_eq(&current_arc, &session_arc) {
         return;
     }
-    let (stats_seq, source, layers, search) = {
+    let (stats_seq, job_key, cancel_token, input) = {
         let mut session = session_arc.lock().unwrap();
         if session.source_baseline_state() == SourceBaselineState::Stale {
             return;
         }
-        session.stats_seq += 1;
-        (
-            session.stats_seq,
-            session.source.clone(),
-            session.layers.clone(),
-            session.search_config.clone(),
-        )
-    };
-    let state_for_job = state.clone();
-    tokio::spawn(async move {
-        let computed = tokio::task::spawn_blocking(move || {
-            loglayer_core::stats::compute_layer_stats(&source, &layers, search.as_ref())
-        })
-        .await;
-        let Ok(stats) = computed else {
-            return;
-        };
-        let Some(current_arc) = state_for_job.get_session(&file_id) else {
-            return;
-        };
-        if !Arc::ptr_eq(&current_arc, &session_arc) {
-            return;
+        if let Some(previous) = session.stats_cancel.take() {
+            previous.cancel();
         }
-        {
-            let mut session = current_arc.lock().unwrap();
-            if session.stats_seq != stats_seq
-                || session.source_baseline_state() == SourceBaselineState::Stale
-            {
+        session.stats_seq += 1;
+        let cancel_token = CancelToken::new();
+        session.stats_cancel = Some(cancel_token.clone());
+        let job_key = loglayer_core::stats::stats_input_key(
+            &session.source,
+            session.layers(),
+            session.search_config.as_ref(),
+        );
+        let hit = session
+            .stats_cache
+            .as_ref()
+            .is_some_and(|entry| entry.key == job_key);
+        let input = if hit {
+            StatsJobInput::Cached
+        } else {
+            StatsJobInput::Compute {
+                source: session.source.clone(),
+                layers: session.layers().to_vec(),
+                search: session.search_config.clone(),
+            }
+        };
+        (session.stats_seq, job_key, cancel_token, input)
+    };
+    #[cfg(test)]
+    if !matches!(&input, StatsJobInput::Cached) {
+        stats_test_hook::record_compute(&file_id);
+    }
+    let state_for_job = state.clone();
+    #[cfg(test)]
+    let file_id_for_gate = file_id.clone();
+    tokio::spawn(async move {
+        #[cfg(test)]
+        let _done_guard = stats_test_hook::done_guard(&file_id, stats_seq);
+        let outcome = match input {
+            StatsJobInput::Cached => StatsJobOutcome::Cached,
+            StatsJobInput::Compute {
+                source,
+                layers,
+                search,
+            } => {
+                let token_for_scan = cancel_token.clone();
+                let computed = tokio::task::spawn_blocking(move || {
+                    loglayer_core::stats::compute_layer_stats_with_cancel(
+                        &source,
+                        &layers,
+                        search.as_ref(),
+                        Some(&token_for_scan),
+                    )
+                })
+                .await;
+                match computed {
+                    Ok(Ok(stats)) => StatsJobOutcome::Computed(stats),
+                    _ => return,
+                }
+            }
+        };
+        #[cfg(test)]
+        wait_publish_gate_for_test(&file_id_for_gate).await;
+        finish_stats_job(
+            state_for_job,
+            file_id,
+            session_arc,
+            stats_seq,
+            job_key,
+            cancel_token,
+            outcome,
+        )
+        .await;
+    });
+}
+
+/// 命中/未命中共用的最终栅栏：会话身份/ptr_eq → 锁内 stats_seq → 源基线 → 令牌 →
+/// 当前输入键与缓存匹配 → 锁内发布/写缓存 → 清空本次令牌（seq 匹配路径）。
+async fn finish_stats_job(
+    state: Arc<AppState>,
+    file_id: String,
+    session_arc: Arc<Mutex<Session>>,
+    stats_seq: u64,
+    job_key: loglayer_core::stats::StatsInputKey,
+    cancel_token: CancelToken,
+    outcome: StatsJobOutcome,
+) {
+    let Some(current_arc) = state.get_session(&file_id) else {
+        return;
+    };
+    if !Arc::ptr_eq(&current_arc, &session_arc) {
+        return;
+    }
+    let mut session = current_arc.lock().unwrap();
+    // 先校验 stats_seq 栅栏：不匹配直接丢弃，且不得改动后来任务安装的取消令牌。
+    if session.stats_seq != stats_seq {
+        return;
+    }
+    if session.source_baseline_state() == SourceBaselineState::Stale {
+        return;
+    }
+    if cancel_token.is_cancelled() {
+        session.stats_cancel = None;
+        return;
+    }
+    let current_key = loglayer_core::stats::stats_input_key(
+        &session.source,
+        session.layers(),
+        session.search_config.as_ref(),
+    );
+    if current_key != job_key {
+        session.stats_cancel = None;
+        return;
+    }
+    let stats: BTreeMap<String, LayerStatsDto> = match outcome {
+        StatsJobOutcome::Computed(stats) => {
+            let stats = stats
+                .into_iter()
+                .map(|(id, item)| {
+                    (
+                        id,
+                        LayerStatsDto {
+                            count: item.count,
+                            distribution: item.distribution,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            session.stats_cache = Some(crate::state::StatsCacheEntry {
+                key: job_key,
+                stats: stats.clone(),
+            });
+            stats
+        }
+        StatsJobOutcome::Cached => {
+            let Some(entry) = session.stats_cache.as_ref() else {
+                session.stats_cancel = None;
+                return;
+            };
+            if entry.key != job_key {
+                session.stats_cancel = None;
                 return;
             }
+            entry.stats.clone()
         }
-        let stats = stats
-            .into_iter()
-            .map(|(id, item)| {
-                (
-                    id,
-                    LayerStatsDto {
-                        count: item.count,
-                        distribution: item.distribution,
-                    },
-                )
-            })
-            .collect();
-        state_for_job.emit_rpc_event(loglayer_protocol::RpcEventKind::StatsFinished {
-            file_id,
-            stats,
-        });
+    };
+    // 持有会话锁发送事件：emit_rpc_event 仅原子计数 + 无锁 broadcast send，不获取会话锁/不阻塞。
+    state.emit_rpc_event(loglayer_protocol::RpcEventKind::StatsFinished {
+        file_id,
+        stats,
     });
+    // 仅当仍持有当前会话锁且 stats_seq 未变化（已在上方校验）时清空本次令牌；
+    // 新任务安装令牌前必须取得同一锁并递增 stats_seq，因此不会误清并发安装的新令牌。
+    session.stats_cancel = None;
 }
 
 /// 校验访问白名单并返回展开 `~` 后的实际路径：判定与执行必须使用同一路径。/// 校验访问白名单并返回展开 `~` 后的实际路径：判定与执行必须使用同一路径。
@@ -1105,7 +1231,7 @@ async fn dispatch_mutation(
                     job_seq,
                     token,
                     session.source.clone(),
-                    session.layers.clone(),
+                    session.layers().to_vec(),
                     session.search_config.clone(),
                     session.generation,
                 )
@@ -1124,24 +1250,16 @@ async fn dispatch_mutation(
                 let layers_for_job = layers.clone();
                 let search_for_job = search.clone();
                 let computed = tokio::task::spawn_blocking(move || {
-                    let inspection = text_validation::validate_log_file(
-                        &source.path,
-                        requested.as_deref(),
-                    )
-                    .map_err(validation_error_to_core)?;
-                    if inspection.status != "valid" {
-                        return Err(CoreError::InvalidLog(Box::new(inspection)));
-                    }
-                    let mut new_source = SourceFile::open(
+                    let new_source = SourceFile::open_validated(
                         &source.path,
                         &source.source_path,
                         source.compressed,
-                        Some(inspection.encoding.as_str()),
+                        requested.as_deref(),
                         new_generation,
-                    )?;
-                    if let Some(encoding_source) = inspection.encoding_source.as_deref() {
-                        new_source.encoding_source = encoding_source.to_string();
-                    }
+                        None,
+                        None,
+                    )?
+                    .source;
                     let plan = compute_plan_with_summaries_and_progress(
                         &new_source,
                         &layers_for_job,
@@ -1271,7 +1389,7 @@ async fn dispatch_mutation(
             };
             let (layers, layers_json) = {
                 let session = session_arc.lock().unwrap();
-                (session.layers.clone(), session.layers_json.clone())
+                (session.layers().to_vec(), session.layers_json().to_string())
             };
             let search_config = if query.is_empty() {
                 None
@@ -1325,9 +1443,7 @@ async fn dispatch_mutation(
                     let _ = reply.send(Err(error.with_request_id(&request_id)));
                     return;
                 }
-                session.layers = parsed_layers;
-                session.layers_json = layers_json;
-                session.render_layers = parse_render_layers_from_json(&session.layers_json);
+                session.install_layers(parsed_layers, layers_json);
                 (
                     session.visible_len(),
                     session.match_len() as u64,
@@ -3103,6 +3219,346 @@ fn export_logs(
 /// 任一上限导致结果不完整时都必须返回 `truncated: true`。
 const WORKSPACE_SEARCH_MAX_RESULTS: u64 = 5000;
 const WORKSPACE_SEARCH_MAX_FILES: usize = 2000;
+const WORKSPACE_SEARCH_STOP_CHECK_LINES: usize = 64;
+const WORKSPACE_SEARCH_STOP_CHECK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+struct WorkspaceSearchSpan {
+    line: u64,
+    start: usize,
+    end: usize,
+}
+
+struct WorkspaceSearchJob {
+    index: usize,
+    path: PathBuf,
+    max_spans: usize,
+}
+
+struct WorkspaceSearchFileScan {
+    index: usize,
+    source: Option<ScanSource>,
+    spans: Vec<WorkspaceSearchSpan>,
+    error: Option<String>,
+}
+
+struct WorkspaceSearchWorkerConfig {
+    matcher: LineMatcher,
+    root: PathBuf,
+}
+
+fn workspace_search_skipped(index: usize) -> WorkspaceSearchFileScan {
+    WorkspaceSearchFileScan {
+        index,
+        source: None,
+        spans: Vec::new(),
+        error: None,
+    }
+}
+
+/// 单文件扫描任务：轻量 mmap 扫描并按停止标志在检查点退出；不触碰未入选行的内容。
+fn scan_workspace_file(
+    job: WorkspaceSearchJob,
+    config: &WorkspaceSearchWorkerConfig,
+    stop: &AtomicBool,
+) -> WorkspaceSearchFileScan {
+    if stop.load(Ordering::Relaxed) {
+        return workspace_search_skipped(job.index);
+    }
+    let open_path = if is_gzip_path(&job.path) {
+        match materialize_gzip(&job.path, Some(&config.root)) {
+            Ok(materialized) => materialized,
+            Err(_) => return workspace_search_skipped(job.index),
+        }
+    } else {
+        job.path.clone()
+    };
+    let Ok(source) = ScanSource::open(&open_path) else {
+        return workspace_search_skipped(job.index);
+    };
+    if stop.load(Ordering::Relaxed) {
+        return workspace_search_skipped(job.index);
+    }
+    let mut spans = Vec::new();
+    let ascii_compatible = source.is_single_byte_line_break();
+    let base_ptr = source.data().as_ptr() as usize;
+    let mut check_lines = 0usize;
+    let mut check_bytes = 0usize;
+    for (idx, bytes) in source.raw_lines() {
+        if check_lines >= WORKSPACE_SEARCH_STOP_CHECK_LINES
+            || check_bytes >= WORKSPACE_SEARCH_STOP_CHECK_BYTES
+        {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            check_lines = 0;
+            check_bytes = 0;
+        }
+        let matched = if ascii_compatible {
+            config
+                .matcher
+                .matches_bytes_with_encoding(bytes, true, source.encoding())
+        } else {
+            config.matcher.matches_text(&source.decode_line(bytes))
+        };
+        check_lines += 1;
+        check_bytes += bytes.len() + 1;
+        if matched {
+            let start = bytes.as_ptr() as usize - base_ptr;
+            spans.push(WorkspaceSearchSpan {
+                line: idx + 1,
+                start,
+                end: start + bytes.len(),
+            });
+            if spans.len() >= job.max_spans {
+                break;
+            }
+        }
+    }
+    WorkspaceSearchFileScan {
+        index: job.index,
+        source: Some(source),
+        spans,
+        error: None,
+    }
+}
+
+fn workspace_search_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn execute_workspace_search(
+    root: String,
+    query: String,
+    matcher: LineMatcher,
+    paths: Vec<PathBuf>,
+    file_scan_truncated: bool,
+    max_results: usize,
+    started: Instant,
+) -> Result<WorkspaceSearchResultDto, RpcError> {
+    if paths.is_empty() {
+        return Ok(WorkspaceSearchResultDto {
+            root: Some(root),
+            query: Some(query),
+            files: Vec::new(),
+            total: 0,
+            truncated: file_scan_truncated,
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            error: None,
+        });
+    }
+    let worker_count = loglayer_core::parallel::current_worker_limit()
+        .clamp(1, 32)
+        .min(paths.len());
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<WorkspaceSearchJob>();
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<WorkspaceSearchFileScan>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = Arc::new(WorkspaceSearchWorkerConfig {
+        matcher,
+        root: PathBuf::from(&root),
+    });
+    for _ in 0..worker_count {
+        let job_rx = job_rx.clone();
+        let result_tx = result_tx.clone();
+        let stop = stop.clone();
+        let config = config.clone();
+        loglayer_core::parallel::spawn(move || loop {
+            let job = {
+                let guard = job_rx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.recv()
+            };
+            let Ok(job) = job else {
+                break;
+            };
+            let index = job.index;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_workspace_file(job, &config, &stop)
+            }))
+            .unwrap_or_else(|payload| WorkspaceSearchFileScan {
+                index,
+                source: None,
+                spans: Vec::new(),
+                error: Some(workspace_search_panic_message(payload.as_ref())),
+            });
+            if result_tx.send(result).is_err() {
+                break;
+            }
+        });
+    }
+    drop(result_tx);
+
+    let mut next_new = 0usize;
+    let mut deferred_gz: VecDeque<usize> = VecDeque::new();
+    let mut next_merge = 0usize;
+    let mut active = 0usize;
+    let mut pending: BTreeMap<usize, WorkspaceSearchFileScan> = BTreeMap::new();
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = file_scan_truncated;
+    let stop_after_first_valid = file_scan_truncated;
+    let mut halt = false;
+    let mut fatal_error: Option<String> = None;
+
+    loop {
+        let window = if next_merge == 0 { 1 } else { worker_count };
+        // 1) 已到达枚举前缀提交位置的 .gz 必须优先派发（即使窗口已满也不能漏掉 next_merge），
+        //    从而推进有序归并并避免等待环。
+        while !halt {
+            let Some(&front) = deferred_gz.front() else {
+                break;
+            };
+            if front > next_merge {
+                break;
+            }
+            deferred_gz.pop_front();
+            let max_spans = if total >= max_results {
+                1
+            } else {
+                (max_results - total + 1).max(1)
+            };
+            let job = WorkspaceSearchJob {
+                index: front,
+                path: paths[front].clone(),
+                max_spans,
+            };
+            if job_tx.send(job).is_err() {
+                fatal_error = Some("workspace search job queue closed".to_string());
+                break;
+            }
+            active += 1;
+            break;
+        }
+        // 2) 窗口预算 = 已派发未回传 + 已回传待按序归并；避免早于 next_merge 的结果无限堆积。
+        while !halt
+            && fatal_error.is_none()
+            && active + pending.len() < window
+            && next_new < paths.len()
+        {
+            let candidate = next_new;
+            if is_gzip_path(&paths[candidate]) && candidate > next_merge {
+                deferred_gz.push_back(candidate);
+                next_new += 1;
+                continue;
+            }
+            next_new += 1;
+            let max_spans = if total >= max_results {
+                1
+            } else {
+                (max_results - total + 1).max(1)
+            };
+            let job = WorkspaceSearchJob {
+                index: candidate,
+                path: paths[candidate].clone(),
+                max_spans,
+            };
+            if job_tx.send(job).is_err() {
+                fatal_error = Some("workspace search job queue closed".to_string());
+                break;
+            }
+            active += 1;
+        }
+        if fatal_error.is_some() || halt {
+            break;
+        }
+        if active == 0 {
+            // 全部已派发结果都已按序归并（或无法继续），完成。
+            break;
+        }
+        let Ok(result) = result_rx.recv() else {
+            fatal_error = Some("workspace search worker channel closed".to_string());
+            break;
+        };
+        active -= 1;
+        if let Some(error) = result.error {
+            fatal_error = Some(error);
+            stop.store(true, Ordering::Relaxed);
+            break;
+        }
+        pending.insert(result.index, result);
+        while !halt {
+            let Some(file_result) = pending.remove(&next_merge) else {
+                break;
+            };
+            next_merge += 1;
+            let Some(source) = file_result.source else {
+                continue;
+            };
+            let mut matches = Vec::new();
+            for span in file_result.spans {
+                // 仅当已收满上限后确实还有下一条匹配时才标记截断；
+                // 恰好等于上限且无更多匹配不得误报。
+                if total >= max_results {
+                    truncated = true;
+                    halt = true;
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let bytes = &source.data()[span.start..span.end];
+                let content = loglayer_core::render::clean_and_truncate_line(
+                    &source.decode_line(bytes),
+                    loglayer_core::render::VIEW_LINE_MAX_BYTES,
+                    true,
+                );
+                matches.push(WorkspaceSearchMatch {
+                    line: span.line,
+                    content,
+                });
+                total += 1;
+            }
+            if !matches.is_empty() {
+                let path = &paths[file_result.index];
+                files.push(WorkspaceSearchFile {
+                    path: path.to_string_lossy().to_string(),
+                    name: path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    matches,
+                });
+            }
+            if stop_after_first_valid {
+                truncated = true;
+                halt = true;
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        if halt {
+            while active > 0 {
+                if result_rx.recv().is_ok() {
+                    active -= 1;
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    drop(job_tx);
+
+    if let Some(error) = fatal_error {
+        return Err(RpcError::internal(format!(
+            "workspace search job failed: {error}"
+        )));
+    }
+    Ok(WorkspaceSearchResultDto {
+        root: Some(root),
+        query: Some(query),
+        files,
+        total: total as u64,
+        truncated,
+        duration_ms: Some(started.elapsed().as_millis() as u64),
+        error: None,
+    })
+}
 
 async fn search_workspace_impl(
     root: String,
@@ -3114,7 +3570,9 @@ async fn search_workspace_impl(
 ) -> Result<WorkspaceSearchResultDto, RpcError> {
     let started = Instant::now();
     if root.is_empty() || !Path::new(&root).is_dir() {
-        return Err(RpcError::invalid_input("workspace directory does not exist"));
+        return Err(RpcError::invalid_input(
+            "workspace directory does not exist",
+        ));
     }
     // 请求上限允许为 0（返回空结果并按实际匹配标记截断），仅对上限做服务端资源封顶。
     let max_results = max_results.min(WORKSPACE_SEARCH_MAX_RESULTS) as usize;
@@ -3131,89 +3589,26 @@ async fn search_workspace_impl(
     }
     let trimmed_query = query.clone();
     tokio::task::spawn_blocking(move || {
-        let matcher = LineMatcher::compile(&trimmed_query, regex, case_sensitive, whole_word, false)
-            .map_err(|e| match e {
-                CoreError::InvalidPattern(detail) => {
-                    RpcError::invalid_input(format!("搜索表达式无效: {detail}"))
-                }
-                other => map_core_error(other, ""),
-            })?;
-        let mut paths = Vec::new();
-        let file_scan_truncated = crate::walk_workspace_files(
-            Path::new(&root),
-            &mut paths,
-            WORKSPACE_SEARCH_MAX_FILES,
-        );
-        let mut files = Vec::new();
-        let mut total = 0usize;
-        let mut truncated = file_scan_truncated;
-        let mut generation = 0u64;
-        for path in paths {
-            generation += 1;
-            // .gz 必须先解压到受管缓存再按解压内容搜索；结果仍报告原始 .gz 路径。
-            let (open_path, compressed) = if is_gzip_path(&path) {
-                match loglayer_core::compressed::materialize_gzip(&path, Some(Path::new(&root))) {
-                    Ok(materialized) => (materialized, true),
-                    Err(_) => continue,
-                }
-            } else {
-                (path.clone(), false)
-            };
-            let Ok(source) =
-                SourceFile::open(&open_path, &path, compressed, None, generation)
-            else {
-                continue;
-            };
-            let mut matches = Vec::new();
-            let ascii_compatible = source.index.line_break.len() == 1;
-            for (idx, bytes) in source.raw_lines() {
-                let matched = if ascii_compatible {
-                    matcher.matches_bytes_with_encoding(bytes, true, &source.encoding)
-                } else {
-                    matcher.matches_text(&source.decode_line(bytes))
-                };
-                if matched {
-                    // 仅当已收满上限后确实还有下一条匹配时才标记截断；
-                    // 恰好等于上限且无更多匹配不得误报。
-                    if total >= max_results {
-                        truncated = true;
-                        break;
+        let matcher =
+            LineMatcher::compile(&trimmed_query, regex, case_sensitive, whole_word, false)
+                .map_err(|e| match e {
+                    CoreError::InvalidPattern(detail) => {
+                        RpcError::invalid_input(format!("搜索表达式无效: {detail}"))
                     }
-                    let content = loglayer_core::render::clean_and_truncate_line(
-                        &source.decode_line(bytes),
-                        loglayer_core::render::VIEW_LINE_MAX_BYTES,
-                        true,
-                    );
-                    matches.push(WorkspaceSearchMatch {
-                        line: idx + 1,
-                        content,
-                    });
-                    total += 1;
-                }
-            }
-            if !matches.is_empty() {
-                files.push(WorkspaceSearchFile {
-                    path: path.to_string_lossy().to_string(),
-                    name: path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    matches,
-                });
-            }
-            if truncated {
-                break;
-            }
-        }
-        Ok(WorkspaceSearchResultDto {
-            root: Some(root),
-            query: Some(trimmed_query),
-            files,
-            total: total as u64,
-            truncated,
-            duration_ms: Some(started.elapsed().as_millis() as u64),
-            error: None,
-        })
+                    other => map_core_error(other, ""),
+                })?;
+        let mut paths = Vec::new();
+        let file_scan_truncated =
+            crate::walk_workspace_files(Path::new(&root), &mut paths, WORKSPACE_SEARCH_MAX_FILES);
+        execute_workspace_search(
+            root,
+            trimmed_query,
+            matcher,
+            paths,
+            file_scan_truncated,
+            max_results,
+            started,
+        )
     })
     .await
     .map_err(|e| RpcError::internal(format!("workspace search job failed: {e}")))?
@@ -3229,6 +3624,11 @@ fn cancel_session_jobs(session_arc: &Arc<Mutex<Session>>) {
         if let Some(token) = session.watch_cancel.take() {
             token.cancel();
         }
+        session.stats_seq += 1;
+        if let Some(token) = session.stats_cancel.take() {
+            token.cancel();
+        }
+        session.stats_cache = None;
     }
 }
 
@@ -3256,6 +3656,11 @@ fn take_session_cancel(state: &AppState, file_id: &str) -> Option<Arc<Mutex<Sess
         if let Some(token) = session.watch_cancel.take() {
             token.cancel();
         }
+        session.stats_seq += 1;
+        if let Some(token) = session.stats_cancel.take() {
+            token.cancel();
+        }
+        session.stats_cache = None;
     }
     removed
 }
@@ -3303,6 +3708,105 @@ fn wait_test_summary_build_gate() {
     if let Some((entered, release)) = gate {
         let _ = entered.send(());
         let _ = release.recv();
+    }
+}
+
+#[cfg(test)]
+mod stats_test_hook {
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// 发布前暂停门：按 file_id 隔离，供并行测试各自使用独立通道。
+    static PUBLISH_GATE: Mutex<Option<HashMap<String, (mpsc::Sender<()>, mpsc::Receiver<()>)>>> =
+        Mutex::new(None);
+    /// 任务完成信号：按 (file_id, stats_seq) 隔离。
+    static DONE_GATE: Mutex<Option<HashMap<(String, u64), mpsc::Sender<()>>>> = Mutex::new(None);
+    /// 统计计算分支触发计数：按 file_id 隔离，供确定性断言缓存命中未调用计算。
+    static COMPUTE_COUNTS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+    pub fn record_compute(file_id: &str) {
+        let mut guard = COMPUTE_COUNTS.lock().unwrap();
+        *guard
+            .get_or_insert_with(HashMap::new)
+            .entry(file_id.to_string())
+            .or_insert(0) += 1;
+    }
+
+    pub fn compute_count(file_id: &str) -> u64 {
+        COMPUTE_COUNTS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|map| map.get(file_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn reset_compute_count(file_id: &str) {
+        if let Some(map) = COMPUTE_COUNTS.lock().unwrap().as_mut() {
+            map.remove(file_id);
+        }
+    }
+
+    pub struct DoneGuard {
+        file_id: String,
+        seq: u64,
+    }
+
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let tx = {
+                let mut guard = DONE_GATE.lock().unwrap();
+                guard
+                    .as_mut()
+                    .and_then(|map| map.remove(&(self.file_id.clone(), self.seq)))
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub fn done_guard(file_id: &str, seq: u64) -> DoneGuard {
+        DoneGuard {
+            file_id: file_id.to_string(),
+            seq,
+        }
+    }
+
+    pub fn arm_publish_gate(file_id: &str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        PUBLISH_GATE
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(file_id.to_string(), (entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub fn wait_publish_gate(file_id: &str) {
+        let gate = PUBLISH_GATE
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|map| map.remove(file_id));
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    pub fn arm_done(file_id: &str, seq: u64) -> mpsc::Receiver<()> {
+        let (done_tx, done_rx) = mpsc::channel();
+        DONE_GATE
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert((file_id.to_string(), seq), done_tx);
+        done_rx
     }
 }
 
@@ -3694,6 +4198,85 @@ mod tests {
         let file = &snapshot.open_files[0];
         assert_eq!(file.visible_len, 1);
         assert_eq!(file.layers[0].id, "l1");
+    }
+
+    #[tokio::test]
+    async fn open_validation_error_mapping_matches_legacy_rpc_contract() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("binary.bin");
+        std::fs::write(&binary, b"GIF87a binary payload\n").unwrap();
+
+        let error = host
+            .execute(
+                "open-binary",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "bin".into(),
+                    path: binary.to_string_lossy().to_string(),
+                    encoding: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::BinaryFile);
+        assert_eq!(error.message, "binary file");
+        assert_eq!(
+            error.context.get("code").map(String::as_str),
+            Some("binary_file")
+        );
+        assert_eq!(
+            error.context.get("status").map(String::as_str),
+            Some("binary")
+        );
+        let inspection = error.inspection.expect("binary error must carry inspection");
+        assert_eq!(inspection.status, "binary");
+        assert!(inspection.snapshot.is_some(), "非法/二进制完整检查必须带快照");
+        assert!(host.snapshot().await.unwrap().open_files.is_empty());
+        assert!(!dir.path().join(".loglayer").exists());
+
+        let valid = dir.path().join("valid.log");
+        std::fs::write(&valid, b"alpha\nbeta\n").unwrap();
+        let unsupported = host
+            .execute(
+                "open-unsupported",
+                None,
+                RpcCommand::OpenFile {
+                    file_id: "unsupported".into(),
+                    path: valid.to_string_lossy().to_string(),
+                    encoding: Some("definitely-not-an-encoding".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unsupported.code, RpcErrorCode::InvalidInput);
+        assert_eq!(unsupported.message, "definitely-not-an-encoding");
+        assert!(unsupported.inspection.is_none());
+        assert!(host.snapshot().await.unwrap().open_files.is_empty());
+
+        open_via_host(&host, "enc", valid.to_str().unwrap()).await;
+        let before = state.file_snapshot("enc").unwrap();
+        let switch_error = host
+            .execute(
+                "switch-unsupported",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: "enc".into(),
+                    encoding: "definitely-not-an-encoding".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(switch_error.code, RpcErrorCode::InvalidInput);
+        assert_eq!(switch_error.message, "definitely-not-an-encoding");
+        let after = state.file_snapshot("enc").unwrap();
+        assert_eq!(after.encoding, before.encoding);
+        assert_eq!(after.line_count, before.line_count);
+        assert_eq!(after.name, before.name);
     }
 
     #[tokio::test]
@@ -4141,6 +4724,272 @@ mod tests {
             Some(3),
             "当前搜索统计应随图层统计一并刷新"
         );
+    }
+
+    fn layer_highlight(id: &str, query: &str) -> loglayer_protocol::LayerDto {
+        loglayer_protocol::LayerDto {
+            id: id.into(),
+            kind: "HIGHLIGHT".into(),
+            name: query.into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([("query".to_string(), json!(query))]),
+        }
+    }
+
+    async fn wait_test_signal(rx: std::sync::mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("等待统计测试钩子/完成信号超时")
+        })
+        .await
+        .unwrap();
+    }
+
+    fn drain_stats_events(
+        events: &mut tokio::sync::broadcast::Receiver<loglayer_protocol::RpcEvent>,
+        file_id: &str,
+    ) -> Vec<BTreeMap<String, LayerStatsDto>> {
+        let mut out = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let loglayer_protocol::RpcEventKind::StatsFinished {
+                file_id: event_file,
+                stats,
+            } = event.event
+            {
+                if event_file == file_id {
+                    out.push(stats);
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn stats_publish_race_drops_stale_result_after_new_commit() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-race";
+        let file = temp_log(
+            "ERROR Database one\nERROR Database two\nINFO Database three\nERROR other\n",
+        );
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let (_, applied) = host
+            .execute(
+                "race-old",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: file_id.into(),
+                    layers: vec![layer_highlight("old", "ERROR")],
+                    search: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied, RpcResult::Ack { ok: true }));
+        wait_test_signal(entered_rx).await;
+
+        let (old_seq, old_token) = {
+            let session_arc = state.get_session(file_id).expect("session");
+            let session = session_arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("stats_cancel token"),
+            )
+        };
+        let old_done_rx = stats_test_hook::arm_done(file_id, old_seq);
+
+        let (_, applied_new) = host
+            .execute(
+                "race-new",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: file_id.into(),
+                    layers: vec![layer_highlight("new", "Database")],
+                    search: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied_new, RpcResult::Ack { ok: true }));
+        assert!(old_token.is_cancelled(), "新提交必须取消旧统计令牌");
+
+        release_tx.send(()).unwrap();
+        wait_test_signal(old_done_rx).await;
+        let stats = wait_stats_event(&mut events, file_id).await;
+        assert!(stats.contains_key("new") && !stats.contains_key("old"));
+        let stale_events = drain_stats_events(&mut events, file_id)
+            .into_iter()
+            .filter(|stats| stats.contains_key("old"))
+            .count();
+        assert_eq!(stale_events, 0, "新提交后不得再发布旧视图 StatsFinished");
+    }
+
+    #[tokio::test]
+    async fn stats_cancel_cleaned_on_close_file() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-close";
+        let file = temp_log("ERROR Database\nINFO line\n");
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let (_, applied) = host
+            .execute(
+                "close-view",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: file_id.into(),
+                    layers: vec![layer_highlight("h", "ERROR")],
+                    search: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied, RpcResult::Ack { ok: true }));
+        wait_test_signal(entered_rx).await;
+        let (old_seq, token) = {
+            let session_arc = state.get_session(file_id).expect("session");
+            let session = session_arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("stats_cancel token"),
+            )
+        };
+        let done_rx = stats_test_hook::arm_done(file_id, old_seq);
+        let (_, closed) = host
+            .execute(
+                "close-file",
+                None,
+                RpcCommand::CloseFile {
+                    file_id: file_id.into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(closed, RpcResult::Ack { ok: true }));
+        assert!(token.is_cancelled(), "关闭文件必须取消统计令牌");
+        assert!(state.get_session(file_id).is_none());
+        release_tx.send(()).unwrap();
+        wait_test_signal(done_rx).await;
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cancel_cleaned_on_session_replacement() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-replace";
+        let file = temp_log("ERROR Database\nINFO line\n");
+        let path = file.path().to_string_lossy().to_string();
+        open_via_host(&host, file_id, &path).await;
+        let mut events = state.rpc_events.subscribe();
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let (_, applied) = host
+            .execute(
+                "replace-view",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: file_id.into(),
+                    layers: vec![layer_highlight("h", "ERROR")],
+                    search: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied, RpcResult::Ack { ok: true }));
+        wait_test_signal(entered_rx).await;
+        let (old_seq, token) = {
+            let session_arc = state.get_session(file_id).expect("session");
+            let session = session_arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("stats_cancel token"),
+            )
+        };
+        let done_rx = stats_test_hook::arm_done(file_id, old_seq);
+        open_via_host(&host, file_id, &path).await;
+        assert!(token.is_cancelled(), "替换旧会话必须取消统计令牌");
+        release_tx.send(()).unwrap();
+        wait_test_signal(done_rx).await;
+        let stale_events = drain_stats_events(&mut events, file_id)
+            .into_iter()
+            .filter(|stats| stats.contains_key("h"))
+            .count();
+        assert_eq!(stale_events, 0, "旧会话统计不得在替换后发布");
+    }
+
+    #[tokio::test]
+    async fn stats_cancel_cleaned_when_source_becomes_stale_without_new_view() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-stale";
+        let file = temp_log("ERROR Database\nINFO line\n");
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let (_, applied) = host
+            .execute(
+                "stale-view",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: file_id.into(),
+                    layers: vec![layer_highlight("h", "ERROR")],
+                    search: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(applied, RpcResult::Ack { ok: true }));
+        wait_test_signal(entered_rx).await;
+        let (old_seq, token) = {
+            let session_arc = state.get_session(file_id).expect("session");
+            let session = session_arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("stats_cancel token"),
+            )
+        };
+        let done_rx = stats_test_hook::arm_done(file_id, old_seq);
+        std::fs::write(file.path(), b"INFO replaced\n").unwrap();
+        let err = host
+            .execute(
+                "stale-read",
+                None,
+                RpcCommand::GetFileInfo {
+                    file_id: file_id.into(),
+                },
+                None,
+            )
+            .await
+            .expect_err("源改写后 GetFileInfo 必须返回 Stale");
+        assert_eq!(err.code, RpcErrorCode::Stale);
+        release_tx.send(()).unwrap();
+        wait_test_signal(done_rx).await;
+        assert!(token.is_cancelled(), "检测到 Stale 必须取消统计令牌");
+        assert!(
+            state
+                .get_session(file_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .stats_cancel
+                .is_none(),
+            "Stale 检测应取走统计令牌"
+        );
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
     }
 
     #[cfg(unix)]
@@ -5303,6 +6152,97 @@ mod tests {
             RpcResult::Bookmarks { bookmarks } => bookmarks,
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn apply_view_and_decorations_refresh_precompiled_render_and_transform_plans() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let file = temp_log("ERROR payload\nINFO payload\n");
+        open_via_host(&host, "f", file.path().to_str().unwrap()).await;
+        let highlight = |color: &str| loglayer_protocol::LayerDto {
+            id: "hl".into(),
+            kind: "HIGHLIGHT".into(),
+            name: "hl".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([
+                ("query".to_string(), json!("ERROR")),
+                ("color".to_string(), json!(color)),
+            ]),
+        };
+        let replace = loglayer_protocol::LayerDto {
+            id: "rp".into(),
+            kind: "REPLACE".into(),
+            name: "rp".into(),
+            enabled: true,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config: BTreeMap::from([
+                ("find".to_string(), json!("payload")),
+                ("replace".to_string(), json!("data")),
+            ]),
+        };
+        host.execute("apply-color", None, view_layers(vec![highlight("#ff0000")], None), None)
+            .await
+            .unwrap();
+        let read = || {
+            host.execute(
+                "read",
+                None,
+                RpcCommand::ReadVisibleLines {
+                    file_id: "f".into(),
+                    start_line: 0,
+                    count: 2,
+                    session_id: None,
+                    revision: None,
+                },
+                None,
+            )
+        };
+        let (_, result) = read().await.unwrap();
+        let RpcResult::VisibleLines { lines } = result else { panic!("unexpected result") };
+        let row = lines.rows[0].as_ref().unwrap();
+        assert_eq!(row.content, "ERROR payload");
+        assert_eq!(row.segments[0].style_token, "highlight|#ff0000|100|0");
+
+        host.execute(
+            "decorate",
+            None,
+            RpcCommand::SetDecorations {
+                file_id: "f".into(),
+                layers: vec![highlight("#00ff00"), replace],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, result) = read().await.unwrap();
+        let RpcResult::VisibleLines { lines } = result else { panic!("unexpected result") };
+        let row = lines.rows[0].as_ref().unwrap();
+        assert_eq!(row.content, "ERROR data");
+        assert_eq!(row.segments[0].style_token, "highlight|#00ff00|100|0");
+
+        let (_, preview) = host
+            .execute(
+                "indices",
+                None,
+                RpcCommand::GetLinesByIndices {
+                    file_id: "f".into(),
+                    indices: vec![0, 1],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let RpcResult::LinesByIndices { rows } = preview else { panic!("unexpected result") };
+        assert_eq!(rows[0].text, "ERROR data");
+        assert_eq!(rows[1].text, "INFO data");
     }
 
     #[tokio::test]
@@ -7479,6 +8419,293 @@ mod tests {
             }
             other => panic!("unexpected workspace search result: {other:?}"),
         }
+    }
+
+    async fn search_workspace_via_host(
+        host: &Arc<WorkspaceHost>,
+        request_id: &str,
+        root: &str,
+        query: &str,
+        max_results: u64,
+    ) -> WorkspaceSearchResultDto {
+        let (_, result) = host
+            .execute(
+                request_id,
+                None,
+                RpcCommand::SearchWorkspace {
+                    root: root.to_string(),
+                    query: query.to_string(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    max_results,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match result {
+            RpcResult::WorkspaceSearch { result } => result,
+            other => panic!("unexpected workspace search result: {other:?}"),
+        }
+    }
+
+    fn workspace_order(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let _ = crate::walk_workspace_files(root, &mut out, WORKSPACE_SEARCH_MAX_FILES);
+        out
+    }
+
+    fn write_gzip_file(path: &Path, content: &[u8]) {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(content).unwrap();
+        let bytes = encoder.finish().unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn decompressed_cache_count(root: &Path) -> usize {
+        let dir = root.join(".loglayer").join("decompressed");
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_type()
+                            .map(|kind| kind.is_file())
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn create_order_fixture(root: &Path, logs: usize, gzs: usize) -> Vec<PathBuf> {
+        for index in 0..logs {
+            std::fs::write(root.join(format!("item_{index:02}.log")), b"plain\n").unwrap();
+        }
+        for index in 0..gzs {
+            write_gzip_file(&root.join(format!("archive_{index:02}.log.gz")), b"plain\n");
+        }
+        workspace_order(root)
+    }
+
+    fn write_matching_content(path: &Path, prefix: &str, count: usize) {
+        let mut content = String::new();
+        for index in 0..count {
+            content.push_str(&format!("{prefix} ERROR match {index}\n"));
+        }
+        if is_gzip_path(path) {
+            write_gzip_file(path, content.as_bytes());
+        } else {
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_search_parallel_matches_serial_semantics_across_files_and_encodings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.log"), b"INFO start\nERROR one\nERROR two\n").unwrap();
+        std::fs::write(root.join("b_crlf.log"), b"x\r\nERROR crlf\r\n").unwrap();
+        let mut utf16_le = b"\xff\xfe".to_vec();
+        for unit in "ok\nERROR utf16\r\n中文\n".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(root.join("c_utf16.log"), utf16_le).unwrap();
+        std::fs::write(root.join("d_only_bom.log"), b"\xef\xbb\xbf").unwrap();
+        std::fs::write(root.join("e_bom16_only.log"), b"\xff\xfe").unwrap();
+        std::fs::write(root.join("f_empty.log"), b"").unwrap();
+        std::fs::write(
+            root.join("g_bom_line.log"),
+            b"first\n\xef\xbb\xbfERROR beta\nlast\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("h_long.log"),
+            format!("{}ERROR{}\n", "x".repeat(4000), "y".repeat(8000)).into_bytes(),
+        )
+        .unwrap();
+        std::fs::write(root.join("i_gbk.log"), b"ERROR \xd6\xd0\xce\xc4\r\nplain\n").unwrap();
+        write_gzip_file(&root.join("j_archive.log.gz"), b"alpha\nERROR gzip line\n");
+        std::fs::write(root.join("k_bad.log.gz"), b"not gzip").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("nested.log"), b"ERROR nested\n").unwrap();
+
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let root_str = root.to_string_lossy().to_string();
+        let _ = loglayer_core::parallel::configure_worker_limit(1);
+        let single = search_workspace_via_host(&host, "ws-serial", &root_str, "ERROR", 1000).await;
+        let _ = loglayer_core::parallel::configure_worker_limit(4);
+        let parallel =
+            search_workspace_via_host(&host, "ws-parallel", &root_str, "ERROR", 1000).await;
+        let _ = loglayer_core::parallel::configure_worker_limit(4);
+
+        assert_eq!(single.root, parallel.root);
+        assert_eq!(single.query, parallel.query);
+        assert_eq!(single.total, parallel.total);
+        assert_eq!(single.truncated, parallel.truncated);
+        assert_eq!(
+            single.files, parallel.files,
+            "worker=1 与多 worker 必须逐字段一致"
+        );
+        assert!(
+            single.total >= 8,
+            "fixture 应覆盖多类命中: {:?}",
+            single.files
+        );
+    }
+
+    async fn assert_first_file_early_stop(max_results: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let order = create_order_fixture(root, 6, 4);
+        let first = &order[0];
+        write_matching_content(first, "first-file", max_results as usize + 1);
+        for path in order.iter().skip(1) {
+            write_matching_content(path, "later-file", 2);
+        }
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let result = search_workspace_via_host(
+            &host,
+            "ws-first-early",
+            &root.to_string_lossy(),
+            "ERROR",
+            max_results,
+        )
+        .await;
+        assert_eq!(result.total, max_results);
+        assert!(result.truncated);
+        assert_eq!(result.files.len(), 1, "只应返回首文件: {:?}", result.files);
+        assert_eq!(
+            std::path::PathBuf::from(&result.files[0].path),
+            *first,
+            "结果只能来自枚举顺序的第一个文件"
+        );
+        let expected_cache = usize::from(is_gzip_path(first));
+        assert_eq!(
+            decompressed_cache_count(root),
+            expected_cache,
+            "首文件早截断不得触发后续 .gz 解压"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_search_first_file_early_stop_max1_does_not_touch_later_files_or_gz() {
+        assert_first_file_early_stop(1).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_search_first_file_early_stop_max200_does_not_touch_later_files_or_gz() {
+        assert_first_file_early_stop(200).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_search_middle_file_early_stop_stops_before_later_gz() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let order = create_order_fixture(root, 8, 5);
+        write_matching_content(&order[0], "no-match", 0);
+        write_matching_content(&order[1], "second-file", 3);
+        for path in order.iter().skip(2) {
+            write_matching_content(path, "later-file", 2);
+        }
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state);
+        let result = search_workspace_via_host(
+            &host,
+            "ws-middle-early",
+            &root.to_string_lossy(),
+            "ERROR",
+            1,
+        )
+        .await;
+        assert_eq!(result.total, 1);
+        assert!(result.truncated);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(
+            std::path::PathBuf::from(&result.files[0].path),
+            order[1],
+            "结果必须来自第二个文件"
+        );
+        assert_eq!(result.files[0].matches[0].line, 1);
+        let expected_cache = order.iter().take(2).filter(|p| is_gzip_path(p)).count();
+        assert_eq!(
+            decompressed_cache_count(root),
+            expected_cache,
+            "第二个文件早截断后不得解压后续 .gz"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_search_concurrent_requests_isolated_and_worker_switch_safe() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        for index in 0..20 {
+            std::fs::write(
+                dir_a.path().join(format!("a{index}.log")),
+                format!("alpha {index}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir_b.path().join(format!("b{index}.log")),
+                format!("beta {index}\n"),
+            )
+            .unwrap();
+        }
+        let _ = loglayer_core::parallel::configure_worker_limit(1);
+        let root_a = dir_a.path().to_string_lossy().to_string();
+        let root_b = dir_b.path().to_string_lossy().to_string();
+        let task_a = tokio::spawn(search_workspace_impl(
+            root_a.clone(),
+            "alpha".into(),
+            false,
+            true,
+            false,
+            100,
+        ));
+        let task_b = tokio::spawn(search_workspace_impl(
+            root_b.clone(),
+            "beta".into(),
+            false,
+            true,
+            false,
+            100,
+        ));
+        let _ = loglayer_core::parallel::configure_worker_limit(4);
+        let (result_a, result_b) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                (
+                    task_a.await.unwrap().unwrap(),
+                    task_b.await.unwrap().unwrap(),
+                )
+            })
+            .await
+            .expect("并发搜索不得死锁");
+        let _ = loglayer_core::parallel::configure_worker_limit(4);
+
+        assert_eq!(result_a.total, 20);
+        assert!(result_a
+            .files
+            .iter()
+            .all(|file| file.path.starts_with(&root_a)));
+        assert!(result_a
+            .files
+            .iter()
+            .flat_map(|file| file.matches.iter())
+            .all(|entry| entry.content.starts_with("alpha ")));
+        assert_eq!(result_b.total, 20);
+        assert!(result_b
+            .files
+            .iter()
+            .all(|file| file.path.starts_with(&root_b)));
+        assert!(result_b
+            .files
+            .iter()
+            .flat_map(|file| file.matches.iter())
+            .all(|entry| entry.content.starts_with("beta ")));
     }
 
     #[tokio::test]
@@ -10600,4 +11827,1062 @@ mod tests {
         assert_eq!(bookmark_nearest(3, Prev).await, 1);
         assert_eq!(bookmark_nearest(1, Prev).await, 3);
     }
+
+    fn dto_layer(
+        id: &str,
+        kind: &str,
+        name: &str,
+        enabled: bool,
+        entries: Vec<(&str, serde_json::Value)>,
+    ) -> loglayer_protocol::LayerDto {
+        let config = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        loglayer_protocol::LayerDto {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            enabled,
+            is_locked: None,
+            is_collapsed: None,
+            is_system_managed: None,
+            group_id: None,
+            config,
+        }
+    }
+
+    fn stats_search_dto(
+        query: &str,
+        regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        mode: SearchMode,
+        include_hidden: bool,
+    ) -> SearchConfigDto {
+        SearchConfigDto {
+            query: query.to_string(),
+            regex,
+            case_sensitive,
+            whole_word,
+            mode,
+            include_hidden,
+        }
+    }
+
+    async fn apply_stats_view(
+        host: &WorkspaceHost,
+        file_id: &str,
+        layers: Vec<loglayer_protocol::LayerDto>,
+        search: Option<SearchConfigDto>,
+    ) {
+        let (_, result) = host
+            .execute(
+                "stats-apply",
+                None,
+                RpcCommand::ApplyView {
+                    file_id: file_id.to_string(),
+                    layers,
+                    search,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RpcResult::Ack { ok: true }), "apply_view 应返回 ack");
+    }
+
+    fn expected_stats_dto(
+        state: &Arc<AppState>,
+        file_id: &str,
+    ) -> BTreeMap<String, LayerStatsDto> {
+        let arc = state.get_session(file_id).expect("session");
+        let session = arc.lock().unwrap();
+        loglayer_core::stats::compute_layer_stats(
+            &session.source,
+            session.layers(),
+            session.search_config.as_ref(),
+        )
+        .into_iter()
+        .map(|(id, item)| {
+            (
+                id,
+                LayerStatsDto {
+                    count: item.count,
+                    distribution: item.distribution,
+                },
+            )
+        })
+        .collect()
+    }
+
+    fn session_stats_cache_present(state: &Arc<AppState>, file_id: &str) -> bool {
+        let arc = state.get_session(file_id).expect("session");
+        let session = arc.lock().unwrap();
+        session.stats_cache.is_some()
+    }
+
+    const STATS_CACHE_FIXTURE: &str =
+        "ERROR Database connection\nINFO Database\nWARN Timeout\nERROR Other\nerror lower\n";
+
+    #[tokio::test]
+    async fn stats_cache_visual_only_reuses_without_compute_and_emits_once() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-visual";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let search = Some(stats_search_dto("Database", false, false, false, SearchMode::Highlight, false));
+        let base_layers = vec![
+            dto_layer("f", "FILTER", "filter", true, vec![("query", json!("ERROR"))]),
+            dto_layer(
+                "h",
+                "HIGHLIGHT",
+                "错误高亮",
+                true,
+                vec![
+                    ("query", json!("Database")),
+                    ("color", json!("#ff0000")),
+                    ("opacity", json!(100)),
+                ],
+            ),
+            dto_layer("lv", "LEVEL", "level", true, vec![("levels", json!(["ERROR", "WARN"]))]),
+        ];
+        apply_stats_view(&host, file_id, base_layers.clone(), search.clone()).await;
+        let first = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+        assert_eq!(first, expected_stats_dto(&state, file_id));
+        assert!(!first.is_empty());
+        assert!(first.contains_key("search"));
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+
+        // 视觉-only：颜色 / 透明度 / 名称 / 同配置重复 / SetDecorations / 搜索 mode/include_hidden。
+        let mut variants: Vec<Vec<loglayer_protocol::LayerDto>> = Vec::new();
+        let mut color_changed = base_layers.clone();
+        color_changed[1].config.insert("color".into(), json!("#00ff00"));
+        variants.push(color_changed.clone());
+        let mut opacity_changed = color_changed.clone();
+        opacity_changed[1].config.insert("opacity".into(), json!(50));
+        variants.push(opacity_changed.clone());
+        let mut renamed = opacity_changed.clone();
+        renamed[1].name = "重命名高亮".into();
+        variants.push(renamed.clone());
+        variants.push(renamed.clone());
+        for (index, layers) in variants.into_iter().enumerate() {
+            apply_stats_view(&host, file_id, layers, search.clone()).await;
+            let stats = wait_stats_event(&mut events, file_id).await;
+            assert_eq!(
+                stats_test_hook::compute_count(file_id),
+                1,
+                "视觉-only 变体 {index} 不得调用统计计算"
+            );
+            assert_eq!(stats, first, "视觉-only 变体 {index} 载荷必须逐字段一致");
+            assert!(
+                drain_stats_events(&mut events, file_id).is_empty(),
+                "每次触发只应发布一条 StatsFinished (variant {index})"
+            );
+            assert!(session_stats_cache_present(&state, file_id));
+        }
+
+        let mut deco_layers = renamed.clone();
+        deco_layers[1].config.insert("color".into(), json!("#0000ff"));
+        let (_, deco_result) = host
+            .execute(
+                "stats-deco-visual",
+                None,
+                RpcCommand::SetDecorations {
+                    file_id: file_id.into(),
+                    layers: deco_layers.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(deco_result, RpcResult::Ack { ok: true }));
+        let stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+        assert_eq!(stats, first);
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+
+        let search_mode_changed = Some(stats_search_dto(
+            "Database",
+            false,
+            false,
+            false,
+            SearchMode::Filter,
+            true,
+        ));
+        apply_stats_view(&host, file_id, deco_layers, search_mode_changed).await;
+        let stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            1,
+            "搜索 mode/includeHidden 变化不得触发统计重算"
+        );
+        assert_eq!(stats, first);
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_empty_stats_reuses_visual_only_without_scan() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-empty";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let layers = vec![dto_layer(
+            "off",
+            "HIGHLIGHT",
+            "off",
+            false,
+            vec![("query", json!("ERROR")), ("color", json!("#ff0000"))],
+        )];
+        apply_stats_view(&host, file_id, layers.clone(), None).await;
+        let first = wait_stats_event(&mut events, file_id).await;
+        assert!(first.is_empty());
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+
+        let mut recolored = layers;
+        recolored[0].config.insert("color".into(), json!("#00ff00"));
+        apply_stats_view(&host, file_id, recolored, None).await;
+        let stats = wait_stats_event(&mut events, file_id).await;
+        assert!(stats.is_empty());
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            1,
+            "空统计缓存命中不应再调用统计计算"
+        );
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_recomputes_for_layer_dependencies() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-layer-deps";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let mut expected_calls = 0u64;
+        macro_rules! run_view {
+            ($layers:expr) => {{
+                apply_stats_view(&host, file_id, $layers, None).await;
+                let stats = wait_stats_event(&mut events, file_id).await;
+                expected_calls += 1;
+                assert_eq!(stats_test_hook::compute_count(file_id), expected_calls);
+                assert_eq!(stats, expected_stats_dto(&state, file_id));
+                assert!(drain_stats_events(&mut events, file_id).is_empty());
+                stats
+            }};
+        }
+
+        let f = dto_layer("f", "FILTER", "filter", true, vec![("query", json!("ERROR"))]);
+        let h = dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![
+                ("query", json!("Database")),
+                ("regex", json!(false)),
+                ("caseSensitive", json!(false)),
+                ("wholeWord", json!(false)),
+                ("color", json!("#ff0000")),
+            ],
+        );
+        let first = run_view!(vec![f.clone(), h.clone()]);
+
+        let mut changed = h.clone();
+        changed.config.insert("query".into(), json!("Timeout"));
+        let second = run_view!(vec![f.clone(), changed]);
+        assert_ne!(second, first);
+
+        let mut changed = h.clone();
+        changed.config.insert("regex".into(), json!(true));
+        changed.config.insert("query".into(), json!("Database|Timeout"));
+        let _ = run_view!(vec![f.clone(), changed]);
+
+        let mut changed = h.clone();
+        changed.config.insert("caseSensitive".into(), json!(true));
+        changed.config.insert("query".into(), json!("database"));
+        let _ = run_view!(vec![f.clone(), changed]);
+
+        let mut changed = h.clone();
+        changed.config.insert("wholeWord".into(), json!(true));
+        let _ = run_view!(vec![f.clone(), changed]);
+
+        let mut disabled = h.clone();
+        disabled.enabled = false;
+        let disabled_stats = run_view!(vec![f.clone(), disabled]);
+        assert!(!disabled_stats.contains_key("h"));
+        let enabled_stats = run_view!(vec![f.clone(), h.clone()]);
+        assert!(enabled_stats.contains_key("h"));
+
+        let mut renamed = h.clone();
+        renamed.id = "h2".into();
+        let renamed_stats = run_view!(vec![f.clone(), renamed.clone()]);
+        assert!(!renamed_stats.contains_key("h") && renamed_stats.contains_key("h2"));
+
+        let mut kind_changed = renamed.clone();
+        kind_changed.kind = "ROWTINT".into();
+        let _ = run_view!(vec![f.clone(), kind_changed]);
+
+        // 顺序变化：HIGHLIGHT 放到 FILTER 之前，失去父过滤约束，键与结果都应变化。
+        let reordered = run_view!(vec![h.clone(), f.clone()]);
+        assert_ne!(reordered, first);
+
+        // 回退到先前配置：单条缓存未命中必须重算并返回正确结果，不得返回过期条目。
+        let back = run_view!(vec![f, h]);
+        assert_eq!(back, first);
+    }
+
+    #[tokio::test]
+    async fn stats_cache_recomputes_for_parse_layers_effective_enabled_folding() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-group-folding";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let folder = dto_layer("p", "FOLDER", "folder", false, vec![]);
+        let mut child = dto_layer("h", "HIGHLIGHT", "h", true, vec![("query", json!("ERROR"))]);
+        child.group_id = Some("p".into());
+
+        apply_stats_view(&host, file_id, vec![folder.clone(), child.clone()], None).await;
+        let disabled_stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+        assert!(disabled_stats.is_empty(), "祖先文件夹禁用时子层有效 enabled=false 不参与统计");
+        assert_eq!(disabled_stats, expected_stats_dto(&state, file_id));
+
+        child.group_id = None;
+        apply_stats_view(&host, file_id, vec![folder.clone(), child.clone()], None).await;
+        let enabled_stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+        assert!(enabled_stats.contains_key("h"));
+        assert_eq!(enabled_stats, expected_stats_dto(&state, file_id));
+
+        child.is_system_managed = Some(true);
+        apply_stats_view(&host, file_id, vec![folder.clone(), child.clone()], None).await;
+        let system_stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 3);
+        assert!(system_stats.is_empty());
+        assert_eq!(system_stats, expected_stats_dto(&state, file_id));
+
+        child.is_system_managed = Some(false);
+        apply_stats_view(&host, file_id, vec![folder.clone(), child.clone()], None).await;
+        let _ = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 4);
+
+        // isSystemManaged=false 下视觉-only 变化应命中缓存。
+        child.config.insert("color".into(), json!("#00ff00"));
+        apply_stats_view(&host, file_id, vec![folder, child], None).await;
+        let reused = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            4,
+            "不改变有效 enabled 的视觉变化不得重算"
+        );
+        assert!(reused.contains_key("h"));
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_recomputes_for_search_and_level_dependencies() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-search-level";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let highlight = dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("Database")), ("color", json!("#ff0000"))],
+        );
+        let level = dto_layer(
+            "lv",
+            "LEVEL",
+            "lv",
+            true,
+            vec![("levels", json!(["ERROR", "WARN"]))],
+        );
+        let mut expected_calls = 0u64;
+        macro_rules! run_view {
+            ($layers:expr, $search:expr) => {{
+                apply_stats_view(&host, file_id, $layers, $search).await;
+                let stats = wait_stats_event(&mut events, file_id).await;
+                expected_calls += 1;
+                assert_eq!(stats_test_hook::compute_count(file_id), expected_calls);
+                assert_eq!(stats, expected_stats_dto(&state, file_id));
+                assert!(drain_stats_events(&mut events, file_id).is_empty());
+                stats
+            }};
+        }
+
+        let search = Some(stats_search_dto("Database", false, false, false, SearchMode::Highlight, false));
+        let first = run_view!(vec![highlight.clone(), level.clone()], search.clone());
+        assert!(first.contains_key("search"));
+
+        let search_word = Some(stats_search_dto("Database", false, false, true, SearchMode::Highlight, false));
+        let _ = run_view!(vec![highlight.clone(), level.clone()], search_word.clone());
+
+        // mode/includeHidden 变化不重算，直接命中既有缓存。
+        let search_flag_only = Some(stats_search_dto("Database", false, false, true, SearchMode::Filter, true));
+        apply_stats_view(&host, file_id, vec![highlight.clone(), level.clone()], search_flag_only).await;
+        let reused = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            expected_calls,
+            "仅 mode/includeHidden 变化应命中缓存"
+        );
+        assert_eq!(reused, expected_stats_dto(&state, file_id));
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+
+        let _ = run_view!(
+            vec![highlight.clone(), level.clone()],
+            Some(stats_search_dto("Timeout", false, false, true, SearchMode::Highlight, false))
+        );
+        let _ = run_view!(
+            vec![highlight.clone(), level.clone()],
+            Some(stats_search_dto("Database", true, false, false, SearchMode::Highlight, false))
+        );
+        let _ = run_view!(
+            vec![highlight.clone(), level.clone()],
+            Some(stats_search_dto("Database", false, true, false, SearchMode::Highlight, false))
+        );
+        let no_search = run_view!(vec![highlight.clone(), level.clone()], None);
+        assert!(!no_search.contains_key("search"));
+
+        let level_two = dto_layer("lv", "LEVEL", "lv", true, vec![("levels", json!(["ERROR", "INFO"]))]);
+        let two_stats = run_view!(vec![highlight.clone(), level_two], None);
+        assert!(two_stats.contains_key("lv"));
+
+        let level_empty = dto_layer("lv", "LEVEL", "lv", true, vec![("levels", json!([]))]);
+        let empty_stats = run_view!(vec![highlight.clone(), level_empty], None);
+        assert!(!empty_stats.contains_key("lv"));
+
+        let level_mixed = dto_layer(
+            "lv",
+            "LEVEL",
+            "lv",
+            true,
+            vec![("levels", json!(["ERROR", 3, "", null, "WARN"]))],
+        );
+        let mixed_stats = run_view!(vec![highlight.clone(), level_mixed], None);
+        assert!(mixed_stats.contains_key("lv"));
+
+        let level_non_array = dto_layer("lv", "LEVEL", "lv", true, vec![("levels", json!("ERROR"))]);
+        let non_array_stats = run_view!(vec![highlight.clone(), level_non_array], None);
+        assert!(!non_array_stats.contains_key("lv"));
+
+        let level_null = dto_layer("lv", "LEVEL", "lv", true, vec![("levels", serde_json::Value::Null)]);
+        let null_stats = run_view!(vec![highlight.clone(), level_null], None);
+        assert!(null_stats.contains_key("lv"));
+
+        // 缺失 levels 与 null 归一化默认列表，键相同 -> 命中，不重算。
+        let level_missing = dto_layer("lv", "LEVEL", "lv", true, vec![]);
+        apply_stats_view(&host, file_id, vec![highlight.clone(), level_missing], None).await;
+        let default_reused = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            expected_calls,
+            "缺失 levels 与 null 默认列表键相同应复用"
+        );
+        assert_eq!(default_reused, null_stats);
+        assert_eq!(default_reused, expected_stats_dto(&state, file_id));
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_inflight_visual_change_cancels_and_rescans_without_stale_event() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-inflight";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let first_layers = || {
+            vec![dto_layer(
+                "h",
+                "HIGHLIGHT",
+                "h",
+                true,
+                vec![
+                    ("query", json!("ERROR")),
+                    ("color", json!("#ff0000")),
+                    ("opacity", json!(100)),
+                ],
+            )]
+        };
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        apply_stats_view(&host, file_id, first_layers(), None).await;
+        wait_test_signal(entered_rx).await;
+        // 首次结果尚未发布，缓存为空；此刻视觉-only 变化按未命中取消旧任务并重扫。
+        let (old_seq, cache_is_none) = {
+            let arc = state.get_session(file_id).unwrap();
+            let session = arc.lock().unwrap();
+            (session.stats_seq, session.stats_cache.is_none())
+        };
+        assert_eq!(old_seq, 1);
+        assert!(cache_is_none, "首次统计未发布前缓存必须为空");
+        let old_done_rx = stats_test_hook::arm_done(file_id, old_seq);
+
+        let mut recolored = first_layers();
+        recolored[0].config.insert("color".into(), json!("#00ff00"));
+        apply_stats_view(&host, file_id, recolored.clone(), None).await;
+        let stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats, expected_stats_dto(&state, file_id));
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            2,
+            "在途视觉-only 变化允许取消旧扫描并重扫"
+        );
+        release_tx.send(()).unwrap();
+        wait_test_signal(old_done_rx).await;
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+        {
+            let arc = state.get_session(file_id).unwrap();
+            let session = arc.lock().unwrap();
+            assert_eq!(session.stats_seq, 2, "后续视觉-only 提交必须递增 stats_seq");
+            assert!(session.stats_cache.is_some(), "最新结果应写入缓存");
+        }
+        // 完成后再视觉-only 提交应命中缓存，不增加计算次数。
+        apply_stats_view(&host, file_id, recolored, None).await;
+        let final_stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+        assert_eq!(final_stats, stats);
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_hit_publish_race_preempted_by_new_commit_and_rapid_hits() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-hit-race";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let base = vec![dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("Database")), ("color", json!("#ff0000"))],
+        )];
+        apply_stats_view(&host, file_id, base.clone(), None).await;
+        let first = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+
+        // 命中任务发布前被新的依赖变化提交取代：旧命中不得发布，仅新结果发布。
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let mut recolored = base.clone();
+        recolored[0].config.insert("color".into(), json!("#00ff00"));
+        apply_stats_view(&host, file_id, recolored.clone(), None).await;
+        wait_test_signal(entered_rx).await;
+        let (old_seq, old_token) = {
+            let arc = state.get_session(file_id).unwrap();
+            let session = arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("hit token"),
+            )
+        };
+        assert_eq!(old_seq, 2);
+        let old_done_rx = stats_test_hook::arm_done(file_id, old_seq);
+
+        let mut dependency = base.clone();
+        dependency[0].config.insert("query".into(), json!("Timeout"));
+        apply_stats_view(&host, file_id, dependency.clone(), None).await;
+        let new_stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+        assert_eq!(new_stats, expected_stats_dto(&state, file_id));
+        assert_ne!(new_stats, first);
+        assert!(old_token.is_cancelled(), "新提交必须取消旧命中令牌");
+        release_tx.send(()).unwrap();
+        wait_test_signal(old_done_rx).await;
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+
+        // 快速连续两次视觉-only 命中：仅最后一次事件可见，不重算。
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let mut hit_one = dependency.clone();
+        hit_one[0].config.insert("color".into(), json!("#0000ff"));
+        apply_stats_view(&host, file_id, hit_one, None).await;
+        wait_test_signal(entered_rx).await;
+        let (hit_seq, hit_token) = {
+            let arc = state.get_session(file_id).unwrap();
+            let session = arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("hit token"),
+            )
+        };
+        let hit_done_rx = stats_test_hook::arm_done(file_id, hit_seq);
+        let mut hit_two = dependency;
+        hit_two[0].config.insert("color".into(), json!("#000000"));
+        apply_stats_view(&host, file_id, hit_two, None).await;
+        let latest = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+        assert_eq!(latest, new_stats);
+        assert!(hit_token.is_cancelled(), "后续视觉-only 命中必须取消前一个命中任务");
+        release_tx.send(()).unwrap();
+        wait_test_signal(hit_done_rx).await;
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_hit_cancels_inflight_different_key_scan() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-hit-cancels-scan";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let base = vec![dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("Database"))],
+        )];
+        apply_stats_view(&host, file_id, base.clone(), None).await;
+        let first = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+
+        let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+        let mut dependency = base.clone();
+        dependency[0].config.insert("query".into(), json!("Timeout"));
+        apply_stats_view(&host, file_id, dependency.clone(), None).await;
+        wait_test_signal(entered_rx).await;
+        let (scan_seq, scan_token) = {
+            let arc = state.get_session(file_id).unwrap();
+            let session = arc.lock().unwrap();
+            (
+                session.stats_seq,
+                session.stats_cancel.clone().expect("scan token"),
+            )
+        };
+        let scan_done_rx = stats_test_hook::arm_done(file_id, scan_seq);
+
+        // 命中缓存 A 的触发取代正在扫描的 B；B 不得发布，A 的缓存结果发布。
+        let mut hit = base;
+        hit[0].config.insert("color".into(), json!("#00ff00"));
+        apply_stats_view(&host, file_id, hit, None).await;
+        let hit_stats = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(hit_stats, first);
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+        assert!(scan_token.is_cancelled(), "命中触发必须取消在途不同键扫描");
+        release_tx.send(()).unwrap();
+        wait_test_signal(scan_done_rx).await;
+        assert!(drain_stats_events(&mut events, file_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_cache_cleared_on_close_reopen_and_session_replacement() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-lifecycle";
+        let file = temp_log(STATS_CACHE_FIXTURE);
+        let path = file.path().to_string_lossy().to_string();
+        open_via_host(&host, file_id, &path).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+
+        let layers = vec![dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("ERROR"))],
+        )];
+        apply_stats_view(&host, file_id, layers.clone(), None).await;
+        let first = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+        assert!(session_stats_cache_present(&state, file_id));
+
+        let old_session = state.get_session(file_id).unwrap();
+        let (_, closed) = host
+            .execute(
+                "stats-close",
+                None,
+                RpcCommand::CloseFile {
+                    file_id: file_id.into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(closed, RpcResult::Ack { ok: true }));
+        {
+            let guard = old_session.lock().unwrap();
+            assert!(guard.stats_cache.is_none(), "关闭文件必须清空统计缓存");
+            assert!(guard.stats_cancel.is_none(), "关闭文件必须取走统计令牌");
+        }
+
+        open_via_host(&host, file_id, &path).await;
+        apply_stats_view(&host, file_id, layers.clone(), None).await;
+        let reopened = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(reopened, first);
+        assert_eq!(
+            stats_test_hook::compute_count(file_id),
+            2,
+            "重开新会话必须重新计算，不得复用旧会话缓存"
+        );
+        apply_stats_view(&host, file_id, layers.clone(), None).await;
+        let hit = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(hit, first);
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+
+        // 替换同一 file_id 的旧会话（CommitOpen）必须清旧缓存并取消旧令牌。
+        let old_session = state.get_session(file_id).unwrap();
+        open_via_host(&host, file_id, &path).await;
+        {
+            let guard = old_session.lock().unwrap();
+            assert!(guard.stats_cache.is_none(), "会话替换必须清空旧缓存");
+            assert!(guard.stats_cancel.is_none(), "会话替换必须取走旧令牌");
+        }
+        apply_stats_view(&host, file_id, layers, None).await;
+        let replaced = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(replaced, first);
+        assert_eq!(stats_test_hook::compute_count(file_id), 3);
+    }
+
+    #[tokio::test]
+    async fn stats_cache_hit_publish_cancelled_on_close_replace_and_stale() {
+        // close
+        {
+            let state = Arc::new(AppState::new());
+            let host = WorkspaceHost::spawn(state.clone());
+            let file_id = "stats-hit-close";
+            let file = temp_log(STATS_CACHE_FIXTURE);
+            open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+            let mut events = state.rpc_events.subscribe();
+            stats_test_hook::reset_compute_count(file_id);
+            let base = vec![dto_layer(
+                "h",
+                "HIGHLIGHT",
+                "h",
+                true,
+                vec![("query", json!("ERROR")), ("color", json!("#ff0000"))],
+            )];
+            apply_stats_view(&host, file_id, base.clone(), None).await;
+            let _ = wait_stats_event(&mut events, file_id).await;
+            let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+            let mut visual = base;
+            visual[0].config.insert("color".into(), json!("#00ff00"));
+            apply_stats_view(&host, file_id, visual, None).await;
+            wait_test_signal(entered_rx).await;
+            let (seq, token) = {
+                let arc = state.get_session(file_id).unwrap();
+                let session = arc.lock().unwrap();
+                (session.stats_seq, session.stats_cancel.clone().expect("hit token"))
+            };
+            let done_rx = stats_test_hook::arm_done(file_id, seq);
+            let (_, closed) = host
+                .execute("close-hit", None, RpcCommand::CloseFile { file_id: file_id.into() }, None)
+                .await
+                .unwrap();
+            assert!(matches!(closed, RpcResult::Ack { ok: true }));
+            assert!(token.is_cancelled());
+            assert!(state.get_session(file_id).is_none());
+            release_tx.send(()).unwrap();
+            wait_test_signal(done_rx).await;
+            assert!(drain_stats_events(&mut events, file_id).is_empty());
+        }
+        // session replacement
+        {
+            let state = Arc::new(AppState::new());
+            let host = WorkspaceHost::spawn(state.clone());
+            let file_id = "stats-hit-replace";
+            let file = temp_log(STATS_CACHE_FIXTURE);
+            let path = file.path().to_string_lossy().to_string();
+            open_via_host(&host, file_id, &path).await;
+            let mut events = state.rpc_events.subscribe();
+            stats_test_hook::reset_compute_count(file_id);
+            let base = vec![dto_layer(
+                "h",
+                "HIGHLIGHT",
+                "h",
+                true,
+                vec![("query", json!("ERROR"))],
+            )];
+            apply_stats_view(&host, file_id, base.clone(), None).await;
+            let _ = wait_stats_event(&mut events, file_id).await;
+            let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+            apply_stats_view(&host, file_id, base, None).await;
+            wait_test_signal(entered_rx).await;
+            let (seq, token) = {
+                let arc = state.get_session(file_id).unwrap();
+                let session = arc.lock().unwrap();
+                (session.stats_seq, session.stats_cancel.clone().expect("hit token"))
+            };
+            let done_rx = stats_test_hook::arm_done(file_id, seq);
+            open_via_host(&host, file_id, &path).await;
+            assert!(token.is_cancelled());
+            release_tx.send(()).unwrap();
+            wait_test_signal(done_rx).await;
+            assert!(drain_stats_events(&mut events, file_id).is_empty());
+        }
+        // stale
+        {
+            let state = Arc::new(AppState::new());
+            let host = WorkspaceHost::spawn(state.clone());
+            let file_id = "stats-hit-stale";
+            let file = temp_log(STATS_CACHE_FIXTURE);
+            open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+            let mut events = state.rpc_events.subscribe();
+            stats_test_hook::reset_compute_count(file_id);
+            let base = vec![dto_layer(
+                "h",
+                "HIGHLIGHT",
+                "h",
+                true,
+                vec![("query", json!("ERROR"))],
+            )];
+            apply_stats_view(&host, file_id, base.clone(), None).await;
+            let _ = wait_stats_event(&mut events, file_id).await;
+            let (entered_rx, release_tx) = stats_test_hook::arm_publish_gate(file_id);
+            apply_stats_view(&host, file_id, base, None).await;
+            wait_test_signal(entered_rx).await;
+            let (seq, token) = {
+                let arc = state.get_session(file_id).unwrap();
+                let session = arc.lock().unwrap();
+                (session.stats_seq, session.stats_cancel.clone().expect("hit token"))
+            };
+            let done_rx = stats_test_hook::arm_done(file_id, seq);
+            std::fs::write(file.path(), b"INFO replaced line\n").unwrap();
+            let err = host
+                .execute(
+                    "stale-hit",
+                    None,
+                    RpcCommand::GetFileInfo { file_id: file_id.into() },
+                    None,
+                )
+                .await
+                .expect_err("源改写后必须返回 Stale");
+            assert_eq!(err.code, RpcErrorCode::Stale);
+            assert!(token.is_cancelled());
+            {
+                let arc = state.get_session(file_id).unwrap();
+                let session = arc.lock().unwrap();
+                assert!(session.stats_cache.is_none(), "Stale 检测必须清空统计缓存");
+                assert!(session.stats_cancel.is_none(), "Stale 检测必须取走统计令牌");
+            }
+            release_tx.send(()).unwrap();
+            wait_test_signal(done_rx).await;
+            assert!(drain_stats_events(&mut events, file_id).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stats_cache_recomputes_after_watch_append_rewrite_and_encoding_switch() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_id = "stats-cache-source-version";
+        let file = temp_log("ERROR old\nINFO line\n");
+        open_via_host(&host, file_id, file.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(file_id);
+        let layers = vec![dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("ERROR")), ("color", json!("#ff0000"))],
+        )];
+        apply_stats_view(&host, file_id, layers.clone(), None).await;
+        let first = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 1);
+        assert_eq!(first["h"].count, 1);
+
+        // watch append -> 新 generation/size/line_count/fingerprint；重算并得到新计数。
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap()
+            .write_all(b"ERROR added\n")
+            .unwrap();
+        let (_, watch_result) = host
+            .execute(
+                "watch-append",
+                None,
+                RpcCommand::CheckFileWatch { file_id: file_id.into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(watch_result, RpcResult::FileWatch { .. }));
+        let appended = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 2);
+        assert_eq!(appended["h"].count, 2);
+        assert_eq!(appended, expected_stats_dto(&state, file_id));
+
+        let mut recolored = layers.clone();
+        recolored[0].config.insert("color".into(), json!("#00ff00"));
+        apply_stats_view(&host, file_id, recolored.clone(), None).await;
+        let hit = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 2, "新源版本上的视觉-only 应命中缓存");
+        assert_eq!(hit, appended);
+
+        // watch rewrite/truncate -> 新 generation；重算并得到新计数。
+        std::fs::write(file.path(), b"ERROR fresh\n").unwrap();
+        let (_, rewrite_result) = host
+            .execute(
+                "watch-rewrite",
+                None,
+                RpcCommand::CheckFileWatch { file_id: file_id.into() },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rewrite_result, RpcResult::FileWatch { .. }));
+        let rewritten = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 3);
+        assert_eq!(rewritten["h"].count, 1);
+        assert_eq!(rewritten, expected_stats_dto(&state, file_id));
+
+        // 编码切换（显式 utf-8）-> 新 generation/source；重算。
+        let (_, encoding_result) = host
+            .execute(
+                "encoding-switch",
+                None,
+                RpcCommand::SetFileEncoding {
+                    file_id: file_id.into(),
+                    encoding: "utf-8".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(encoding_result, RpcResult::Ack { ok: true }));
+        let switched = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 4);
+        assert_eq!(switched, expected_stats_dto(&state, file_id));
+
+        apply_stats_view(&host, file_id, recolored, None).await;
+        let post_encoding_hit = wait_stats_event(&mut events, file_id).await;
+        assert_eq!(stats_test_hook::compute_count(file_id), 4);
+        assert_eq!(post_encoding_hit, switched);
+    }
+
+    #[tokio::test]
+    async fn stats_cache_isolated_between_files_and_readonly_paths_unchanged() {
+        let state = Arc::new(AppState::new());
+        let host = WorkspaceHost::spawn(state.clone());
+        let file_a = temp_log(STATS_CACHE_FIXTURE);
+        let file_b = temp_log("ERROR only one line\n");
+        let (id_a, id_b) = ("stats-cache-file-a", "stats-cache-file-b");
+        open_via_host(&host, id_a, file_a.path().to_str().unwrap()).await;
+        open_via_host(&host, id_b, file_b.path().to_str().unwrap()).await;
+        let mut events = state.rpc_events.subscribe();
+        stats_test_hook::reset_compute_count(id_a);
+        stats_test_hook::reset_compute_count(id_b);
+
+        let layers_a = vec![dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("ERROR")), ("color", json!("#ff0000"))],
+        )];
+        let layers_b = vec![dto_layer(
+            "h",
+            "HIGHLIGHT",
+            "h",
+            true,
+            vec![("query", json!("ERROR")), ("color", json!("#00ff00"))],
+        )];
+        apply_stats_view(&host, id_a, layers_a.clone(), None).await;
+        apply_stats_view(&host, id_b, layers_b.clone(), None).await;
+        let mut stats_a: Option<BTreeMap<String, LayerStatsDto>> = None;
+        let mut stats_b: Option<BTreeMap<String, LayerStatsDto>> = None;
+        while stats_a.is_none() || stats_b.is_none() {
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                events.recv(),
+            )
+            .await
+            .expect("等待多文件 statsFinished 超时")
+            .expect("事件通道关闭");
+            if let loglayer_protocol::RpcEventKind::StatsFinished {
+                file_id: event_file,
+                stats,
+            } = event.event
+            {
+                if event_file == id_a {
+                    stats_a = Some(stats);
+                } else if event_file == id_b {
+                    stats_b = Some(stats);
+                }
+            }
+        }
+        let stats_a = stats_a.unwrap();
+        let stats_b = stats_b.unwrap();
+        assert_eq!(stats_test_hook::compute_count(id_a), 1);
+        assert_eq!(stats_test_hook::compute_count(id_b), 1);
+        assert_ne!(stats_a["h"].count, stats_b["h"].count);
+
+        let snapshot_before = host.snapshot().await.unwrap();
+        let mut visual_a = layers_a.clone();
+        visual_a[0].config.insert("color".into(), json!("#0000ff"));
+        apply_stats_view(&host, id_a, visual_a, None).await;
+        let hit_a = wait_stats_event(&mut events, id_a).await;
+        assert_eq!(stats_test_hook::compute_count(id_a), 1);
+        assert_eq!(stats_test_hook::compute_count(id_b), 1);
+        assert_eq!(hit_a, stats_a);
+
+        let snapshot_after = host.snapshot().await.unwrap();
+        assert_eq!(snapshot_before.open_files.len(), snapshot_after.open_files.len());
+        for (before, after) in snapshot_before
+            .open_files
+            .iter()
+            .zip(snapshot_after.open_files.iter())
+        {
+            assert_eq!(before.file_id, after.file_id);
+            assert_eq!(before.visible_len, after.visible_len);
+            assert_eq!(before.match_count, after.match_count);
+            assert_eq!(before.revision, after.revision);
+        }
+        let (_, exported) = host
+            .execute(
+                "export-cache",
+                None,
+                RpcCommand::ExportVisibleContent {
+                    file_id: id_a.into(),
+                    format: ProtoExportFormat::Txt,
+                    include_line_numbers: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match exported {
+            RpcResult::ExportContent { export } => {
+                assert!(export.content.contains("ERROR Database connection"));
+            }
+            other => panic!("unexpected export result: {other:?}"),
+        }
+        assert!(drain_stats_events(&mut events, id_a).is_empty());
+        assert!(drain_stats_events(&mut events, id_b).is_empty());
+    }
+
 }

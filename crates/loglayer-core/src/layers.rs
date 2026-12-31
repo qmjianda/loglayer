@@ -987,6 +987,36 @@ impl CompiledTransform {
     }
 }
 
+/// 视图级不可变预编译变换计划：按图层顺序一次性编译 TRANSFORM/REPLACE/匿名化，
+/// 逐行应用只做替换，不再重复编译正则/规范化模板。
+pub struct TransformPlan {
+    transforms: Vec<CompiledTransform>,
+}
+
+impl TransformPlan {
+    pub fn compile(layers: &[LayerSpec]) -> Self {
+        #[cfg(test)]
+        test_hook::on_transform_plan_compile();
+        let transforms = layers
+            .iter()
+            .filter_map(CompiledTransform::compile)
+            .collect();
+        Self { transforms }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transforms.is_empty()
+    }
+
+    pub fn apply(&self, content: &str) -> String {
+        let mut current = content.to_string();
+        for transform in &self.transforms {
+            current = transform.apply(&current);
+        }
+        current
+    }
+}
+
 enum OrderedStep {
     Transform(CompiledTransform),
     Condition(VisibilityCondition),
@@ -1265,13 +1295,7 @@ pub fn compute_search_matches(
 }
 
 pub fn transform_content(content: &str, layers: &[LayerSpec]) -> String {
-    let mut current = content.to_string();
-    for layer in layers {
-        if let Some(transform) = CompiledTransform::compile(layer) {
-            current = transform.apply(&current);
-        }
-    }
-    current
+    TransformPlan::compile(layers).apply(content)
 }
 
 /// 测试/服务端辅助：按可见索引取窗口（None = 物理索引窗口）。
@@ -1352,6 +1376,27 @@ pub fn count_log_levels(source: &SourceFile) -> BTreeMap<String, u64> {
         }
     }
     counts
+}
+
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TRANSFORM_PLAN_COMPILES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset_transform_plan_compiles() {
+        TRANSFORM_PLAN_COMPILES.with(|counter| counter.set(0));
+    }
+
+    pub fn transform_plan_compiles() -> usize {
+        TRANSFORM_PLAN_COMPILES.with(|counter| counter.get())
+    }
+
+    pub(super) fn on_transform_plan_compile() {
+        TRANSFORM_PLAN_COMPILES.with(|counter| counter.set(counter.get() + 1));
+    }
 }
 
 #[cfg(test)]
@@ -2103,5 +2148,66 @@ mod tests {
             "includeHidden": "yes"
         })))
         .is_err());
+    }
+
+    #[test]
+    fn transform_plan_matches_legacy_per_call_compilation() {
+        let legacy_transform = |content: &str, layers: &[LayerSpec]| -> String {
+            let mut current = content.to_string();
+            for layer in layers {
+                if let Some(transform) = CompiledTransform::compile(layer) {
+                    current = transform.apply(&current);
+                }
+            }
+            current
+        };
+        let sets: Vec<(&str, serde_json::Value)> = vec![
+            ("literal", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"user_id=","replace":"uid="}}])),
+            ("replace-kind", serde_json::json!([{"id":"t","type":"REPLACE","enabled":true,"config":{"find":"Database","replace":"DB"}}])),
+            ("regex-captures", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"user_id=(\\d+)","replace":"uid=$1","regex":true}}])),
+            ("named-captures", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"(?P<num>\\d+)","replace":"[${num}]","regex":true}}])),
+            ("brace-captures", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"(\\d+)","replace":"${1}!","regex":true}}])),
+            ("dollar-escape", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"x","replace":"$$1","regex":false}}])),
+            ("invalid-group-ref", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"(\\d+)","replace":"$2","regex":true}}])),
+            ("case-sensitive", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"foo","replace":"X","caseSensitive":true}}])),
+            ("case-insensitive", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"foo","replace":"X"}}])),
+            ("whole-word", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"ERROR","replace":"LVL","wholeWord":true}}])),
+            ("regex-whole-word", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"foo|foobar","replace":"X","regex":true,"wholeWord":true}}])),
+            ("captures-regex-whole", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"id=(\\d+)","replace":"uid=$1","regex":true,"wholeWord":true}}])),
+            ("empty-find", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"","replace":"X"}}])),
+            ("missing-replace", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"foo"}}])),
+            ("invalid-regex", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":true,"config":{"find":"(","replace":"X","regex":true}}])),
+            ("disabled", serde_json::json!([{"id":"t","type":"TRANSFORM","enabled":false,"config":{"find":"foo","replace":"X"}}])),
+            ("anonymize", serde_json::json!([{"id":"t","type":"demo.basics:anonymize","enabled":true,"config":{}}])),
+            ("unknown-kind", serde_json::json!([{"id":"t","type":"FILTER","enabled":true,"config":{"query":"foo"}}])),
+            ("multi-chain", serde_json::json!([
+                {"id":"t1","type":"TRANSFORM","enabled":true,"config":{"find":"user_id=(\\d+)","replace":"uid=$1","regex":true}},
+                {"id":"r1","type":"REPLACE","enabled":true,"config":{"find":"Database","replace":"DB"}},
+                {"id":"t2","type":"TRANSFORM","enabled":true,"config":{"find":"ERROR","replace":"ERR","wholeWord":true}}
+            ])),
+            ("invalid-then-valid", serde_json::json!([
+                {"id":"t1","type":"TRANSFORM","enabled":true,"config":{"find":"(","replace":"X","regex":true}},
+                {"id":"t2","type":"TRANSFORM","enabled":true,"config":{"find":"foo","replace":"bar"}}
+            ])),
+        ];
+        let inputs = vec![
+            "Database connection failed for user_id=42 ERROR foo.log 发生ERROR报错 ，ERROR！",
+            "foo FOO .log a .log x $$1 192.168.1.42",
+            "id=7 foobar foo ERROR!MORE ERROR! ok",
+            "",
+        ];
+        for (name, value) in &sets {
+            let layers = parse_layers(value).unwrap();
+            let plan = TransformPlan::compile(&layers);
+            for input in &inputs {
+                let expected = legacy_transform(input, &layers);
+                let actual = plan.apply(input);
+                assert_eq!(actual, expected, "set={name} input={input:?}");
+                assert_eq!(transform_content(input, &layers), expected, "transform_content set={name} input={input:?}");
+            }
+        }
+        let empty = TransformPlan::compile(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.apply("unchanged"), "unchanged");
     }
 }

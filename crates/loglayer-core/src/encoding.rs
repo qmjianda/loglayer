@@ -27,13 +27,65 @@ pub const SUPPORTED_ENCODINGS: &[EncodingSpec] = &[
     EncodingSpec { id: "windows-1251", label: "Windows-1251", line_break: b"\n", bom: b"" },
 ];
 
+/// 规范化后的别名表（按 key 字典序排序，供二分查找；覆盖全部旧别名与 canonical id）。
+/// 键互不重叠，值均为 `SUPPORTED_ENCODINGS` 中的 canonical id。
+const ALIAS_TABLE: &[(&str, &str)] = &[
+    ("ascii", "utf-8"),
+    ("big5", "big5"),
+    ("big5hkscs", "big5"),
+    ("cp1251", "windows-1251"),
+    ("cp1252", "windows-1252"),
+    ("cp932", "shift_jis"),
+    ("cp936", "gbk"),
+    ("cp949", "euc-kr"),
+    ("cp950", "big5"),
+    ("csbig5", "big5"),
+    ("eucjp", "euc-jp"),
+    ("euckr", "euc-kr"),
+    ("gb18030", "gb18030"),
+    ("gb2312", "gbk"),
+    ("gb231280", "gbk"),
+    ("gbk", "gbk"),
+    ("iso88591", "windows-1252"),
+    ("ksc5601", "euc-kr"),
+    ("ksc56011987", "euc-kr"),
+    ("latin1", "windows-1252"),
+    ("ms932", "shift_jis"),
+    ("shiftjis", "shift_jis"),
+    ("sjis", "shift_jis"),
+    ("usascii", "utf-8"),
+    ("utf16", "utf-16-le"),
+    ("utf16be", "utf-16-be"),
+    ("utf16le", "utf-16-le"),
+    ("utf8", "utf-8"),
+    ("utf8sig", "utf-8"),
+    ("windows1251", "windows-1251"),
+    ("windows1252", "windows-1252"),
+    ("windows31j", "shift_jis"),
+    ("windows949", "euc-kr"),
+    ("xeucjp", "euc-jp"),
+    ("xgbk", "gbk"),
+    ("xsjis", "shift_jis"),
+];
+
+/// 最长规范化别名为 11 字节（`windows1252`/`windows1251`/`ksc56011987`）；
+/// 缓冲只累计“保留字节”（跳过的分隔符不占缓冲），超过上限即不可能是任何别名。
+const MAX_ALIAS_KEY_BYTES: usize = 16;
+
+fn lookup_alias_key(key: &[u8]) -> Option<&'static str> {
+    ALIAS_TABLE
+        .binary_search_by(|(alias, _)| alias.as_bytes().cmp(key))
+        .ok()
+        .map(|index| ALIAS_TABLE[index].1)
+}
+
+/// 旧实现的完整 Unicode 归一化（仅非 ASCII 输入回退路径与测试参考使用）。
 fn alias_key(value: &str) -> String {
     value.trim().to_lowercase().replace(['_', '-', ' '], "")
 }
 
-pub fn normalize_encoding(name: &str) -> Option<&'static str> {
-    let key = alias_key(name);
-    let id = match key.as_str() {
+fn legacy_normalize_from_key(key: &str) -> Option<&'static str> {
+    let id = match key {
         "utf8" | "utf8sig" | "ascii" | "usascii" => "utf-8",
         "utf16le" | "utf16" => "utf-16-le",
         "utf16be" => "utf-16-be",
@@ -54,51 +106,159 @@ pub fn normalize_encoding(name: &str) -> Option<&'static str> {
     }
 }
 
+pub fn normalize_encoding(name: &str) -> Option<&'static str> {
+    // canonical id 直接命中（最常见路径），连 trim/缓冲都不需要。
+    if let Some(kind) = EncodingKind::from_canonical(name) {
+        return Some(kind.canonical_id());
+    }
+    let trimmed = name.trim();
+    if trimmed.is_ascii() {
+        // ASCII 快路径：复刻旧 alias_key 的 trim + lowercase + 删除 `_`/`-`/空格，
+        // 不构造临时 String。跳过的分隔符不占缓冲，因此 “u + 很多空格 + t_f-8” 仍能匹配。
+        let mut buf = [0u8; MAX_ALIAS_KEY_BYTES];
+        let mut len = 0usize;
+        for &byte in trimmed.as_bytes() {
+            let lower = match byte {
+                b'_' | b'-' | b' ' => continue,
+                b'A'..=b'Z' => byte + (b'a' - b'A'),
+                other => other,
+            };
+            if len == MAX_ALIAS_KEY_BYTES {
+                return None;
+            }
+            buf[len] = lower;
+            len += 1;
+        }
+        lookup_alias_key(&buf[..len])
+    } else {
+        // 非 ASCII：保留旧路径完整 Unicode to_lowercase/trim 语义。
+        legacy_normalize_from_key(&alias_key(name))
+    }
+}
+
 pub fn spec(encoding: &str) -> EncodingSpec {
     let id = normalize_encoding(encoding).unwrap_or("utf-8");
     *SUPPORTED_ENCODINGS.iter().find(|s| s.id == id).unwrap()
 }
 
+/// 11 种受支持编码的内部枚举分派（单一映射事实源，供 trim/decode/encoding_rs_for 共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodingKind {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Gbk,
+    Gb18030,
+    Big5,
+    ShiftJis,
+    EucJp,
+    EucKr,
+    Windows1252,
+    Windows1251,
+}
+
+impl EncodingKind {
+    fn from_canonical(id: &str) -> Option<Self> {
+        Some(match id {
+            "utf-8" => Self::Utf8,
+            "utf-16-le" => Self::Utf16Le,
+            "utf-16-be" => Self::Utf16Be,
+            "gbk" => Self::Gbk,
+            "gb18030" => Self::Gb18030,
+            "big5" => Self::Big5,
+            "shift_jis" => Self::ShiftJis,
+            "euc-jp" => Self::EucJp,
+            "euc-kr" => Self::EucKr,
+            "windows-1252" => Self::Windows1252,
+            "windows-1251" => Self::Windows1251,
+            _ => return None,
+        })
+    }
+
+    fn resolve(encoding: &str) -> Self {
+        // canonical id 直接命中，不经过 normalize_encoding / 分配。
+        if let Some(kind) = Self::from_canonical(encoding) {
+            return kind;
+        }
+        let id = normalize_encoding(encoding).unwrap_or("utf-8");
+        Self::from_canonical(id).unwrap_or(Self::Utf8)
+    }
+
+    fn canonical_id(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16Le => "utf-16-le",
+            Self::Utf16Be => "utf-16-be",
+            Self::Gbk => "gbk",
+            Self::Gb18030 => "gb18030",
+            Self::Big5 => "big5",
+            Self::ShiftJis => "shift_jis",
+            Self::EucJp => "euc-jp",
+            Self::EucKr => "euc-kr",
+            Self::Windows1252 => "windows-1252",
+            Self::Windows1251 => "windows-1251",
+        }
+    }
+
+    fn encoding_rs(self) -> &'static Encoding {
+        match self {
+            Self::Utf8 => UTF_8,
+            Self::Utf16Le => UTF_16LE,
+            Self::Utf16Be => UTF_16BE,
+            Self::Gbk => GBK,
+            Self::Gb18030 => GB18030,
+            Self::Big5 => BIG5,
+            Self::ShiftJis => SHIFT_JIS,
+            Self::EucJp => EUC_JP,
+            Self::EucKr => EUC_KR,
+            Self::Windows1252 => WINDOWS_1252,
+            Self::Windows1251 => WINDOWS_1251,
+        }
+    }
+
+    fn trim_line_cr<'a>(self, bytes: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Utf16Le => trim_utf16_cr(bytes, b"\r\0"),
+            Self::Utf16Be => trim_utf16_cr(bytes, b"\0\r"),
+            _ => trim_single_byte_cr(bytes),
+        }
+    }
+
+    fn decode<'a>(self, data: &'a [u8]) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(data),
+            _ => self.encoding_rs().decode_without_bom_handling(data).0,
+        }
+    }
+}
+
+fn trim_utf16_cr<'a>(bytes: &'a [u8], suffix: &[u8; 2]) -> &'a [u8] {
+    if bytes.ends_with(suffix) {
+        &bytes[..bytes.len() - 2]
+    } else {
+        bytes
+    }
+}
+
+fn trim_single_byte_cr<'a>(bytes: &'a [u8]) -> &'a [u8] {
+    if bytes.last() == Some(&b'\r') {
+        &bytes[..bytes.len() - 1]
+    } else {
+        bytes
+    }
+}
+
 pub fn encoding_rs_for(id: &str) -> &'static Encoding {
-    match id {
-        "utf-8" => UTF_8,
-        "utf-16-le" => UTF_16LE,
-        "utf-16-be" => UTF_16BE,
-        "gbk" => GBK,
-        "gb18030" => GB18030,
-        "big5" => BIG5,
-        "shift_jis" => SHIFT_JIS,
-        "euc-jp" => EUC_JP,
-        "euc-kr" => EUC_KR,
-        "windows-1252" => WINDOWS_1252,
-        "windows-1251" => WINDOWS_1251,
-        _ => UTF_8,
+    match EncodingKind::from_canonical(id) {
+        Some(kind) => kind.encoding_rs(),
+        None => UTF_8,
     }
 }
 
 /// 去掉 CRLF 物理行在按 `\n`（或 UTF-16 码元换行 `\n\0` / `\0\n`）切分后残留的行尾 CR。
 /// 所有行匹配/行摘要/工作区搜索内容应与显示、导出保持同一行内容语义。
 pub fn trim_line_cr<'a>(bytes: &'a [u8], encoding: &str) -> &'a [u8] {
-    let id = normalize_encoding(encoding).unwrap_or("utf-8");
-    if id == "utf-16-le" {
-        return if bytes.ends_with(b"\r\0") {
-            &bytes[..bytes.len() - 2]
-        } else {
-            bytes
-        };
-    }
-    if id == "utf-16-be" {
-        return if bytes.ends_with(b"\0\r") {
-            &bytes[..bytes.len() - 2]
-        } else {
-            bytes
-        };
-    }
-    if bytes.last() == Some(&b'\r') {
-        &bytes[..bytes.len() - 1]
-    } else {
-        bytes
-    }
+    EncodingKind::resolve(encoding).trim_line_cr(bytes)
 }
 
 /// 解码片段字节（不剥离 BOM）：与旧 Python `bytes.decode(codec)` 语义一致。
@@ -109,12 +269,7 @@ pub fn decode_bytes(data: &[u8], encoding: &str) -> String {
 }
 
 pub fn decode_cow<'a>(data: &'a [u8], encoding: &str) -> std::borrow::Cow<'a, str> {
-    let id = normalize_encoding(encoding).unwrap_or("utf-8");
-    if id == "utf-8" {
-        String::from_utf8_lossy(data)
-    } else {
-        encoding_rs_for(id).decode_without_bom_handling(data).0
-    }
+    EncodingKind::resolve(encoding).decode(data)
 }
 
 pub fn bom_length(data: &[u8], encoding: &str) -> usize {
@@ -465,6 +620,415 @@ pub fn list_encoding_options() -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SourceFile;
+    use encoding_rs::{
+        Encoding, BIG5, EUC_JP, EUC_KR, GB18030, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, UTF_8,
+        WINDOWS_1251, WINDOWS_1252,
+    };
+    use std::borrow::Cow;
+
+    fn legacy_alias_key(value: &str) -> String {
+        value.trim().to_lowercase().replace(['_', '-', ' '], "")
+    }
+
+    fn legacy_normalize_encoding(name: &str) -> Option<&'static str> {
+        let key = legacy_alias_key(name);
+        let id = match key.as_str() {
+            "utf8" | "utf8sig" | "ascii" | "usascii" => "utf-8",
+            "utf16le" | "utf16" => "utf-16-le",
+            "utf16be" => "utf-16-be",
+            "gbk" | "gb2312" | "gb231280" | "cp936" | "xgbk" => "gbk",
+            "gb18030" => "gb18030",
+            "big5" | "big5hkscs" | "cp950" | "csbig5" => "big5",
+            "shiftjis" | "sjis" | "cp932" | "windows31j" | "ms932" | "xsjis" => "shift_jis",
+            "eucjp" | "xeucjp" => "euc-jp",
+            "euckr" | "cp949" | "windows949" | "ksc5601" | "ksc56011987" => "euc-kr",
+            "windows1252" | "cp1252" | "latin1" | "iso88591" => "windows-1252",
+            "windows1251" | "cp1251" => "windows-1251",
+            _ => return None,
+        };
+        if SUPPORTED_ENCODINGS.iter().any(|s| s.id == id) {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn legacy_trim_line_cr<'a>(bytes: &'a [u8], encoding: &str) -> &'a [u8] {
+        let id = legacy_normalize_encoding(encoding).unwrap_or("utf-8");
+        if id == "utf-16-le" {
+            return if bytes.ends_with(b"\r\0") {
+                &bytes[..bytes.len() - 2]
+            } else {
+                bytes
+            };
+        }
+        if id == "utf-16-be" {
+            return if bytes.ends_with(b"\0\r") {
+                &bytes[..bytes.len() - 2]
+            } else {
+                bytes
+            };
+        }
+        if bytes.last() == Some(&b'\r') {
+            &bytes[..bytes.len() - 1]
+        } else {
+            bytes
+        }
+    }
+
+    fn legacy_decode_cow<'a>(data: &'a [u8], encoding: &str) -> Cow<'a, str> {
+        let id = legacy_normalize_encoding(encoding).unwrap_or("utf-8");
+        if id == "utf-8" {
+            String::from_utf8_lossy(data)
+        } else {
+            encoding_rs_for(id).decode_without_bom_handling(data).0
+        }
+    }
+
+    const OLD_ALIAS_KEYS: &[&str] = &[
+        "utf8", "utf8sig", "ascii", "usascii", "utf16le", "utf16", "utf16be", "gbk", "gb2312",
+        "gb231280", "cp936", "xgbk", "gb18030", "big5", "big5hkscs", "cp950", "csbig5",
+        "shiftjis", "sjis", "cp932", "windows31j", "ms932", "xsjis", "eucjp", "xeucjp", "euckr",
+        "cp949", "windows949", "ksc5601", "ksc56011987", "windows1252", "cp1252", "latin1",
+        "iso88591", "windows1251", "cp1251",
+    ];
+
+    #[test]
+    fn alias_table_is_sorted_unique_and_matches_supported_encodings() {
+        assert_eq!(ALIAS_TABLE.len(), 36);
+        assert_eq!(OLD_ALIAS_KEYS.len(), ALIAS_TABLE.len());
+        for pair in ALIAS_TABLE.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "alias table must be sorted & unique");
+        }
+        for &(key, id) in ALIAS_TABLE {
+            assert!(
+                SUPPORTED_ENCODINGS.iter().any(|s| s.id == id),
+                "alias {key:?} maps to unsupported {id:?}"
+            );
+            assert_eq!(lookup_alias_key(key.as_bytes()), Some(id));
+            assert_eq!(legacy_normalize_encoding(key), Some(id));
+            assert!(OLD_ALIAS_KEYS.contains(&key), "missing old alias key {key:?}");
+        }
+        for &key in OLD_ALIAS_KEYS {
+            assert!(
+                ALIAS_TABLE.iter().any(|(k, _)| *k == key),
+                "table missing old alias key {key:?}"
+            );
+        }
+        for spec in SUPPORTED_ENCODINGS {
+            assert_eq!(normalize_encoding(spec.id), Some(spec.id));
+            assert_eq!(normalize_encoding(&legacy_alias_key(spec.id)), Some(spec.id));
+        }
+    }
+
+    #[test]
+    fn normalize_encoding_matches_legacy_for_all_aliases_and_variants() {
+        let mut inputs: Vec<String> = Vec::new();
+        for &(key, _) in ALIAS_TABLE {
+            inputs.push(key.to_string());
+            inputs.push(key.to_uppercase());
+            let mut titled = String::new();
+            for (i, c) in key.chars().enumerate() {
+                if i % 2 == 0 {
+                    titled.extend(c.to_uppercase());
+                } else {
+                    titled.push(c);
+                }
+            }
+            inputs.push(titled);
+            inputs.push(format!(" \t{}\r\n", key));
+            inputs.push(format!("\u{a0}{}\u{a0}", key));
+            inputs.push(format!("\u{3000}{} ", key.to_uppercase()));
+            inputs.push(format!("_{}_-_{}", key, key));
+            let mut sep = String::new();
+            for (i, c) in key.chars().enumerate() {
+                if i > 0 {
+                    sep.push(['_', '-', ' '][i % 3]);
+                }
+                sep.push(c);
+            }
+            inputs.push(sep);
+        }
+        for spec in SUPPORTED_ENCODINGS {
+            inputs.push(spec.id.to_string());
+            inputs.push(spec.id.to_uppercase());
+            inputs.push(format!("  {}  ", spec.id));
+        }
+        for input in inputs {
+            assert_eq!(
+                normalize_encoding(&input),
+                legacy_normalize_encoding(&input),
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_encoding_edge_inputs_match_legacy() {
+        let long_unknown_1k = "x".repeat(1000);
+        let long_unknown_10k = "x".repeat(10_000);
+        let long_repeated = "utf8".repeat(1000);
+        let spaced = format!("u{}t_f-8", " ".repeat(1000));
+        let underscored = format!("u{}tf-8", "_".repeat(1000));
+        let cases: Vec<(String, Option<&'static str>)> = vec![
+            (String::new(), None),
+            (" ".into(), None),
+            ("  \t\n".into(), None),
+            ("\t\n\x0b\x0c\r ".into(), None),
+            ("utf-7".into(), None),
+            ("utf-32".into(), None),
+            ("unknown".into(), None),
+            ("utf\t8".into(), None),
+            ("utf 8".into(), Some("utf-8")),
+            ("utf--8".into(), Some("utf-8")),
+            ("u t f - 8".into(), Some("utf-8")),
+            ("u___t--f  8".into(), Some("utf-8")),
+            (spaced, Some("utf-8")),
+            (underscored, Some("utf-8")),
+            (long_unknown_1k, None),
+            (long_unknown_10k, None),
+            (long_repeated, None),
+            ("\u{a0}utf-8".into(), Some("utf-8")),
+            ("utf-8\u{a0}".into(), Some("utf-8")),
+            ("\u{3000}UTF_8 ".into(), Some("utf-8")),
+            ("utf\u{a0}8".into(), None),
+            ("üTf-8".into(), None),
+            ("İ".into(), None),
+            ("UTF-8\u{0301}".into(), None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_encoding(&input), expected, "input={input:?}");
+            assert_eq!(
+                normalize_encoding(&input),
+                legacy_normalize_encoding(&input),
+                "legacy mismatch input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trim_line_cr_matches_legacy_across_encodings_and_edges() {
+        let long_cr = vec![b'a'; 1024 * 1024 + 3]
+            .into_iter()
+            .chain(std::iter::once(b'\r'))
+            .collect::<Vec<u8>>();
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"line",
+            b"line\r",
+            b"\r",
+            b"line\r\r",
+            b"a\rb",
+            b"A\0\r\0",
+            b"\r\0",
+            b"\r\0A\0",
+            b"A\0\r",
+            b"A\0\r\0\r\0",
+            b"\0A\0\r",
+            b"\0\r",
+            b"\0\r\0A",
+            b"\0A\r",
+            b"\0\r\0\r",
+            b"\0x",
+            b"\r\0\r\0",
+            &[0xc4, 0xe3, 0xba, 0xc3, b'\r'],
+            &long_cr,
+        ];
+        let mut inputs: Vec<String> = SUPPORTED_ENCODINGS
+            .iter()
+            .map(|s| s.id.to_string())
+            .collect();
+        inputs.extend(ALIAS_TABLE.iter().map(|(k, _)| k.to_string()));
+        inputs.push(String::new());
+        inputs.push("unknown".into());
+        inputs.push("UTF-16 LE".into());
+        for encoding in &inputs {
+            for bytes in &cases {
+                assert_eq!(
+                    trim_line_cr(bytes, encoding),
+                    legacy_trim_line_cr(bytes, encoding),
+                    "encoding={encoding:?} bytes_len={}",
+                    bytes.len()
+                );
+            }
+        }
+        assert_eq!(trim_line_cr(b"line\r", "utf-8"), b"line");
+        assert_eq!(trim_line_cr(b"line\r", "gbk"), b"line");
+        assert_eq!(trim_line_cr(b"\r", "latin1"), b"");
+        assert_eq!(trim_line_cr(b"A\0\r\0", "utf-16-le"), b"A\0");
+        assert_eq!(trim_line_cr(b"\r\0", "utf-16-le"), b"");
+        assert_eq!(trim_line_cr(b"A\0\r", "utf-16-le"), b"A\0\r");
+        assert_eq!(trim_line_cr(b"\0A\0\r", "utf-16-be"), b"\0A");
+        assert_eq!(trim_line_cr(b"\0\r", "utf-16-be"), b"");
+        assert_eq!(trim_line_cr(b"\0A\r", "utf-16-be"), b"\0A\r");
+        assert_eq!(trim_line_cr(b"line\r", ""), b"line");
+        assert_eq!(trim_line_cr(b"line\r", "unknown"), b"line");
+    }
+
+    fn sample_bytes(canonical: &str) -> Vec<Vec<u8>> {
+        let enc = encoding_rs_for(canonical);
+        let encoded = enc.encode("2026-12-31 12:00:00 INFO 中文 test").0.into_owned();
+        let with_crlf = enc.encode("alpha\r\nbeta").0.into_owned();
+        let mut cases = vec![
+            Vec::new(),
+            b"plain ascii".to_vec(),
+            encoded,
+            with_crlf,
+            b"\xef\xbb\xbfBOM line".to_vec(),
+            vec![0xff, 0xfe, 0xfd, 0x00],
+            b"alpha\r".to_vec(),
+            b"alpha\r\r".to_vec(),
+        ];
+        if canonical == "utf-16-le" || canonical == "utf-16-be" {
+            cases.push(vec![0x41, 0x00, 0x0d]);
+            cases.push(vec![0x00, 0xd8, 0x41, 0x00]);
+            let mut odd = enc.encode("odd tail").0.into_owned();
+            odd.push(0x00);
+            cases.push(odd);
+        }
+        if canonical == "utf-8" {
+            cases.push(b"bad \xff end".to_vec());
+            cases.push(b"valid borrowed".to_vec());
+        }
+        cases
+    }
+
+    #[test]
+    fn decode_functions_match_legacy_for_all_encodings() {
+        let mut alias_inputs: Vec<(String, &'static str)> = SUPPORTED_ENCODINGS
+            .iter()
+            .map(|s| (s.id.to_string(), s.id))
+            .collect();
+        for &(key, id) in ALIAS_TABLE {
+            alias_inputs.push((key.to_string(), id));
+            alias_inputs.push((key.to_uppercase(), id));
+        }
+        for (encoding, canonical) in &alias_inputs {
+            for bytes in sample_bytes(canonical) {
+                let expected_trim = legacy_trim_line_cr(&bytes, canonical);
+                assert_eq!(
+                    trim_line_cr(&bytes, encoding),
+                    expected_trim,
+                    "trim encoding={encoding:?} canonical={canonical}"
+                );
+                let expected_cow = legacy_decode_cow(&bytes, canonical);
+                let actual_cow = decode_cow(&bytes, encoding);
+                assert_eq!(actual_cow, expected_cow, "cow encoding={encoding:?}");
+                assert_eq!(decode_bytes(&bytes, encoding), expected_cow);
+                assert_eq!(
+                    decode_bytes(&bytes, encoding),
+                    legacy_decode_cow(&bytes, canonical).into_owned()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_preserves_borrowed_and_invalid_semantics() {
+        let borrowed = decode_cow(b"valid borrowed", "utf-8");
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed, "valid borrowed");
+        let owned = decode_cow(b"bad \xff end", "utf-8");
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned, "bad \u{fffd} end");
+        assert!(matches!(
+            decode_cow(b"valid borrowed", "UTF-8"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn encoding_rs_mapping_spec_and_bom_do_not_drift() {
+        let expected: &[(&str, &'static Encoding)] = &[
+            ("utf-8", UTF_8),
+            ("utf-16-le", UTF_16LE),
+            ("utf-16-be", UTF_16BE),
+            ("gbk", GBK),
+            ("gb18030", GB18030),
+            ("big5", BIG5),
+            ("shift_jis", SHIFT_JIS),
+            ("euc-jp", EUC_JP),
+            ("euc-kr", EUC_KR),
+            ("windows-1252", WINDOWS_1252),
+            ("windows-1251", WINDOWS_1251),
+        ];
+        assert_eq!(expected.len(), SUPPORTED_ENCODINGS.len());
+        for item in SUPPORTED_ENCODINGS {
+            let (_, enc) = expected.iter().find(|(id, _)| *id == item.id).unwrap();
+            assert!(std::ptr::eq(encoding_rs_for(item.id), *enc), "id={}", item.id);
+            assert_eq!(spec(item.id).id, item.id);
+            assert_eq!(spec(&legacy_alias_key(item.id)).id, item.id);
+            assert_eq!(bom_length(item.bom, item.id), item.bom.len());
+            assert_eq!(bom_length(item.bom, &legacy_alias_key(item.id)), item.bom.len());
+            for &(alias, canonical) in ALIAS_TABLE {
+                if canonical == item.id {
+                    let normalized = normalize_encoding(alias).unwrap();
+                    assert!(std::ptr::eq(encoding_rs_for(normalized), *enc), "alias={alias}");
+                    assert_eq!(spec(alias).id, item.id);
+                }
+            }
+        }
+        // `encoding_rs_for` 仅接受 canonical id，别名/未知字符串保持旧行为回退 UTF-8。
+        assert!(std::ptr::eq(encoding_rs_for("unknown"), UTF_8));
+        assert!(std::ptr::eq(encoding_rs_for("cp950"), UTF_8));
+        assert!(std::ptr::eq(encoding_rs_for("GBK"), UTF_8));
+        assert_eq!(resolve_encoding(Some("bad"), b"").unwrap_err(), "Unsupported encoding: \"bad\"");
+        assert_eq!(resolve_encoding(Some("UTF-16 LE"), b"").unwrap().encoding, "utf-16-le");
+        assert_eq!(resolve_encoding(None, b"plain").unwrap().encoding, "utf-8");
+        assert_eq!(bom_length(b"\xef\xbb\xbfabc", "utf_8"), 3);
+        assert_eq!(bom_length(b"\xff\xfea\0", "utf-16-le"), 2);
+        assert_eq!(bom_length(b"\xfe\xff\0a", "UTF-16 BE"), 2);
+        assert_eq!(bom_length(b"plain", "utf-8"), 0);
+        assert_eq!(list_encoding_options().len(), SUPPORTED_ENCODINGS.len());
+    }
+
+    #[test]
+    fn source_file_line_methods_match_legacy_for_all_encodings() {
+        for spec in SUPPORTED_ENCODINGS {
+            let alias = ALIAS_TABLE
+                .iter()
+                .find(|(_, id)| *id == spec.id)
+                .map(|(k, _)| *k)
+                .unwrap_or(spec.id);
+            let fixture = encoding_rs_for(spec.id)
+                .encode("alpha\r\nbeta\rline")
+                .0
+                .into_owned();
+            let source =
+                SourceFile::from_memory("fixture.log", fixture.clone(), Some(alias), 1).unwrap();
+            assert_eq!(source.encoding, spec.id);
+            assert_eq!(source.encoding_label, spec.label);
+            for bytes in sample_bytes(spec.id) {
+                let expected_trim = legacy_trim_line_cr(&bytes, spec.id);
+                assert_eq!(
+                    source.line_content_bytes(&bytes),
+                    expected_trim,
+                    "line_content_bytes id={}",
+                    spec.id
+                );
+                let expected_text = legacy_decode_cow(expected_trim, spec.id).into_owned();
+                let cow = source.decode_cow(&bytes);
+                assert_eq!(cow, expected_text, "decode_cow id={}", spec.id);
+                assert_eq!(
+                    source.decode_line(&bytes),
+                    expected_text,
+                    "decode_line id={}",
+                    spec.id
+                );
+            }
+            if spec.id == "utf-8" {
+                assert!(matches!(
+                    source.decode_cow(b"valid borrowed\r"),
+                    Cow::Borrowed(_)
+                ));
+                assert!(matches!(
+                    source.decode_cow(b"bad \xff end"),
+                    Cow::Owned(_)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn bom_and_utf16_detection() {

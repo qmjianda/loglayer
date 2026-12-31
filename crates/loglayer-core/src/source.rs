@@ -1,6 +1,7 @@
 //! 本地不可变文件源、稀疏块行目录与有界行读取。
 
 use crate::encoding::{self, EncodingSpec};
+use crate::text_validation::{self, TextInspection, ValidationError};
 use memchr::memchr;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
@@ -75,76 +76,166 @@ fn find_break(data: &[u8], from: usize, lb: &[u8]) -> Option<usize> {
     None
 }
 
+/// 稀疏行目录的增量构建状态机：`LineIndex::build` 与单趟校验观察者共用，
+/// 保证 BOM/空文件/EOF 换行/检查点阈值追平语义只有一份实现。
+#[derive(Debug)]
+pub(crate) struct LineIndexBuilder {
+    checkpoints: Vec<Checkpoint>,
+    line_count: u64,
+    bom_len: usize,
+    line_break: &'static [u8],
+    size: u64,
+    next_checkpoint: u64,
+    empty: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineIndexBuilderSnapshot {
+    checkpoint_len: usize,
+    line_count: u64,
+    next_checkpoint: u64,
+}
+
+impl LineIndexBuilder {
+    pub(crate) fn new(size: u64, bom_len: usize, line_break: &'static [u8]) -> Self {
+        let empty = bom_len as u64 >= size;
+        let (checkpoints, next_checkpoint) = if empty {
+            (Vec::new(), bom_len as u64 + BLOCK_BYTES)
+        } else {
+            (
+                vec![Checkpoint { offset: bom_len as u64, line: 0 }],
+                bom_len as u64 + BLOCK_BYTES,
+            )
+        };
+        Self {
+            checkpoints,
+            line_count: 0,
+            bom_len,
+            line_break,
+            size,
+            next_checkpoint,
+            empty,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    fn push_checkpoint(&mut self, next: u64, line: u64) {
+        if next >= self.size {
+            return;
+        }
+        if next >= self.next_checkpoint {
+            self.checkpoints.push(Checkpoint { offset: next, line });
+            while next >= self.next_checkpoint {
+                self.next_checkpoint += BLOCK_BYTES;
+            }
+        }
+    }
+
+    /// 记录一个换行 break 位置（字节偏移）。
+    pub(crate) fn on_newline(&mut self, break_pos: u64) {
+        if self.empty {
+            return;
+        }
+        self.line_count += 1;
+        let next = break_pos + self.line_break.len() as u64;
+        let line = self.line_count;
+        self.push_checkpoint(next, line);
+    }
+
+    /// SSE2 块内换行掩码：仅当向量可能跨过检查点阈值时逐位枚举。
+    /// 跨阈值换行的行号 = 向量前累计行数 + 该换行在掩码低位的置位数 + 1。
+    pub(crate) fn on_newline_mask(&mut self, abs: u64, mask: u32) {
+        if self.empty || mask == 0 {
+            return;
+        }
+        let base_line = self.line_count;
+        self.line_count += mask.count_ones() as u64;
+        if abs.saturating_add(16) < self.next_checkpoint {
+            return;
+        }
+        let mut bits = mask;
+        while bits != 0 {
+            let tz = bits.trailing_zeros();
+            let before = (mask & ((1u32 << tz) - 1)).count_ones() as u64;
+            let next = abs + tz as u64 + 1;
+            let line = base_line + before + 1;
+            self.push_checkpoint(next, line);
+            bits &= bits - 1;
+        }
+    }
+
+    pub(crate) fn state_snapshot(&self) -> LineIndexBuilderSnapshot {
+        LineIndexBuilderSnapshot {
+            checkpoint_len: self.checkpoints.len(),
+            line_count: self.line_count,
+            next_checkpoint: self.next_checkpoint,
+        }
+    }
+
+    pub(crate) fn restore_state(&mut self, snapshot: LineIndexBuilderSnapshot) {
+        self.checkpoints.truncate(snapshot.checkpoint_len);
+        self.line_count = snapshot.line_count;
+        self.next_checkpoint = snapshot.next_checkpoint;
+    }
+
+    pub(crate) fn finish(mut self, ended_with_break: bool) -> LineIndex {
+        if self.empty {
+            return LineIndex {
+                checkpoints: Vec::new(),
+                line_count: 0,
+                bom_len: self.bom_len,
+                line_break: self.line_break,
+                size: self.size,
+                next_checkpoint: self.next_checkpoint,
+            };
+        }
+        if !ended_with_break {
+            self.line_count += 1;
+        }
+        LineIndex {
+            checkpoints: self.checkpoints,
+            line_count: self.line_count,
+            bom_len: self.bom_len,
+            line_break: self.line_break,
+            size: self.size,
+            next_checkpoint: self.next_checkpoint,
+        }
+    }
+}
+
 impl LineIndex {
     pub fn build(data: &[u8], encoding: &str) -> Self {
         let sp = encoding::spec(encoding);
         let size = data.len() as u64;
         let bom_len = encoding::bom_length(data, sp.id);
-        if bom_len as u64 >= size {
-            return Self {
-                checkpoints: Vec::new(),
-                line_count: 0,
-                bom_len,
-                line_break: sp.line_break,
-                size,
-                next_checkpoint: bom_len as u64 + BLOCK_BYTES,
-            };
+        let mut builder = LineIndexBuilder::new(size, bom_len, sp.line_break);
+        if builder.is_empty() {
+            return builder.finish(false);
         }
-
-        let mut checkpoints = vec![Checkpoint { offset: bom_len as u64, line: 0 }];
-        let mut next_cp = bom_len as u64 + BLOCK_BYTES;
-        let mut line_count: u64 = 0;
         let skip = bom_len;
-
         if sp.line_break.len() == 1 {
             let needle = sp.line_break[0];
-            let mut pos = skip;
-            let mut ended_at_eof = false;
             for rel in memchr::memchr_iter(needle, &data[skip..]) {
-                let break_pos = skip + rel;
-                let next = break_pos + 1;
-                line_count += 1;
-                if next >= data.len() {
-                    pos = next;
-                    ended_at_eof = true;
-                    break;
-                }
-                pos = next;
-                if next as u64 >= next_cp {
-                    checkpoints.push(Checkpoint { offset: next as u64, line: line_count });
-                    while next as u64 >= next_cp {
-                        next_cp += BLOCK_BYTES;
-                    }
-                }
-            }
-            if !ended_at_eof && pos < data.len() {
-                line_count += 1;
+                builder.on_newline((skip + rel) as u64);
             }
         } else {
             let mut pos = skip;
             loop {
                 let Some(break_pos) = find_break(data, pos, sp.line_break) else {
-                    if pos < data.len() {
-                        line_count += 1;
-                    }
                     break;
                 };
-                line_count += 1;
+                builder.on_newline(break_pos as u64);
                 let next = break_pos + sp.line_break.len();
                 if next >= data.len() {
                     break;
                 }
                 pos = next;
-                if next as u64 >= next_cp {
-                    checkpoints.push(Checkpoint { offset: next as u64, line: line_count });
-                    while next as u64 >= next_cp {
-                        next_cp += BLOCK_BYTES;
-                    }
-                }
             }
         }
-
-        Self { checkpoints, line_count, bom_len, line_break: sp.line_break, size, next_checkpoint: next_cp }
+        builder.finish(data.ends_with(sp.line_break))
     }
 
     /// 追加更新稀疏目录：只扫描旧末尾之后的新字节，保持检查点/行数语义与全量构建一致。
@@ -306,6 +397,15 @@ impl<'a> RawLineIter<'a> {
         }
     }
 
+    /// 轻量扫描用构造器：与 `from_start` 共享同一行切分推进逻辑与空/仅 BOM 语义。
+    fn from_scan(data: &'a [u8], bom_len: usize, line_break: &'static [u8]) -> Self {
+        if bom_len >= data.len() {
+            Self { data, pos: data.len(), line: 0, line_break }
+        } else {
+            Self { data, pos: bom_len, line: 0, line_break }
+        }
+    }
+
     pub fn from_line(index: &LineIndex, data: &'a [u8], line: u64) -> Option<Self> {
         let pos = index.locate(data, line)?;
         Some(Self { data, pos, line, line_break: index.line_break })
@@ -338,6 +438,138 @@ impl<'a> Iterator for RawLineIter<'a> {
         let line = self.line;
         self.line += 1;
         Some((line, &self.data[start..end]))
+    }
+}
+
+/// 合法物理行所属检查点块下标；空源/仅 BOM/越界返回 None。
+fn checkpoint_block_index(index: &LineIndex, line: u64) -> Option<usize> {
+    if line >= index.line_count || index.checkpoints.is_empty() {
+        return None;
+    }
+    let count = index.checkpoints.partition_point(|cp| cp.line <= line);
+    count.checked_sub(1)
+}
+
+#[cfg(test)]
+mod cursor_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static JUMPS: Cell<usize> = const { Cell::new(0) };
+        static ADVANCES: Cell<usize> = const { Cell::new(0) };
+        static DECODES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        JUMPS.with(|c| c.set(0));
+        ADVANCES.with(|c| c.set(0));
+        DECODES.with(|c| c.set(0));
+    }
+
+    pub(super) fn snapshot() -> (usize, usize, usize) {
+        (
+            JUMPS.with(|c| c.get()),
+            ADVANCES.with(|c| c.get()),
+            DECODES.with(|c| c.get()),
+        )
+    }
+
+    pub(super) fn record_jump() {
+        JUMPS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_advance() {
+        ADVANCES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_decode() {
+        DECODES.with(|c| c.set(c.get() + 1));
+    }
+}
+
+/// 升序/乱序物理行批量读取的内部游标：同一检查点块内顺序推进，跨块时
+/// 通过 `RawLineIter::from_line` 从目标最近检查点重新定位，避免重复重扫前缀或线性跨块扫描。
+struct SortedLineCursor<'a> {
+    source: &'a SourceFile,
+    iter: Option<RawLineIter<'a>>,
+    next_line: u64,
+    block: usize,
+}
+
+impl<'a> SortedLineCursor<'a> {
+    fn new(source: &'a SourceFile) -> Self {
+        Self {
+            source,
+            iter: None,
+            next_line: 0,
+            block: 0,
+        }
+    }
+
+    fn read_line(&mut self, target: u64) -> Option<String> {
+        if target >= self.source.line_count() {
+            return None;
+        }
+        let Some(target_block) = checkpoint_block_index(&self.source.index, target) else {
+            return None;
+        };
+        let can_advance = self.iter.is_some()
+            && self.block == target_block
+            && self.next_line <= target;
+        if can_advance {
+            while self.next_line < target {
+                let advanced = match self.iter.as_mut() {
+                    Some(iter) => match iter.next() {
+                        Some((line, _)) if line == self.next_line => true,
+                        _ => false,
+                    },
+                    None => false,
+                };
+                if !advanced {
+                    self.iter = None;
+                    break;
+                }
+                self.next_line += 1;
+                #[cfg(test)]
+                cursor_probe::record_advance();
+            }
+        }
+        if self.iter.is_none() {
+            #[cfg(test)]
+            cursor_probe::record_jump();
+            self.iter = RawLineIter::from_line(&self.source.index, self.source.data(), target);
+            if self.iter.is_none() {
+                return None;
+            }
+            self.next_line = target;
+            self.block = target_block;
+        } else if self.block != target_block || self.next_line != target {
+            // 顺序推进只可能在同块且 next_line == target 时到达这里；
+            // 其他情况防御性回退到跳转，保证起点与目标行严格对齐。
+            #[cfg(test)]
+            cursor_probe::record_jump();
+            self.iter = RawLineIter::from_line(&self.source.index, self.source.data(), target);
+            if self.iter.is_none() {
+                return None;
+            }
+            self.next_line = target;
+            self.block = target_block;
+        }
+        let decoded = match self.iter.as_mut().and_then(|iter| iter.next()) {
+            Some((line, bytes)) if line == target => {
+                #[cfg(test)]
+                cursor_probe::record_decode();
+                Some(self.source.decode_line(bytes))
+            }
+            _ => None,
+        };
+        if decoded.is_none() {
+            self.iter = None;
+        } else {
+            self.next_line = target.saturating_add(1);
+            self.block = target_block;
+        }
+        decoded
     }
 }
 
@@ -417,6 +649,62 @@ pub fn file_content_fingerprint(path: &Path) -> std::io::Result<String> {
         read_window(&mut file, start)?;
     }
     Ok(hasher.finalize_hex())
+}
+
+/// 工作区搜索等只需逐行扫描的场景使用的轻量源：
+/// 只做 mmap、同采样编码检测与 `bom_length`，不构建稀疏行目录、不计算内容指纹。
+pub struct ScanSource {
+    mmap: Option<Mmap>,
+    encoding: String,
+    line_break: &'static [u8],
+    bom_len: usize,
+}
+
+impl ScanSource {
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let mmap = if size > 0 {
+            Some(unsafe { MmapOptions::new().map(&file)? })
+        } else {
+            None
+        };
+        let data: &[u8] = mmap.as_ref().map(|m| &m[..]).unwrap_or(&[]);
+        let sample_len = (size as usize).min(65536);
+        let detection = encoding::resolve_encoding(None, &data[..sample_len])
+            .map_err(CoreError::InvalidEncoding)?;
+        let sp = encoding::spec(&detection.encoding);
+        let bom_len = encoding::bom_length(data, sp.id);
+        Ok(Self {
+            mmap,
+            encoding: detection.encoding,
+            line_break: sp.line_break,
+            bom_len,
+        })
+    }
+
+    pub fn encoding(&self) -> &str {
+        &self.encoding
+    }
+
+    pub fn is_single_byte_line_break(&self) -> bool {
+        self.line_break.len() == 1
+    }
+
+    pub fn data(&self) -> &[u8] {
+        self.mmap.as_ref().map(|m| &m[..]).unwrap_or(&[])
+    }
+
+    pub fn raw_lines(&self) -> RawLineIter<'_> {
+        RawLineIter::from_scan(self.data(), self.bom_len, self.line_break)
+    }
+
+    pub fn decode_line(&self, bytes: &[u8]) -> String {
+        encoding::decode_bytes(
+            encoding::trim_line_cr(bytes, &self.encoding),
+            &self.encoding,
+        )
+    }
 }
 
 /// 不可变源版本：mmap/内存字节 + 编码 + 稀疏块行目录。
@@ -500,7 +788,280 @@ impl SourceProvider for FileSourceProvider {
     }
 }
 
+pub struct ValidatedSource {
+    pub inspection: TextInspection,
+    pub source: SourceFile,
+}
+
+fn validation_error_to_core(error: ValidationError) -> CoreError {
+    match error {
+        ValidationError::Io(err) => CoreError::Io(err),
+        ValidationError::Cancelled => CoreError::Cancelled,
+        ValidationError::UnsupportedEncoding(message) => CoreError::InvalidEncoding(message),
+    }
+}
+
+/// 扫描行计数抽象：生产构建使用零大小空计数器（编译期内联为空），测试构建可累计真实解码/解析行数。
+trait LatestScanCounter: Send + Default {
+    fn add(&mut self, lines: u64);
+    fn total(&self) -> u64;
+}
+
+#[cfg(not(test))]
+struct NoLatestScanCounter;
+
+#[cfg(not(test))]
+impl Default for NoLatestScanCounter {
+    fn default() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(test))]
+impl LatestScanCounter for NoLatestScanCounter {
+    #[inline(always)]
+    fn add(&mut self, _lines: u64) {}
+
+    #[inline(always)]
+    fn total(&self) -> u64 {
+        0
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestLatestScanCounter {
+    lines: u64,
+}
+
+#[cfg(test)]
+impl LatestScanCounter for TestLatestScanCounter {
+    fn add(&mut self, lines: u64) {
+        self.lines += lines;
+    }
+
+    fn total(&self) -> u64 {
+        self.lines
+    }
+}
+
+fn merge_latest_scan<C: LatestScanCounter>(
+    a: (Option<chrono::NaiveDateTime>, C),
+    b: (Option<chrono::NaiveDateTime>, C),
+) -> (Option<chrono::NaiveDateTime>, C) {
+    let (a_ts, mut a_counter) = a;
+    let (b_ts, b_counter) = b;
+    a_counter.add(b_counter.total());
+    let latest = match (a_ts, b_ts) {
+        (Some(x), Some(y)) => Some(if x > y { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    (latest, a_counter)
+}
+
+#[cfg(test)]
+pub(crate) mod latest_scan_probe {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Entry {
+        init_calls: usize,
+        last_scan: Option<(u64, u64)>,
+    }
+
+    static ENTRIES: OnceLock<Mutex<HashMap<usize, Entry>>> = OnceLock::new();
+
+    fn with_entry<R>(ptr: usize, f: impl FnOnce(&mut Entry) -> R) -> R {
+        let mut guard = ENTRIES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(ptr).or_default();
+        f(entry)
+    }
+
+    pub(crate) fn reset(ptr: usize) {
+        let mut guard = ENTRIES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&ptr);
+    }
+
+    pub(crate) fn record_init(ptr: usize) {
+        with_entry(ptr, |entry| entry.init_calls += 1);
+    }
+
+    pub(crate) fn init_calls(ptr: usize) -> usize {
+        with_entry(ptr, |entry| entry.init_calls)
+    }
+
+    pub(crate) fn record_scan(ptr: usize, from_line: u64, lines: u64) {
+        with_entry(ptr, |entry| entry.last_scan = Some((from_line, lines)));
+    }
+
+    pub(crate) fn last_scan(ptr: usize) -> Option<(u64, u64)> {
+        with_entry(ptr, |entry| entry.last_scan)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OPEN_INDEX_BUILDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        OPEN_INDEX_BUILDERS.with(|count| count.set(0));
+    }
+
+    pub(crate) fn count() -> usize {
+        OPEN_INDEX_BUILDERS.with(|count| count.get())
+    }
+
+    pub(crate) fn record_open_index_builder() {
+        OPEN_INDEX_BUILDERS.with(|count| count.set(count.get() + 1));
+    }
+}
+
 impl SourceFile {
+    /// 校验并打开本地文件：合法 UTF-8 路径在同一份 mmap 上单趟完成严格校验与稀疏索引，
+    /// 其余编码/非法/二进制/编码不匹配回退既有逻辑，字段与旧 validate + open 逐项一致。
+    pub fn open_validated(
+        path: &Path,
+        source_path: &Path,
+        compressed: bool,
+        requested_encoding: Option<&str>,
+        generation: u64,
+        progress: Option<&dyn Fn(u32)>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<ValidatedSource, CoreError> {
+        let resolved = std::fs::canonicalize(path)?;
+        let canonical_requested = text_validation::normalize_requested_encoding(requested_encoding)
+            .map_err(validation_error_to_core)?;
+        let file = File::open(&resolved)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        let mmap = if size > 0 {
+            Some(unsafe { MmapOptions::new().map(&file)? })
+        } else {
+            None
+        };
+        let data: &[u8] = mmap.as_ref().map(|m| &m[..]).unwrap_or(&[]);
+
+        let quick = match progress {
+            Some(callback) => {
+                let quick_progress =
+                    |pct: u32| callback((pct.min(100) as u64 * 85 / 100) as u32);
+                text_validation::inspect_mapped_quick_for_open(
+                    data,
+                    &metadata,
+                    &resolved,
+                    canonical_requested,
+                    cancel,
+                    Some(&quick_progress),
+                )
+            }
+            None => text_validation::inspect_mapped_quick_for_open(
+                data,
+                &metadata,
+                &resolved,
+                canonical_requested,
+                cancel,
+                None,
+            ),
+        }
+        .map_err(validation_error_to_core)?;
+        let (inspection, index) = quick;
+
+        if inspection.status == "valid" {
+            if let Some(callback) = progress {
+                callback(85);
+            }
+            if let Some(index) = index {
+                let sp = encoding::spec(&inspection.encoding);
+                let content_fingerprint = content_fingerprint(data);
+                let source = Self {
+                    path: path.to_path_buf(),
+                    source_path: source_path.to_path_buf(),
+                    compressed,
+                    size,
+                    encoding: inspection.encoding.clone(),
+                    encoding_label: sp.label.to_string(),
+                    encoding_source: inspection
+                        .encoding_source
+                        .clone()
+                        .unwrap_or_else(|| "user".to_string()),
+                    backing: match mmap {
+                        Some(m) => Backing::Mmap(Arc::new(m)),
+                        None => Backing::Empty,
+                    },
+                    index,
+                    generation,
+                    content_fingerprint,
+                    latest_timestamp: OnceLock::new(),
+                    cutoff_bytes: None,
+                };
+                return Ok(ValidatedSource { inspection, source });
+            }
+            let mut source = Self::open(
+                path,
+                source_path,
+                compressed,
+                Some(inspection.encoding.as_str()),
+                generation,
+            )?;
+            if let Some(encoding_source) = inspection.encoding_source.as_deref() {
+                source.encoding_source = encoding_source.to_string();
+            }
+            return Ok(ValidatedSource { inspection, source });
+        }
+
+        let full = match progress {
+            Some(callback) => {
+                let full_progress =
+                    |pct: u32| callback(85 + (pct.min(100) as u64 * 10 / 100) as u32);
+                text_validation::inspect_full_for_open(
+                    path,
+                    requested_encoding,
+                    cancel,
+                    Some(&full_progress),
+                )
+            }
+            None => text_validation::inspect_full_for_open(
+                path,
+                requested_encoding,
+                cancel,
+                None,
+            ),
+        }
+        .map_err(validation_error_to_core)?;
+        if let Some(callback) = progress {
+            callback(95);
+        }
+        if full.status != "valid" {
+            return Err(CoreError::InvalidLog(Box::new(full)));
+        }
+        let mut source = Self::open(
+            path,
+            source_path,
+            compressed,
+            Some(full.encoding.as_str()),
+            generation,
+        )?;
+        if let Some(encoding_source) = full.encoding_source.as_deref() {
+            source.encoding_source = encoding_source.to_string();
+        }
+        Ok(ValidatedSource {
+            inspection: full,
+            source,
+        })
+    }
+
     /// 从任意字节源构造不可变源版本；空文件/读取边界得到一致的空目录语义。
     pub fn from_provider(
         provider: &dyn SourceProvider,
@@ -651,8 +1212,49 @@ impl SourceFile {
     /// 全文件最大可解析时间戳（auto 格式）；结果按源版本缓存，增量追加只扫描后缀行延续。
     pub fn latest_timestamp(&self) -> Option<chrono::NaiveDateTime> {
         *self.latest_timestamp.get_or_init(|| {
+            #[cfg(test)]
+            latest_scan_probe::record_init(self.data().as_ptr() as usize);
+            self.scan_latest_timestamp_from(0)
+        })
+    }
+
+    /// 扫描 `[from_line, line_count)` 的并行块级最大 auto 时间戳（块内按逻辑行号跳过前缀行）。
+    fn scan_latest_timestamp_from(&self, from_line: u64) -> Option<chrono::NaiveDateTime> {
+        #[cfg(test)]
+        {
+            let (result, counter) =
+                self.scan_latest_timestamp_from_impl::<TestLatestScanCounter>(from_line);
+            latest_scan_probe::record_scan(
+                self.data().as_ptr() as usize,
+                from_line,
+                counter.total(),
+            );
+            result
+        }
+        #[cfg(not(test))]
+        {
+            self.scan_latest_timestamp_from_impl::<NoLatestScanCounter>(from_line)
+                .0
+        }
+    }
+
+    fn scan_latest_timestamp_from_impl<C: LatestScanCounter>(
+        &self,
+        from_line: u64,
+    ) -> (Option<chrono::NaiveDateTime>, C) {
+        let ranges = self.chunk_ranges_from(from_line);
+        if ranges.is_empty() {
+            return (None, C::default());
+        }
+        let line_break = self.index.line_break;
+        let scan_range = |range: &ChunkRange<'_>| -> (Option<chrono::NaiveDateTime>, C) {
             let mut latest: Option<chrono::NaiveDateTime> = None;
-            for (_, bytes) in self.raw_lines() {
+            let mut counter = C::default();
+            for (idx, bytes) in SourceFile::chunk_iter(range.bytes, range.line_start, line_break) {
+                if idx < from_line {
+                    continue;
+                }
+                counter.add(1);
                 let text = self.decode_cow(bytes);
                 if let Some(ts) = crate::time_index::parse_time_for_filter(&text, "auto") {
                     if latest.map(|value| ts > value).unwrap_or(true) {
@@ -660,7 +1262,17 @@ impl SourceFile {
                     }
                 }
             }
-            latest
+            (latest, counter)
+        };
+        if ranges.len() == 1 {
+            return scan_range(&ranges[0]);
+        }
+        crate::parallel::install(|| {
+            use rayon::prelude::*;
+            ranges
+                .par_iter()
+                .map(|range| scan_range(range))
+                .reduce(|| (None, C::default()), merge_latest_scan::<C>)
         })
     }
 
@@ -817,19 +1429,9 @@ impl SourceFile {
             } else {
                 old.line_count()
             };
-            let lines = if start_line == 0 {
-                Some(RawLineIter::from_start(&source.index, source.data()))
-            } else {
-                RawLineIter::from_line(&source.index, source.data(), start_line)
-            };
-            if let Some(mut lines) = lines {
-                while let Some((_, bytes)) = lines.next() {
-                    let text = source.decode_cow(bytes);
-                    if let Some(ts) = crate::time_index::parse_time_for_filter(&text, "auto") {
-                        if latest.map(|value| ts > value).unwrap_or(true) {
-                            latest = Some(ts);
-                        }
-                    }
+            if let Some(suffix) = source.scan_latest_timestamp_from(start_line) {
+                if latest.map(|value| suffix > value).unwrap_or(true) {
+                    latest = Some(suffix);
                 }
             }
             let _ = source.latest_timestamp.set(latest);
@@ -855,6 +1457,52 @@ impl SourceFile {
     pub fn read_physical_trimmed(&self, line: u64) -> Option<String> {
         let bytes = self.raw_line(line)?;
         Some(self.decode_trimmed(bytes))
+    }
+
+    /// 按输入顺序批量读取物理行内容；每项与逐行 `read_physical(lines[i])` 逐字节一致。
+    ///
+    /// 保留输入顺序、重复项返回相同内容、越界位置返回 None、空列表直接返回空；
+    /// 内部按行号排序去重后以检查点感知游标读取（同块顺序推进、跨块跳转），只解码目标行。
+    pub fn read_physical_lines(&self, lines: &[u64]) -> Vec<Option<String>> {
+        let n = lines.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![None; n];
+        if self.line_count() == 0 {
+            return out;
+        }
+        let line_count = self.line_count();
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        order.extend((0..n).filter(|&i| lines[i] < line_count));
+        if order.is_empty() {
+            return out;
+        }
+        if !order
+            .windows(2)
+            .all(|window| lines[window[0]] < lines[window[1]])
+        {
+            order.sort_by_key(|&i| (lines[i], i));
+        }
+        let mut cursor = SortedLineCursor::new(self);
+        let mut pos = 0;
+        while pos < order.len() {
+            let line = lines[order[pos]];
+            let first = pos;
+            pos += 1;
+            while pos < order.len() && lines[order[pos]] == line {
+                pos += 1;
+            }
+            let text = cursor.read_line(line);
+            let group = &order[first..pos];
+            if let Some((last, rest)) = group.split_last() {
+                for &i in rest {
+                    out[i] = text.clone();
+                }
+                out[*last] = text;
+            }
+        }
+        out
     }
 
     /// 顺序读取连续物理行窗口；返回长度固定为 count，越界位置为 None。
@@ -897,7 +1545,7 @@ impl SourceFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Seek, Write};
 
     fn temp_file(bytes: &[u8]) -> tempfile::NamedTempFile {
         let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -1176,6 +1824,1576 @@ mod tests {
         let src2 = SourceFile::open(f2.path(), f2.path(), false, Some("gbk"), 1).unwrap();
         assert_eq!(src2.line_count(), 2);
         assert_eq!(src2.read_physical(0).unwrap(), "中文");
+    }
+
+    #[test]
+    fn scan_source_matches_source_file_across_encodings_and_bom_boundaries() {
+        use crate::search::LineMatcher;
+        let matcher = LineMatcher::compile("ERROR", false, false, false, false).unwrap();
+        let mut utf16_le = b"\xff\xfe".to_vec();
+        for unit in "ok\n\u{feff}ERROR\r\nlast".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut utf16_be = b"\xfe\xff".to_vec();
+        for unit in "ok\nERROR\r\nlast\n".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let (gbk, _, _) = encoding_rs::GBK.encode("中文日志\r\nERROR 行\n错误\n");
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"\xef\xbb\xbf".to_vec(),
+            b"\xef\xbb".to_vec(),
+            b"\xef".to_vec(),
+            b"\xff\xfe".to_vec(),
+            b"\xfe\xff".to_vec(),
+            b"\xef\xbb\xbfalpha\r\n\xef\xbb\xbfERROR beta\r\nlong ".to_vec(),
+            b"alpha\r\nERROR tail".to_vec(),
+            b"a\nb\n".to_vec(),
+            b"single line no newline".to_vec(),
+            utf16_le,
+            utf16_be,
+            gbk.into_owned(),
+            b"caf\xe9 ERROR\r\nline2".to_vec(),
+        ];
+        for (index, bytes) in cases.iter().enumerate() {
+            let file = temp_file(bytes);
+            let full = SourceFile::open(file.path(), file.path(), false, None, 1);
+            let scan = ScanSource::open(file.path());
+            match (full, scan) {
+                (Ok(src), Ok(scan)) => {
+                    assert_eq!(
+                        src.encoding,
+                        scan.encoding(),
+                        "case {index}: 编码检测必须与 SourceFile 一致"
+                    );
+                    assert_eq!(
+                        src.index.line_break.len() == 1,
+                        scan.is_single_byte_line_break(),
+                        "case {index}: 换行模式必须一致"
+                    );
+                    let expected: Vec<(u64, Vec<u8>, String, bool)> = src
+                        .raw_lines()
+                        .map(|(idx, bytes)| {
+                            let matched = if src.index.line_break.len() == 1 {
+                                matcher.matches_bytes_with_encoding(bytes, true, &src.encoding)
+                            } else {
+                                matcher.matches_text(&src.decode_line(bytes))
+                            };
+                            (idx, bytes.to_vec(), src.decode_line(bytes), matched)
+                        })
+                        .collect();
+                    let actual: Vec<(u64, Vec<u8>, String, bool)> = scan
+                        .raw_lines()
+                        .map(|(idx, bytes)| {
+                            let matched = if scan.is_single_byte_line_break() {
+                                matcher.matches_bytes_with_encoding(bytes, true, scan.encoding())
+                            } else {
+                                matcher.matches_text(&scan.decode_line(bytes))
+                            };
+                            (idx, bytes.to_vec(), scan.decode_line(bytes), matched)
+                        })
+                        .collect();
+                    assert_eq!(expected, actual, "case {index}: bytes={bytes:?}");
+                    assert_eq!(
+                        src.index.bom_len, scan.bom_len,
+                        "case {index}: BOM 偏移必须与 LineIndex 一致"
+                    );
+                }
+                (Err(_), Err(_)) => {}
+                (full, scan) => panic!(
+                    "case {index}: SourceFile/ScanSource 打开结果不一致: full_ok={} scan_ok={}",
+                    full.is_ok(),
+                    scan.is_ok()
+                ),
+            }
+        }
+    }
+
+    fn map_test_validation_error(error: crate::text_validation::ValidationError) -> CoreError {
+        match error {
+            crate::text_validation::ValidationError::Io(err) => CoreError::Io(err),
+            crate::text_validation::ValidationError::Cancelled => CoreError::Cancelled,
+            crate::text_validation::ValidationError::UnsupportedEncoding(message) => {
+                CoreError::InvalidEncoding(message)
+            }
+        }
+    }
+
+    fn legacy_open_for_compare(
+        path: &Path,
+        source_path: &Path,
+        compressed: bool,
+        requested: Option<&str>,
+        generation: u64,
+    ) -> Result<(crate::text_validation::TextInspection, SourceFile), CoreError> {
+        let inspection = crate::text_validation::validate_log_file(path, requested)
+            .map_err(map_test_validation_error)?;
+        if inspection.status != "valid" {
+            return Err(CoreError::InvalidLog(Box::new(inspection)));
+        }
+        let mut source = SourceFile::open(
+            path,
+            source_path,
+            compressed,
+            Some(inspection.encoding.as_str()),
+            generation,
+        )?;
+        if let Some(encoding_source) = inspection.encoding_source.as_deref() {
+            source.encoding_source = encoding_source.to_string();
+        }
+        Ok((inspection, source))
+    }
+
+    fn assert_line_index_eq(left: &LineIndex, right: &LineIndex) {
+        assert_eq!(left.checkpoints, right.checkpoints);
+        assert_eq!(left.line_count, right.line_count);
+        assert_eq!(left.bom_len, right.bom_len);
+        assert_eq!(left.line_break, right.line_break);
+        assert_eq!(left.size, right.size);
+        assert_eq!(left.next_checkpoint, right.next_checkpoint);
+    }
+
+    fn assert_source_eq(left: &SourceFile, right: &SourceFile) {
+        assert_eq!(left.path, right.path);
+        assert_eq!(left.source_path, right.source_path);
+        assert_eq!(left.compressed, right.compressed);
+        assert_eq!(left.size, right.size);
+        assert_eq!(left.encoding, right.encoding);
+        assert_eq!(left.encoding_label, right.encoding_label);
+        assert_eq!(left.encoding_source, right.encoding_source);
+        assert_line_index_eq(&left.index, &right.index);
+        assert_eq!(left.generation, right.generation);
+        assert_eq!(left.content_fingerprint(), right.content_fingerprint());
+        assert_eq!(left.latest_timestamp.get(), right.latest_timestamp.get());
+        assert_eq!(left.cutoff_bytes, right.cutoff_bytes);
+        assert_eq!(left.data(), right.data());
+        assert_eq!(left.sample(), right.sample());
+    }
+
+    fn assert_core_error_eq(actual: &CoreError, expected: &CoreError) {
+        match (actual, expected) {
+            (CoreError::Io(a), CoreError::Io(b)) => {
+                assert_eq!(a.kind(), b.kind());
+                assert_eq!(a.to_string(), b.to_string());
+            }
+            (CoreError::InvalidEncoding(a), CoreError::InvalidEncoding(b)) => {
+                assert_eq!(a, b)
+            }
+            (CoreError::Cancelled, CoreError::Cancelled) => {}
+            (CoreError::InvalidLog(a), CoreError::InvalidLog(b)) => assert_eq!(a, b),
+            (CoreError::InvalidData(a), CoreError::InvalidData(b)) => assert_eq!(a, b),
+            (CoreError::InvalidPattern(a), CoreError::InvalidPattern(b)) => assert_eq!(a, b),
+            (CoreError::AppendConflict(a), CoreError::AppendConflict(b)) => assert_eq!(a, b),
+            other => panic!("error variant mismatch: {other:?}"),
+        }
+    }
+
+    fn assert_open_matches_legacy(
+        path: &Path,
+        source_path: &Path,
+        compressed: bool,
+        requested: Option<&str>,
+        generation: u64,
+    ) {
+        let legacy = legacy_open_for_compare(path, source_path, compressed, requested, generation);
+        let actual = SourceFile::open_validated(
+            path,
+            source_path,
+            compressed,
+            requested,
+            generation,
+            None,
+            None,
+        );
+        match (legacy, actual) {
+            (Ok((expected_inspection, expected_source)), Ok(opened)) => {
+                assert_eq!(opened.inspection, expected_inspection);
+                assert_source_eq(&opened.source, &expected_source);
+            }
+            (Err(expected), Err(error)) => assert_core_error_eq(&error, &expected),
+            (expected, actual) => panic!(
+                "open_validated outcome mismatch: legacy_ok={} actual_ok={}",
+                expected.is_ok(),
+                actual.is_ok()
+            ),
+        }
+    }
+
+    #[test]
+    fn open_validated_matches_legacy_across_encodings_and_boundaries() {
+        let block = BLOCK_BYTES as usize;
+        let gbk = encoding_rs::GBK
+            .encode("2026-12-31 10:00:00 ERROR 中文日志\r\n第二行\n")
+            .0
+            .into_owned();
+        let mut utf16_le = b"\xff\xfe".to_vec();
+        for unit in "alpha\r\n中文\n".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut utf16_be = b"\xfe\xff".to_vec();
+        for unit in "alpha\r\n中文\n".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let win1252 = encoding_rs::WINDOWS_1252
+            .encode("café naïve résumé\r\nüber straße\n")
+            .0
+            .into_owned();
+        let mut cjk_cross = vec![b'x'; block - 1];
+        cjk_cross.extend_from_slice("中\n日志\r\n".as_bytes());
+        cjk_cross.extend_from_slice(&vec![b'y'; block + 3]);
+        cjk_cross.extend_from_slice("中文\n".as_bytes());
+
+        let cases: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+            ("empty", Vec::new(), None),
+            ("empty-auto", Vec::new(), Some("auto")),
+            ("empty-string", Vec::new(), Some("")),
+            ("bom-only", b"\xef\xbb\xbf".to_vec(), None),
+            ("ascii-lf", b"alpha\nbeta\n".to_vec(), None),
+            ("ascii-crlf-noeol", b"alpha\r\nbeta".to_vec(), None),
+            ("utf8-bom", b"\xef\xbb\xbfhello\nworld\n".to_vec(), None),
+            ("utf8-bom-explicit", b"\xef\xbb\xbfhello\nworld\n".to_vec(), Some("UTF8")),
+            (
+                "cjk-preview",
+                format!("{}\n第二行\n", "中".repeat(5000)).into_bytes(),
+                None,
+            ),
+            ("gbk-auto", gbk.clone(), None),
+            ("gbk-explicit", gbk.clone(), Some("cp936")),
+            ("utf16le", utf16_le, None),
+            ("utf16be", utf16_be, None),
+            ("win1252", win1252, None),
+            ("invalid-utf8-auto", b"alpha\nbad \x81 line\n".to_vec(), None),
+            (
+                "invalid-utf8-explicit",
+                b"alpha\nbad \x81 line\n".to_vec(),
+                Some("utf-8"),
+            ),
+            ("mismatch-gbk-as-utf8", gbk.clone(), Some("utf-8")),
+            ("binary-signature", b"GIF87a binary payload\n".to_vec(), None),
+            (
+                "binary-elf",
+                b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00".to_vec(),
+                None,
+            ),
+            (
+                "nul-and-invalid",
+                b"ok\nbad \x81 line\x00\n".to_vec(),
+                Some("utf-8"),
+            ),
+            ("unsupported", b"hello\n".to_vec(), Some("not-an-encoding")),
+            (
+                "checkpoint-exact-eof",
+                [vec![b'a'; block - 1], b"\n".to_vec()].concat(),
+                None,
+            ),
+            (
+                "checkpoint-threshold-plus-tail",
+                [vec![b'a'; block - 1], b"\ntail\n".to_vec()].concat(),
+                None,
+            ),
+            (
+                "checkpoint-same-vector-multi-newline",
+                [
+                    vec![b'a'; block - 4],
+                    b"\n\n\n\ntail\n".to_vec(),
+                ]
+                .concat(),
+                None,
+            ),
+            (
+                "long-line-multi-block",
+                [vec![b'a'; block * 2 + 17], b"\nshort\n".to_vec()].concat(),
+                None,
+            ),
+            ("cjk-cross-block", cjk_cross, None),
+        ];
+        for (name, bytes, requested) in &cases {
+            let file = temp_file(bytes);
+            assert_open_matches_legacy(
+                file.path(),
+                file.path(),
+                false,
+                *requested,
+                7,
+            );
+            // 有内容时顺带验证 SourceFile 目录本身与 LineIndex::build 一致
+            if let Ok(opened) = SourceFile::open_validated(
+                file.path(),
+                file.path(),
+                false,
+                *requested,
+                7,
+                None,
+                None,
+            ) {
+                let expected = LineIndex::build(&bytes, &opened.source.encoding);
+                assert_line_index_eq(&opened.source.index, &expected);
+                let _ = name;
+            }
+        }
+    }
+
+    #[test]
+    fn open_validated_preserves_raw_paths_and_canonical_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let target = dir.path().join("target.log");
+        std::fs::write(&target, b"alpha\nbeta\n").unwrap();
+        let noncanonical = sub.join("..").join("target.log");
+        assert!(noncanonical.to_string_lossy().contains(".."));
+        let legacy = legacy_open_for_compare(
+            &noncanonical,
+            &target,
+            false,
+            None,
+            3,
+        )
+        .unwrap();
+        let opened = SourceFile::open_validated(
+            &noncanonical,
+            &target,
+            false,
+            None,
+            3,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(opened.inspection, legacy.0);
+        assert_eq!(opened.source.path, noncanonical);
+        assert_eq!(opened.source.source_path, target);
+        assert_source_eq(&opened.source, &legacy.1);
+
+        let invalid_target = dir.path().join("invalid.log");
+        std::fs::write(&invalid_target, b"bad \x81 byte\n").unwrap();
+        let canonical_invalid = std::fs::canonicalize(&invalid_target).unwrap();
+        let expected_err = match legacy_open_for_compare(
+            &invalid_target,
+            &invalid_target,
+            false,
+            Some("utf-8"),
+            4,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("legacy invalid file must fail"),
+        };
+        let actual_err = match SourceFile::open_validated(
+            &invalid_target,
+            &invalid_target,
+            false,
+            Some("utf-8"),
+            4,
+            None,
+            None,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("open_validated invalid file must fail"),
+        };
+        assert_core_error_eq(&actual_err, &expected_err);
+        match actual_err {
+            CoreError::InvalidLog(inspection) => {
+                assert_eq!(
+                    inspection.snapshot.as_ref().unwrap().path,
+                    canonical_invalid.to_string_lossy()
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.log");
+            symlink(&target, &link).unwrap();
+            let legacy = legacy_open_for_compare(&link, &link, false, None, 5).unwrap();
+            let opened =
+                SourceFile::open_validated(&link, &link, false, None, 5, None, None).unwrap();
+            assert_eq!(opened.inspection, legacy.0);
+            assert_eq!(opened.source.path, link);
+            assert_eq!(opened.source.source_path, link);
+            assert_source_eq(&opened.source, &legacy.1);
+        }
+
+        let compressed_source = dir.path().join("original.log.gz");
+        let legacy = legacy_open_for_compare(
+            &noncanonical,
+            &compressed_source,
+            true,
+            None,
+            6,
+        )
+        .unwrap();
+        let opened = SourceFile::open_validated(
+            &noncanonical,
+            &compressed_source,
+            true,
+            None,
+            6,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(opened.inspection, legacy.0);
+        assert!(opened.source.compressed);
+        assert_eq!(opened.source.path, noncanonical);
+        assert_eq!(opened.source.source_path, compressed_source);
+        assert_source_eq(&opened.source, &legacy.1);
+    }
+
+    fn capture_legacy_progress(
+        path: &Path,
+        requested: Option<&str>,
+    ) -> (
+        Vec<u32>,
+        Result<crate::text_validation::TextInspection, crate::text_validation::ValidationError>,
+    ) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = crate::text_validation::validate_log_file_with_progress(
+            path,
+            requested,
+            Some(&|percent| calls.borrow_mut().push(percent)),
+        );
+        (calls.into_inner(), result)
+    }
+
+    fn capture_open_progress(
+        path: &Path,
+        requested: Option<&str>,
+    ) -> (Vec<u32>, Result<ValidatedSource, CoreError>) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = SourceFile::open_validated(
+            path,
+            path,
+            false,
+            requested,
+            11,
+            Some(&|percent| calls.borrow_mut().push(percent)),
+            None,
+        );
+        (calls.into_inner(), result)
+    }
+
+    #[test]
+    fn open_validated_progress_sequences_equal_legacy_exactly() {
+        let block = BLOCK_BYTES as usize;
+        let mut exact_block = vec![b'a'; block - 1];
+        exact_block.push(b'\n');
+        let mut block_plus_one = vec![b'a'; block];
+        block_plus_one.push(b'\n');
+        let mut multi_tail = Vec::new();
+        while multi_tail.len() < block * 2 + 12345 {
+            multi_tail.extend_from_slice(b"line payload\r\n");
+        }
+        let mut cjk_cross = vec![b'x'; block - 1];
+        cjk_cross.extend_from_slice("中\n日志\n".as_bytes());
+        cjk_cross.extend_from_slice(&vec![b'y'; block + 5]);
+        let gbk = encoding_rs::GBK
+            .encode("错误日志\nsecond line\n")
+            .0
+            .into_owned();
+        let mut utf16_le = b"\xff\xfe".to_vec();
+        for unit in "alpha\n中文\n".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let cases: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+            ("empty", Vec::new(), None),
+            ("bom-only", b"\xef\xbb\xbf".to_vec(), None),
+            ("small", b"alpha\nbeta\n".to_vec(), None),
+            ("exact-block", exact_block, None),
+            ("block-plus-one", block_plus_one, None),
+            ("multi-tail", multi_tail, None),
+            ("cjk-cross", cjk_cross, None),
+            ("invalid-explicit", b"bad \x81 line\n".to_vec(), Some("utf-8")),
+            ("invalid-auto", b"alpha\nbad \x81 line\n".to_vec(), None),
+            ("binary", b"GIF87a binary\n".to_vec(), None),
+            ("gbk", gbk.clone(), None),
+            ("mismatch", gbk, Some("utf-8")),
+            ("utf16le", utf16_le, None),
+            ("unsupported", b"alpha\n".to_vec(), Some("not-an-encoding")),
+        ];
+        for (name, bytes, requested) in &cases {
+            let file = temp_file(bytes);
+            let (legacy_calls, legacy_result) = capture_legacy_progress(file.path(), *requested);
+            let (new_calls, new_result) = capture_open_progress(file.path(), *requested);
+            assert_eq!(
+                new_calls, legacy_calls,
+                "progress sequence mismatch for {name}: new={new_calls:?} legacy={legacy_calls:?}"
+            );
+            assert!(
+                new_calls.windows(2).all(|pair| pair[0] <= pair[1]) && new_calls.iter().all(|v| *v <= 100),
+                "progress must be monotonic and <=100 for {name}: {new_calls:?}"
+            );
+            match (legacy_result, new_result) {
+                (Ok(expected), Ok(opened)) => assert_eq!(opened.inspection, expected),
+                (Ok(expected), Err(CoreError::InvalidLog(actual))) => {
+                    assert_eq!(expected.status == "valid", false);
+                    assert_eq!(*actual, expected);
+                }
+                (Err(_), Err(error)) => {
+                    // 错误映射由其它对拍测试覆盖，此处仅确认两者都失败且无成功结果。
+                    assert!(matches!(
+                        error,
+                        CoreError::Io(_)
+                            | CoreError::InvalidEncoding(_)
+                            | CoreError::Cancelled
+                    ));
+                }
+                (legacy_res, new_res) => panic!(
+                    "result mismatch for {name}: legacy_ok={} new_ok={}",
+                    legacy_res.is_ok(),
+                    new_res.is_ok()
+                ),
+            }
+        }
+        // 缺失路径在发出任何进度回调前失败
+        let missing = tempfile::tempdir().unwrap().path().join("missing.log");
+        let (legacy_calls, _) = capture_legacy_progress(&missing, None);
+        let (new_calls, new_result) = capture_open_progress(&missing, None);
+        assert_eq!(new_calls, legacy_calls);
+        assert!(matches!(new_result, Err(CoreError::Io(_))));
+    }
+
+    #[test]
+    fn open_validated_cancel_and_readonly_probe() {
+        let block = BLOCK_BYTES as usize;
+        let mut bytes = Vec::with_capacity(block * 3);
+        while bytes.len() < block * 3 {
+            bytes.extend_from_slice(b"line data\n");
+        }
+        let file = temp_file(&bytes);
+
+        let pre_cancelled = SourceFile::open_validated(
+            file.path(),
+            file.path(),
+            false,
+            None,
+            1,
+            None,
+            Some(&|| true),
+        );
+        assert!(matches!(pre_cancelled, Err(CoreError::Cancelled)));
+
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering;
+        let mid_cancel = || checks.fetch_add(1, Ordering::SeqCst) >= 1;
+        let cancelled = SourceFile::open_validated(
+            file.path(),
+            file.path(),
+            false,
+            None,
+            2,
+            None,
+            Some(&mid_cancel),
+        );
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+        assert!(checks.load(Ordering::SeqCst) >= 2);
+
+        let progress = std::cell::RefCell::new(Vec::new());
+        let checks_with_progress = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_with_progress = || checks_with_progress.fetch_add(1, Ordering::SeqCst) >= 1;
+        let cancelled_with_progress = SourceFile::open_validated(
+            file.path(),
+            file.path(),
+            false,
+            None,
+            3,
+            Some(&|percent| progress.borrow_mut().push(percent)),
+            Some(&cancel_with_progress),
+        );
+        assert!(matches!(
+            cancelled_with_progress,
+            Err(CoreError::Cancelled)
+        ));
+        assert_eq!(
+            progress.into_inner(),
+            vec![0],
+            "取消后不得再调用进度回调"
+        );
+
+        let inspect_cancel = crate::text_validation::inspect_log_file(
+            file.path(),
+            None,
+            Some(&|| true),
+        );
+        assert!(matches!(
+            inspect_cancel,
+            Err(crate::text_validation::ValidationError::Cancelled)
+        ));
+
+        test_probe::reset();
+        let inspection =
+            crate::text_validation::inspect_log_file(file.path(), None, None).unwrap();
+        assert_eq!(inspection.status, "valid");
+        assert_eq!(
+            test_probe::count(),
+            0,
+            "inspect_log_file 只读检查不得构建索引观察者"
+        );
+        test_probe::reset();
+        let opened = SourceFile::open_validated(
+            file.path(),
+            file.path(),
+            false,
+            None,
+            3,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(opened.source.line_count(), (bytes.iter().filter(|b| **b == b'\n').count()) as u64);
+        assert!(
+            test_probe::count() > 0,
+            "单趟合法 UTF-8 打开必须激活索引观察者"
+        );
+    }
+
+    fn serial_latest_timestamp_reference(
+        source: &SourceFile,
+        from_line: u64,
+    ) -> Option<chrono::NaiveDateTime> {
+        let lines = if from_line == 0 {
+            Some(RawLineIter::from_start(&source.index, source.data()))
+        } else {
+            RawLineIter::from_line(&source.index, source.data(), from_line)
+        };
+        let mut latest: Option<chrono::NaiveDateTime> = None;
+        if let Some(mut lines) = lines {
+            while let Some((_, bytes)) = lines.next() {
+                let text = source.decode_cow(bytes);
+                if let Some(ts) = crate::time_index::parse_time_for_filter(&text, "auto") {
+                    if latest.map(|value| ts > value).unwrap_or(true) {
+                        latest = Some(ts);
+                    }
+                }
+            }
+        }
+        latest
+    }
+
+    fn incremental_start_line(old: &SourceFile) -> u64 {
+        if old.line_count() > 0 && !old.data().ends_with(old.index.line_break) {
+            old.line_count().saturating_sub(1)
+        } else {
+            old.line_count()
+        }
+    }
+
+    fn serial_latest_timestamp_from(
+        old_source: &SourceFile,
+        new_source: &SourceFile,
+        start_line: u64,
+    ) -> Option<Option<chrono::NaiveDateTime>> {
+        let old_cached = old_source.latest_timestamp.get()?;
+        let mut latest = *old_cached;
+        if let Some(ts) = serial_latest_timestamp_reference(new_source, start_line) {
+            if latest.map(|value| ts > value).unwrap_or(true) {
+                latest = Some(ts);
+            }
+        }
+        Some(latest)
+    }
+
+    fn build_multiblock_text(
+        prefix: &str,
+        line_count: usize,
+        ts_step: usize,
+        sep: &str,
+    ) -> String {
+        let mut out = String::new();
+        for i in 0..line_count {
+            if ts_step > 0 && i % ts_step == 0 {
+                let tick = i / ts_step;
+                let day = 1 + (tick / 86_400) % 28;
+                let hour = (tick / 3_600) % 24;
+                let minute = (tick / 60) % 60;
+                let second = tick % 60;
+                out.push_str(&format!(
+                    "2026-01-{day:02} {hour:02}:{minute:02}:{second:02} {prefix} row={i} payload=abcdefghij{sep}"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{prefix} row={i} payload=abcdefghijklmnop{sep}"
+                ));
+            }
+        }
+        out
+    }
+
+    fn encode_text(text: &str, encoding: &str) -> Vec<u8> {
+        match encoding {
+            "utf-8" => text.as_bytes().to_vec(),
+            "gbk" => {
+                let (encoded, _, had_errors) = encoding_rs::GBK.encode(text);
+                assert!(!had_errors, "GBK 测试文本必须可无损编码");
+                encoded.into_owned()
+            }
+            "utf-16-le" => {
+                let mut out = Vec::new();
+                for unit in text.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                out
+            }
+            "utf-16-be" => {
+                let mut out = Vec::new();
+                for unit in text.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                out
+            }
+            other => panic!("unsupported test encoding: {other}"),
+        }
+    }
+
+    fn append_to_file(path: &Path, bytes: &[u8]) {
+        let mut handle = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap();
+        handle.write_all(bytes).unwrap();
+        handle.flush().unwrap();
+    }
+
+    #[test]
+    fn latest_timestamp_parallel_matches_serial_baseline_across_blocks_and_encodings() {
+        let text = build_multiblock_text("utf8", 60_000, 11, "\n");
+        assert!(
+            text.len() > (BLOCK_BYTES as usize) * 2,
+            "fixture 必须跨越多个 1MiB 稀疏块: {}",
+            text.len()
+        );
+        let source = SourceFile::from_memory(
+            "multi-utf8.log",
+            text.into_bytes(),
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        assert!(source.index.checkpoints.len() >= 3);
+        let expected = serial_latest_timestamp_reference(&source, 0);
+        assert!(expected.is_some());
+        assert_eq!(source.latest_timestamp(), expected);
+        assert_eq!(source.scan_latest_timestamp_from(0), expected);
+        let line_count = source.line_count();
+        for from_line in [
+            0,
+            1,
+            1_000,
+            line_count / 2,
+            line_count - 1,
+            line_count,
+            line_count + 10,
+        ] {
+            assert_eq!(
+                source.scan_latest_timestamp_from(from_line),
+                serial_latest_timestamp_reference(&source, from_line),
+                "from_line={from_line}"
+            );
+        }
+
+        // CRLF + UTF-8 BOM
+        let text_crlf = build_multiblock_text("utf8crlf", 40_000, 3, "\r\n");
+        let mut bom_crlf = b"\xef\xbb\xbf".to_vec();
+        bom_crlf.extend_from_slice(text_crlf.as_bytes());
+        let source_crlf =
+            SourceFile::from_memory("bom-crlf.log", bom_crlf, None, 2).unwrap();
+        assert_eq!(source_crlf.encoding, "utf-8");
+        assert_eq!(
+            source_crlf.latest_timestamp(),
+            serial_latest_timestamp_reference(&source_crlf, 0)
+        );
+
+        // GBK + CRLF（中文内容）
+        let text_gbk = build_multiblock_text("中文日志", 40_000, 7, "\r\n");
+        let source_gbk = SourceFile::from_memory(
+            "gbk.log",
+            encode_text(&text_gbk, "gbk"),
+            Some("gbk"),
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            source_gbk.latest_timestamp(),
+            serial_latest_timestamp_reference(&source_gbk, 0)
+        );
+
+        // UTF-16 LE/BE + BOM + CRLF
+        for (encoding, bom) in [
+            ("utf-16-le", b"\xff\xfe".as_slice()),
+            ("utf-16-be", b"\xfe\xff".as_slice()),
+        ] {
+            let text_utf16 = build_multiblock_text("中文 utf16", 36_000, 5, "\r\n");
+            let mut bytes = bom.to_vec();
+            bytes.extend_from_slice(&encode_text(&text_utf16, encoding));
+            let source_utf16 =
+                SourceFile::from_memory("utf16.log", bytes, None, 4).unwrap();
+            assert_eq!(source_utf16.encoding, encoding);
+            let expected_utf16 = serial_latest_timestamp_reference(&source_utf16, 0);
+            assert!(expected_utf16.is_some());
+            assert_eq!(source_utf16.latest_timestamp(), expected_utf16);
+            assert_eq!(
+                source_utf16.scan_latest_timestamp_from(0),
+                expected_utf16
+            );
+        }
+
+        // 超长行（>1MiB）不被块边界切开
+        let mut long_line = String::from("2026-01-01 10:00:00 INFO ");
+        long_line.push_str(&"x".repeat(1_300_000));
+        long_line.push_str("\n2026-01-02 11:00:00 INFO tail\n");
+        let source_long = SourceFile::from_memory(
+            "long.log",
+            long_line.into_bytes(),
+            Some("utf-8"),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            source_long.latest_timestamp(),
+            serial_latest_timestamp_reference(&source_long, 0)
+        );
+        assert_eq!(
+            source_long.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-02 11:00:00")
+        );
+
+        // 空 / 仅 BOM / 无时间戳 / 非法日期
+        let empty = SourceFile::from_memory("empty.log", Vec::new(), None, 6).unwrap();
+        assert_eq!(empty.latest_timestamp(), None);
+        assert_eq!(empty.scan_latest_timestamp_from(0), None);
+        let bom_only =
+            SourceFile::from_memory("bom.log", b"\xef\xbb\xbf".to_vec(), None, 7).unwrap();
+        assert_eq!(bom_only.line_count(), 0);
+        assert_eq!(bom_only.latest_timestamp(), None);
+        let no_ts_text = build_multiblock_text("no_ts", 30_000, 0, "\n");
+        let no_ts = SourceFile::from_memory(
+            "no-ts.log",
+            no_ts_text.into_bytes(),
+            Some("utf-8"),
+            8,
+        )
+        .unwrap();
+        assert_eq!(no_ts.latest_timestamp(), None);
+        let invalid_dates = SourceFile::from_memory(
+            "invalid.log",
+            b"2026-13-40 99:99:99 bad\n9999-99-99T99:99:99Z bad\n".to_vec(),
+            Some("utf-8"),
+            9,
+        )
+        .unwrap();
+        assert_eq!(invalid_dates.latest_timestamp(), None);
+
+        // 混合格式与既有四模式解析语义不变
+        use crate::time_index::parse_time_for_filter;
+        let mixed = concat!(
+            "2026-01-01T10:00:00Z ISO line\n",
+            "2026-01-03 04:05:06,789 standard line\n",
+            "01/02/2026 03:04:05 US line\n",
+            "10:20:30 time-only line\n",
+            "1767225600 unix line\n",
+            "2026-01-04T00:00:00Z max ISO line\n"
+        );
+        let mixed_source = SourceFile::from_memory(
+            "mixed.log",
+            mixed.as_bytes().to_vec(),
+            Some("utf-8"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_source.latest_timestamp(),
+            serial_latest_timestamp_reference(&mixed_source, 0)
+        );
+        assert_eq!(
+            mixed_source.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-04 00:00:00")
+        );
+        assert!(parse_time_for_filter("2026-01-01T10:00:00Z ISO", "iso").is_some());
+        assert!(parse_time_for_filter("2026-01-03 04:05:06,789 standard", "iso").is_none());
+        assert!(parse_time_for_filter("2026-01-03 04:05:06,789 standard", "standard").is_some());
+        assert!(parse_time_for_filter("1767225600 unix", "unix").is_some());
+        assert!(parse_time_for_filter("1767225600 unix", "standard").is_none());
+    }
+
+    #[test]
+    fn open_incremental_latest_timestamp_matches_serial_suffix_scan_across_cases() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (
+                b"2026-01-01 10:00:00 alpha\n2026-01-01 11:00:00 beta\n",
+                b"2026-01-01 12:00:00 newer\n",
+                true,
+            ),
+            (
+                b"2026-01-01 10:00:00 alpha\n2026-01-01 11:00:00 beta\n",
+                b"2026-01-01 09:00:00 older\n",
+                true,
+            ),
+            (
+                b"2026-01-01 10:00:00 alpha\nplain last line",
+                b" 2026-01-01 12:30:00",
+                true,
+            ),
+            (
+                b"2026-01-01 10:00:00 alpha\n",
+                b"\n",
+                true,
+            ),
+            (
+                b"2026-01-01 10:00:00 alpha\n",
+                b"\n\n",
+                true,
+            ),
+            (
+                b"2026-01-01 10:00:00 last without newline",
+                b"\n",
+                true,
+            ),
+            (
+                b"plain a\nplain b\n",
+                b"2026-01-01 12:00:00 new ts\n",
+                true,
+            ),
+            (
+                b"plain a\nplain b\n",
+                b"still plain\n",
+                true,
+            ),
+            (
+                b"2026-01-01 10:00:00 alpha\nplain last",
+                b" 2026-01-01 12:30:00",
+                false,
+            ),
+            (
+                b"plain a\nplain b\n",
+                b"2026-01-01 12:00:00 ts\n",
+                false,
+            ),
+        ];
+        for (index, (old_bytes, append_bytes, init_old)) in cases.iter().enumerate() {
+            let file = temp_file(old_bytes);
+            let old = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+            if *init_old {
+                assert_eq!(
+                    old.latest_timestamp(),
+                    serial_latest_timestamp_reference(&old, 0),
+                    "case {index} old baseline"
+                );
+            } else {
+                assert!(old.latest_timestamp.get().is_none(), "case {index} old 未初始化");
+            }
+            append_to_file(file.path(), append_bytes);
+            let (newer, touched) =
+                SourceFile::open_incremental(&old, None, 2).unwrap();
+            let expected_touched =
+                old.line_count() > 0 && !old.data().ends_with(old.index.line_break);
+            assert_eq!(touched, expected_touched, "case {index}");
+            let start_line = incremental_start_line(&old);
+            if *init_old {
+                assert!(
+                    newer.latest_timestamp.get().is_some(),
+                    "case {index} 旧缓存已初始化应延续到新源"
+                );
+                assert_eq!(
+                    serial_latest_timestamp_from(&old, &newer, start_line),
+                    Some(newer.latest_timestamp()),
+                    "case {index} 后缀串行参考对拍"
+                );
+            } else {
+                assert!(
+                    newer.latest_timestamp.get().is_none(),
+                    "case {index} 旧缓存未初始化不得提前扫描/填充新源缓存"
+                );
+            }
+            assert_eq!(
+                newer.latest_timestamp(),
+                serial_latest_timestamp_reference(&newer, 0),
+                "case {index} 全量串行参考对拍"
+            );
+        }
+
+        // 无追加（size <= old.size）与截断拒绝
+        let file = temp_file(b"2026-01-01 10:00:00 alpha\n");
+        let old = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+        assert_eq!(
+            old.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 10:00:00")
+        );
+        assert!(matches!(
+            SourceFile::open_incremental(&old, None, 2),
+            Err(CoreError::InvalidData(_))
+        ));
+        std::fs::write(file.path(), b"trunc").unwrap();
+        assert!(matches!(
+            SourceFile::open_incremental(&old, None, 2),
+            Err(CoreError::InvalidData(_))
+        ));
+
+        // 同 inode 前缀改写且更大 → AppendConflict，重建源空缓存
+        let file = temp_file(b"2026-01-01 10:00:00 alpha\n");
+        let old = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+        assert!(old.latest_timestamp().is_some());
+        std::fs::write(
+            file.path(),
+            b"2025-12-31 10:00:00 rewritten prefix\n2026-01-05 12:00:00 tail\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            SourceFile::open_incremental(&old, None, 2),
+            Err(CoreError::AppendConflict(_))
+        ));
+        let rebuilt = SourceFile::open(file.path(), file.path(), false, None, 3).unwrap();
+        assert!(rebuilt.latest_timestamp.get().is_none());
+        assert_eq!(
+            rebuilt.latest_timestamp(),
+            serial_latest_timestamp_reference(&rebuilt, 0)
+        );
+        assert_eq!(
+            rebuilt.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-05 12:00:00")
+        );
+    }
+
+    #[test]
+    fn latest_timestamp_cutoff_view_reindex_and_open_paths_keep_cache_semantics() {
+        let text = "2026-01-01 10:00:00 alpha\n2026-01-02 11:00:00 beta\n2026-01-03 12:00:00 gamma\n";
+        let source =
+            SourceFile::from_memory("cutoff.log", text.as_bytes().to_vec(), Some("utf-8"), 1)
+                .unwrap();
+        assert_eq!(
+            source.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-03 12:00:00")
+        );
+        let first_end = text.find('\n').unwrap() + 1;
+        let middle = first_end + 5;
+        let view = source.cutoff_view(middle as u64, 2);
+        assert!(view.latest_timestamp.get().is_none(), "cutoff_view 不继承父缓存");
+        assert_eq!(
+            view.latest_timestamp(),
+            serial_latest_timestamp_reference(&view, 0)
+        );
+        assert_eq!(
+            view.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 10:00:00")
+        );
+
+        // reindex_with_encoding 切换编码后必须重算（旧缓存不得残留）
+        let utf16_text = "2026-01-01 10:00:00 中文日志\n2026-01-02 11:00:00 结束\n";
+        let mut utf16_bytes = b"\xff\xfe".to_vec();
+        utf16_bytes.extend_from_slice(&encode_text(utf16_text, "utf-16-le"));
+        let mut file = temp_file(&utf16_bytes);
+        let mut wrong = SourceFile::open(file.path(), file.path(), false, Some("utf-8"), 3)
+            .unwrap();
+        let before = wrong.latest_timestamp();
+        assert_eq!(before, serial_latest_timestamp_reference(&wrong, 0));
+        wrong.reindex_with_encoding(Some("utf-16-le")).unwrap();
+        assert!(wrong.latest_timestamp.get().is_none(), "reindex 清空缓存");
+        assert_eq!(
+            wrong.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-02 11:00:00")
+        );
+        assert_eq!(
+            wrong.latest_timestamp(),
+            serial_latest_timestamp_reference(&wrong, 0)
+        );
+
+        // from_memory / open / open_validated 各路径一致且空缓存起始
+        let from_mem = SourceFile::from_memory(
+            "mem.log",
+            utf16_text.as_bytes().to_vec(),
+            Some("utf-8"),
+            4,
+        )
+        .unwrap();
+        assert!(from_mem.latest_timestamp.get().is_none());
+        assert_eq!(
+            from_mem.latest_timestamp(),
+            serial_latest_timestamp_reference(&from_mem, 0)
+        );
+        file.as_file_mut().seek(std::io::SeekFrom::Start(0)).unwrap();
+        let opened = SourceFile::open(file.path(), file.path(), false, Some("utf-16-le"), 5)
+            .unwrap();
+        assert!(opened.latest_timestamp.get().is_none());
+        assert_eq!(
+            opened.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-02 11:00:00")
+        );
+        let valid_file = temp_file(text.as_bytes());
+        let validated = SourceFile::open_validated(
+            valid_file.path(),
+            valid_file.path(),
+            false,
+            None,
+            6,
+            None,
+            None,
+        )
+        .unwrap()
+        .source;
+        assert!(
+            validated.latest_timestamp.get().is_none(),
+            "open_validated 快路径必须继承空 OnceLock 缓存"
+        );
+        assert_eq!(
+            validated.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-03 12:00:00")
+        );
+    }
+
+    #[test]
+    fn latest_timestamp_concurrent_initialization_is_single_and_cached() {
+        use std::sync::{Arc, Barrier};
+        let text = build_multiblock_text("concurrent", 32_000, 9, "\n");
+        let source = Arc::new(
+            SourceFile::from_memory(
+                "concurrent.log",
+                text.into_bytes(),
+                Some("utf-8"),
+                1,
+            )
+            .unwrap(),
+        );
+        let expected = serial_latest_timestamp_reference(&source, 0);
+        let ptr = source.data().as_ptr() as usize;
+        latest_scan_probe::reset(ptr);
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let source = source.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    source.latest_timestamp()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), expected);
+        }
+        assert_eq!(latest_scan_probe::init_calls(ptr), 1, "并发首次调用只初始化一次");
+        let (from_line, scanned) = latest_scan_probe::last_scan(ptr).unwrap();
+        assert_eq!(from_line, 0);
+        assert_eq!(scanned, source.line_count(), "初始化应扫描全部行一次");
+        for _ in 0..3 {
+            assert_eq!(source.latest_timestamp(), expected);
+        }
+        assert_eq!(latest_scan_probe::init_calls(ptr), 1);
+        assert!(source.latest_timestamp.get().is_some());
+    }
+
+    #[test]
+    fn latest_timestamp_incremental_scan_count_proves_suffix_only() {
+        let old_text = build_multiblock_text("incr", 60_000, 13, "\n");
+        assert!(old_text.len() > (BLOCK_BYTES as usize) * 2);
+        let file = temp_file(old_text.as_bytes());
+        let old = SourceFile::open(file.path(), file.path(), false, None, 1).unwrap();
+        assert_eq!(
+            old.latest_timestamp(),
+            serial_latest_timestamp_reference(&old, 0)
+        );
+        let old_lines = old.line_count();
+        append_to_file(
+            file.path(),
+            b"2026-02-01 00:00:01 suffix new line\n2026-02-01 00:00:02 suffix two\n",
+        );
+        let (newer, touched) = SourceFile::open_incremental(&old, None, 2).unwrap();
+        assert!(!touched, "旧文件以换行结尾时追加不应触碰最后一行");
+        let start_line = incremental_start_line(&old);
+        assert_eq!(start_line, old_lines);
+        let ptr = newer.data().as_ptr() as usize;
+        // open_incremental 在旧缓存已初始化时已执行后缀扫描并 set 缓存
+        let (from_line, scanned) = latest_scan_probe::last_scan(ptr)
+            .expect("open_incremental 后缀扫描必须经过计数助手");
+        assert_eq!(from_line, start_line);
+        let suffix_lines = newer.line_count() - start_line;
+        assert_eq!(scanned, suffix_lines, "只扫描后缀新增行");
+        assert!(scanned * 10 < newer.line_count(), "不得回退为全量扫描");
+        assert!(newer.latest_timestamp.get().is_some());
+        assert_eq!(
+            serial_latest_timestamp_from(&old, &newer, start_line),
+            Some(newer.latest_timestamp())
+        );
+        assert_eq!(
+            newer.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-02-01 00:00:02")
+        );
+        // 缓存命中不重复扫描
+        let before = latest_scan_probe::last_scan(ptr);
+        assert_eq!(newer.latest_timestamp(), serial_latest_timestamp_reference(&newer, 0));
+        assert_eq!(latest_scan_probe::last_scan(ptr), before);
+        assert_eq!(scanned, suffix_lines);
+    }
+
+    #[test]
+    fn latest_timestamp_worker_limits_and_nested_install_are_safe() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static WORKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WORKER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let text = build_multiblock_text("workers", 30_000, 7, "\n");
+        let reference_source = SourceFile::from_memory(
+            "workers-ref.log",
+            text.as_bytes().to_vec(),
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        let expected = serial_latest_timestamp_reference(&reference_source, 0);
+
+        let result = (|| -> Result<(), String> {
+            for workers in [1usize, 2, 4, 16] {
+                crate::parallel::configure_worker_limit(workers).map_err(|e| e.to_string())?;
+                let source = SourceFile::from_memory(
+                    "workers.log",
+                    text.as_bytes().to_vec(),
+                    Some("utf-8"),
+                    2,
+                )
+                .unwrap();
+                assert_eq!(source.latest_timestamp(), expected, "worker={workers}");
+            }
+            for workers in [1usize, 2, 4] {
+                crate::parallel::configure_worker_limit(workers).map_err(|e| e.to_string())?;
+                let direct_source = SourceFile::from_memory(
+                    "direct.log",
+                    text.as_bytes().to_vec(),
+                    Some("utf-8"),
+                    3,
+                )
+                .unwrap();
+                let direct = direct_source.latest_timestamp();
+                assert_eq!(direct, expected);
+                let nested_source = std::sync::Arc::new(
+                    SourceFile::from_memory(
+                        "nested.log",
+                        text.as_bytes().to_vec(),
+                        Some("utf-8"),
+                        4,
+                    )
+                    .unwrap(),
+                );
+                let (tx, rx) = mpsc::channel();
+                let nested_clone = nested_source.clone();
+                let handle = std::thread::spawn(move || {
+                    let result = crate::parallel::install(|| nested_clone.latest_timestamp());
+                    let cached = crate::parallel::install(|| nested_clone.latest_timestamp());
+                    let _ = tx.send((result, cached));
+                });
+                let (nested, cached) = rx
+                    .recv_timeout(Duration::from_secs(15))
+                    .map_err(|_| format!("worker={workers} 嵌套 install 超时/死锁"))?;
+                handle.join().map_err(|_| "嵌套线程 panic".to_string())?;
+                assert_eq!(nested, direct, "worker={workers} 嵌套冷调用");
+                assert_eq!(cached, direct, "worker={workers} 嵌套缓存调用");
+            }
+            Ok(())
+        })();
+        let _ = crate::parallel::configure_worker_limit(4);
+        result.unwrap();
+    }
+
+    #[test]
+    fn relative_time_latest_anchor_filter_and_cancel_semantics_unchanged() {
+        use crate::cancel::CancelToken;
+        use crate::plan::compute_plan;
+        fn visible(plan: &crate::plan::PlanResult) -> Vec<u64> {
+            match &plan.visible {
+                Some(bitmap) => bitmap.to_vec(),
+                None => (0..plan.universe).collect(),
+            }
+        }
+        let text = concat!(
+            "2026-01-01 10:00:00 old\n",
+            "2026-01-01 12:00:00 latest\n",
+            "2026-01-01 11:30:00 mid\n",
+            "no timestamp\n"
+        );
+        let source =
+            SourceFile::from_memory("relative.log", text.as_bytes().to_vec(), Some("utf-8"), 1)
+                .unwrap();
+        let layers = crate::layers::parse_layers(&serde_json::json!([{
+            "id": "rel",
+            "type": "RELATIVE_TIME_FILTER",
+            "name": "rel",
+            "enabled": true,
+            "config": {"anchor": "latest", "unit": "hours", "value": 1, "exclude_older": true}
+        }]))
+        .unwrap();
+        let plan = compute_plan(&source, &layers, None, None).unwrap();
+        assert_eq!(visible(&plan), vec![1, 2]);
+
+        let keep_all = crate::layers::parse_layers(&serde_json::json!([{
+            "id": "rel",
+            "type": "RELATIVE_TIME_FILTER",
+            "name": "rel",
+            "enabled": true,
+            "config": {"anchor": "latest", "unit": "hours", "value": 1, "exclude_older": false}
+        }]))
+        .unwrap();
+        let plan_all = compute_plan(&source, &keep_all, None, None).unwrap();
+        assert_eq!(visible(&plan_all), vec![0, 1, 2, 3]);
+
+        for config in [
+            serde_json::json!({"anchor":"weeks","unit":"hours","value":1}),
+            serde_json::json!({"anchor":"latest","unit":"weeks","value":1}),
+            serde_json::json!({"anchor":"latest","unit":"hours","value":0}),
+            serde_json::json!({"anchor":"latest","unit":"hours","value":-1}),
+            serde_json::json!({"anchor":"latest","unit":"days","value":100000000}),
+        ] {
+            let invalid_layers = crate::layers::parse_layers(&serde_json::json!([{
+                "id": "rel",
+                "type": "RELATIVE_TIME_FILTER",
+                "name": "rel",
+                "enabled": true,
+                "config": config
+            }]))
+            .unwrap();
+            let invalid_plan = compute_plan(&source, &invalid_layers, None, None).unwrap();
+            assert_eq!(visible(&invalid_plan), vec![0, 1, 2, 3]);
+        }
+
+        // 取消语义现状：预取消令牌在入口返回 Cancelled，且不会提前触发/填充 latest 缓存
+        let fresh =
+            SourceFile::from_memory("fresh.log", text.as_bytes().to_vec(), Some("utf-8"), 2)
+                .unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(
+            compute_plan(&fresh, &layers, None, Some(&token)),
+            Err(CoreError::Cancelled)
+        ));
+        assert!(fresh.latest_timestamp.get().is_none());
+        assert_eq!(
+            fresh.latest_timestamp().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01 12:00:00")
+        );
+    }
+
+    fn assert_batch_matches_read_physical(src: &SourceFile, lines: &[u64]) {
+        let expected: Vec<Option<String>> = lines
+            .iter()
+            .map(|&line| src.read_physical(line))
+            .collect();
+        assert_eq!(
+            src.read_physical_lines(lines),
+            expected,
+            "batch mismatch for lines={lines:?}"
+        );
+    }
+
+    #[test]
+    fn read_physical_lines_preserves_order_duplicates_and_bounds() {
+        let src = SourceFile::from_memory(
+            "batch-utf8.log",
+            "alpha\r\nbeta\n\ngamma\nlast".as_bytes().to_vec(),
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(src.line_count(), 5);
+        let line_count = src.line_count();
+        let cases: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![0],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![3, 0, 4, 1, 2],
+            vec![1, 1, 1],
+            vec![2, 0, 2, 4, 0, 4],
+            vec![0, line_count, line_count - 1, line_count + 1, u64::MAX, 2],
+            vec![u64::MAX, line_count, line_count + 7],
+        ];
+        for lines in cases {
+            assert_batch_matches_read_physical(&src, &lines);
+        }
+        assert_eq!(src.read_physical_lines(&[]), Vec::<Option<String>>::new());
+        assert_eq!(
+            src.read_physical_lines(&[line_count, line_count + 1, u64::MAX]),
+            vec![None, None, None]
+        );
+
+        let empty = SourceFile::from_memory("empty.log", Vec::new(), Some("utf-8"), 1).unwrap();
+        assert_eq!(empty.line_count(), 0);
+        assert_eq!(empty.read_physical_lines(&[]), Vec::<Option<String>>::new());
+        assert_eq!(
+            empty.read_physical_lines(&[0, 1, u64::MAX]),
+            vec![None, None, None]
+        );
+        assert!(RawLineIter::from_line(&empty.index, empty.data(), 0).is_none());
+
+        let bom_only = SourceFile::from_memory(
+            "bom-only.log",
+            vec![0xef, 0xbb, 0xbf],
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(bom_only.line_count(), 0);
+        assert_eq!(bom_only.read_physical_lines(&[0]), vec![None]);
+        assert!(RawLineIter::from_line(&bom_only.index, bom_only.data(), 0).is_none());
+
+        let bom16 = SourceFile::from_memory(
+            "bom16-only.log",
+            vec![0xff, 0xfe],
+            Some("utf-16-le"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(bom16.line_count(), 0);
+        assert_eq!(bom16.read_physical_lines(&[0]), vec![None]);
+
+        let last = src.line_count() - 1;
+        let mut iter = RawLineIter::from_line(&src.index, src.data(), last).unwrap();
+        let (line, bytes) = iter.next().unwrap();
+        assert_eq!(line, last);
+        assert_eq!(Some(bytes), src.raw_line(last));
+        assert!(iter.next().is_none());
+        assert!(RawLineIter::from_line(&src.index, src.data(), src.line_count()).is_none());
+    }
+
+    #[test]
+    fn read_physical_lines_preserves_encodings_line_breaks_and_long_lines() {
+        let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+        utf8_bom.extend_from_slice("alpha\r\nbeta\n\n中文\nlast".as_bytes());
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("utf-8", utf8_bom),
+            (
+                "gbk",
+                encode_text("中文\r\n日志\n\n错误\r\n末行", "gbk"),
+            ),
+            (
+                "utf-16-le",
+                encode_text("alpha\r\n中文\n\nβ\r\nlast", "utf-16-le"),
+            ),
+            (
+                "utf-16-be",
+                encode_text("alpha\r\n中文\n\nβ\r\nlast", "utf-16-be"),
+            ),
+        ];
+        for (encoding, bytes) in cases {
+            let src = SourceFile::from_memory(
+                &format!("batch-{encoding}.log"),
+                bytes,
+                Some(encoding),
+                1,
+            )
+            .unwrap();
+            assert!(src.line_count() > 0, "encoding={encoding}");
+            let n = src.line_count();
+            let mut lines: Vec<u64> = (0..n).collect();
+            lines.reverse();
+            lines.extend([0, 0, n - 1, n, n + 3, u64::MAX]);
+            assert_batch_matches_read_physical(&src, &lines);
+        }
+
+        let mut le_bom = vec![0xff, 0xfe];
+        le_bom.extend_from_slice(&encode_text("a\r\n中\nlast", "utf-16-le"));
+        let le_src =
+            SourceFile::from_memory("le-bom.log", le_bom, Some("utf-16-le"), 1).unwrap();
+        assert_eq!(le_src.line_count(), 3);
+        assert_batch_matches_read_physical(&le_src, &[2, 1, 0, 0, 3]);
+
+        let mut be_bom = vec![0xfe, 0xff];
+        be_bom.extend_from_slice(&encode_text("a\r\n中\nlast", "utf-16-be"));
+        let be_src =
+            SourceFile::from_memory("be-bom.log", be_bom, Some("utf-16-be"), 1).unwrap();
+        assert_eq!(be_src.line_count(), 3);
+        assert_batch_matches_read_physical(&be_src, &[2, 1, 0, 0, 3]);
+
+        let long = "x".repeat(1_100_000);
+        let text = format!("head\n{long}\n尾部\n");
+        let long_src = SourceFile::from_memory(
+            "long.log",
+            text.into_bytes(),
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(long_src.line_count(), 3);
+        assert_batch_matches_read_physical(&long_src, &[2, 1, 0, 1, 3]);
+        let got = long_src.read_physical_lines(&[1]);
+        assert_eq!(got[0].as_deref().map(str::len), Some(1_100_000));
+    }
+
+    #[test]
+    fn read_physical_lines_jumps_by_checkpoint_and_dedups_decodes() {
+        let text = build_multiblock_text("utf8", 60_000, 0, "\n");
+        let src = SourceFile::from_memory(
+            "batch-multiblock.log",
+            text.into_bytes(),
+            Some("utf-8"),
+            1,
+        )
+        .unwrap();
+        assert!(src.line_count() > 50_000);
+        assert!(src.index.checkpoints.len() >= 3);
+        let cps = &src.index.checkpoints;
+        let block_start = cps[1].line + 10;
+        let block_end = cps.get(2).map(|c| c.line).unwrap_or_else(|| src.line_count());
+        assert!(block_end > block_start + 900);
+        let dense: Vec<u64> = (0..150).map(|i| block_start + i * 6).collect();
+
+        cursor_probe::reset();
+        let out = src.read_physical_lines(&dense);
+        let expected: Vec<Option<String>> = dense
+            .iter()
+            .map(|&line| src.read_physical(line))
+            .collect();
+        assert_eq!(out, expected);
+        assert_eq!(cursor_probe::snapshot(), (1, 745, 150));
+
+        let mut reversed = dense.clone();
+        reversed.reverse();
+        cursor_probe::reset();
+        assert_batch_matches_read_physical(&src, &reversed);
+        assert_eq!(cursor_probe::snapshot(), (1, 745, 150));
+
+        let mut mixed = dense.clone();
+        mixed.extend(dense.iter().step_by(7).copied());
+        mixed.rotate_left(33);
+        mixed.reverse();
+        cursor_probe::reset();
+        assert_batch_matches_read_physical(&src, &mixed);
+        assert_eq!(cursor_probe::snapshot(), (1, 745, 150));
+
+        let duplicate = vec![dense[73]; 100];
+        cursor_probe::reset();
+        let dup_out = src.read_physical_lines(&duplicate);
+        assert_eq!(dup_out.len(), 100);
+        assert!(dup_out.iter().all(|item| item == &dup_out[0]));
+        assert_eq!(dup_out[0], src.read_physical(dense[73]));
+        assert_eq!(cursor_probe::snapshot(), (1, 0, 1));
+
+        cursor_probe::reset();
+        assert_batch_matches_read_physical(&src, &[dense[37]]);
+        assert_eq!(cursor_probe::snapshot(), (1, 0, 1));
+
+        let cross: Vec<u64> = cps.iter().take(3).map(|cp| cp.line).collect();
+        assert_eq!(cross.len(), 3);
+        cursor_probe::reset();
+        assert_batch_matches_read_physical(&src, &cross);
+        assert_eq!(cursor_probe::snapshot(), (3, 0, 3));
+
+        let boundary = vec![
+            cps[1].line.saturating_sub(1),
+            cps[1].line,
+            cps[1].line + 1,
+        ];
+        cursor_probe::reset();
+        assert_batch_matches_read_physical(&src, &boundary);
+        assert_eq!(cursor_probe::snapshot(), (2, 0, 3));
+
+        let last = src.line_count() - 1;
+        let edges = vec![
+            0,
+            cps[1].line - 1,
+            cps[1].line,
+            last,
+            src.line_count(),
+            src.line_count() + 1,
+            u64::MAX,
+        ];
+        assert_batch_matches_read_physical(&src, &edges);
     }
 }
 

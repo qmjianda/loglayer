@@ -6,8 +6,8 @@ use crate::conversion::{converted_from_to_dto, ConversionService};
 use crate::export_view::FILE_VIEW_UNAVAILABLE;
 use loglayer_protocol::{
     BookmarkEntry, CacheSourceStats, ContentAnchor, FileSnapshot, FileWatchStatus, LayerDto,
-    Principal, RpcError, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode, SourceId,
-    SourceVersion, StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
+    LayerStatsDto, Principal, RpcError, RpcEvent, RpcEventKind, SearchConfigDto, SearchMode,
+    SourceId, SourceVersion, StageTiming, WatchState, WorkspaceDescriptor, WorkspaceSnapshot,
 };
 use loglayer_core::anchor::{
     anchor_for_line as core_anchor_for_line, resolve_anchor, AnchorRecord, AnchorResolution,
@@ -17,10 +17,11 @@ use loglayer_core::cancel::CancelToken;
 use loglayer_core::compressed::{is_gzip_path, materialize_gzip};
 use loglayer_core::display::DisplayState;
 use loglayer_core::json_data::{detect_json_lines, JsonLinesInfo};
-use loglayer_core::layers::{transform_content, LayerSpec, SearchConfig};
+use loglayer_core::layers::{LayerSpec, SearchConfig, TransformPlan};
 use loglayer_core::plan::{PlanResult, ENGINE_VERSION};
-use loglayer_core::render::RenderLayer;
+use loglayer_core::render::{render_line_with_plan, RenderLayer, RenderPlan};
 use loglayer_core::source::SourceFile;
+use loglayer_core::stats::StatsInputKey;
 use loglayer_core::text_validation::{self, ConvertedFromMetadata};
 use loglayer_core::time_index::{empty_time_summary_cache, TimeSummaryCache};
 use serde_json::{json, Value};
@@ -133,17 +134,27 @@ fn default_version() -> u32 {
     WORKSPACE_DOC_VERSION
 }
 
+#[derive(Debug, Clone)]
+pub struct StatsCacheEntry {
+    pub key: StatsInputKey,
+    pub stats: BTreeMap<String, LayerStatsDto>,
+}
+
 pub struct Session {
     pub instance_id: String,
     pub source: Arc<SourceFile>,
     pub source_path: PathBuf,
     pub compressed: bool,
     pub converted_from: Option<ConvertedFromMetadata>,
-    pub json_info: JsonLinesInfo,
-    pub layers: Vec<LayerSpec>,
-    pub layers_json: String,
+    json_info: JsonLinesInfo,
+    layers: Vec<LayerSpec>,
+    layers_json: String,
     /// 显示规则解析后的渲染层（与 layers_json 同步，仅对可见行求值）。
-    pub render_layers: Vec<RenderLayer>,
+    render_layers: Vec<RenderLayer>,
+    /// 视图级预编译渲染计划（含 `json_lines` 自动结构化）；随图层/json_lines 同步重建。
+    render_plan: Arc<RenderPlan>,
+    /// 视图级预编译变换计划；随图层同步重建。
+    transform_plan: Arc<TransformPlan>,
     pub search_config: Option<SearchConfig>,
     pub result: Arc<PlanResult>,
     /// 有效搜索匹配集：include_hidden=false 且仅高亮模式时收敛到可见行 + 已展开隐藏段。
@@ -175,6 +186,10 @@ pub struct Session {
     pub job_seq: u64,
     /// 统计任务栅栏：视图/装饰层/源变化时递增，过期统计结果丢弃。
     pub stats_seq: u64,
+    /// 当前统计任务的协作式取消令牌；新触发/关闭/替换/Stale 时取消并取走。
+    pub stats_cancel: Option<CancelToken>,
+    /// 最近一次被接受发布的统计结果缓存（源身份/输入键 + 小载荷）；关闭/替换/Stale 清空。
+    pub stats_cache: Option<StatsCacheEntry>,
     pub active_cancel: Option<CancelToken>,
     pub watch_job_seq: u64,
     pub watch_cancel: Option<CancelToken>,
@@ -210,6 +225,53 @@ pub(crate) fn ensure_source_baseline_for_read(
 }
 
 impl Session {
+    /// 只读访问当前视图的变换图层（供宿主/监视快照克隆与统计使用）。
+    pub(crate) fn layers(&self) -> &[LayerSpec] {
+        &self.layers
+    }
+
+    pub(crate) fn layers_json(&self) -> &str {
+        &self.layers_json
+    }
+
+    pub(crate) fn render_plan(&self) -> &Arc<RenderPlan> {
+        &self.render_plan
+    }
+
+    pub(crate) fn transform_plan(&self) -> &Arc<TransformPlan> {
+        &self.transform_plan
+    }
+
+    /// 受控更新图层状态：解析渲染层并原子重建渲染/变换计划（CommitPlan/SetDecorations 共用）。
+    pub(crate) fn install_layers(&mut self, layers: Vec<LayerSpec>, layers_json: String) {
+        let render_layers = parse_render_layers_from_json(&layers_json);
+        self.layers = layers;
+        self.layers_json = layers_json;
+        self.render_layers = render_layers;
+        self.refresh_render_plans();
+    }
+
+    /// 受控更新 json_lines 检测信息；仅当 `is_json_lines` 变化时重建渲染计划（编码切换/watch 共用）。
+    pub(crate) fn set_json_info(&mut self, json_info: JsonLinesInfo) {
+        let changed = self.json_info.is_json_lines != json_info.is_json_lines;
+        self.json_info = json_info;
+        if changed {
+            self.render_plan = Arc::new(RenderPlan::compile(
+                &self.render_layers,
+                self.json_info.is_json_lines,
+            ));
+        }
+    }
+
+    /// 按当前私有渲染输入重建两计划（构造/测试辅助/审计使用）。
+    pub(crate) fn refresh_render_plans(&mut self) {
+        self.transform_plan = Arc::new(TransformPlan::compile(&self.layers));
+        self.render_plan = Arc::new(RenderPlan::compile(
+            &self.render_layers,
+            self.json_info.is_json_lines,
+        ));
+    }
+
     pub fn source_id(&self) -> SourceId {
         SourceId(format!(
             "src-{:016x}",
@@ -453,6 +515,10 @@ impl Session {
                 return SourceBaselineState::SafeAppend;
             }
         }
+        if let Some(token) = self.stats_cancel.take() {
+            token.cancel();
+        }
+        self.stats_cache = None;
         SourceBaselineState::Stale
     }
 
@@ -667,9 +733,9 @@ impl Session {
                 let physical = start + offset as u64;
                 match content {
                     Some(raw) => {
-                        let text = format_view_line(
+                        let text = format_view_line_with_plan(
                             &raw,
-                            &self.layers,
+                            self.transform_plan().as_ref(),
                             RENDER_LINE_MAX_BYTES,
                             true,
                         );
@@ -680,19 +746,32 @@ impl Session {
             }
         } else {
             let visible = self.result.visible.as_ref().unwrap();
+            let mut slots: Vec<Option<u64>> = Vec::with_capacity(expected);
+            let mut physicals: Vec<u64> = Vec::with_capacity(expected);
             for visual in start..end {
-                let Some(physical) = visible.select(visual) else {
+                let selected = visible.select(visual);
+                slots.push(selected);
+                if let Some(physical) = selected {
+                    physicals.push(physical);
+                }
+            }
+            let mut raws = self.source.read_physical_lines(&physicals).into_iter();
+            for slot in slots {
+                let Some(physical) = slot else {
                     out.push(Value::Null);
                     continue;
                 };
-                match view_line_text(
-                    &self.source,
-                    &self.layers,
-                    physical,
-                    RENDER_LINE_MAX_BYTES,
-                    true,
-                ) {
-                    Some(text) => out.push(self.rendered_line_json(physical, text)),
+                let raw = raws.next().flatten();
+                match raw {
+                    Some(raw) => {
+                        let text = format_view_line_with_plan(
+                            &raw,
+                            self.transform_plan().as_ref(),
+                            RENDER_LINE_MAX_BYTES,
+                            true,
+                        );
+                        out.push(self.rendered_line_json(physical, text));
+                    }
                     None => out.push(Value::Null),
                 }
             }
@@ -701,12 +780,7 @@ impl Session {
     }
 
     fn rendered_line_json(&self, physical: u64, text: String) -> Value {
-        let rendered = loglayer_core::render::render_line_content(
-            physical,
-            &text,
-            &self.render_layers,
-            self.json_info.is_json_lines,
-        );
+        let rendered = render_line_with_plan(physical, &text, self.render_plan().as_ref());
         let segments: Vec<Value> = rendered
             .segments
             .into_iter()
@@ -739,15 +813,20 @@ impl Session {
     }
 
     pub fn read_lines_by_indices(&self, indices: &[u64]) -> Vec<Value> {
+        let picked: Vec<u64> = indices.iter().take(100).copied().collect();
+        if picked.is_empty() {
+            return Vec::new();
+        }
+        let raws = self.source.read_physical_lines(&picked);
         let mut out = Vec::new();
-        for &idx in indices.iter().take(100) {
-            if let Some(text) = view_line_text(
-                &self.source,
-                &self.layers,
-                idx,
-                PREVIEW_LINE_MAX_BYTES,
-                false,
-            ) {
+        for (idx, raw) in picked.into_iter().zip(raws) {
+            if let Some(raw) = raw {
+                let text = format_view_line_with_plan(
+                    &raw,
+                    self.transform_plan().as_ref(),
+                    PREVIEW_LINE_MAX_BYTES,
+                    false,
+                );
                 out.push(json!({"index": idx, "text": text}));
             }
         }
@@ -762,11 +841,16 @@ impl Session {
         let start = start_rank as u64;
         let limit = (count as u64).min(200);
         let end = start.saturating_add(limit).min(matches.count());
-        let mut rows = Vec::new();
+        let mut entries: Vec<(u64, u64)> = Vec::new();
         for rank in start..end {
-            let Some(physical) = matches.select(rank) else {
-                continue;
-            };
+            if let Some(physical) = matches.select(rank) {
+                entries.push((rank, physical));
+            }
+        }
+        let physicals: Vec<u64> = entries.iter().map(|&(_, physical)| physical).collect();
+        let raws = self.source.read_physical_lines(&physicals);
+        let mut rows = Vec::with_capacity(entries.len());
+        for ((rank, physical), raw) in entries.into_iter().zip(raws) {
             let (visual, hidden) = match &self.result.visible {
                 None => (physical as i64, false),
                 Some(visible) => {
@@ -777,14 +861,15 @@ impl Session {
                     }
                 }
             };
-            let content = view_line_text(
-                &self.source,
-                &self.layers,
-                physical,
-                RENDER_LINE_MAX_BYTES,
-                true,
-            )
-            .unwrap_or_default();
+            let content = match raw {
+                Some(raw) => format_view_line_with_plan(
+                    &raw,
+                    self.transform_plan().as_ref(),
+                    RENDER_LINE_MAX_BYTES,
+                    true,
+                ),
+                None => String::new(),
+            };
             rows.push(json!({
                 "rank": rank,
                 "visualIndex": visual,
@@ -1651,17 +1736,33 @@ pub(crate) const RENDER_LINE_MAX_BYTES: usize = loglayer_core::render::VIEW_LINE
 pub(crate) const PREVIEW_LINE_MAX_BYTES: usize = 200;
 
 /// 统一行读取展示语义：移除 CR（行内 LF 替换为空格），按字节上限截断（仅渲染/导出追截断标记），再应用 Transform。
+#[allow(dead_code)]
 pub(crate) fn format_view_line(
     raw: &str,
     layers: &[LayerSpec],
     max_bytes: usize,
     mark_truncated: bool,
 ) -> String {
-    let content =
-        loglayer_core::render::clean_and_truncate_line(raw, max_bytes, mark_truncated);
-    transform_content(&content, layers)
+    let plan = TransformPlan::compile(layers);
+    format_view_line_with_plan(raw, &plan, max_bytes, mark_truncated)
 }
 
+pub(crate) fn format_view_line_with_plan(
+    raw: &str,
+    plan: &TransformPlan,
+    max_bytes: usize,
+    mark_truncated: bool,
+) -> String {
+    let content =
+        loglayer_core::render::clean_and_truncate_line(raw, max_bytes, mark_truncated);
+    if plan.is_empty() {
+        content
+    } else {
+        plan.apply(&content)
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn view_line_text(
     source: &SourceFile,
     layers: &[LayerSpec],
@@ -1669,8 +1770,19 @@ pub(crate) fn view_line_text(
     max_bytes: usize,
     mark_truncated: bool,
 ) -> Option<String> {
+    let plan = TransformPlan::compile(layers);
+    view_line_text_with_plan(source, &plan, physical, max_bytes, mark_truncated)
+}
+
+pub(crate) fn view_line_text_with_plan(
+    source: &SourceFile,
+    plan: &TransformPlan,
+    physical: u64,
+    max_bytes: usize,
+    mark_truncated: bool,
+) -> Option<String> {
     let raw = source.read_physical(physical)?;
-    Some(format_view_line(&raw, layers, max_bytes, mark_truncated))
+    Some(format_view_line_with_plan(&raw, plan, max_bytes, mark_truncated))
 }
 
 impl Session {
@@ -1731,50 +1843,26 @@ impl Session {
                 }
             }
         };
-        let inspection = match if let Some(callback) = progress {
-            text_validation::validate_log_file_with_progress(
-                &read_path,
-                requested_encoding,
-                Some(callback),
-            )
-        } else {
-            text_validation::validate_log_file(&read_path, requested_encoding)
-        } {
-            Ok(value) => value,
-            Err(text_validation::ValidationError::Io(error)) => {
-                cleanup_read_path(&read_path);
-                return Err(loglayer_core::CoreError::Io(error));
-            }
-            Err(text_validation::ValidationError::Cancelled) => {
-                cleanup_read_path(&read_path);
-                return Err(loglayer_core::CoreError::Cancelled);
-            }
-            Err(text_validation::ValidationError::UnsupportedEncoding(message)) => {
-                cleanup_read_path(&read_path);
-                return Err(loglayer_core::CoreError::InvalidEncoding(message));
-            }
-        };
-        if inspection.status != "valid" {
-            cleanup_read_path(&read_path);
-            return Err(loglayer_core::CoreError::InvalidLog(Box::new(inspection)));
-        }
-        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut source = match SourceFile::open(
+        // generation 仅在成功打开后递增（失败不消耗版本号），入口内先用临时值占位。
+        let provisional_generation = state.generation.load(Ordering::SeqCst).saturating_add(1);
+        let opened = match SourceFile::open_validated(
             &read_path,
             &source_path,
             compressed,
-            Some(inspection.encoding.as_str()),
-            generation,
+            requested_encoding,
+            provisional_generation,
+            progress,
+            None,
         ) {
-            Ok(source) => source,
+            Ok(opened) => opened,
             Err(error) => {
                 cleanup_read_path(&read_path);
                 return Err(error);
             }
         };
-        if let Some(encoding_source) = inspection.encoding_source.as_deref() {
-            source.encoding_source = encoding_source.to_string();
-        }
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut source = opened.source;
+        source.generation = generation;
         if let Some(callback) = progress {
             callback(100);
         }
@@ -1802,6 +1890,8 @@ impl Session {
         let initial_result = Arc::new(PlanResult::all_visible(line_count));
         let effective_matches = initial_result.matches.clone();
         let display = DisplayState::new(&initial_result);
+        let render_plan = Arc::new(RenderPlan::compile(&[], json_info.is_json_lines));
+        let transform_plan = Arc::new(TransformPlan::compile(&[]));
         let mut session = Session {
             instance_id: uuid_like(generation),
             source: Arc::new(source),
@@ -1812,6 +1902,8 @@ impl Session {
             layers: Vec::new(),
             layers_json: "[]".into(),
             render_layers: Vec::new(),
+            render_plan,
+            transform_plan,
             search_config: None,
             effective_matches: effective_matches.clone(),
             result: initial_result,
@@ -1839,6 +1931,8 @@ impl Session {
             file_ino,
             job_seq: 0,
             stats_seq: 0,
+            stats_cancel: None,
+            stats_cache: None,
             active_cancel: None,
             watch_job_seq: 0,
             watch_cancel: None,
@@ -2646,5 +2740,380 @@ mod snapshot_tests {
         let recovered = session.to_file_snapshot_with_stale_source("f", false);
         assert_eq!(recovered.bookmarks[0].line_index, 0);
         assert!(!recovered.bookmarks[0].anchor.as_ref().unwrap().dangling);
+    }
+}
+
+#[cfg(test)]
+mod line_read_tests {
+    use super::*;
+    use loglayer_core::layers::parse_layers;
+    use loglayer_core::plan::compute_plan;
+    use serde_json::json;
+    use std::io::Write;
+
+    fn open_with_plan(
+        content: &str,
+        layers_value: Value,
+        search: Option<SearchConfig>,
+    ) -> (Session, tempfile::NamedTempFile) {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file.flush().unwrap();
+        let state = AppState::new();
+        let mut session =
+            Session::open(&state, "f", file.path().to_str().unwrap(), None).unwrap();
+        let layers = parse_layers(&layers_value).unwrap();
+        let plan = compute_plan(&session.source, &layers, search.as_ref(), None).unwrap();
+        session.install_layers(layers, layers_value.to_string());
+        session.search_config = search;
+        session.replace_result(Arc::new(plan));
+        (session, file)
+    }
+
+    #[test]
+    fn read_visible_lines_filtered_and_unfiltered_match_per_row_reference() {
+        let mut content = String::new();
+        for i in 0..240u32 {
+            if i % 6 == 0 {
+                content.push_str(&format!("keep ERROR line={i}\r\n"));
+            } else {
+                content.push_str(&format!("hidden INFO line={i}\n"));
+            }
+        }
+        let layers = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"keep"}},
+            {"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"line","replace":"row"}}
+        ]);
+        let (session, _file) = open_with_plan(&content, layers, None);
+        assert_eq!(session.visible_len(), 40);
+        let reference = |start: u64, count: usize| -> Vec<Value> {
+            let total = session.visible_len();
+            if count == 0 || start >= total {
+                return Vec::new();
+            }
+            let end = (start + count as u64).min(total);
+            let visible = session.result.visible.as_ref().expect("filtered visible");
+            (start..end)
+                .map(|visual| match visible.select(visual) {
+                    Some(physical) => match view_line_text_with_plan(
+                        &session.source,
+                        session.transform_plan().as_ref(),
+                        physical,
+                        RENDER_LINE_MAX_BYTES,
+                        true,
+                    ) {
+                        Some(text) => session.rendered_line_json(physical, text),
+                        None => Value::Null,
+                    },
+                    None => Value::Null,
+                })
+                .collect()
+        };
+        for (start, count) in [(0u64, 10usize), (5, 20), (35, 10), (40, 5), (0, 0), (100, 5)] {
+            assert_eq!(
+                session.read_visible_lines(start, count),
+                reference(start, count),
+                "start={start} count={count}"
+            );
+        }
+        let rows = session.read_visible_lines(0, 4);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| !row.is_null()));
+        assert_eq!(rows[0]["content"], "keep ERROR row=0");
+
+        let (plain, _plain_file) = open_with_plan(&content, json!([]), None);
+        let expected: Vec<Value> = (10..30)
+            .map(|physical| {
+                let text = view_line_text_with_plan(
+                    &plain.source,
+                    plain.transform_plan().as_ref(),
+                    physical,
+                    RENDER_LINE_MAX_BYTES,
+                    true,
+                )
+                .unwrap();
+                plain.rendered_line_json(physical, text)
+            })
+            .collect();
+        assert_eq!(plain.read_visible_lines(10, 20), expected);
+        assert!(plain.read_visible_lines(500, 10).is_empty());
+        assert!(plain.read_visible_lines(0, 0).is_empty());
+    }
+
+    #[test]
+    fn read_lines_by_indices_preserves_order_duplicates_bounds_and_preview_limits() {
+        let long = format!("prefix {} secret payload\r\n", "x".repeat(400));
+        let cjk = format!("{}\n", "中".repeat(120));
+        let content = format!("{long}{cjk}secret short\nalpha\n");
+        let layers = json!([
+            {"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"secret","replace":"***"}}
+        ]);
+        let (session, _file) = open_with_plan(&content, layers, None);
+        let reference = |indices: &[u64]| -> Vec<Value> {
+            let mut out = Vec::new();
+            for &idx in indices.iter().take(100) {
+                if let Some(text) = view_line_text_with_plan(
+                    &session.source,
+                    session.transform_plan().as_ref(),
+                    idx,
+                    PREVIEW_LINE_MAX_BYTES,
+                    false,
+                ) {
+                    out.push(json!({"index": idx, "text": text}));
+                }
+            }
+            out
+        };
+        let mut mixed = vec![3u64, 0, 3, 999, 1, 2, 0, 4];
+        while mixed.len() < 100 {
+            mixed.push((mixed.len() % 7) as u64);
+        }
+        assert_eq!(session.read_lines_by_indices(&mixed), reference(&mixed));
+        let mut truncated = vec![2u64; 100];
+        truncated.push(1);
+        let got = session.read_lines_by_indices(&truncated);
+        assert_eq!(got, reference(&truncated));
+        assert_eq!(got.len(), 100);
+        assert!(got.iter().all(|row| row["index"] == 2));
+        assert_eq!(got[0]["text"], "*** short");
+
+        let preview = session.read_lines_by_indices(&[0]);
+        assert_eq!(preview.len(), 1);
+        let text = preview[0]["text"].as_str().unwrap();
+        assert_eq!(text.len(), 200, "预览按 200 字节截断");
+        assert!(!text.contains("[truncated]"), "预览不追加截断标记");
+        assert!(session.read_lines_by_indices(&[5, 999]).is_empty());
+    }
+
+    #[test]
+    fn search_results_page_preserves_cap_hidden_flags_order_and_transform() {
+        let mut content = String::new();
+        for i in 0..600u32 {
+            if i % 3 == 0 {
+                content.push_str(&format!("keep match target line={i}\n"));
+            } else if i % 7 == 0 {
+                content.push_str(&format!("hidden match target line={i}\n"));
+            } else {
+                content.push_str(&format!("other line={i}\n"));
+            }
+        }
+        let layers = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"keep"}},
+            {"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"line","replace":"row"}}
+        ]);
+        let search = Some(SearchConfig {
+            query: "target".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: "highlight".into(),
+            include_hidden: true,
+        });
+        let (session, _file) = open_with_plan(&content, layers, search);
+        let matches = &session.effective_matches;
+        assert!(matches.count() > 200, "matches={}", matches.count());
+        let reference = |start_rank: i64, count: i64| -> Vec<Value> {
+            if start_rank < 0 || count <= 0 {
+                return Vec::new();
+            }
+            let start = start_rank as u64;
+            let limit = (count as u64).min(200);
+            let end = start
+                .saturating_add(limit)
+                .min(session.effective_matches.count());
+            let mut rows = Vec::new();
+            for rank in start..end {
+                let Some(physical) = session.effective_matches.select(rank) else {
+                    continue;
+                };
+                let (visual, hidden) = match &session.result.visible {
+                    None => (physical as i64, false),
+                    Some(visible) => {
+                        if visible.contains(physical) {
+                            (visible.rank_lt(physical) as i64, false)
+                        } else {
+                            (-1, true)
+                        }
+                    }
+                };
+                let content = view_line_text_with_plan(
+                    &session.source,
+                    session.transform_plan().as_ref(),
+                    physical,
+                    RENDER_LINE_MAX_BYTES,
+                    true,
+                )
+                .unwrap_or_default();
+                rows.push(json!({
+                    "rank": rank,
+                    "visualIndex": visual,
+                    "content": content,
+                    "hidden": hidden,
+                }));
+            }
+            rows
+        };
+        for (start, count) in [
+            (0i64, 200i64),
+            (0, 730),
+            (50, 100),
+            (200, 200),
+            (-1, 10),
+            (0, 0),
+            (0, -5),
+            (9999, 10),
+        ] {
+            assert_eq!(
+                session.search_results_page(start, count),
+                reference(start, count),
+                "start={start} count={count}"
+            );
+        }
+        let page = session.search_results_page(0, 730);
+        assert_eq!(page.len(), 200, "count 730 必须截断为 200 行");
+        assert!(page
+            .iter()
+            .any(|row| row["hidden"] == true && row["visualIndex"] == -1));
+        assert!(page
+            .iter()
+            .any(|row| row["hidden"] == false && row["visualIndex"].as_i64().unwrap() >= 0));
+        assert_eq!(page[0]["rank"], 0);
+        assert!(page[0]["content"].as_str().unwrap().contains("row="));
+    }
+
+    #[test]
+    fn line_read_paths_reuse_precompiled_plans() {
+        let content = "keep ERROR line\nkeep INFO line\n";
+        let layers = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"keep"}},
+            {"id":"t","type":"REPLACE","name":"t","enabled":true,"config":{"find":"line","replace":"row"}},
+            {"id":"h","type":"HIGHLIGHT","name":"h","enabled":true,"config":{"query":"ERROR","color":"#ff0000"}}
+        ]);
+        let search = Some(SearchConfig {
+            query: "ERROR".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: "highlight".into(),
+            include_hidden: true,
+        });
+        let (session, _file) = open_with_plan(content, layers, search);
+        let render_plan = session.render_plan().clone();
+        let transform_plan = session.transform_plan().clone();
+        let _ = session.read_visible_lines(0, 10);
+        let _ = session.read_lines_by_indices(&[0, 1, 0]);
+        let _ = session.search_results_page(0, 10);
+        let _ = session.read_display_rows(0, 10);
+        assert!(Arc::ptr_eq(&render_plan, session.render_plan()));
+        assert!(Arc::ptr_eq(&transform_plan, session.transform_plan()));
+    }
+
+    #[test]
+    fn line_read_paths_refresh_with_watch_append_and_rewrite() {
+        use crate::watch::{compute_refresh, read_meta, take_snapshot, try_commit_refresh};
+        use loglayer_core::cancel::CancelToken;
+        use std::fs::OpenOptions;
+
+        let mut content = String::new();
+        for i in 0..60u32 {
+            if i % 6 == 0 {
+                content.push_str(&format!("keep ERROR target line={i}\n"));
+            } else {
+                content.push_str(&format!("hidden INFO line={i}\n"));
+            }
+        }
+        let layers = json!([
+            {"id":"f","type":"FILTER","name":"f","enabled":true,"config":{"query":"keep"}}
+        ]);
+        let search = Some(SearchConfig {
+            query: "target".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            mode: "highlight".into(),
+            include_hidden: true,
+        });
+        let (mut session, file) = open_with_plan(&content, layers, search);
+        assert_eq!(session.visible_len(), 10);
+
+        // append 一行后 watch 刷新：所有读取路径均看到新源/新计划结果。
+        {
+            let mut handle = OpenOptions::new().append(true).open(file.path()).unwrap();
+            handle.write_all(b"keep ERROR target line=60\n").unwrap();
+            handle.flush().unwrap();
+        }
+        let snapshot = take_snapshot(&session);
+        let meta = read_meta(file.path()).unwrap();
+        let next_gen = session.generation + 1;
+        let refresh = compute_refresh(&snapshot, meta, next_gen, &CancelToken::new()).unwrap();
+        let watch_job_seq = session.watch_job_seq;
+        assert!(try_commit_refresh(
+            &mut session,
+            &snapshot,
+            refresh,
+            meta,
+            watch_job_seq
+        ));
+        assert_eq!(session.visible_len(), 11);
+        let visible = session.read_visible_lines(9, 2);
+        assert_eq!(visible[0]["content"], "keep ERROR target line=54");
+        assert_eq!(visible[1]["content"], "keep ERROR target line=60");
+        let preview = session.read_lines_by_indices(&[60]);
+        assert_eq!(preview[0]["text"], "keep ERROR target line=60");
+        let page = session.search_results_page(9, 2);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[1]["content"], "keep ERROR target line=60");
+        let display = session.read_display_rows(0, 11);
+        let Some(loglayer_protocol::DisplayRow::Line { content, .. }) = display[10].as_ref() else {
+            panic!("last display row must be a line");
+        };
+        assert_eq!(content, "keep ERROR target line=60");
+        let snapshot_export = session.export_snapshot().unwrap();
+        assert_eq!(
+            snapshot_export.rows_window(9, 2),
+            vec![
+                (54, "keep ERROR target line=54".to_string()),
+                (60, "keep ERROR target line=60".to_string()),
+            ]
+        );
+
+        // rewrite 为更小文件后 watch 刷新：读取结果完全切换到新内容。
+        std::fs::write(
+            file.path(),
+            "keep ERROR target fresh\nkeep INFO target fresh2\n",
+        )
+        .unwrap();
+        let snapshot = take_snapshot(&session);
+        let meta = read_meta(file.path()).unwrap();
+        let next_gen = session.generation + 1;
+        let refresh = compute_refresh(&snapshot, meta, next_gen, &CancelToken::new()).unwrap();
+        let watch_job_seq = session.watch_job_seq;
+        assert!(try_commit_refresh(
+            &mut session,
+            &snapshot,
+            refresh,
+            meta,
+            watch_job_seq
+        ));
+        assert_eq!(session.visible_len(), 2);
+        let visible = session.read_visible_lines(0, 2);
+        assert_eq!(visible[0]["content"], "keep ERROR target fresh");
+        assert_eq!(visible[1]["content"], "keep INFO target fresh2");
+        assert_eq!(session.read_lines_by_indices(&[0])[0]["text"], "keep ERROR target fresh");
+        let page = session.search_results_page(0, 5);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0]["content"], "keep ERROR target fresh");
+        let display = session.read_display_rows(0, 2);
+        let Some(loglayer_protocol::DisplayRow::Line { content, .. }) = display[1].as_ref() else {
+            panic!("fresh display row must be line");
+        };
+        assert_eq!(content, "keep INFO target fresh2");
+        assert_eq!(
+            session.export_snapshot().unwrap().rows_window(0, 2),
+            vec![
+                (0, "keep ERROR target fresh".to_string()),
+                (1, "keep INFO target fresh2".to_string()),
+            ]
+        );
     }
 }

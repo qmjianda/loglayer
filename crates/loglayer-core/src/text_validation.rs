@@ -6,6 +6,7 @@
 
 use crate::encoding::{self, EncodingSpec};
 use crate::sha256::Sha256;
+use crate::source::{LineIndex, LineIndexBuilder};
 use encoding_rs::CoderResult;
 use memmap2::MmapOptions;
 use std::collections::BTreeMap;
@@ -239,12 +240,22 @@ struct ScanProcessor<'w, 'c> {
     samples: Vec<TextSample>,
     current_line: u64,
     output_bytes: u64,
+    line_index: Option<LineIndexBuilder>,
 }
 
 impl<'w, 'c> ScanProcessor<'w, 'c> {
+    #[cfg(test)]
     fn new(
         writer: Option<&'w mut dyn Write>,
         cancel: Option<&'c dyn Fn() -> bool>,
+    ) -> Self {
+        Self::new_with_line_index(writer, cancel, None)
+    }
+
+    fn new_with_line_index(
+        writer: Option<&'w mut dyn Write>,
+        cancel: Option<&'c dyn Fn() -> bool>,
+        line_index: Option<LineIndexBuilder>,
     ) -> Self {
         let output_hasher = writer.as_ref().map(|_| Sha256::new());
         Self {
@@ -266,6 +277,7 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
             samples: Vec::new(),
             current_line: 1,
             output_bytes: 0,
+            line_index,
         }
     }
 
@@ -360,6 +372,10 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
     }
 
     fn emit_text(&mut self, text: &str) -> Result<(), ScanError> {
+        self.emit_text_at(text, None)
+    }
+
+    fn emit_text_at(&mut self, text: &str, raw_base: Option<u64>) -> Result<(), ScanError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -367,7 +383,13 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
         self.invalid_span_len = 0;
         self.invalid_span_end = None;
         if text.is_ascii() {
-            let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count() as u64;
+            let mut newlines = 0u64;
+            for rel in memchr::memchr_iter(b'\n', text.as_bytes()) {
+                newlines += 1;
+                if let (Some(base), Some(builder)) = (raw_base, self.line_index.as_mut()) {
+                    builder.on_newline(base + rel as u64);
+                }
+            }
             let controls = text
                 .as_bytes()
                 .iter()
@@ -384,10 +406,13 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
             let mut newlines = 0u64;
             let mut controls = 0u64;
             let mut chars = 0u64;
-            for ch in text.chars() {
+            for (idx, ch) in text.char_indices() {
                 chars += 1;
                 if ch == '\n' {
                     newlines += 1;
+                    if let (Some(base), Some(builder)) = (raw_base, self.line_index.as_mut()) {
+                        builder.on_newline(base + idx as u64);
+                    }
                 }
                 let code = ch as u32;
                 if code < 0x20 && ch != '\0' && !ALLOWED_WHITESPACE.contains(&ch) {
@@ -449,20 +474,29 @@ impl<'w, 'c> ScanProcessor<'w, 'c> {
         self.emit_output(NUL_VISIBLE_CHAR)
     }
 
-    fn finish(mut self) -> ScanOutcome {
+    fn finish_with_index(mut self) -> (ScanOutcome, Option<LineIndexBuilder>) {
         let output_sha256 = self.output_hasher.take().map(|hasher| hasher.finalize_hex());
-        ScanOutcome {
-            invalid_bytes: self.invalid_bytes,
-            nul_count: self.nul_count,
-            max_invalid_span: self.max_invalid_span,
-            total_chars: self.total_chars,
-            control_count: self.control_count,
-            samples: self.samples,
-            preview: self.preview,
-            preview_truncated: self.preview_truncated,
-            output_bytes: self.output_bytes,
-            output_sha256,
-        }
+        let line_index = self.line_index.take();
+        (
+            ScanOutcome {
+                invalid_bytes: self.invalid_bytes,
+                nul_count: self.nul_count,
+                max_invalid_span: self.max_invalid_span,
+                total_chars: self.total_chars,
+                control_count: self.control_count,
+                samples: self.samples,
+                preview: self.preview,
+                preview_truncated: self.preview_truncated,
+                output_bytes: self.output_bytes,
+                output_sha256,
+            },
+            line_index,
+        )
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> ScanOutcome {
+        self.finish_with_index().0
     }
 }
 
@@ -511,10 +545,42 @@ struct AsciiPlainStats {
     controls: u64,
 }
 
+trait AsciiLineSink {
+    fn newline_mask(&mut self, abs: usize, mask: u32);
+    fn newline_byte(&mut self, break_pos: usize);
+}
+
+struct NoopAsciiLineSink;
+
+impl AsciiLineSink for NoopAsciiLineSink {
+    #[inline(always)]
+    fn newline_mask(&mut self, _abs: usize, _mask: u32) {}
+    #[inline(always)]
+    fn newline_byte(&mut self, _break_pos: usize) {}
+}
+
+struct BuilderAsciiLineSink<'a> {
+    builder: &'a mut LineIndexBuilder,
+}
+
+impl<'a> AsciiLineSink for BuilderAsciiLineSink<'a> {
+    fn newline_mask(&mut self, abs: usize, mask: u32) {
+        self.builder.on_newline_mask(abs as u64, mask);
+    }
+
+    fn newline_byte(&mut self, break_pos: usize) {
+        self.builder.on_newline(break_pos as u64);
+    }
+}
+
 /// 仅接受“全部为 ASCII 且不含 NUL”的字节段，一趟向量化统计换行与非允许控制字符。
 /// 返回 None 时回退通用 UTF-8 容错路径（负字节/NUL/非法序列按原语义处理）。
 #[cfg(target_arch = "x86_64")]
-fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
+fn scan_ascii_plain_fast_with_sink<S: AsciiLineSink>(
+    bytes: &[u8],
+    base_abs: usize,
+    sink: &mut S,
+) -> Option<AsciiPlainStats> {
     use std::arch::x86_64::*;
     let len = bytes.len();
     let mut offset = 0usize;
@@ -537,6 +603,7 @@ fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
                 return None;
             }
             let nl_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, nl)) as u32;
+            sink.newline_mask(base_abs + offset, nl_mask);
             newlines += nl_mask.count_ones() as u64;
             let below = _mm_cmplt_epi8(v, lt20);
             let allowed = _mm_or_si128(
@@ -554,12 +621,13 @@ fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
             offset += 16;
         }
     }
-    for &byte in &bytes[offset..] {
+    for (tail_index, &byte) in bytes[offset..].iter().enumerate() {
         if byte == 0 || byte >= 0x80 {
             return None;
         }
         if byte == b'\n' {
             newlines += 1;
+            sink.newline_byte(base_abs + offset + tail_index);
         }
         if byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) {
             controls += 1;
@@ -572,15 +640,20 @@ fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
+fn scan_ascii_plain_fast_with_sink<S: AsciiLineSink>(
+    bytes: &[u8],
+    base_abs: usize,
+    sink: &mut S,
+) -> Option<AsciiPlainStats> {
     let mut newlines = 0u64;
     let mut controls = 0u64;
-    for &byte in bytes {
+    for (index, &byte) in bytes.iter().enumerate() {
         if byte == 0 || byte >= 0x80 {
             return None;
         }
         if byte == b'\n' {
             newlines += 1;
+            sink.newline_byte(base_abs + index);
         }
         if byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) {
             controls += 1;
@@ -592,13 +665,33 @@ fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
     })
 }
 
+fn scan_ascii_plain_fast(bytes: &[u8]) -> Option<AsciiPlainStats> {
+    let mut sink = NoopAsciiLineSink;
+    scan_ascii_plain_fast_with_sink(bytes, 0, &mut sink)
+}
+
 fn scan_utf8_body(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<(), ScanError> {
     let base = processor.offset_base;
     let len = data.len();
     let mut index = 0usize;
     // 校验/检查路径（无输出 writer、无输出哈希）：纯 ASCII 无 NUL 大段单趟 SIMD 统计。
     if index < len && processor.writer.is_none() && processor.output_hasher.is_none() {
-        if let Some(stats) = scan_ascii_plain_fast(&data[index..]) {
+        let base_abs = (processor.offset_base as usize).saturating_add(index);
+        let fast = if processor.line_index.is_some() {
+            let snapshot = processor.line_index.as_ref().unwrap().state_snapshot();
+            let stats = {
+                let builder = processor.line_index.as_mut().unwrap();
+                let mut sink = BuilderAsciiLineSink { builder };
+                scan_ascii_plain_fast_with_sink(&data[index..], base_abs, &mut sink)
+            };
+            if stats.is_none() {
+                processor.line_index.as_mut().unwrap().restore_state(snapshot);
+            }
+            stats
+        } else {
+            scan_ascii_plain_fast(&data[index..])
+        };
+        if let Some(stats) = fast {
             processor.maybe_cancel(index)?;
             processor.apply_ascii_plain(&data[index..], stats.newlines, stats.controls);
             return Ok(());
@@ -609,7 +702,12 @@ fn scan_utf8_body(data: &[u8], processor: &mut ScanProcessor<'_, '_>) -> Result<
         match std::str::from_utf8(&data[index..]) {
             Ok(text) => {
                 processor.maybe_cancel(index)?;
-                processor.emit_text(text)?;
+                let raw_base = if processor.line_index.is_some() {
+                    Some(processor.offset_base + index as u64)
+                } else {
+                    None
+                };
+                processor.emit_text_at(text, raw_base)?;
                 return Ok(());
             }
             Err(error) => {
@@ -1146,8 +1244,17 @@ impl<'w, 'c> StreamScanner<'w, 'c> {
         writer: Option<&'w mut dyn Write>,
         cancel: Option<&'c dyn Fn() -> bool>,
     ) -> Result<Self, ScanError> {
+        Self::new_with_line_index(encoding_id, writer, cancel, None)
+    }
+
+    fn new_with_line_index(
+        encoding_id: &str,
+        writer: Option<&'w mut dyn Write>,
+        cancel: Option<&'c dyn Fn() -> bool>,
+        line_index: Option<LineIndexBuilder>,
+    ) -> Result<Self, ScanError> {
         let id = encoding::normalize_encoding(encoding_id).unwrap_or("utf-8");
-        let processor = ScanProcessor::new(writer, cancel);
+        let processor = ScanProcessor::new_with_line_index(writer, cancel, line_index);
         processor.check_cancel()?;
         let kind = match id {
             "utf-8" => StreamKind::Utf8 {
@@ -1221,7 +1328,14 @@ impl<'w, 'c> StreamScanner<'w, 'c> {
         }
     }
 
-    fn finish(mut self) -> Result<ScanOutcome, ScanError> {
+    fn finish(self) -> Result<ScanOutcome, ScanError> {
+        let (outcome, _) = self.finish_with_line_index()?;
+        Ok(outcome)
+    }
+
+    fn finish_with_line_index(
+        mut self,
+    ) -> Result<(ScanOutcome, Option<LineIndexBuilder>), ScanError> {
         {
             let Self { processor, kind } = &mut self;
             match kind {
@@ -1257,7 +1371,7 @@ impl<'w, 'c> StreamScanner<'w, 'c> {
             processor.check_cancel()?;
         }
         let Self { processor, .. } = self;
-        Ok(processor.finish())
+        Ok(processor.finish_with_index())
     }
 }
 
@@ -1382,14 +1496,15 @@ impl<'w, 'c> StringsExtractor<'w, 'c> {
 }
 
 /// 在只读映射/内存字节上按固定块扫描（无文件读拷贝，堆占用恒定）。
-fn scan_bytes_encoding(
+fn scan_bytes_encoding_with_line_index(
     data: &[u8],
     encoding_id: &str,
     cancel: Option<&dyn Fn() -> bool>,
     writer: Option<&mut dyn Write>,
     progress: Option<&dyn Fn(u32)>,
-) -> Result<ScanOutcome, ScanError> {
-    let mut scanner = StreamScanner::new(encoding_id, writer, cancel)?;
+    line_index: Option<LineIndexBuilder>,
+) -> Result<(ScanOutcome, Option<LineIndexBuilder>), ScanError> {
+    let mut scanner = StreamScanner::new_with_line_index(encoding_id, writer, cancel, line_index)?;
     let mut offset = 0usize;
     if let Some(callback) = progress {
         callback(0);
@@ -1403,7 +1518,18 @@ fn scan_bytes_encoding(
             callback(pct);
         }
     }
-    scanner.finish()
+    scanner.finish_with_line_index()
+}
+
+fn scan_bytes_encoding(
+    data: &[u8],
+    encoding_id: &str,
+    cancel: Option<&dyn Fn() -> bool>,
+    writer: Option<&mut dyn Write>,
+    progress: Option<&dyn Fn(u32)>,
+) -> Result<ScanOutcome, ScanError> {
+    scan_bytes_encoding_with_line_index(data, encoding_id, cancel, writer, progress, None)
+        .map(|(outcome, _)| outcome)
 }
 
 fn file_identity(metadata: &fs::Metadata) -> (i64, i64) {
@@ -1527,6 +1653,18 @@ fn classify_binary(scanner: &ScanOutcome, sample: &[u8]) -> (bool, &'static str)
     (false, "invalid_text")
 }
 
+pub(crate) fn normalize_requested_encoding(
+    requested_encoding: Option<&str>,
+) -> Result<Option<&'static str>, ValidationError> {
+    match requested_encoding {
+        None | Some("") | Some("auto") => Ok(None),
+        Some(value) => match encoding::normalize_encoding(value) {
+            Some(id) => Ok(Some(id)),
+            None => Err(ValidationError::UnsupportedEncoding(value.to_string())),
+        },
+    }
+}
+
 fn inspect_internal(
     path: &Path,
     requested_encoding: Option<&str>,
@@ -1535,15 +1673,7 @@ fn inspect_internal(
     progress: Option<&dyn Fn(u32)>,
 ) -> Result<TextInspection, ValidationError> {
     let resolved = fs::canonicalize(path)?;
-    let canonical_requested = match requested_encoding {
-        None | Some("") | Some("auto") => None,
-        Some(value) => {
-            let Some(id) = encoding::normalize_encoding(value) else {
-                return Err(ValidationError::UnsupportedEncoding(value.to_string()));
-            };
-            Some(id)
-        }
-    };
+    let canonical_requested = normalize_requested_encoding(requested_encoding)?;
     // 只读映射：校验/检查按数据访问，无需把整文件拷贝进堆缓冲；内存仍只保留 ≤64KiB 样本与固定输出缓冲。
     let file = File::open(&resolved)?;
     let metadata = file.metadata()?;
@@ -1553,6 +1683,58 @@ fn inspect_internal(
         None
     };
     let data: &[u8] = mmap.as_ref().map(|m| &m[..]).unwrap_or(&[]);
+    let (inspection, _) = inspect_data(
+        data,
+        &metadata,
+        &resolved,
+        canonical_requested,
+        compute_hash,
+        cancel,
+        progress,
+        false,
+    )?;
+    Ok(inspection)
+}
+
+pub(crate) fn inspect_mapped_quick_for_open(
+    data: &[u8],
+    metadata: &fs::Metadata,
+    resolved: &Path,
+    canonical_requested: Option<&str>,
+    cancel: Option<&dyn Fn() -> bool>,
+    progress: Option<&dyn Fn(u32)>,
+) -> Result<(TextInspection, Option<LineIndex>), ValidationError> {
+    inspect_data(
+        data,
+        metadata,
+        resolved,
+        canonical_requested,
+        false,
+        cancel,
+        progress,
+        true,
+    )
+}
+
+pub(crate) fn inspect_full_for_open(
+    path: &Path,
+    requested_encoding: Option<&str>,
+    cancel: Option<&dyn Fn() -> bool>,
+    progress: Option<&dyn Fn(u32)>,
+) -> Result<TextInspection, ValidationError> {
+    inspect_internal(path, requested_encoding, true, cancel, progress)
+}
+
+fn inspect_data(
+    data: &[u8],
+    metadata: &fs::Metadata,
+    resolved: &Path,
+    canonical_requested: Option<&str>,
+    compute_hash: bool,
+    cancel: Option<&dyn Fn() -> bool>,
+    progress: Option<&dyn Fn(u32)>,
+    collect_index: bool,
+) -> Result<(TextInspection, Option<LineIndex>), ValidationError> {
     let sample_len = data.len().min(65536);
     let sample = &data[..sample_len];
     let detected = if canonical_requested.is_none() {
@@ -1576,7 +1758,28 @@ fn inspect_internal(
     let requested_label = canonical_requested.unwrap_or("auto").to_string();
     let spec_by_id = |id: &str| -> EncodingSpec { encoding::spec(id) };
 
-    let primary_outcome = scan_bytes_encoding(data, primary, cancel, None, progress)?;
+    let (primary_outcome, index_builder) = if collect_index && primary == "utf-8" {
+        #[cfg(test)]
+        crate::source::test_probe::record_open_index_builder();
+        let builder = LineIndexBuilder::new(
+            data.len() as u64,
+            encoding::bom_length(data, "utf-8"),
+            b"\n",
+        );
+        scan_bytes_encoding_with_line_index(
+            data,
+            primary,
+            cancel,
+            None,
+            progress,
+            Some(builder),
+        )?
+    } else {
+        (
+            scan_bytes_encoding(data, primary, cancel, None, progress)?,
+            None,
+        )
+    };
 
     let make_result = |status: &str, encoding_id: &str, source: Option<&str>, outcome: &ScanOutcome, snapshot: Option<TextFileSnapshot>, extra: TextInspectionExtra| -> TextInspection {
         let sp = spec_by_id(encoding_id);
@@ -1608,8 +1811,8 @@ fn inspect_internal(
         let mut hasher = Sha256::new();
         hasher.update(data);
         Some(snapshot_from_metadata(
-            &resolved,
-            &metadata,
+            resolved,
+            metadata,
             metadata.len(),
             hasher.finalize_hex(),
         ))
@@ -1617,12 +1820,122 @@ fn inspect_internal(
         None
     };
 
-    if primary_outcome.invalid_bytes == 0 && primary_outcome.nul_count == 0 {
-        let (is_binary, binary_reason) = if primary_outcome.total_chars > 0 {
-            classify_binary(&primary_outcome, sample)
-        } else {
-            (false, "valid_text")
-        };
+    let inspection = (move || -> Result<TextInspection, ValidationError> {
+        if primary_outcome.invalid_bytes == 0 && primary_outcome.nul_count == 0 {
+            let (is_binary, binary_reason) = if primary_outcome.total_chars > 0 {
+                classify_binary(&primary_outcome, sample)
+            } else {
+                (false, "valid_text")
+            };
+            if is_binary {
+                return Ok(make_result(
+                    "binary",
+                    primary,
+                    Some(&primary_source),
+                    &primary_outcome,
+                    snapshot,
+                    binary_inspection_extra(binary_reason),
+                ));
+            }
+            return Ok(make_result(
+                "valid",
+                primary,
+                Some(&primary_source),
+                &primary_outcome,
+                snapshot,
+                TextInspectionExtra {
+                    convertible: false,
+                    policies: Vec::new(),
+                    candidate_encodings: Vec::new(),
+                    recommended_encoding: None,
+                    alternate_encodings: Vec::new(),
+                    policy_id: None,
+                    reason: Some("valid_text".into()),
+                },
+            ));
+        }
+
+        // 首选编码失败：尝试其他支持编码。任一编码完整合法时直接归为 valid（自动）或 encoding_mismatch（显式错选）。
+        let mut alternate_candidates: Vec<&'static str> = Vec::new();
+        let primary_bom = primary_spec.bom;
+        let primary_has_matching_bom = !primary_bom.is_empty() && sample.starts_with(primary_bom);
+        for item in encoding::SUPPORTED_ENCODINGS {
+            if item.id == primary || primary_has_matching_bom {
+                continue;
+            }
+            if !looks_like_utf16(sample, item.id) {
+                continue;
+            }
+            if quick_sample_valid(sample, item.id) {
+                alternate_candidates.push(item.id);
+            }
+        }
+        let mut valid_alternates: Vec<String> = Vec::new();
+        let mut first_alternate_outcome: Option<ScanOutcome> = None;
+        for candidate in alternate_candidates {
+            let outcome = scan_bytes_encoding(data, candidate, cancel, None, None)?;
+            if outcome.invalid_bytes == 0 && outcome.nul_count == 0 {
+                valid_alternates.push(candidate.to_string());
+                if canonical_requested.is_none() && first_alternate_outcome.is_none() {
+                    first_alternate_outcome = Some(outcome);
+                }
+                if canonical_requested.is_some() {
+                    continue;
+                }
+                break;
+            }
+        }
+        if !valid_alternates.is_empty() {
+            if canonical_requested.is_none() {
+                let alt = valid_alternates[0].clone();
+                if let Some(outcome) = first_alternate_outcome {
+                    return Ok(make_result(
+                        "valid",
+                        &alt,
+                        Some("detected"),
+                        &outcome,
+                        snapshot,
+                        TextInspectionExtra {
+                            convertible: false,
+                            policies: Vec::new(),
+                            candidate_encodings: Vec::new(),
+                            recommended_encoding: None,
+                            alternate_encodings: Vec::new(),
+                            policy_id: None,
+                            reason: Some("alternate_encoding_valid".into()),
+                        },
+                    ));
+                }
+            }
+            let candidates: Vec<EncodingCandidate> = valid_alternates
+                .iter()
+                .map(|id| {
+                    let sp = spec_by_id(id);
+                    EncodingCandidate {
+                        id: id.clone(),
+                        label: sp.label.to_string(),
+                    }
+                })
+                .collect();
+            return Ok(make_result(
+                "encoding_mismatch",
+                primary,
+                Some(&primary_source),
+                &primary_outcome,
+                snapshot,
+                TextInspectionExtra {
+                    convertible: false,
+                    policies: Vec::new(),
+                    candidate_encodings: candidates,
+                    recommended_encoding: valid_alternates.first().cloned(),
+                    alternate_encodings: valid_alternates,
+                    policy_id: None,
+                    reason: Some("selected_encoding_invalid_but_other_encoding_valid".into()),
+                },
+            ));
+        }
+
+        let (is_binary, binary_reason) = classify_binary(&primary_outcome, sample);
         if is_binary {
             return Ok(make_result(
                 "binary",
@@ -1633,145 +1946,44 @@ fn inspect_internal(
                 binary_inspection_extra(binary_reason),
             ));
         }
-        return Ok(make_result(
-            "valid",
+
+        let policies = vec![ConversionPolicy {
+            id: DEFAULT_POLICY_ID.into(),
+            label: "替换非法字节与 NUL".into(),
+            description: "每个无法解码的字节替换为 U+FFFD（�），解码得到的 NUL 替换为 U+2400（␀）；其余字符与换行保持不变。".into(),
+            lossy: true,
+        }];
+        let reason = if primary_outcome.invalid_bytes > 0 && primary_outcome.nul_count > 0 {
+            "invalid_bytes_and_nul"
+        } else if primary_outcome.nul_count > 0 {
+            "nul_characters"
+        } else {
+            "invalid_byte_sequences"
+        };
+        Ok(make_result(
+            "invalid_text",
             primary,
             Some(&primary_source),
             &primary_outcome,
             snapshot,
             TextInspectionExtra {
-                convertible: false,
-                policies: Vec::new(),
+                convertible: true,
+                policies,
                 candidate_encodings: Vec::new(),
                 recommended_encoding: None,
                 alternate_encodings: Vec::new(),
-                policy_id: None,
-                reason: Some("valid_text".into()),
+                policy_id: Some(DEFAULT_POLICY_ID.into()),
+                reason: Some(reason.into()),
             },
-        ));
-    }
+        ))
+    })()?;
 
-    // 首选编码失败：尝试其他支持编码。任一编码完整合法时直接归为 valid（自动）或 encoding_mismatch（显式错选）。
-    let mut alternate_candidates: Vec<&'static str> = Vec::new();
-    let primary_bom = primary_spec.bom;
-    let primary_has_matching_bom = !primary_bom.is_empty() && sample.starts_with(primary_bom);
-    for item in encoding::SUPPORTED_ENCODINGS {
-        if item.id == primary || primary_has_matching_bom {
-            continue;
-        }
-        if !looks_like_utf16(sample, item.id) {
-            continue;
-        }
-        if quick_sample_valid(sample, item.id) {
-            alternate_candidates.push(item.id);
-        }
-    }
-    let mut valid_alternates: Vec<String> = Vec::new();
-    let mut first_alternate_outcome: Option<ScanOutcome> = None;
-    for candidate in alternate_candidates {
-        let outcome = scan_bytes_encoding(data, candidate, cancel, None, None)?;
-        if outcome.invalid_bytes == 0 && outcome.nul_count == 0 {
-            valid_alternates.push(candidate.to_string());
-            if canonical_requested.is_none() && first_alternate_outcome.is_none() {
-                first_alternate_outcome = Some(outcome);
-            }
-            if canonical_requested.is_some() {
-                continue;
-            }
-            break;
-        }
-    }
-    if !valid_alternates.is_empty() {
-        if canonical_requested.is_none() {
-            let alt = valid_alternates[0].clone();
-            if let Some(outcome) = first_alternate_outcome {
-                return Ok(make_result(
-                    "valid",
-                    &alt,
-                    Some("detected"),
-                    &outcome,
-                    snapshot,
-                    TextInspectionExtra {
-                        convertible: false,
-                        policies: Vec::new(),
-                        candidate_encodings: Vec::new(),
-                        recommended_encoding: None,
-                        alternate_encodings: Vec::new(),
-                        policy_id: None,
-                        reason: Some("alternate_encoding_valid".into()),
-                    },
-                ));
-            }
-        }
-        let candidates: Vec<EncodingCandidate> = valid_alternates
-            .iter()
-            .map(|id| {
-                let sp = spec_by_id(id);
-                EncodingCandidate {
-                    id: id.clone(),
-                    label: sp.label.to_string(),
-                }
-            })
-            .collect();
-        return Ok(make_result(
-            "encoding_mismatch",
-            primary,
-            Some(&primary_source),
-            &primary_outcome,
-            snapshot,
-            TextInspectionExtra {
-                convertible: false,
-                policies: Vec::new(),
-                candidate_encodings: candidates,
-                recommended_encoding: valid_alternates.first().cloned(),
-                alternate_encodings: valid_alternates,
-                policy_id: None,
-                reason: Some("selected_encoding_invalid_but_other_encoding_valid".into()),
-            },
-        ));
-    }
-
-    let (is_binary, binary_reason) = classify_binary(&primary_outcome, sample);
-    if is_binary {
-        return Ok(make_result(
-            "binary",
-            primary,
-            Some(&primary_source),
-            &primary_outcome,
-            snapshot,
-            binary_inspection_extra(binary_reason),
-        ));
-    }
-
-    let policies = vec![ConversionPolicy {
-        id: DEFAULT_POLICY_ID.into(),
-        label: "替换非法字节与 NUL".into(),
-        description: "每个无法解码的字节替换为 U+FFFD（�），解码得到的 NUL 替换为 U+2400（␀）；其余字符与换行保持不变。".into(),
-        lossy: true,
-    }];
-    let reason = if primary_outcome.invalid_bytes > 0 && primary_outcome.nul_count > 0 {
-        "invalid_bytes_and_nul"
-    } else if primary_outcome.nul_count > 0 {
-        "nul_characters"
+    let index = if inspection.status == "valid" && inspection.encoding == "utf-8" {
+        index_builder.map(|builder| builder.finish(data.ends_with(b"\n")))
     } else {
-        "invalid_byte_sequences"
+        None
     };
-    Ok(make_result(
-        "invalid_text",
-        primary,
-        Some(&primary_source),
-        &primary_outcome,
-        snapshot,
-        TextInspectionExtra {
-            convertible: true,
-            policies,
-            candidate_encodings: Vec::new(),
-            recommended_encoding: None,
-            alternate_encodings: Vec::new(),
-            policy_id: Some(DEFAULT_POLICY_ID.into()),
-            reason: Some(reason.into()),
-        },
-    ))
+    Ok((inspection, index))
 }
 
 struct TextInspectionExtra {
@@ -3089,6 +3301,43 @@ mod tests {
         gbk.extend_from_slice("中文错误日志".as_bytes());
         gbk.extend_from_slice(&vec![b'y'; STREAM_CHUNK_BYTES + 1]);
         assert_stream_matches_whole("gbk-1mib-boundary", &gbk, "gbk", false);
+    }
+
+    #[test]
+    fn readonly_inspect_conversion_and_strings_never_build_line_index() {
+        let data = b"ERROR bad \x81 line\x00\nINFO ok\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readonly.log");
+        std::fs::write(&path, data).unwrap();
+
+        crate::source::test_probe::reset();
+        let inspection = inspect_log_file(&path, Some("utf-8"), None).unwrap();
+        assert_eq!(inspection.status, "invalid_text");
+        assert_eq!(
+            crate::source::test_probe::count(),
+            0,
+            "inspect_log_file 不得构建打开路径索引观察者"
+        );
+        let snapshot = inspection.snapshot.clone().unwrap();
+
+        for policy in [DEFAULT_POLICY_ID, EXTRACT_STRINGS_POLICY_ID] {
+            crate::source::test_probe::reset();
+            let outdir = dir.path().join(format!("out-{policy}"));
+            convert_log_file_snapshot(
+                &path,
+                &snapshot,
+                Some("utf-8"),
+                policy,
+                &outdir,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::source::test_probe::count(),
+                0,
+                "转换/strings 路径不得构建打开路径索引观察者: {policy}"
+            );
+        }
     }
 
     #[test]

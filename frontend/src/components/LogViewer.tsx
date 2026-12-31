@@ -14,8 +14,12 @@ import { LogViewerOverlays } from './logViewer/LogViewerOverlays';
 import type { CommentPopoverState, ContextMenuState } from './logViewer/LogViewerOverlays';
 import { computeRevealScrollTop } from '../utils/revealScroll';
 import { handleMenuKeyDown, syncRovingTabIndex } from '../utils/keyboard';
-import { computePrefetchRange, computeMissingRanges } from '../utils/prefetchRange';
-import { applyLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
+import {
+  computePrefetchRange,
+  computeValidMissingRanges,
+  subtractRanges,
+} from '../utils/prefetchRange';
+import { applyGapLineWindow, isCompleteLineWindow } from '../utils/lineWindow';
 import { buildLayerPlan } from '../rendering/layerPlan';
 import { computeViewportTranslateY } from '../utils/viewportTranslate';
 import { useVirtualScroll } from '../hooks/useVirtualScroll';
@@ -82,6 +86,24 @@ const EMPTY_LAYERS: LogLayer[] = [];
 Object.freeze(EMPTY_LAYERS);
 const EMPTY_BOOKMARKS: Record<number, string> = {};
 Object.freeze(EMPTY_BOOKMARKS);
+
+interface InflightRequest {
+  id: number;
+  start: number;
+  end: number;
+  epoch: number;
+  version: number;
+  viewKey: string;
+  layoutRevision: number;
+}
+
+interface CacheState {
+  rows: Map<number, DisplayRow>;
+  staleKeys: Set<number>;
+  inflight: Map<number, InflightRequest>;
+  nextRequestId: number;
+  epoch: number;
+}
 
 // DisplayRow -> LogLine 适配对象缓存：保证同一 DisplayRow 引用稳定，避免破坏 LogRow memo 浅比较。
 const displayLineCache = new WeakMap<DisplayRow & { kind: 'line' }, LogLine>();
@@ -210,13 +232,16 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     };
   }, [contextMenu]);
 
-  const [displayRows, setDisplayRows] = useState<Map<number, DisplayRow>>(new Map());
-  // 全局 keydown 监听通过 ref 读取最新行映射，避免状态提交后监听尚未重注册时读到旧闭包
-  const displayRowsRef = useRef(displayRows);
-  displayRowsRef.current = displayRows;
-  const lastFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
-  const pendingFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
-  const lastGapFetchRef = useRef<{ start: number; end: number }>({ start: -1, end: -1 });
+  const initialRowsRef = useRef<Map<number, DisplayRow>>(new Map());
+  const [displayRows, setDisplayRows] = useState<Map<number, DisplayRow>>(initialRowsRef.current);
+  // 缓存单一真源：render 不写 ref，全部变更经 helper 同步维护；state 仅作渲染镜像。
+  const cacheRef = useRef<CacheState>({
+    rows: initialRowsRef.current,
+    staleKeys: new Set(),
+    inflight: new Map(),
+    nextRequestId: 0,
+    epoch: 0,
+  });
   // 数据版本：管线/文件数据每次变化递增，用于丢弃晚到的旧行拉取响应
   const dataVersionRef = useRef(0);
   const mountedRef = useRef(true);
@@ -224,6 +249,24 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   layoutRevisionRef.current = layoutRevision;
   const layoutObservedRef = useRef(onDisplayLayoutObserved);
   layoutObservedRef.current = onDisplayLayoutObserved;
+  const publishRows = useCallback((next: Map<number, DisplayRow>) => {
+    cacheRef.current.rows = next;
+    setDisplayRows(next);
+  }, []);
+  const clearDisplayRows = useCallback(() => {
+    const cache = cacheRef.current;
+    cache.rows = new Map();
+    cache.staleKeys = new Set();
+    cache.inflight.clear();
+    cache.epoch += 1;
+    publishRows(cache.rows);
+  }, [publishRows]);
+  const invalidateRows = useCallback(() => {
+    const cache = cacheRef.current;
+    cache.staleKeys = new Set(cache.rows.keys());
+    cache.inflight.clear();
+    cache.epoch += 1;
+  }, []);
 
   const { LINE_HEIGHT } = LOG_VIEWER;
 
@@ -312,13 +355,10 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     const old = committedView.current;
     if (old?.sessionId === watchStatus.sessionId && old.revision === watchStatus.revision) return;
     committedView.current = watchStatus;
-    lastFetchRef.current = { start: -1, end: -1 };
-    pendingFetchRef.current = { start: -1, end: -1 };
-    lastGapFetchRef.current = { start: -1, end: -1 };
     const el = containerRef.current;
     const rebuilt = watchStatus.generation !== (old?.generation ?? 0);
     if (rebuilt) {
-      setDisplayRows(new Map());
+      clearDisplayRows();
       if (el && el.clientHeight) {
         el.scrollTop = 0;
         setScrollTop(0);
@@ -352,26 +392,25 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     }
   });
 
-  const prevFileIdRef = useRef<string | null | undefined>(undefined);
+  const prevFileKeyRef = useRef<string | null>(null);
 
   // fileId/scrollKey 变化时重建行缓存并维持滚动位置。
-  // - 首次挂载：有历史进度则恢复（跨重挂载保持位置），否则顶部。
-  // - fileId 变化（同一面板，同一 uri，如工作区恢复换了 id）：保留当前滚动位置，
-  //   只重建行缓存，从 store 读回并连续几帧重新断言。
+  // - 首次挂载：初始缓存为空，只需恢复历史滚动位置并测量 viewport；
+  // - StrictMode 重放同 key：跳过清空/重置避免重复副作用；
+  // - fileId/scrollKey 变化（同一面板换文件等）：保留当前滚动位置，清空缓存并连续重断言。
   useEffect(() => {
-    const isFirst = prevFileIdRef.current === undefined;
-    prevFileIdRef.current = fileId;
-    if (isFirst) {
+    const fileKey = `${fileId ?? ''}|${scrollKey ?? ''}`;
+    const prevKey = prevFileKeyRef.current;
+    if (prevKey === fileKey) return;
+    prevFileKeyRef.current = fileKey;
+    if (prevKey === null) {
       const restoreTop = readScrollPosition(scrollKey) ?? 0;
-      setDisplayRows(new Map());
-      lastFetchRef.current = { start: -1, end: -1 };
       setWindowStart(0);
       setScrollTop(restoreTop);
       if (containerRef.current) containerRef.current.scrollTop = restoreTop;
     } else {
       const keepTop = readScrollPosition(scrollKey) ?? containerRef.current?.scrollTop ?? 0;
-      setDisplayRows(new Map());
-      lastFetchRef.current = { start: -1, end: -1 };
+      clearDisplayRows();
       setWindowStart(0);
       if (keepTop > 0) {
         let frames = 0;
@@ -387,7 +426,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     }
     // dockview 面板切换/新文件时强制重新测量 viewport，避免空白
     requestAnimationFrame(measureViewport);
-  }, [fileId, scrollKey, measureViewport, setScrollTop, setWindowStart]);
+  }, [fileId, scrollKey, measureViewport, setScrollTop, setWindowStart, clearDisplayRows]);
 
   // 卸载时保存滚动位置，供重挂载恢复
   useEffect(() => {
@@ -400,18 +439,19 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 数据变化（管线重跑/重索引）递增版本并重置拉取标记，强制按新版本重拉；
-  // 不在此清空 displayRows，否则切 tab（syncAll→pipelineFinished→updateTrigger）
-  // 会造成占位闪烁。旧版本在途响应由 dataVersionRef 校验后丢弃。
+  // 数据变化（管线重跑/重索引）递增版本并将旧行标记 stale 占位，保留渲染避免闪烁；
+  // 同值重放（StrictMode）通过 prev key 比较跳过。
+  const prevDataKeyRef = useRef({ updateTrigger, viewKey });
   useEffect(() => {
+    const prev = prevDataKeyRef.current;
+    if (prev.updateTrigger === updateTrigger && prev.viewKey === viewKey) return;
+    prevDataKeyRef.current = { updateTrigger, viewKey };
     dataVersionRef.current += 1;
-    lastFetchRef.current = { start: -1, end: -1 };
-    pendingFetchRef.current = { start: -1, end: -1 };
-    lastGapFetchRef.current = { start: -1, end: -1 };
-  }, [updateTrigger, viewKey]);
+    invalidateRows();
+  }, [updateTrigger, viewKey, invalidateRows]);
 
   // 显示布局变化：只有展开段数量变化（折叠/展开/全部折叠）才使显示行索引重排，
-  // 需要清空按索引缓存的行；普通计划刷新保留旧行避免占位闪烁（由 updateTrigger 重新拉取覆盖）。
+  // 需要清空按索引缓存的行；普通计划刷新保留旧行占位（标 stale）避免占位闪烁。
   const lastLayoutRevisionRef = useRef(layoutRevision);
   const lastExpandedRunCountRef = useRef(expandedRunCount);
   useEffect(() => {
@@ -421,13 +461,12 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     lastLayoutRevisionRef.current = layoutRevision;
     lastExpandedRunCountRef.current = expandedRunCount;
     dataVersionRef.current += 1;
-    lastFetchRef.current = { start: -1, end: -1 };
-    pendingFetchRef.current = { start: -1, end: -1 };
-    lastGapFetchRef.current = { start: -1, end: -1 };
     if (expansionChanged) {
-      setDisplayRows(new Map());
+      clearDisplayRows();
+    } else {
+      invalidateRows();
     }
-  }, [layoutRevision, expandedRunCount]);
+  }, [layoutRevision, expandedRunCount, clearDisplayRows, invalidateRows]);
 
   // 读取失败/空响应（含瞬态 stale）时自动重试，避免大文件切换布局后永久空白。
   const [retryNonce, setRetryNonce] = useState(0);
@@ -484,8 +523,10 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     itemCount,
   ]);
 
+  // === 统一缺口调度（主预取 + 渲染窗口对账共用；在途区间差集去重） ===
   useEffect(() => {
     if (!fileId || totalLines === 0) return;
+    const cache = cacheRef.current;
     const { start, end } = computePrefetchRange(
       windowStart,
       windowSize,
@@ -493,208 +534,135 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       totalLines,
     );
     if (start >= end) return;
-    if (start === lastFetchRef.current.start && end === lastFetchRef.current.end) return;
-    if (start === pendingFetchRef.current.start && end === pendingFetchRef.current.end) return;
-    pendingFetchRef.current = { start, end };
-    const expected = end - start;
-    const t0 = performance.now();
-    const trigger = 'window';
+    const gaps = computeValidMissingRanges(cache.rows, cache.staleKeys, start, end);
+    if (gaps.length === 0) return;
+    const inflightRanges = Array.from(cache.inflight.values(), (request) => ({
+      start: request.start,
+      end: request.end,
+    }));
+    const toRequest = subtractRanges(gaps, inflightRanges);
+    if (toRequest.length === 0) return;
+    if (_isDebug) {
+      logger.debug(
+        'Prefetch',
+        `range=[${start},${end}) gaps=${JSON.stringify(gaps)} toRequest=${JSON.stringify(toRequest)} inflight=${cache.inflight.size} fileId=${fileId}`,
+      );
+    }
+    const requestEpoch = cache.epoch;
     const requestVersion = dataVersionRef.current;
-
-    (async () => {
-      try {
-        const result = await readDisplayRows(
-          fileId,
-          start,
-          end - start,
-          viewSession,
-          viewRevision,
-          layoutRevisionRef.current,
-        );
-        if (
-          !mountedRef.current ||
-          fetchVersion.current !== viewKey ||
-          dataVersionRef.current !== requestVersion
-        )
-          return;
-        if (!result) {
-          lastFetchRef.current = { start: -1, end: -1 };
-          pendingFetchRef.current = { start: -1, end: -1 };
-          scheduleRetry();
-          return;
-        }
-        if (result.layout.layoutRevision !== layoutRevisionRef.current) {
-          // 宿主布局已更新：通知上层同步布局，本次响应按旧布局丢弃
-          lastFetchRef.current = { start: -1, end: -1 };
-          pendingFetchRef.current = { start: -1, end: -1 };
-          const observer = layoutObservedRef.current;
-          if (observer) observer(result.layout);
-          else scheduleRetry();
-          return;
-        }
-        const lines = result.rows;
-        const ok = isCompleteLineWindow(lines, expected);
-        if (ok) {
-          lastFetchRef.current = { start, end };
-        } else {
-          // 失败/空响应/长度不足/含 null 均不标记，允许对账重试
-          lastFetchRef.current = { start: -1, end: -1 };
-          pendingFetchRef.current = { start: -1, end: -1 };
-        }
-        if (_isDebug) {
-          const ms = Math.round(performance.now() - t0);
-          logger.debug(
-            'Fetch',
-            `range=[${start},${end}) rows=${lines.length} expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} ok=${ok}`,
+    const requestViewKey = fetchVersion.current;
+    for (const gap of toRequest) {
+      const request: InflightRequest = {
+        id: ++cache.nextRequestId,
+        start: gap.start,
+        end: gap.end,
+        epoch: requestEpoch,
+        version: requestVersion,
+        viewKey: requestViewKey,
+        layoutRevision: layoutRevisionRef.current,
+      };
+      cache.inflight.set(request.id, request);
+      const t0 = _isDebug ? performance.now() : 0;
+      void (async () => {
+        try {
+          const result = await readDisplayRows(
+            fileId,
+            request.start,
+            request.end - request.start,
+            viewSession,
+            viewRevision,
+            request.layoutRevision,
           );
-        }
-        if (_isDebug) {
-          const added = lines.filter((line) => line != null).length;
-          if (added !== lines.length) {
-            logger.debug('Fetch', `nullSkipped=${lines.length - added} range=[${start},${end})`);
+          const current = cacheRef.current;
+          const live =
+            mountedRef.current &&
+            dataVersionRef.current === request.version &&
+            fetchVersion.current === request.viewKey &&
+            current.epoch === request.epoch &&
+            current.inflight.get(request.id) === request;
+          if (!live) {
+            if (current.inflight.get(request.id) === request) current.inflight.delete(request.id);
+            return;
           }
-        }
-        if (ok || lines.some((line) => line != null)) {
-          setDisplayRows((prev) =>
-            applyLineWindow(
-              prev,
-              lines,
-              start,
-              Math.floor((start + end) / 2),
-              LOG_VIEWER.MAX_CACHED_LINES,
-              LOG_VIEWER.CACHE_CLEAR_DISTANCE,
-            ),
+          if (!result) {
+            if (current.inflight.get(request.id) === request) current.inflight.delete(request.id);
+            scheduleRetry();
+            return;
+          }
+          if (result.layout.layoutRevision !== layoutRevisionRef.current) {
+            if (current.inflight.get(request.id) === request) current.inflight.delete(request.id);
+            const observer = layoutObservedRef.current;
+            if (observer) observer(result.layout);
+            else scheduleRetry();
+            return;
+          }
+          const lines = result.rows;
+          const expected = request.end - request.start;
+          const ok = isCompleteLineWindow(lines, expected);
+          const previousRows = current.rows;
+          const merged = applyGapLineWindow(
+            previousRows,
+            lines,
+            request.start,
+            request.end,
+            current.staleKeys,
+            Math.floor((request.start + request.end) / 2),
+            LOG_VIEWER.MAX_CACHED_LINES,
+            LOG_VIEWER.CACHE_CLEAR_DISTANCE,
           );
+          for (const key of merged.writtenKeys) current.staleKeys.delete(key);
+          for (const key of merged.evictedKeys) current.staleKeys.delete(key);
+          if (current.inflight.get(request.id) === request) current.inflight.delete(request.id);
+          if (merged.writtenKeys.length > 0 && merged.rows !== previousRows) {
+            publishRows(merged.rows);
+          }
+          if (_isDebug) {
+            const ms = Math.round(performance.now() - t0);
+            logger.debug(
+              'Fetch',
+              `range=[${request.start},${request.end}) rows=${lines.length} expected=${expected} ms=${ms} fileId=${fileId} trigger=gap ok=${ok}`,
+            );
+          }
+          if (merged.writtenKeys.length === 0) {
+            scheduleRetry();
+          }
+        } catch (e) {
+          const current = cacheRef.current;
+          const live =
+            mountedRef.current &&
+            dataVersionRef.current === request.version &&
+            fetchVersion.current === request.viewKey &&
+            current.epoch === request.epoch &&
+            current.inflight.get(request.id) === request;
+          if (current.inflight.get(request.id) === request) current.inflight.delete(request.id);
+          if (!live) return;
+          if (_isDebug) {
+            const ms = Math.round(performance.now() - t0);
+            logger.debug(
+              'Fetch',
+              `range=[${request.start},${request.end}) rows=0 expected=${request.end - request.start} ms=${ms} fileId=${fileId} trigger=gap error=${String(e)}`,
+            );
+          }
+          logger.error('LogViewer', 'Failed to fetch display rows:', e);
+          scheduleRetry();
         }
-      } catch (e) {
-        if (dataVersionRef.current !== requestVersion) return;
-        if (_isDebug) {
-          const ms = Math.round(performance.now() - t0);
-          logger.debug(
-            'Fetch',
-            `range=[${start},${end}) rows=0 expected=${expected} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=${trigger} error=${String(e)}`,
-          );
-        }
-        lastFetchRef.current = { start: -1, end: -1 };
-        pendingFetchRef.current = { start: -1, end: -1 };
-        logger.error('LogViewer', 'Failed to fetch display rows:', e);
-        scheduleRetry();
-      }
-    })();
+      })();
+    }
   }, [
+    displayRows,
     windowStart,
     windowSize,
     fileId,
     totalLines,
     layoutRevision,
+    expandedRunCount,
     updateTrigger,
     viewKey,
     viewSession,
     viewRevision,
     retryNonce,
     scheduleRetry,
-  ]);
-
-  // D2：渲染窗口覆盖对账——校验 [windowStart, windowEnd) 是否全部命中缓存，缺口子区间合并补拉
-  useEffect(() => {
-    if (!fileId || totalLines === 0) return;
-    const gaps = computeMissingRanges(displayRows, windowStart, windowEnd);
-    if (gaps.length === 0) {
-      lastGapFetchRef.current = { start: -1, end: -1 };
-      return;
-    }
-    if (_isDebug) {
-      logger.debug(
-        'Reconcile',
-        `window=[${windowStart},${windowEnd}) gaps=${JSON.stringify(gaps)} bridgedSize=${displayRows.size}`,
-      );
-    }
-    // 去重：与上次补拉区间相同则跳过
-    const first = gaps[0];
-    // 合并所有缺口为一个区间进行补拉（若中间有已缓存岛屿，后端返回会含已缓存但前端会去重，成本可接受）
-    // 为减少无效拉取，优先拉第一个缺口
-    const gapStart = first.start;
-    const gapEnd = first.end;
-    if (gapStart === lastGapFetchRef.current.start && gapEnd === lastGapFetchRef.current.end)
-      return;
-    // 若主预取已在途且覆盖该缺口，跳过对账补拉（避免与主 fetch 重复，见日志双 fetch 问题）
-    if (
-      pendingFetchRef.current.start !== -1 &&
-      gapStart >= pendingFetchRef.current.start &&
-      gapEnd <= pendingFetchRef.current.end
-    )
-      return;
-    lastGapFetchRef.current = { start: gapStart, end: gapEnd };
-    const t0 = performance.now();
-    const requestVersion = dataVersionRef.current;
-    (async () => {
-      try {
-        const result = await readDisplayRows(
-          fileId,
-          gapStart,
-          gapEnd - gapStart,
-          viewSession,
-          viewRevision,
-          layoutRevisionRef.current,
-        );
-        if (
-          !mountedRef.current ||
-          fetchVersion.current !== viewKey ||
-          dataVersionRef.current !== requestVersion
-        )
-          return;
-        if (!result) {
-          lastGapFetchRef.current = { start: -1, end: -1 };
-          scheduleRetry();
-          return;
-        }
-        if (result.layout.layoutRevision !== layoutRevisionRef.current) {
-          lastGapFetchRef.current = { start: -1, end: -1 };
-          const observer = layoutObservedRef.current;
-          if (observer) observer(result.layout);
-          else scheduleRetry();
-          return;
-        }
-        const lines = result.rows;
-        if (_isDebug) {
-          const ms = Math.round(performance.now() - t0);
-          logger.debug(
-            'Fetch',
-            `range=[${gapStart},${gapEnd}) rows=${lines.length} expected=${gapEnd - gapStart} ms=${ms} fileId=${fileId} window=[${windowStart},${windowEnd}) trigger=reconcile ok=${lines.length === gapEnd - gapStart && !lines.some((l) => l == null)}`,
-          );
-        }
-        if (lines.some((line) => line != null)) {
-          setDisplayRows((prev) =>
-            applyLineWindow(
-              prev,
-              lines,
-              gapStart,
-              Math.floor((gapStart + gapEnd) / 2),
-              LOG_VIEWER.MAX_CACHED_LINES,
-              LOG_VIEWER.CACHE_CLEAR_DISTANCE,
-            ),
-          );
-        }
-      } catch (e) {
-        if (dataVersionRef.current !== requestVersion) return;
-        // 允许下次对账重试
-        lastGapFetchRef.current = { start: -1, end: -1 };
-        logger.error('LogViewer', 'Failed to reconcile gaps:', e);
-        scheduleRetry();
-      }
-    })();
-  }, [
-    displayRows,
-    windowStart,
-    windowEnd,
-    fileId,
-    totalLines,
-    layoutRevision,
-    viewKey,
-    viewSession,
-    viewRevision,
-    retryNonce,
-    scheduleRetry,
+    publishRows,
   ]);
 
   // === 可视范围上报 ===
@@ -775,7 +743,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({
       // Ctrl+Enter 跳转选中行（高亮行）
       if (e.key === 'Enter' && modifier && highlightedIndex != null) {
         e.preventDefault();
-        const row = displayRowsRef.current.get(highlightedIndex);
+        const row = cacheRef.current.rows.get(highlightedIndex);
         onLineClick?.(highlightedIndex, row?.kind === 'line' ? row.index : undefined);
         return;
       }

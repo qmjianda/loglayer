@@ -1,0 +1,31 @@
+# Tasks
+
+## 1. 规格与基线（Phase 1，已完成）
+
+- [x] 1.1 使用 `npx --no-install openspec-cn new change optimize-stats-visual-reuse --description ...` 创建 OpenSpec 变更，产出 `proposal.md`、`design.md`、`specs/layer-stats-visual-reuse/spec.md`、`tasks.md`。
+- [x] 1.2 精确核对当前工作区第 1–9 轮代码：`stats.rs:21-67`（`bool_config`/`level_config`/`stats_matcher_for`）、`stats.rs:95-132`（任务/父过滤/search）、`layers.rs:21-28`（`LayerSpec` 不含 groupId/isSystemManaged/isLocked/isCollapsed）、`layers.rs:34-107`（`parse_layers` 将 groupId 祖先/成环/系统托管折叠为有效 `enabled`）、`layers.rs:110-119`（`SearchConfig` 含 mode/include_hidden 而 stats 不读取）、`source.rs:1383-1423`（`open_incremental` 写 generation/size/fingerprint）、`watch.rs:136-169` 与 `host.rs:1138-1164,550-565`/`2311-2351,713-749`（打开/编码/watch 均分配新 generation 并同步 source/session）、`state.rs:509-512` 与 `host.rs:794-883,3519-3566`（第 2 轮取消/锁内发布/清理路径）以及 `canonical_layers_key`/计划缓存差异；证据写入 `design.md` Context。
+- [x] 1.3 真实测量当前工作区 release 构建 + `/tmp/opencode/large_test.log`（1.3GB / 22,919,353 行，worker=4）基线：首次/视觉-only 颜色/透明度/名称/同配置重复 `apply_view` ack 与 `statsFinished` 延迟及宿主 CPU；真实依赖变化（query/大小写/LEVEL/search query/search flag/LEVEL levels）延迟、CPU 与结果；原始数字/环境/命令记录于 `design.md`（临时 Node RPC 脚本已清理，不入库）。
+- [x] 1.4 完成替代方案对比（Session 单条缓存、多条目/LRU、在途 same-key single-flight、前端跳过 apply_view/用 set_decorations、减少触发点、抑制重复事件、复用计划缓存键、防抖）与对抗式复核（依赖字段/单一事实源/无碰撞键、`levels` 边界、`groupId` 折叠、源版本赋值与 Stale、统一最终栅栏/缓存竞态、事件顺序、在途语义、性能口径、内存），写入 `design.md`。
+- [x] 1.5 Phase 1 约束检查：不实现生产/测试代码、不升版本、不发布、不 commit、不 archive、不触碰 `access.rs`/`rpc.rs`/其他 OpenSpec 与第 1–9 轮未提交改动；临时测量脚本清理。
+- [x] 1.6 按主 agent grill 评审修订 `design.md`/`spec.md`/`tasks.md`：补齐代码行号证据与源身份赋值路径、要求键构建共享 `stats.rs` 归一化 helper 且无碰撞编码、明确命中状态机/统一最终栅栏/缓存清理点/在途重扫 Non-Goal、性能口径限定已完成缓存命中并指定 Phase 2 同轮旧/新原始值最小 append 到 `docs/BENCHMARKS.md`。
+
+## 2. ATDD 验收测试（Phase 2，红）
+
+- [x] 2.1 核心输入键语义与对拍单测（先写并确认红）：验证视觉-only 字段（`name/color/opacity/invert/pattern/isSearch`、其他渲染/JSON 配置、`isLocked/isCollapsed`、不改变有效 enabled 的 `groupId`、非布尔/缺失/显式 false 的布尔等价、`None`/空 query 搜索等价、search `mode/include_hidden`）键相等；依赖字段（非 LEVEL `query/regex/caseSensitive/wholeWord` 有效值，LEVEL `levels` 缺失/null/空数组/混合非字符串/重复/默认列表/非数组，有效 enabled/id/kind/顺序/重复 id，search 非空 `query/regex/case_sensitive/whole_word`，源 `generation/size/line_count/encoding/cutoff_bytes/content_fingerprint`）键不等；`parse_layers` 的 `groupId`/`isSystemManaged`/祖先环/深度折叠 effective enabled 正反例；含分隔符/空串/Unicode 的 query 无碰撞；对拍“键相等 ⇒ `compute_layer_stats` 逐字段相等”（多编码/CRLF/父过滤/重复 id/非法正则/空任务矩阵，worker=1/4）。
+- [x] 2.2 宿主缓存命中/空统计/在途语义单测（先写并确认红，基于确定性计数钩子而非耗时）：首次 `ApplyView` 发布后，仅视觉-only `color`/`opacity`/`name` 变化、重复相同配置、带 LEVEL/FILTER+search 的视觉变化、search `mode/includeHidden` 变化、空统计视图：断言每次仍异步发布恰好一条 `StatsFinished` 且 payload 与上次/单独 `compute_layer_stats` 逐字段一致；宿主统计计算调用计数（仅 `#[cfg(test)]`）与核心 `install_calls`/`lines_scanned` 均不增加。另固定“首次扫描未完成、缓存为空时视觉-only 变化允许取消并重扫”：暂停首次任务后提交变化，旧任务取消/不发布，新任务完成仅发布最新正确结果（断言重算计数增加，不声称零扫描），完成后再次视觉-only 才断言零计算命中。
+- [x] 2.3 宿主依赖变化/源版本/生命周期单测（先写并确认红）：逐项修改 query/大小写/整词/LEVEL levels（全边界）/有效 enabled（含 groupId/systemManaged 折叠）/id/kind/顺序/search query/flags 并回退旧配置，断言重算且新 payload 正确、旧 key 消失/新 key 出现；watch append/rewrite/truncate、编码切换、cutoff、重开替换、CloseFile、Stale（经 `GetFileInfo` 等读路径触发且不再发统计）均清缓存/不可复用且不发旧事件；失败/取消/过期/Stale 计算不写缓存；多文件/多会话交替隔离；快照/导出/搜索/读行不受缓存影响。
+- [x] 2.4 宿主竞态/统一栅栏单测（先写并确认红，复用/扩展 `#[cfg(test)] stats_test_hook::arm_publish_gate`/`arm_done` 与核心 `stats_test_hook`）：命中发布前暂停时新 `apply_view`（命中或未命中）/CloseFile/会话替换/Stale 抢占，命中不得发布旧事件或误清新任务令牌；命中触发取消在途不同键扫描且旧扫描不发布；快速连续多次视觉-only 与混合触发只发布最终最新一条正确事件、无重复/遗漏；命中路径锁内发布/令牌清理/成功后缓存不修改（命中不写缓存/时间）；命中最终锁内发现缓存键不匹配/被清则丢弃且不发布；现有 `stats_events_follow...`/`stats_publish_race...`/`stats_cancel_cleaned_*` 全部保持通过。测试钩子仅 `#[cfg(test)]`、按源/文件/seq 隔离并复位，release 无热路径开销。
+- [x] 2.5 性能基准脚本（临时，结束清理）：同 Phase 1 协议脚本在改造前/后同轮复测 1.3GB fixture：首次 `StatsFinished` 完成后测量视觉-only 颜色/透明度/名称/重复 `apply_view`（单 HIGHLIGHT 与带 LEVEL+search）以及 query/case/wholeWord/LEVEL/search 依赖变化；不将绝对耗时写为单测断言。
+
+## 3. 核心与宿主实现（Phase 2）
+
+- [x] 3.1 `crates/loglayer-core/src/stats.rs`：抽取与 `stats_matcher_for`/`level_config`/search compile 同源的输入归一化 helper（`StatsMatcherInput`/`compile_stats_matcher`/`StatsSearchInput`），`compute_layer_stats_with_cancel` 改走 helper 并保持现有匹配/父过滤/桶/返回值语义逐字不变；新增结构化 `StatsInputKey`（私有字段、`Clone/Debug/PartialEq/Eq`，内部 `Vec`/枚举/独立字符串字段，无分隔符拼接/无哈希）与 `stats_input_key(source, layers, search)`，包含源身份六字段、按序有效任务（id/kind/matcher/父角色）与搜索子集，排除视觉-only 字段；不进入协议、不改变 `compute_layer_stats` 公共行为。
+- [x] 3.2 `crates/loglayer-local/src/state.rs`：`Session` 新增 `stats_cache: Option<StatsCacheEntry>`（key + `BTreeMap<String, loglayer_protocol::LayerStatsDto>`）并在 `Session::open_with_progress` 唯一 `Session { ... }` 字面量初始化 `None`；`source_baseline_state()` Stale 分支在取消/取走 `stats_cancel` 同时清空 `stats_cache`；不在 `install_layers` 清缓存；不改协议快照/持久化字段。
+- [x] 3.3 `crates/loglayer-local/src/host.rs`：抽取单一最终发布 helper（`finish_stats_job`/`publish_stats` 风格：ptr_eq → 会话锁 → `stats_seq` → `source_baseline_state` → 令牌 → 当前 `stats_input_key` 与缓存匹配/写缓存 → 锁内 emit → 清本次令牌）供命中/未命中共用；`spawn_stats_job` 触发锁内始终取消旧令牌/递增 `stats_seq`/装新令牌，计算 key 命中则走轻量异步任务（不调用 `spawn_blocking`/`compute_layer_stats_with_cancel`，最终锁内重新读取缓存载荷），未命中走现有可取消并行扫描并在接受发布后写缓存；`CommitEncoding`、`CommitWatch` 成功提交点清 `session.stats_cache`，`cancel_session_jobs`/`take_session_cancel` 清缓存；保持既有触发点、取消/令牌/锁内发布逻辑与失败/取消不写缓存语义；不修改 `watch.rs`。
+- [x] 3.4 仅 `#[cfg(test)]` 扩展测试钩子（核心计算/扫描计数按源路径隔离，宿主 miss 计数与发布暂停/完成按 file_id/seq 隔离并复位），确保 release 无额外热路径开销；运行 2.x 全部新测试转绿；按简洁原则检查 helper/命名，仅做必要局部改动。
+
+## 4. 验证、基准与文档（Phase 2）
+
+- [x] 4.1 运行 `cargo check --workspace`、`cargo test --workspace`、`npm run protocol:check` 全绿；确认未改协议/前端/依赖/版本号，无 `get_log_level_stats` 等其他范围改动；确认仅 `stats.rs`/`state.rs`/`host.rs`/相关 tests/允许的文档最小 diff，未覆盖/格式化第 1–9 轮未提交改动（host/state/stats/source/render/layers/frontend/docs/openspec archive 等），未触碰 `access.rs`/`rpc.rs`/其他 OpenSpec。
+- [x] 4.2 用同一 1.3GB fixture/协议脚本同轮复测旧/新原始数字并记录到 `docs/BENCHMARKS.md` 新章节（最小 append，保留全部既有内容，不重排/不覆盖第 1–9 轮未提交改动；若环境不同同时记录环境/命令）：视觉-only 单 HIGHLIGHT 颜色/透明度/名称/重复 `apply_view` 的 `ackMs`/`ackToStatsMs`/CPU 相对基线（0.85–0.92s / 3.29–3.66 CPU 秒）达到 ≥10×（目标 ackToStats ≤50ms、CPU ≤100ms），带 LEVEL+search 参考基线（1.18–1.46s / 4.73–5.85 CPU 秒）亦达标；`ackMs` 不回归；依赖变化场景仍重算并返回正确新载荷（记录原始值）；清理临时脚本/fixture（不提交）。
+- [x] 4.3 运行 `npx --no-install openspec-cn validate optimize-stats-visual-reuse --strict` 通过；勾选 tasks；不升版本号、不发布、不 commit、不 archive。
