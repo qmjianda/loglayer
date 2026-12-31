@@ -180,7 +180,7 @@ impl ConversionService {
         encoding: Option<String>,
         policy_id: String,
     ) -> Result<ConversionOperationDto, (String, String)> {
-        if policy_id != tv::DEFAULT_POLICY_ID {
+        if !tv::is_supported_conversion_policy(&policy_id) {
             return Err((
                 "unsupported_policy".into(),
                 format!("Unsupported conversion policy: {policy_id:?}"),
@@ -427,5 +427,38 @@ mod tests {
         assert!(!ops.contains_key("conv-1-deadbeef"), "oldest finished operations should be pruned");
         drop(ops);
         let _ = service.cancel(&started.operation_id);
+    }
+
+    #[test]
+    fn extraction_policy_is_accepted_and_produces_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core-strings.log");
+        std::fs::write(&path, b"\x7fELF\x00\x00\x00\x00\x00core-token\x00ab\x00").unwrap();
+        let inspection =
+            loglayer_core::text_validation::inspect_log_file(&path, None, None).unwrap();
+        assert_eq!(inspection.status, "binary");
+        let snapshot = inspection.snapshot.unwrap();
+        let service = ConversionService::new();
+        let started = service
+            .submit(
+                None,
+                path.to_string_lossy().to_string(),
+                snapshot,
+                None,
+                "extract-printable-strings-v1".into(),
+            )
+            .expect("提取策略应被转换服务接受");
+        let mut current = started;
+        for _ in 0..200 {
+            current = service.get(&current.operation_id).unwrap();
+            if current.status != "queued" && current.status != "running" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(current.status, "succeeded", "error: {:?}", current.error);
+        let output_path = current.result.expect("result").output_path.unwrap();
+        let bytes = std::fs::read(output_path).unwrap();
+        assert_eq!(bytes, b"core-token\n");
     }
 }

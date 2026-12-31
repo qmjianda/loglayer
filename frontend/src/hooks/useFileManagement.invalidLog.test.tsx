@@ -82,7 +82,19 @@ describe('useFileManagement 非法日志打开流程', () => {
       ok: false,
       code: 'binary_file',
       status: 'binary',
-      inspection: { ...inspection, status: 'binary', convertible: false, policies: [] },
+      inspection: {
+        ...inspection,
+        status: 'binary',
+        convertible: true,
+        policies: [
+          {
+            id: 'extract-printable-strings-v1',
+            label: '提取可读字符串（兜底）',
+            description: '规则',
+            lossy: true,
+          },
+        ],
+      },
     });
     const { result } = renderHook(() => useFileManagement(), { wrapper: strictWrapper });
 

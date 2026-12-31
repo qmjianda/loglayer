@@ -397,7 +397,7 @@ export function InvalidLogFileDialog({
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <label htmlFor="invalid-log-policy" className="text-theme-secondary">
-                      损坏字节处理策略
+                      转换策略
                     </label>
                     <select
                       id="invalid-log-policy"
@@ -420,7 +420,7 @@ export function InvalidLogFileDialog({
                       <span>
                         {selectedPolicyInfo.description}
                         {selectedPolicyInfo.lossy
-                          ? ' 此操作属于有损替换，会改变部分字符；原始文件仍保留用于核对。'
+                          ? ' 此操作有损，派生副本可能与原文不一致；原始文件仍保留用于核对。'
                           : ''}
                       </span>
                     </p>
@@ -431,7 +431,7 @@ export function InvalidLogFileDialog({
                 </>
               ) : (
                 <p className="text-theme-muted">
-                  该文件被判为二进制或当前无法安全转换，不会创建副本；可尝试其他编码重新检查。
+                  当前无法安全转换，不会创建副本；可尝试其他编码重新检查。
                 </p>
               )}
             </section>

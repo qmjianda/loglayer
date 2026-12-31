@@ -105,10 +105,7 @@ describe('InvalidLogFileDialog', () => {
     const preview = screen.getByTestId('invalid-log-preview');
     expect(preview.textContent).toContain('ERROR \ufffd\u2400');
     expect(preview.getAttribute('dir')).toBe('ltr');
-    expect(screen.getByLabelText('损坏字节处理策略')).toHaveProperty(
-      'value',
-      'replace-invalid-nul-v1',
-    );
+    expect(screen.getByLabelText('转换策略')).toHaveProperty('value', 'replace-invalid-nul-v1');
 
     const convertButton = screen.getByRole('button', { name: '创建副本并打开' });
     expect((convertButton as HTMLButtonElement).disabled).toBe(false);
@@ -126,6 +123,66 @@ describe('InvalidLogFileDialog', () => {
         '/logs/.loglayer/converted/converted-x.log',
         'utf-8',
         'converted-x.log',
+      );
+    });
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('二进制文件展示可读字符串兜底策略并按该策略提交转换', async () => {
+    vi.mocked(fetchEncodings).mockResolvedValue([]);
+    vi.mocked(startInvalidLogConversion).mockResolvedValue({
+      ok: true,
+      operation: { operationId: 'conv-extract', status: 'queued', progress: 0 },
+    });
+    vi.mocked(getInvalidLogConversion).mockResolvedValue({
+      operationId: 'conv-extract',
+      status: 'succeeded',
+      progress: 1,
+      result: {
+        ok: true,
+        outputPath: '/logs/.loglayer/converted/converted-strings.log',
+        outputFile: 'converted-strings.log',
+      },
+    });
+    const binaryInspection = makeInspection({
+      status: 'binary',
+      invalidBytes: 226946,
+      nulCount: 65156449,
+      maxInvalidSpan: 19,
+      convertible: true,
+      policies: [
+        {
+          id: 'extract-printable-strings-v1',
+          label: '提取可读字符串（兜底）',
+          description: '类似 strings -a 提取可打印 ASCII 片段并逐行输出。',
+          lossy: true,
+        },
+      ],
+      preview: 'hello-token',
+    });
+    const { onOpenFile, onClose } = renderDialog({ inspection: binaryInspection });
+    expect(screen.getByText('看起来是二进制文件')).toBeTruthy();
+    const policySelect = screen.getByLabelText('转换策略');
+    expect(policySelect).toHaveProperty('value', 'extract-printable-strings-v1');
+    expect(screen.getByText(/类似 strings -a/)).toBeTruthy();
+    expect(screen.getByText(/此操作有损/)).toBeTruthy();
+
+    const convertButton = screen.getByRole('button', { name: '创建副本并打开' });
+    expect((convertButton as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(convertButton);
+
+    await waitFor(() => {
+      expect(startInvalidLogConversion).toHaveBeenCalledWith(
+        '/logs/bad.log',
+        binaryInspection,
+        'extract-printable-strings-v1',
+      );
+    });
+    await waitFor(() => {
+      expect(onOpenFile).toHaveBeenCalledWith(
+        '/logs/.loglayer/converted/converted-strings.log',
+        'utf-8',
+        'converted-strings.log',
       );
     });
     expect(onClose).toHaveBeenCalled();

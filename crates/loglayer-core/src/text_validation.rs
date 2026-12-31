@@ -18,11 +18,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const INSPECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONVERSION_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_POLICY_ID: &str = "replace-invalid-nul-v1";
+pub const EXTRACT_STRINGS_POLICY_ID: &str = "extract-printable-strings-v1";
+pub const STRINGS_MIN_LENGTH: usize = 4;
 pub const REPLACEMENT_CHAR: &str = "\u{FFFD}";
 pub const NUL_VISIBLE_CHAR: &str = "\u{2400}";
 pub const SAFE_PREVIEW_CHARS: usize = 4096;
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 pub const MAX_CONCURRENT_INSPECTIONS: usize = 2;
+
+/// 允许提交的转换策略：损坏文本替换与二进制可读字符串兜底提取。
+pub fn is_supported_conversion_policy(policy_id: &str) -> bool {
+    policy_id == DEFAULT_POLICY_ID || policy_id == EXTRACT_STRINGS_POLICY_ID
+}
+
+fn strings_extraction_policy() -> ConversionPolicy {
+    ConversionPolicy {
+        id: EXTRACT_STRINGS_POLICY_ID.into(),
+        label: "提取可读字符串（兜底）".into(),
+        description: "类似 strings -a：忽略编码，扫描原始字节中连续至少 4 个可打印 ASCII 字符（含空格与 Tab），每条结果单独成行写入严格的 UTF-8 文本；会丢失上下文并可能混入二进制噪声，原文件保持不变。".into(),
+        lossy: true,
+    }
+}
 
 const BINARY_SIGNATURES: &[&[u8]] = &[
     b"\x7fELF",
@@ -1245,6 +1261,126 @@ impl<'w, 'c> StreamScanner<'w, 'c> {
     }
 }
 
+struct StringsOutcome {
+    output_bytes: u64,
+    output_sha256: Option<String>,
+    extracted_strings: u64,
+}
+
+fn is_string_byte(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7E | b'\t')
+}
+
+/// 类似 `strings -a` 的有界流式提取器：忽略编码，提取连续至少 4 个可打印 ASCII 字节并逐行输出。
+struct StringsExtractor<'w, 'c> {
+    writer: Option<&'w mut dyn Write>,
+    output_hasher: Option<Sha256>,
+    output_bytes: u64,
+    cancel: Option<&'c dyn Fn() -> bool>,
+    pending: Vec<u8>,
+    emitting: bool,
+    extracted_strings: u64,
+}
+
+impl<'w, 'c> StringsExtractor<'w, 'c> {
+    fn new(writer: Option<&'w mut dyn Write>, cancel: Option<&'c dyn Fn() -> bool>) -> Self {
+        let output_hasher = writer.as_ref().map(|_| Sha256::new());
+        Self {
+            writer,
+            output_hasher,
+            output_bytes: 0,
+            cancel,
+            pending: Vec::with_capacity(STRINGS_MIN_LENGTH),
+            emitting: false,
+            extracted_strings: 0,
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) -> Result<(), ScanError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(hasher) = self.output_hasher.as_mut() {
+            hasher.update(bytes);
+        }
+        self.output_bytes += bytes.len() as u64;
+        if let Some(writer) = self.writer.as_deref_mut() {
+            writer.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn finish_run(&mut self) -> Result<(), ScanError> {
+        if self.emitting {
+            self.emit(b"\n")?;
+            self.extracted_strings += 1;
+            self.emitting = false;
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn process_segment(&mut self, segment: &[u8]) -> Result<(), ScanError> {
+        let len = segment.len();
+        let mut index = 0usize;
+        while index < len {
+            if is_string_byte(segment[index]) {
+                let start = index;
+                while index < len && is_string_byte(segment[index]) {
+                    index += 1;
+                }
+                let run = &segment[start..index];
+                if self.emitting {
+                    self.emit(run)?;
+                } else if self.pending.len() + run.len() >= STRINGS_MIN_LENGTH {
+                    let pending = std::mem::take(&mut self.pending);
+                    self.emit(&pending)?;
+                    self.emit(run)?;
+                    self.emitting = true;
+                } else {
+                    self.pending.extend_from_slice(run);
+                }
+            } else {
+                self.finish_run()?;
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<(), ScanError> {
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            if let Some(check) = self.cancel {
+                if check() {
+                    return Err(ScanError::Cancelled);
+                }
+            }
+            let end = (offset + 65536).min(chunk.len());
+            self.process_segment(&chunk[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<StringsOutcome, ScanError> {
+        if let Some(check) = self.cancel {
+            if check() {
+                return Err(ScanError::Cancelled);
+            }
+        }
+        self.finish_run()?;
+        Ok(StringsOutcome {
+            output_bytes: self.output_bytes,
+            output_sha256: self
+                .output_hasher
+                .take()
+                .map(|hasher| hasher.finalize_hex()),
+            extracted_strings: self.extracted_strings,
+        })
+    }
+}
+
 /// 在只读映射/内存字节上按固定块扫描（无文件读拷贝，堆占用恒定）。
 fn scan_bytes_encoding(
     data: &[u8],
@@ -1494,15 +1630,7 @@ fn inspect_internal(
                 Some(&primary_source),
                 &primary_outcome,
                 snapshot,
-                TextInspectionExtra {
-                    convertible: false,
-                    policies: Vec::new(),
-                    candidate_encodings: Vec::new(),
-                    recommended_encoding: None,
-                    alternate_encodings: Vec::new(),
-                    policy_id: None,
-                    reason: Some(binary_reason.to_string()),
-                },
+                binary_inspection_extra(binary_reason),
             ));
         }
         return Ok(make_result(
@@ -1611,15 +1739,7 @@ fn inspect_internal(
             Some(&primary_source),
             &primary_outcome,
             snapshot,
-            TextInspectionExtra {
-                convertible: false,
-                policies: Vec::new(),
-                candidate_encodings: Vec::new(),
-                recommended_encoding: None,
-                alternate_encodings: Vec::new(),
-                policy_id: None,
-                reason: Some(binary_reason.to_string()),
-            },
+            binary_inspection_extra(binary_reason),
         ));
     }
 
@@ -1662,6 +1782,19 @@ struct TextInspectionExtra {
     alternate_encodings: Vec<String>,
     policy_id: Option<String>,
     reason: Option<String>,
+}
+
+/// 二进制文件不直接打开/自动转换，但提供显式确认的可读字符串兜底提取。
+fn binary_inspection_extra(binary_reason: &str) -> TextInspectionExtra {
+    TextInspectionExtra {
+        convertible: true,
+        policies: vec![strings_extraction_policy()],
+        candidate_encodings: Vec::new(),
+        recommended_encoding: None,
+        alternate_encodings: Vec::new(),
+        policy_id: Some(EXTRACT_STRINGS_POLICY_ID.into()),
+        reason: Some(binary_reason.to_string()),
+    }
 }
 
 /// 完整严格校验并返回版本化检查结果；只读、无持久化副作用。
@@ -1876,6 +2009,38 @@ fn verify_derived_output(path: &Path) -> Result<String, ConversionError> {
     Ok(hasher.finalize_hex())
 }
 
+struct ConversionStats {
+    output_bytes: u64,
+    output_sha256: Option<String>,
+    invalid_bytes: u64,
+    nul_count: u64,
+    extracted_strings: u64,
+}
+
+impl From<ScanOutcome> for ConversionStats {
+    fn from(outcome: ScanOutcome) -> Self {
+        Self {
+            output_bytes: outcome.output_bytes,
+            output_sha256: outcome.output_sha256,
+            invalid_bytes: outcome.invalid_bytes,
+            nul_count: outcome.nul_count,
+            extracted_strings: 0,
+        }
+    }
+}
+
+impl From<StringsOutcome> for ConversionStats {
+    fn from(outcome: StringsOutcome) -> Self {
+        Self {
+            output_bytes: outcome.output_bytes,
+            output_sha256: outcome.output_sha256,
+            invalid_bytes: 0,
+            nul_count: 0,
+            extracted_strings: outcome.extracted_strings,
+        }
+    }
+}
+
 /// 将已确认快照转换成新的合法 UTF-8 文本并原子发布记录。
 pub fn convert_log_file_snapshot(
     source_path: &Path,
@@ -1885,11 +2050,12 @@ pub fn convert_log_file_snapshot(
     output_dir: &Path,
     cancel_check: Option<&dyn Fn() -> bool>,
 ) -> Result<ConversionRecord, ConversionError> {
-    if policy_id != DEFAULT_POLICY_ID {
+    if !is_supported_conversion_policy(policy_id) {
         return Err(ConversionError::InvalidInput(format!(
             "Unsupported conversion policy: {policy_id:?}"
         )));
     }
+    let extract_strings = policy_id == EXTRACT_STRINGS_POLICY_ID;
     let canonical = match encoding {
         None | Some("") => "utf-8".to_string(),
         Some(value) => encoding::normalize_encoding(value)
@@ -1970,24 +2136,42 @@ pub fn convert_log_file_snapshot(
         let _ = set_file_permissions(&tmp_path);
         let mut writer = BufWriter::with_capacity(COPY_CHUNK_BYTES, out_file);
         file.seek(SeekFrom::Start(0))?;
-        let mut scanner = StreamScanner::new(&canonical, Some(&mut writer), cancel_check)?;
         let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
         // 边转换边对实际读取的截止前缀计算 SHA-256，流式结束前与确认快照比对，
         // 防止预检之后、转换读取之前文件被原地改写（同 inode/大小）而产出与确认不符的内容。
         let mut input_hasher = Sha256::new();
         let mut remaining = snapshot.cutoff_byte;
-        while remaining > 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
-            let read = file.read(&mut buffer[..want])?;
-            if read == 0 {
-                return Err(ConversionError::SourceChanged(
-                    "source was truncated since confirmation".into(),
-                ));
+        let outcome: ConversionStats = if extract_strings {
+            let mut extractor = StringsExtractor::new(Some(&mut writer), cancel_check);
+            while remaining > 0 {
+                let want = remaining.min(buffer.len() as u64) as usize;
+                let read = file.read(&mut buffer[..want])?;
+                if read == 0 {
+                    return Err(ConversionError::SourceChanged(
+                        "source was truncated since confirmation".into(),
+                    ));
+                }
+                input_hasher.update(&buffer[..read]);
+                extractor.feed(&buffer[..read])?;
+                remaining -= read as u64;
             }
-            input_hasher.update(&buffer[..read]);
-            scanner.feed(&buffer[..read], false)?;
-            remaining -= read as u64;
-        }
+            extractor.finish()?.into()
+        } else {
+            let mut scanner = StreamScanner::new(&canonical, Some(&mut writer), cancel_check)?;
+            while remaining > 0 {
+                let want = remaining.min(buffer.len() as u64) as usize;
+                let read = file.read(&mut buffer[..want])?;
+                if read == 0 {
+                    return Err(ConversionError::SourceChanged(
+                        "source was truncated since confirmation".into(),
+                    ));
+                }
+                input_hasher.update(&buffer[..read]);
+                scanner.feed(&buffer[..read], false)?;
+                remaining -= read as u64;
+            }
+            scanner.finish()?.into()
+        };
         if !snapshot
             .sha256
             .eq_ignore_ascii_case(&input_hasher.finalize_hex())
@@ -1996,7 +2180,6 @@ pub fn convert_log_file_snapshot(
                 "source content changed during conversion".into(),
             ));
         }
-        let outcome = scanner.finish()?;
         writer.flush()?;
         let out_file = writer.into_inner().map_err(|error| error.into_error())?;
         out_file.sync_all()?;
@@ -2037,6 +2220,18 @@ pub fn convert_log_file_snapshot(
             .output_sha256
             .clone()
             .unwrap_or_default();
+        let replacements_json = if extract_strings {
+            serde_json::json!({
+                "extractedStrings": outcome.extracted_strings,
+                "total": outcome.extracted_strings,
+            })
+        } else {
+            serde_json::json!({
+                "invalidBytes": outcome.invalid_bytes,
+                "nulCount": outcome.nul_count,
+                "total": outcome.invalid_bytes + outcome.nul_count,
+            })
+        };
         let record_json = serde_json::json!({
             "schemaVersion": CONVERSION_SCHEMA_VERSION,
             "sourcePath": resolved.to_string_lossy(),
@@ -2054,11 +2249,7 @@ pub fn convert_log_file_snapshot(
             "inputBytes": snapshot.cutoff_byte,
             "outputBytes": outcome.output_bytes,
             "outputSha256": output_sha,
-            "replacements": {
-                "invalidBytes": outcome.invalid_bytes,
-                "nulCount": outcome.nul_count,
-                "total": outcome.invalid_bytes + outcome.nul_count,
-            },
+            "replacements": replacements_json,
             "createdAt": now_ms,
             "outputPath": final_path.to_string_lossy(),
             "recordPath": record_path.to_string_lossy(),
@@ -2087,9 +2278,14 @@ pub fn convert_log_file_snapshot(
             }
         }
         let mut replacements = BTreeMap::new();
-        replacements.insert("invalidBytes".into(), outcome.invalid_bytes);
-        replacements.insert("nulCount".into(), outcome.nul_count);
-        replacements.insert("total".into(), outcome.invalid_bytes + outcome.nul_count);
+        if extract_strings {
+            replacements.insert("extractedStrings".into(), outcome.extracted_strings);
+            replacements.insert("total".into(), outcome.extracted_strings);
+        } else {
+            replacements.insert("invalidBytes".into(), outcome.invalid_bytes);
+            replacements.insert("nulCount".into(), outcome.nul_count);
+            replacements.insert("total".into(), outcome.invalid_bytes + outcome.nul_count);
+        }
         Ok(ConversionRecord {
             source_path: resolved.to_string_lossy().to_string(),
             output_path: final_path.to_string_lossy().to_string(),
@@ -2300,7 +2496,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_is_rejected() {
+    fn binary_offers_string_extraction_policy() {
         let cases = [
             b"\x7fELF\x02\x01\x01\x00".to_vec(),
             b"\x89PNG\r\n\x1a\n\x00\x00".to_vec(),
@@ -2310,8 +2506,114 @@ mod tests {
             let (_dir, path) = write_temp(&format!("binary-{index}.bin"), data);
             let result = inspect_log_file(&path, None, None).unwrap();
             assert_eq!(result.status, "binary", "case {index}");
-            assert!(!result.convertible);
+            assert!(
+                result.convertible,
+                "case {index}: 二进制文件应提供可读字符串兜底提取转换"
+            );
+            assert_eq!(
+                result.policy_id.as_deref(),
+                Some("extract-printable-strings-v1"),
+                "case {index}"
+            );
+            assert!(
+                result
+                    .policies
+                    .iter()
+                    .any(|policy| policy.id == "extract-printable-strings-v1"),
+                "case {index}"
+            );
+            assert!(result.snapshot.is_some(), "inspect_log_file 应返回快照");
         }
+    }
+
+    #[test]
+    fn binary_string_extraction_writes_printable_runs_and_record() {
+        let original = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00hello-token\x00ab\x00abcd\x00tail\x00";
+        let (dir, path) = write_temp("core-strings.log", original);
+        let inspection = inspect_log_file(&path, None, None).unwrap();
+        assert_eq!(inspection.status, "binary");
+        let snapshot = inspection.snapshot.clone().expect("snapshot");
+        let outdir = dir.path().join(".loglayer").join("converted");
+
+        let cancelled = convert_log_file_snapshot(
+            &path,
+            &snapshot,
+            Some("utf-8"),
+            "extract-printable-strings-v1",
+            &outdir,
+            Some(&|| true),
+        )
+        .unwrap_err();
+        assert!(matches!(cancelled, ConversionError::Cancelled));
+        assert!(
+            !outdir.exists() || std::fs::read_dir(&outdir).unwrap().next().is_none(),
+            "取消后不得留下派生文件或临时产物"
+        );
+
+        let record = convert_log_file_snapshot(
+            &path,
+            &snapshot,
+            Some("utf-8"),
+            "extract-printable-strings-v1",
+            &outdir,
+            None,
+        )
+        .unwrap();
+        assert_eq!(record.policy_id, "extract-printable-strings-v1");
+        assert_eq!(
+            record.replacements.get("extractedStrings"),
+            Some(&3),
+            "应提取 hello-token / abcd / tail 三条"
+        );
+        assert_eq!(record.replacements.get("total"), Some(&3));
+        let output = std::fs::read(&record.output_path).unwrap();
+        assert_eq!(output, b"hello-token\nabcd\ntail\n");
+        assert!(!output.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(!output.contains(&0));
+        assert_eq!(&std::fs::read(&path).unwrap(), original);
+        let record_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&record.record_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            record_json["replacements"],
+            serde_json::json!({"extractedStrings": 3, "total": 3})
+        );
+        assert_eq!(record_json["policyId"], "extract-printable-strings-v1");
+        assert_eq!(
+            record_json["outputSha256"],
+            serde_json::json!(record.output_sha256)
+        );
+    }
+
+    #[test]
+    fn binary_string_extraction_matches_strings_rules_across_chunk_boundary() {
+        let mut data = b"\x7fELF".to_vec();
+        data.resize(STREAM_CHUNK_BYTES - 2, 0);
+        data.extend_from_slice(b"abcdef");
+        data.push(0);
+        data.extend_from_slice(b"aa\tbb\0");
+        data.extend_from_slice(b"   \0");
+        data.extend_from_slice(b"    \0");
+        data.extend_from_slice(b"xy\0");
+        data.extend_from_slice(b"wxyz");
+        let (dir, path) = write_temp("core-boundary.log", &data);
+        let inspection = inspect_log_file(&path, None, None).unwrap();
+        assert_eq!(inspection.status, "binary");
+        let snapshot = inspection.snapshot.clone().unwrap();
+        let outdir = dir.path().join(".loglayer").join("converted");
+        let record = convert_log_file_snapshot(
+            &path,
+            &snapshot,
+            Some("utf-8"),
+            "extract-printable-strings-v1",
+            &outdir,
+            None,
+        )
+        .unwrap();
+        let output = std::fs::read(&record.output_path).unwrap();
+        assert_eq!(output, b"abcdef\naa\tbb\n    \nwxyz\n");
+        assert_eq!(record.replacements.get("extractedStrings"), Some(&4));
     }
 
     #[test]

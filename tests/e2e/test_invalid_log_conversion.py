@@ -123,7 +123,7 @@ def test_invalid_file_cancel_confirm_converted_and_traceable(page, tmp_path, fro
     preview = dialog.get_by_test_id("invalid-log-preview")
     expect(preview).to_contain_text("\ufffd")
     expect(preview).to_contain_text("\u2400")
-    expect(dialog.get_by_label("损坏字节处理策略")).to_have_value("replace-invalid-nul-v1")
+    expect(dialog.get_by_label("转换策略")).to_have_value("replace-invalid-nul-v1")
     assert not (tmp_path / ".loglayer" / "converted").exists()
     assert page.locator('.dv-tab:has-text("bad-corrupt.log")').count() == 0
 
@@ -198,6 +198,53 @@ def test_invalid_file_cancel_confirm_converted_and_traceable(page, tmp_path, fro
     expect(page.get_by_text("已转换 · 来源 bad-corrupt.log")).to_be_visible(timeout=15000)
     reopened_view = helpers.active_log_view(page, str(derived))
     expect(reopened_view.get_by_text("corrupt-token")).to_be_visible(timeout=15000)
+
+    assert not _unexpected_errors(frontend_errors), f"前端出现错误: {_unexpected_errors(frontend_errors)}"
+
+
+@pytest.mark.usefixtures("frontend_errors")
+def test_binary_file_strings_fallback_conversion(page, tmp_path, frontend_errors):
+    source = tmp_path / "core-dump.log"
+    original = (
+        b"\x7fELF\x02\x01\x01\x00"
+        + b"\x00" * 64
+        + b"2026-12-26 10:00:00 ERROR core-token\n\x00"
+        + b"ab\x00core-second-token\x00"
+        + b"\x00" * 1024
+    )
+    source.write_bytes(original)
+
+    helpers.choose_file_via_picker(page, str(source))
+    dialog = _wait_dialog(page)
+    expect(dialog.get_by_text("看起来是二进制文件")).to_be_visible()
+    expect(dialog.get_by_label("转换策略")).to_have_value("extract-printable-strings-v1")
+    expect(dialog.get_by_role("button", name="创建副本并打开")).to_be_enabled()
+    assert not (tmp_path / ".loglayer" / "converted").exists()
+    assert page.locator('.dv-tab:has-text("core-dump.log")').count() == 0
+
+    dialog.get_by_role("button", name="创建副本并打开").click()
+    expect(_dialog(page)).to_have_count(0, timeout=30000)
+
+    converted_dir, derived = _wait_converted_file(tmp_path)
+    helpers.wait_for_active_file(page, str(derived), timeout=30000)
+    helpers.wait_for_log_canvas(page, timeout=30000)
+    helpers.wait_for_total_lines(page, 2, timeout=15000)
+    view = helpers.active_log_view(page, str(derived))
+    expect(view.get_by_text("core-token")).to_be_visible(timeout=15000)
+    expect(view.get_by_text("core-second-token")).to_be_visible(timeout=15000)
+    expect(page.get_by_text("已转换 · 来源 core-dump.log")).to_be_visible(timeout=15000)
+
+    derived_bytes = derived.read_bytes()
+    assert derived_bytes == (
+        b"2026-12-26 10:00:00 ERROR core-token\ncore-second-token\n"
+    )
+    record = json.loads(
+        (converted_dir / (derived.name + ".json")).read_text(encoding="utf-8")
+    )
+    assert record["policyId"] == "extract-printable-strings-v1"
+    assert record["replacements"] == {"extractedStrings": 2, "total": 2}
+    assert record["outputSha256"] == hashlib.sha256(derived_bytes).hexdigest()
+    assert source.read_bytes() == original
 
     assert not _unexpected_errors(frontend_errors), f"前端出现错误: {_unexpected_errors(frontend_errors)}"
 
