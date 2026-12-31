@@ -22,6 +22,61 @@ fn truthy_env(name: &str) -> bool {
     )
 }
 
+fn extract_authority_host(authority: &str) -> String {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        return match rest.find(']') {
+            Some(end) => rest[..end].to_ascii_lowercase(),
+            None => String::new(),
+        };
+    }
+    authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// 浏览器 WebSocket 握手的 Origin 白名单校验：
+/// 允许与请求 `Host` 同主机（忽略端口/协议，本地宿主无 TLS）或回环来源；
+/// 拒绝 `null`、非 http(s)、带 userinfo 及任意跨源主机。
+pub(crate) fn origin_allowed(origin: Option<&str>, host_header: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        // 非浏览器客户端不带 Origin，沿用 token 策略即可（浏览器必带 Origin）。
+        return true;
+    };
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return false;
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let origin_host = extract_authority_host(authority);
+    if origin_host.is_empty() {
+        return false;
+    }
+    let request_host = host_header.map(extract_authority_host).unwrap_or_default();
+    if !request_host.is_empty() && origin_host.eq_ignore_ascii_case(&request_host) {
+        return true;
+    }
+    if is_loopback_host(&origin_host)
+        && (request_host.is_empty() || is_loopback_host(&request_host))
+    {
+        return true;
+    }
+    false
+}
+
 pub fn is_loopback_host(host: &str) -> bool {
     let value = host.trim().to_ascii_lowercase();
     if value == "localhost" {
@@ -624,5 +679,54 @@ mod tests {
             url_with_token("http://localhost:3000/#frag", Some("abc")),
             "http://localhost:3000/?token=abc#frag"
         );
+    }
+    #[test]
+    fn origin_allowlist_blocks_cross_site_and_allows_same_origin_or_loopback() {
+        assert!(origin_allowed(
+            Some("http://127.0.0.1:12345"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(origin_allowed(
+            Some("http://localhost:3000"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(origin_allowed(
+            Some("https://localhost:8443"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(origin_allowed(
+            Some("http://[::1]:3000"),
+            Some("[::1]:12345")
+        ));
+        assert!(origin_allowed(
+            Some("http://logs.internal:12345"),
+            Some("logs.internal:12345")
+        ));
+        assert!(!origin_allowed(
+            Some("http://localhost:3000"),
+            Some("logs.internal:12345")
+        ));
+        assert!(!origin_allowed(
+            Some("https://evil.example"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(!origin_allowed(
+            Some("http://127.0.0.1.evil.example"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(!origin_allowed(
+            Some("http://evil.example:12345"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(!origin_allowed(Some("null"), Some("127.0.0.1:12345")));
+        assert!(!origin_allowed(
+            Some("file:///tmp"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(!origin_allowed(
+            Some("http://user@localhost:3000"),
+            Some("127.0.0.1:12345")
+        ));
+        assert!(origin_allowed(None, Some("127.0.0.1:12345")));
     }
 }

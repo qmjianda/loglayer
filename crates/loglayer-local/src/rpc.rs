@@ -5,6 +5,7 @@ use crate::host::{command_blocked_in_read_only, WorkspaceHost};
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State as AxState};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -35,9 +36,23 @@ async fn rpc_ws_handler(
     ws: WebSocketUpgrade,
     AxState(server): AxState<RpcServerState>,
     Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
     let state = server.host.state();
     let policy = state.access_policy();
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .map(|value| value.to_str().unwrap_or(""));
+    let host = headers
+        .get(axum::http::header::HOST)
+        .map(|value| value.to_str().unwrap_or(""));
+    if !crate::access::origin_allowed(origin, host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Forbidden origin"})),
+        )
+            .into_response();
+    }
     if policy.token.is_some() && !policy.token_matches(params.get("token").map(String::as_str)) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"detail": "Unauthorized"})))
             .into_response();
@@ -939,6 +954,34 @@ mod tests {
             .await;
         let error = authed.expect_err("export-none").await;
         assert_eq!(error.code, RpcErrorCode::NotFound);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn ws_rejects_cross_origin_browser_handshake() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let (url, _host, _state, server) = start_server().await;
+
+        let mut evil = url.clone().into_client_request().unwrap();
+        evil.headers_mut()
+            .insert("Origin", HeaderValue::from_static("https://evil.example"));
+        let err = connect_async(evil).await.unwrap_err();
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status().as_u16(), 403);
+            }
+            other => panic!("expected HTTP 403, got {other:?}"),
+        }
+
+        let mut same_origin = url.clone().into_client_request().unwrap();
+        same_origin
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("http://localhost:3000"));
+        let _ = connect_async(same_origin)
+            .await
+            .expect("loopback origin allowed");
+
         server.abort();
     }
 }
